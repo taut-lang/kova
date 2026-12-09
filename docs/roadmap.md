@@ -50,7 +50,7 @@
 - [x] `xtensa-core` + `+windowed`（`ENTRY`/`CALL8`/`RETW.N` + O(1) 窗口深度尾调用）+ `+density`（16-bit 压缩指令）+ 后向 `L32R` 字面量池 Pass（`target/xtensa.taut`, `backend/emit_xtensa.taut`）；同一模块 `.text` 较 RV32IM/AArch64 缩小 **2.2×–3.4×**
 - [x] 规范兼容 ELF32（`EM_RISCV=243`、`EM_XTENSA=94`）与 ELF64（`EM_AARCH64=183`、`EM_X86_64=62`）`.o` 写入器（`backend/elf.taut`），通过系统 `file` 与 `llvm-objdump` 验证
 - [x] 双位级功能 ISA 模拟器（`tck/sim_rv32.taut`、`tck/sim_xtensa.taut` 含 64 物理寄存器旋转窗口溢出栈与 `L32R` 实时解码）
-- [ ] 后续演进：接入真机 ESP32 开发板烧录脚本与可选 `hooks.wasm` 硅片勘误沙箱
+- [x] 真机 ESP32-S3/ESP32-C3 烧录与 ELF32 校验脚本（`scripts/esp32_flash.sh`）、ELF32 `.rela.text` 重定位（`R_RISCV_CALL_PLT`/`R_RISCV_JAL`/`R_XTENSA_SLOT0_OP`）与有界 Gas `hooks.wasm` 硅片勘误沙箱（`target/hooks_wasm.taut`）
 
 ---
 
@@ -61,7 +61,7 @@
 - [x] Ring 2 `kova-mod-wasm` 直接 WebAssembly v1 二进制发射器（`backend/emit_wasm.taut`）：`loop + br_table` 任意 CFG 降级、原生多值返回、O(1) 栈自尾调用与线性内存，**`wasmtime` 与 `Node.js v24` 双运行时实跑 5/5 示例全绿**
 - [x] **`kova-tck` 5 引擎跨架构一致性测试与确定性结构化 Fuzzer**（`tck/conformance.taut`）：35 模块 / 105 组差分实跑在 **47.6 ms** 内实现 `KIR Oracle == Opt-Oracle == Native AArch64 == RV32IM == Xtensa ESP32-S3` 零偏差
 - [x] `@ffi.export` 可嵌入 `libkova.dylib`（411 KB，0 个 `_taut_*` 符号泄漏）与 `libkova.a`（461 KB，`--no-runtime`）C 宿主实跑通过（`libkova.taut`）
-- [ ] 后续演进：完整 `SsaRA` 活跃区间拆分/合并、函数级并行调度与 `kova-link` 内存直通增量链接器
+- [x] 完整 SSA 提升与寄存器优化闭环：`mem2reg`（支配边界 + 块参数提升，`opt/mem2reg.taut`）、LICM 常量外提 + 常量分支折叠、`SsaRA` 常量驱逐重物质化 + 独立 Kildall 符号 Post-RA 校验器（`backend/regalloc.taut`）、多线程确定性并行编译 + SHA-256 函数级增量缓存（`backend/par_cache.taut`）
 
 ---
 
@@ -72,4 +72,10 @@
 - [x] `kova-link` 内存直通多模块链接器 + **结构化 SHA-256 ICF 相同代码折叠** + Post-Link 形式化校验器（`backend/linker.taut`），Apple `ld64` 链接实跑通过
 - [x] **`kova-tck` 升级至 6 引擎跨架构差分一致性**（`Oracle == Opt-Oracle == Native AArch64 == x86_64 == RV32IM == Xtensa ESP32-S3`，35 模块 / 105 组差分 47.2 ms 零偏差）
 - [x] 移除全部 Taut 早期 workaround：AArch64/RV32IM/Xtensa/x86_64 多段编码器全量切换 100% L0Fast `ensures` 位域可逆证明，Spike 1 & `UnsealedBlockToken` 启用嵌套循环 `linear record` + `inout self`（`live=0`）
-- [ ] 后续生态扩展：与 `taut-lang/taut` 对接 `--backend kova`（`.tmir -> .kir` 桥接）、Ring 2 `kova-mod-gc` / `kova-mod-simt`、以及独立可执行文件直出（Mach-O ad-hoc 签名 / ELF / PE `.exe`）
+- [x] 生态桥接与全路线图闭环（Waves 1–7，**`6,625` 条编译期形式化证明，`32/32` AOT 零泄漏测试 `live=0`**）：
+  - **零 `cc`/零 `ld`/零 `codesign` 独立原生可执行文件直出**（`backend/exe_link.taut` + `kova exe`）：支持 macOS arm64 `MH_EXECUTE`（纯 Taut `linear record UnsignedMachoExe` 门禁 + 4 KiB 页 SHA-256 ad-hoc 签名，通过系统 `codesign --verify -v`）、Linux AArch64/x86_64 `ELF64 ET_EXEC`、Windows PE32+ `.exe`，内联原生 `kova_rt_println_{i64,bool,str,f64}` 零 libc 系统调用
+  - **核心类型与指令集补齐**：IEEE-754 `f32`/`f64`（AArch64/x86_64 SSE2/Wasm + L0Fast 位域验证编码器）、静态 `.rodata` + `sym_addr`（`ADRP+ADD` / RIP 相对重定位 + Wasm Data Section）、超寄存器上限栈传递参数（>8 AArch64 / >6 SysV / >4 Win64）、128-bit `v128` SIMD（AArch64 NEON `4S` / x86_64 SSE2 / Wasm SIMD128）
+  - **Doc 10 逐层形式化验证闭环**：Track B 离线穷举有界 `QF_BV` 规则与 5 架构编码器可逆性证明器（`verify/rule_prover.taut` + `kova verify-rules`，经 `linear record RuleCertBuilder` 签发 SHA-256 证书）与 Track C 独立 Kildall 符号 Post-RA 数据流校验器
+  - **Ring 2 可选模块**：`kova-mod-simt`（`mod_simt/simt.taut` + `kova emit-gpu`，生成 WebGPU WGSL / Apple Metal MSL / SPIR-V 汇编，支持 `ptr<shared>` 与 `barrier.block`）与 `kova-mod-gc`（`mod_gc/stackmap.taut` + `kova emit-stackmap`，经 `linear record UnsealedStackMap` 签发二进制 `KSM0` 安全点栈图）
+  - **DWARF v4 `.debug_line` 发射器**（`backend/dwarf.taut`，`linear record UnsealedDwarfLineTable` 单调 PC 门禁）
+  - **`taut-lang/taut --backend kova` 全语言集成**：支持 `Int`/`Bool`/`Float`/`Text`/POD `Record`/`Tuple`/`Enum`/`inout`/>8 参数/多跳尾调用/零 `cc` 直出及 `--lib obj|static|shared`、`--target wasm32|riscv32|xtensa|x86_64-*` 交叉编译
