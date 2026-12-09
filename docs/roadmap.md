@@ -65,8 +65,11 @@
 
 ---
 
-## Phase 5：生态桥接与多后端持续扩展（进行中）
-- [ ] `x86_64`（SysV & Win64 & Win32 `stdcall`）原生发射器与 PE-COFF `.obj`/`.exe`
-- [ ] 扩展 Ring 2 可选模块：`kova-mod-gc`（Safepoint/StackMap）、`kova-mod-simt`（GPU 收敛分析与 Metal/SPIR-V/PTX）、`kova-mod-coro`
-- [ ] 与 `taut-lang/taut` 后端对接（将 `libkova` 作为 Taut 原生 Tier-0/Tier-2 代码生成后端之一）
-- [ ] Target Pack Registry 与公开编译速度/体积/性能基准报告
+## Phase 5：4-ISA × 3-OS 全矩阵、`kova-link` ICF、拷贝合并与生态桥接（核心矩阵已完成 ✅）
+**实测交付（`kova 0.6.0` @ Taut PR #178 `b637725`）**：`4,684` 条编译期形式化证明（全架构多段编码器 100% L0Fast 位域可逆）、`24/24` AOT 零泄漏测试（全部 `live=0`）、`1.09 MB` 独立 CLI 与 `454 KB` 零泄漏 `libkova.dylib`：
+- [x] `x86_64`（SysV AMD64 & Win64 32B Shadow Space）完整 Target Pack、100% L0Fast 可逆 REX/ModRM/SIB 编码器、变长二进制发射器、位级 x86_64 模拟器与 **Windows PE-COFF `.obj`** 写入器（`target/x86_64.taut`, `backend/emit_x64.taut`, `backend/coff.taut`, `tck/sim_x64.taut`），`file` + `llvm-objdump -d` 验证全绿
+- [x] 寄存器分配器原地拷贝合并（In-Place Copy-Coalescing，`backend/regalloc.taut`）：`sum_to` 代码体积缩减 **-22%**（`164B -> 128B`）、栈帧减半（`64B -> 32B`）
+- [x] `kova-link` 内存直通多模块链接器 + **结构化 SHA-256 ICF 相同代码折叠** + Post-Link 形式化校验器（`backend/linker.taut`），Apple `ld64` 链接实跑通过
+- [x] **`kova-tck` 升级至 6 引擎跨架构差分一致性**（`Oracle == Opt-Oracle == Native AArch64 == x86_64 == RV32IM == Xtensa ESP32-S3`，35 模块 / 105 组差分 47.2 ms 零偏差）
+- [x] 移除全部 Taut 早期 workaround：AArch64/RV32IM/Xtensa/x86_64 多段编码器全量切换 100% L0Fast `ensures` 位域可逆证明，Spike 1 & `UnsealedBlockToken` 启用嵌套循环 `linear record` + `inout self`（`live=0`）
+- [ ] 后续生态扩展：与 `taut-lang/taut` 对接 `--backend kova`（`.tmir -> .kir` 桥接）、Ring 2 `kova-mod-gc` / `kova-mod-simt`、以及独立可执行文件直出（Mach-O ad-hoc 签名 / ELF / PE `.exe`）

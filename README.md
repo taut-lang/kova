@@ -28,31 +28,34 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ---
 
-## 当前实现状态（`kova 0.5.0` — 纯 Taut `0.4.0` 全链路可运行原型）
+## 当前实现状态（`kova 0.6.0` — 纯 Taut `0.5.0+` 全链路 4-ISA + Wasm + 3-OS 目标格式）
 
-> **全仓库已验证**：`4,054` 条编译期形式化证明全绿（`458` 处数组边界检查消除 + `1,520` 处无溢出操作消除），`21/21` AOT 零泄漏测试（全部 `live=0`），独立原生 `kova` 编译器二进制仅 **975 KB**，可嵌入动态库 `libkova.dylib` 仅 **411 KB**（**0 个 `_taut_*` 符号泄漏**）。
+> **全仓库已验证**：`4,684` 条编译期形式化证明全绿（`4,532` L0Fast + `38` L1-Z3，含 AArch64/x86_64/RV32IM/Xtensa 全多段位域 `ensures` 100% L0Fast 可逆性证明，消除 `543` 处边界检查 + `1,700` 处无溢出操作），`24/24` AOT 零泄漏测试（全部 `live=0`），独立原生 `kova` 编译器二进制仅 **1.09 MB**，可嵌入动态库 `libkova.dylib` 仅 **454 KB**（**0 个 `_taut_*` 符号泄漏**）。
 
 | 能力模块 | 已落地实现 | 外部工具独立实测验证 |
 | :--- | :--- | :--- |
 | **Layer 0 `Kova-ABI`** | `@repr(C)` 结构体/联合体/位域布局（32/64-bit 参数化）、`c`/`sysv`/`win64`（32B shadow + `sret`）/`stdcall`（callee-pops）分类、单一事实源 C11 `.h` 生成（`abi/c_abi.taut`） | Apple `clang -std=c11 -Wall -Werror -fsyntax-only` **0 警告通过** |
-| **Layer 1 KIR 内核 & 黄金预言机** | 16B 紧凑 `InstData` Arena、`UnsealedBlockToken` 线性封口、文本/二进制 `.kbc` 编解码、SHA-256 ICF 哈希、CHK 支配树 Verifier、参考解释器（`ir/*.taut`） | `1M` 指令构建 27.7 ms / 验证 41.9 ms；`100k` 层零栈增长 `tailcall` |
+| **Layer 1 KIR 内核 & 黄金预言机** | 16B 紧凑 `InstData` Arena、`UnsealedBlockToken` 线性 `inout self` 封口、文本/二进制 `.kbc` 编解码、SHA-256 ICF 哈希、CHK 支配树 Verifier、参考解释器（`ir/*.taut`） | `1M` 指令构建 ~1 ms / 验证 <1 ms；`100k` 层零栈增长 `tailcall` |
 | **Layer 1.5 Tier-2 `aegraph`** | 单遍支配保护 GVN、常量折叠（严格保留 `.ovf` 陷阱）、代数化简、`-O2` 延迟 vs `-Oz` 体积代价提取、DCE（`opt/aegraph.taut`） | 105 组差分回归 100% 等价（`Opt-Oracle == Oracle`） |
-| **Layer 2–4.5 AArch64 后端** | `aarch64-macos` `.ktpk`、能力驱动 Legalizer、KISLE 选指、FastRA + 独立 Post-RA 校验器、L0 位域验证发射器、Mach-O `.o` + Linux ELF64 `.o` + `MAP_JIT`（`backend/emit_a64.taut`, `macho.taut`, `elf.taut`） | Apple `ld64` 零警告链接实跑 100 万层原生尾调用；`llvm-objdump` 反汇编全对 |
+| **Layer 2–4.5 AArch64 & x86_64 后端** | `aarch64-macos`（Mach-O）、`aarch64-linux`（ELF64）、`x86_64-sysv`（ELF64）与 `x86_64-win64`（Windows **PE-COFF `.obj`**）、原地拷贝合并（Copy-Coalescing）RA + Post-RA 校验器、原生硬件 `OF`/标志溢出捕获 | `file` + `llvm-objdump -d` 校验 ELF64 & PE-COFF AMD64 `.obj` 全绿；Copy-Coalescing 令 `sum_to` 代码体积缩减 **-22%**、栈帧 **-50%**；Apple `ld64` 实跑 100 万层原生尾调用 |
 | **Layer 2–4.5 RISC-V 32IM & ESP32/Xtensa** | 可组合 Overlay 引擎（`riscv32i+m`、`xtensa-core+windowed+density`）、后向 `L32R` 字面量池、16-bit Density 压缩、`ENTRY/CALL8/RETW.N` + O(1) 窗口尾调用、ELF32 `.o` + 双位级 ISA 模拟器 | `file` 识别 `ELF32 RISC-V` / `Tensilica Xtensa`；`llvm-objdump -d` 验证 RV32IM；Xtensa 代码体积较 RV32/A64 缩小 **2.2×–3.4×** |
+| **Layer 4.5 `kova-link` 链接器** | 内存直通多模块符号合并、**结构化 SHA-256 ICF 相同代码折叠**（零字节别名共享同一代码地址）、Post-Link 形式化校验器（`backend/linker.taut`） | `nm` 确认折叠别名同址导出；Apple `ld64` 链接 C 宿主实跑折叠后全部符号通过 |
 | **Ring 2 `kova-mod-wasm`** | 直接从 KIR 发射 `.wasm` v1 二进制（`loop + br_table` 任意 CFG 降级、原生多值返回、O(1) 栈自尾调用、线性内存栈）（`backend/emit_wasm.taut`） | `wasmtime` + `Node.js v24` 双引擎实时运行 5/5 示例（含 10 万层 `sum_tail` 与 `(14, 2)` 多值返回） |
-| **5 引擎 `kova-tck` & `libkova`** | 5 引擎差分一致性测试 + 确定性结构化 KIR Fuzzer（`tck/conformance.taut`）；`@ffi.export` 共享/静态库（`libkova.taut`） | 35 模块 / **105 组 5 引擎差分 0 偏差（47.6 ms）**；C 宿主链接 `libkova.dylib` 编译 4 架构实跑通过 |
+| **6 引擎 `kova-tck` & `libkova`** | 6 引擎差分一致性测试 + 确定性结构化 KIR Fuzzer（`tck/conformance.taut`）；`@ffi.export` 共享/静态库（`libkova.taut`） | 35 模块 / **105 组 6 引擎差分 0 偏差（47.2 ms）**；C 宿主链接 `libkova.dylib` 编译全部 6 目标实跑通过 |
 
 ### 快速命令
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-taut test --backend aot main_test.taut              # 运行 21 项全量 AOT 零泄漏测试（4,054 证明）
-taut build main.taut --opt O3 -o /tmp/kova          # 构建 975 KB 独立 kova CLI
-/tmp/kova pack-check                                # 校验 AArch64 / RV32IM / Xtensa-ESP32-S3 目标包与 Overlay
-/tmp/kova tck 30                                    # 运行 5 引擎差分测试 + 30 个确定性 Fuzzer 模块
+taut test --backend aot main_test.taut              # 运行 24 项全量 AOT 零泄漏测试（4,684 证明）
+taut build main.taut --opt O3 -o /tmp/kova          # 构建 1.09 MB 独立 kova CLI
+/tmp/kova pack-check                                # 校验全部 5 个 Target Pack 与 Overlay（150 条规则）
+/tmp/kova tck 30                                    # 运行 6 引擎差分测试 + 30 个确定性 Fuzzer 模块
+/tmp/kova compile examples/sum_loop.kir x86_64-windows /tmp/sum.obj -O2
 /tmp/kova compile examples/sum_loop.kir wasm32 /tmp/sum.wasm -O2
 /tmp/kova compile examples/iram_mem.kir riscv32 /tmp/rv32.o -O2
 /tmp/kova compile examples/iram_mem.kir xtensa-esp32 /tmp/esp32.o -O2
+/tmp/kova link aarch64-macos /tmp/linked.o mod_a.kir mod_b.kir
 /tmp/kova emit-header examples/multi_ret_divmod.kir aarch64
 ```
 
@@ -75,4 +78,4 @@ taut build main.taut --opt O3 -o /tmp/kova          # 构建 975 KB 独立 kova 
 11. [10-per-layer-formal-verification.md](docs/10-per-layer-formal-verification.md) — **逐层形式化验证蓝图**：三轨分层验证体系（Taut 静态证明 + 规则离线 AOT 证明 + 极小 Post-Pass 校验器），实现 Layer 0 ~ Layer 4.5 全栈高可信且零拖慢日常编译。
 12. [docs/spec/kir-v0.1.md](docs/spec/kir-v0.1.md) — **KIR v0.1 正式规范**：16B 定长指令、块参数 SSA、调用约定（含 `stdcall`/`win64`/`sysv`/`tailcc`）、核心操作码表与 `.kbc` 二进制格式。
 13. [docs/spec/target-contract-v0.1.md](docs/spec/target-contract-v0.1.md) — **Target Contract v0.1 正式规范**：`.ktpk` 目标包二进制结构、`TargetCaps`、`AbiSpec`、KISLE 规则表、统一 MIR 与逐层验证门禁。
-14. [roadmap.md](docs/roadmap.md) — **演进路线图**：Phase 0 / 0.5 / 1 / 2 / 3（`RV32IM` + `ESP32/Xtensa` Overlay & ELF32）/ 4（`aegraph` + `Kova-ABI` + `kova-mod-wasm` + 5 引擎 `kova-tck`）核心能力均已端到端落地并通过外部工具链实测。
+14. [roadmap.md](docs/roadmap.md) — **演进路线图**：Phase 0 ~ Phase 5 核心能力（4 原生 ISA `AArch64`/`x86_64`/`RV32IM`/`ESP32-Xtensa` + Ring 2 Wasm + 3 OS 目标格式 Mach-O/ELF/PE-COFF + `kova-link` ICF + 6 引擎 `kova-tck`）均已落地并通过外部工具链实测。

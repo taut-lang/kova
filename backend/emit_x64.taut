@@ -1,0 +1,548 @@
+// backend/emit_x64.taut — Layer 4: Variable-Length x86_64 Binary Emitter (SysV & Win64)
+// Consumes Post-RA verified `MirModule` + `x86_64-sysv` / `x86_64-win64` TargetPack,
+// emits spec-compliant Intel/AMD x86_64 machine code using L0-verified REX/ModRM/SIB encoders!
+// Highlights:
+//   - Native OF hardware overflow traps (`add/sub/imul/neg` + `jno +2; ud2`)
+//   - Native `cmovne` for `M_SELECT`, `cqo`/`cdq` + `idiv`/`div`, `mfence`
+//   - Both 32-bit (`w=0`, zero-extending) & 64-bit (`w=1`) exact widths
+//   - O(1)-stack `M_TAILCALL` (epilogue + `jmp rel32`) & Post-Emit rel32 bounds verification!
+
+import target.pack
+import target.x86_64 as x64
+import backend.mir
+import backend.emit_a64 as em_types
+
+const X64_FIX_JMP  Int = 1
+const X64_FIX_JNE  Int = 2
+const X64_FIX_CALL Int = 3
+const X64_FIX_TAIL Int = 4
+
+record X64PatchSite {
+    disp_off Int // byte offset of 4-byte LE rel32 field to patch
+    next_pc  Int // byte offset of instruction immediately following branch/call
+    kind     Int
+    target   Int // block_id (intra-fn) or fn_idx (inter-fn)
+}
+
+pure fn x64_clamp(r Int) x64.X64Reg {
+    if r >= 0 && r <= 15 { r } else { 0 }
+}
+
+pure fn x64_hi(r x64.X64Reg) x64.Bit1 {
+    if r >= 8 { 1 } else { 0 }
+}
+
+pure fn x64_lo(r x64.X64Reg) x64.Bits3 {
+    r & 7
+}
+
+pure fn x64_align16(v Int) Int {
+    let rem = v % 16
+    if rem == 0 { v } else { v + (16 - rem) }
+}
+
+pure fn x64_emit_rex_rr(inout code Bytes, is64 Bool, reg x64.X64Reg, rm x64.X64Reg) {
+    let w = if is64 { 1 } else { 0 }
+    let r = x64_hi(reg)
+    let b = x64_hi(rm)
+    if w != 0 || r != 0 || b != 0 {
+        code.push(x64.x64_rex(w, r, 0, b))
+    }
+}
+
+// Emit ModRM (+ SIB if base is RSP/R12) + disp32 for `[base + disp]`!
+pure fn x64_emit_mem_disp(inout code Bytes, reg_field x64.Bits3, base x64.X64Reg, disp Int) {
+    let blo = x64_lo(base)
+    if disp == 0 && blo != 5 {
+        code.push(x64.x64_modrm(0, reg_field, blo))
+        if blo == 4 { code.push(x64.x64_sib(0, 4, 4)) } // [rsp]/[r12] requires SIB 0x24
+    } else if disp >= -128 && disp <= 127 {
+        code.push(x64.x64_modrm(1, reg_field, blo))
+        if blo == 4 { code.push(x64.x64_sib(0, 4, 4)) }
+        code.push((disp & 255) as UInt8)
+    } else {
+        code.push(x64.x64_modrm(2, reg_field, blo))
+        if blo == 4 { code.push(x64.x64_sib(0, 4, 4)) }
+        code.push_u32_le(disp)
+    }
+}
+
+// MOV dst, src (64-bit register move)
+pure fn x64_mov_rr64(inout code Bytes, dst x64.X64Reg, src x64.X64Reg) {
+    if dst == src { return }
+    // 48+R/B 89 /r : MOV r/m64, r64
+    code.push(x64.x64_rex(1, x64_hi(src), 0, x64_hi(dst)))
+    code.push(0x89u8)
+    code.push(x64.x64_modrm(3, x64_lo(src), x64_lo(dst)))
+}
+
+// MOV dst, imm (uses compact 32-bit sign/zero forms when possible, else 10-byte MOVABS r64, imm64)
+pure fn x64_mov_imm(inout code Bytes, dst x64.X64Reg, val Int, bw Int) {
+    if val == 0 {
+        // XOR dst32, dst32 (zero-extends to full 64-bit register!)
+        x64_emit_rex_rr(code, false, dst, dst)
+        code.push(0x31u8)
+        code.push(x64.x64_modrm(3, x64_lo(dst), x64_lo(dst)))
+        return
+    }
+    if bw <= 32 || (val >= 0 && val <= 2147483647) {
+        // MOV r32, imm32 (zero-extends to 64 bits; 5 or 6 bytes)
+        let b = x64_hi(dst)
+        if b != 0 { code.push(x64.x64_rex(0, 0, 0, b)) }
+        code.push((0xb8 + x64_lo(dst)) as UInt8)
+        code.push_u32_le(val)
+        return
+    }
+    if val >= -2147483648 && val <= 2147483647 {
+        // MOV r/m64, sign-extended imm32 (REX.W C7 /0 id; 7 bytes)
+        code.push(x64.x64_rex(1, 0, 0, x64_hi(dst)))
+        code.push(0xc7u8)
+        code.push(x64.x64_modrm(3, 0, x64_lo(dst)))
+        code.push_u32_le(val)
+        return
+    }
+    // Full 64-bit MOVABS r64, imm64 (REX.W B8+rd io; 10 bytes)
+    code.push(x64.x64_rex(1, 0, 0, x64_hi(dst)))
+    code.push((0xb8 + x64_lo(dst)) as UInt8)
+    code.push_u64_le(val)
+}
+
+// Load 64-bit from [base + disp] -> dst
+pure fn x64_load_m64(inout code Bytes, dst x64.X64Reg, base x64.X64Reg, disp Int) {
+    code.push(x64.x64_rex(1, x64_hi(dst), 0, x64_hi(base)))
+    code.push(0x8bu8)
+    x64_emit_mem_disp(code, x64_lo(dst), base, disp)
+}
+
+// Store 64-bit src -> [base + disp]
+pure fn x64_store_m64(inout code Bytes, base x64.X64Reg, disp Int, src x64.X64Reg) {
+    code.push(x64.x64_rex(1, x64_hi(src), 0, x64_hi(base)))
+    code.push(0x89u8)
+    x64_emit_mem_disp(code, x64_lo(src), base, disp)
+}
+
+// Emit 2-address ALU `op_rm_r` (0x01=ADD, 0x29=SUB, 0x21=AND, 0x09=OR, 0x31=XOR) with 100% aliasing safety!
+pure fn x64_alu_3to2(inout code Bytes, opcode UInt8, is64 Bool, rd x64.X64Reg, rn x64.X64Reg, rm x64.X64Reg) {
+    if rd == rn {
+        x64_emit_rex_rr(code, is64, rm, rd)
+        code.push(opcode)
+        code.push(x64.x64_modrm(3, x64_lo(rm), x64_lo(rd)))
+    } else if rd != rm {
+        x64_mov_rr64(code, rd, rn)
+        x64_emit_rex_rr(code, is64, rm, rd)
+        code.push(opcode)
+        code.push(x64.x64_modrm(3, x64_lo(rm), x64_lo(rd)))
+    } else {
+        // rd == rm && rd != rn: stage rm in RAX(0) (always free during ALU ops!)
+        x64_mov_rr64(code, 0, rm)
+        x64_mov_rr64(code, rd, rn)
+        x64_emit_rex_rr(code, is64, 0, rd)
+        code.push(opcode)
+        code.push(x64.x64_modrm(3, 0, x64_lo(rd)))
+    }
+}
+
+pure fn x64_emit_ovf_trap(inout code Bytes) {
+    // JNO +2 (0x71 0x02); UD2 (0x0F 0x0B)
+    code.push(0x71u8); code.push(0x02u8)
+    code.push(0x0fu8); code.push(0x0bu8)
+}
+
+pure fn x64_emit_sp_imm(inout code Bytes, frame_size Int, is_sub Bool) {
+    if frame_size <= 0 { return }
+    let ext = if is_sub { 5 } else { 0 } // 0x81 /5 = SUB, /0 = ADD
+    code.push(x64.x64_rex(1, 0, 0, 0))
+    if frame_size <= 127 {
+        code.push(0x83u8)
+        code.push(x64.x64_modrm(3, ext, 4)) // RSP=4
+        code.push(frame_size as UInt8)
+    } else {
+        code.push(0x81u8)
+        code.push(x64.x64_modrm(3, ext, 4))
+        code.push_u32_le(frame_size)
+    }
+}
+
+pure fn x64_emit_prologue(inout code Bytes, f mir.MirFunc) {
+    // push rbp (aligns RSP to 16B!); mov rbp, rsp; sub rsp, frame_size
+    code.push(0x55u8)
+    x64_mov_rr64(code, 5, 4)
+    x64_emit_sp_imm(code, f.frame_size, true)
+    // Save callee-saved regs at [rsp + 16 + c*8]
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let cr = x64_clamp(f.used_callee_regs[c] as Int)
+        x64_store_m64(code, 4, 16 + c * 8, cr)
+        c += 1
+    }
+}
+
+pure fn x64_emit_epilogue(inout code Bytes, f mir.MirFunc) {
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let cr = x64_clamp(f.used_callee_regs[c] as Int)
+        x64_load_m64(code, cr, 4, 16 + c * 8)
+        c += 1
+    }
+    x64_emit_sp_imm(code, f.frame_size, false)
+    code.push(0x5du8) // pop rbp
+}
+
+pub pure fn emit_x64_module(mm mir.MirModule, p pack.TargetPack) Result[em_types.EmittedModule, Text] {
+    if (p.arch_id as Int) != pack.ARCH_X86_64 {
+        return Err(f"emit_x64: expected x86_64 TargetPack, got `{p.name}`")
+    }
+    let is_win64 = p.name == "x86_64-win64"
+
+    var code = Bytes.new()
+    var fn_names List[Text] = []
+    var fn_offsets List[Int32] = []
+    var inter_fixups List[X64PatchSite] = []
+
+    var fi = 0
+    while fi < len(mm.funcs) {
+        let f = mm.funcs[fi]
+        if !f.is_allocated {
+            return Err(f"emit_x64: function @{f.name} was not register-allocated")
+        }
+        // Align each function entry to 16 bytes with NOP (0x90)
+        while (code.len() % 16) != 0 {
+            code.push(0x90u8)
+        }
+        fn_names.push(f.name)
+        fn_offsets.push(code.len() as Int32)
+
+        let callee_bytes = x64_align16(len(f.used_callee_regs) * 8)
+        let spill_base = 16 + callee_bytes
+        let local_base = spill_base + x64_align16(f.spill_slot_count * 8)
+
+        x64_emit_prologue(code, f)
+
+        var blk_offsets = List.filled(len(f.blocks), 0i32)
+        var intra_fixups List[X64PatchSite] = []
+
+        var b = 0
+        while b < len(f.blocks) {
+            blk_offsets[b] = code.len() as Int32
+            let blk = f.blocks[b]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+
+            var k = 0
+            while k < ic {
+                let inst = f.insts[st + k]
+                let op = inst.op as Int
+                let rd = x64_clamp(inst.dst as Int)
+                let rn = x64_clamp(inst.src0 as Int)
+                let rm = x64_clamp(inst.src1 as Int)
+                let a0 = inst.aux0 as Int
+                let a1 = inst.aux1 as Int
+
+                if op == pack.M_NOP {
+                    code.push(0x90u8)
+                } else if op == pack.M_MOV_IMM {
+                    x64_mov_imm(code, rd, f.imms[a0], a1)
+                } else if op == pack.M_COPY {
+                    x64_mov_rr64(code, rd, rn)
+                } else if op == pack.M_SPILL {
+                    x64_store_m64(code, 4, spill_base + a0 * 8, rn)
+                } else if op == pack.M_RELOAD {
+                    x64_load_m64(code, rd, 4, spill_base + a0 * 8)
+                } else if op == pack.M_SLOT_ADDR {
+                    // LEA rd, [rsp + local_base + a0]
+                    code.push(x64.x64_rex(1, x64_hi(rd), 0, 0))
+                    code.push(0x8du8)
+                    x64_emit_mem_disp(code, x64_lo(rd), 4, local_base + a0)
+                } else if op == pack.M_ADD {
+                    x64_alu_3to2(code, 0x01u8, a0 != 32, rd, rn, rm)
+                } else if op == pack.M_ADD_OVF {
+                    x64_alu_3to2(code, 0x01u8, a0 != 32, rd, rn, rm)
+                    x64_emit_ovf_trap(code)
+                } else if op == pack.M_SUB {
+                    x64_alu_3to2(code, 0x29u8, a0 != 32, rd, rn, rm)
+                } else if op == pack.M_SUB_OVF {
+                    x64_alu_3to2(code, 0x29u8, a0 != 32, rd, rn, rm)
+                    x64_emit_ovf_trap(code)
+                } else if op == pack.M_MUL || op == pack.M_MUL_OVF {
+                    // IMUL r, r/m (0x0F 0xAF /r): sets OF=1 on exact signed overflow for BOTH 32-bit & 64-bit!
+                    let is64 = a0 != 32
+                    if rd == rn {
+                        x64_emit_rex_rr(code, is64, rd, rm)
+                        code.push(0x0fu8); code.push(0xafu8)
+                        code.push(x64.x64_modrm(3, x64_lo(rd), x64_lo(rm)))
+                    } else if rd != rm {
+                        x64_mov_rr64(code, rd, rn)
+                        x64_emit_rex_rr(code, is64, rd, rm)
+                        code.push(0x0fu8); code.push(0xafu8)
+                        code.push(x64.x64_modrm(3, x64_lo(rd), x64_lo(rm)))
+                    } else {
+                        x64_mov_rr64(code, 0, rm)
+                        x64_mov_rr64(code, rd, rn)
+                        x64_emit_rex_rr(code, is64, rd, 0)
+                        code.push(0x0fu8); code.push(0xafu8)
+                        code.push(x64.x64_modrm(3, x64_lo(rd), 0))
+                    }
+                    if op == pack.M_MUL_OVF {
+                        x64_emit_ovf_trap(code)
+                    }
+                } else if op == pack.M_SDIV {
+                    let is64 = a0 != 32
+                    // Guard div-by-zero: TEST rm, rm; JNE +2; UD2
+                    x64_emit_rex_rr(code, is64, rm, rm)
+                    code.push(0x85u8)
+                    code.push(x64.x64_modrm(3, x64_lo(rm), x64_lo(rm)))
+                    code.push(0x75u8); code.push(0x02u8)
+                    code.push(0x0fu8); code.push(0x0bu8)
+                    // MOV RAX, rn; CQO (48 99) / CDQ (99); IDIV rm (F7 /7); MOV rd, RAX
+                    x64_mov_rr64(code, 0, rn)
+                    if is64 { code.push(0x48u8) }
+                    code.push(0x99u8)
+                    x64_emit_rex_rr(code, is64, 0, rm)
+                    code.push(0xf7u8)
+                    code.push(x64.x64_modrm(3, 7, x64_lo(rm)))
+                    x64_mov_rr64(code, rd, 0)
+                } else if op == pack.M_UDIV {
+                    let is64 = a0 != 32
+                    x64_emit_rex_rr(code, is64, rm, rm)
+                    code.push(0x85u8)
+                    code.push(x64.x64_modrm(3, x64_lo(rm), x64_lo(rm)))
+                    code.push(0x75u8); code.push(0x02u8)
+                    code.push(0x0fu8); code.push(0x0bu8)
+                    // MOV RAX, rn; XOR EDX, EDX (31 D2); DIV rm (F7 /6); MOV rd, RAX
+                    x64_mov_rr64(code, 0, rn)
+                    code.push(0x31u8); code.push(0xd2u8)
+                    x64_emit_rex_rr(code, is64, 0, rm)
+                    code.push(0xf7u8)
+                    code.push(x64.x64_modrm(3, 6, x64_lo(rm)))
+                    x64_mov_rr64(code, rd, 0)
+                } else if op == pack.M_NEG || op == pack.M_NEG_OVF {
+                    let is64 = a0 != 32
+                    x64_mov_rr64(code, rd, rn)
+                    x64_emit_rex_rr(code, is64, 0, rd)
+                    code.push(0xf7u8)
+                    code.push(x64.x64_modrm(3, 3, x64_lo(rd))) // NEG r/m
+                    if op == pack.M_NEG_OVF {
+                        x64_emit_ovf_trap(code)
+                    }
+                } else if op == pack.M_AND {
+                    x64_alu_3to2(code, 0x21u8, a0 != 32, rd, rn, rm)
+                } else if op == pack.M_OR {
+                    x64_alu_3to2(code, 0x09u8, a0 != 32, rd, rn, rm)
+                } else if op == pack.M_XOR {
+                    x64_alu_3to2(code, 0x31u8, a0 != 32, rd, rn, rm)
+                } else if op == pack.M_SHL || op == pack.M_LSHR || op == pack.M_ASHR {
+                    // Stage rn in RAX(0), rm in RCX(1), shift RAX by CL (0xD3 /4=SHL, /5=SHR, /7=SAR), MOV rd, RAX
+                    let is64 = a0 != 32
+                    let ext = if op == pack.M_SHL { 4 } else if op == pack.M_LSHR { 5 } else { 7 }
+                    x64_mov_rr64(code, 0, rn)
+                    x64_mov_rr64(code, 1, rm)
+                    if is64 { code.push(0x48u8) }
+                    code.push(0xd3u8)
+                    code.push(x64.x64_modrm(3, ext, 0)) // shift RAX/EAX by CL
+                    x64_mov_rr64(code, rd, 0)
+                } else if op == pack.M_ICMP_SET {
+                    // CMP rn, rm (0x39 /r: cmp r/m, r); SET<cc> AL (0F 9x C0); MOVZX rd32, AL (0F B6 /r)
+                    let is64 = a1 != 32
+                    x64_emit_rex_rr(code, is64, rm, rn)
+                    code.push(0x39u8)
+                    code.push(x64.x64_modrm(3, x64_lo(rm), x64_lo(rn)))
+                    code.push(0x0fu8)
+                    code.push(x64.x64_icmp_setcc_op(a0))
+                    code.push(0xc0u8) // AL
+                    x64_emit_rex_rr(code, false, rd, 0)
+                    code.push(0x0fu8); code.push(0xb6u8)
+                    code.push(x64.x64_modrm(3, x64_lo(rd), 0))
+                } else if op == pack.M_SELECT {
+                    // TEST rc, rc; MOV RAX, rm (false); CMOVNE RAX, rn (true); MOV rd, RAX
+                    let rc = x64_clamp(a0)
+                    x64_emit_rex_rr(code, true, rc, rc)
+                    code.push(0x85u8)
+                    code.push(x64.x64_modrm(3, x64_lo(rc), x64_lo(rc)))
+                    x64_mov_rr64(code, 0, rm)
+                    code.push(x64.x64_rex(1, 0, 0, x64_hi(rn)))
+                    code.push(0x0fu8); code.push(0x45u8) // CMOVNE RAX, rn
+                    code.push(x64.x64_modrm(3, 0, x64_lo(rn)))
+                    x64_mov_rr64(code, rd, 0)
+                } else if op == pack.M_ZEXT {
+                    if a0 == 1 {
+                        x64_mov_rr64(code, rd, rn)
+                        code.push(x64.x64_rex(1, 0, 0, x64_hi(rd)))
+                        code.push(0x83u8); code.push(x64.x64_modrm(3, 4, x64_lo(rd))); code.push(1u8) // AND rd, 1
+                    } else if a0 == 8 {
+                        // MOVZX rd32, rn8 (REX if needed + 0F B6 /r)
+                        code.push(x64.x64_rex(0, x64_hi(rd), 0, x64_hi(rn)))
+                        code.push(0x0fu8); code.push(0xb6u8)
+                        code.push(x64.x64_modrm(3, x64_lo(rd), x64_lo(rn)))
+                    } else if a0 == 16 {
+                        x64_emit_rex_rr(code, false, rd, rn)
+                        code.push(0x0fu8); code.push(0xb7u8)
+                        code.push(x64.x64_modrm(3, x64_lo(rd), x64_lo(rn)))
+                    } else if a0 == 32 {
+                        // MOV rd32, rn32 (zero-extends 32 -> 64!)
+                        x64_emit_rex_rr(code, false, rn, rd)
+                        code.push(0x89u8)
+                        code.push(x64.x64_modrm(3, x64_lo(rn), x64_lo(rd)))
+                    } else {
+                        x64_mov_rr64(code, rd, rn)
+                    }
+                } else if op == pack.M_SEXT {
+                    if a0 == 8 {
+                        code.push(x64.x64_rex(1, x64_hi(rd), 0, x64_hi(rn)))
+                        code.push(0x0fu8); code.push(0xbeu8) // MOVSX r64, r8
+                        code.push(x64.x64_modrm(3, x64_lo(rd), x64_lo(rn)))
+                    } else if a0 == 16 {
+                        code.push(x64.x64_rex(1, x64_hi(rd), 0, x64_hi(rn)))
+                        code.push(0x0fu8); code.push(0xbfu8) // MOVSX r64, r16
+                        code.push(x64.x64_modrm(3, x64_lo(rd), x64_lo(rn)))
+                    } else if a0 == 32 {
+                        code.push(x64.x64_rex(1, x64_hi(rd), 0, x64_hi(rn)))
+                        code.push(0x63u8) // MOVSXD r64, r32
+                        code.push(x64.x64_modrm(3, x64_lo(rd), x64_lo(rn)))
+                    } else {
+                        x64_mov_rr64(code, rd, rn)
+                    }
+                } else if op == pack.M_TRUNC {
+                    if a1 == 1 {
+                        x64_mov_rr64(code, rd, rn)
+                        code.push(x64.x64_rex(1, 0, 0, x64_hi(rd)))
+                        code.push(0x83u8); code.push(x64.x64_modrm(3, 4, x64_lo(rd))); code.push(1u8)
+                    } else if a1 == 8 {
+                        code.push(x64.x64_rex(0, x64_hi(rd), 0, x64_hi(rn)))
+                        code.push(0x0fu8); code.push(0xb6u8)
+                        code.push(x64.x64_modrm(3, x64_lo(rd), x64_lo(rn)))
+                    } else if a1 == 16 {
+                        x64_emit_rex_rr(code, false, rd, rn)
+                        code.push(0x0fu8); code.push(0xb7u8)
+                        code.push(x64.x64_modrm(3, x64_lo(rd), x64_lo(rn)))
+                    } else if a1 == 32 {
+                        x64_emit_rex_rr(code, false, rn, rd)
+                        code.push(0x89u8)
+                        code.push(x64.x64_modrm(3, x64_lo(rn), x64_lo(rd)))
+                    } else {
+                        x64_mov_rr64(code, rd, rn)
+                    }
+                } else if op == pack.M_LOAD {
+                    if a0 == 1 {
+                        x64_emit_rex_rr(code, false, rd, rn)
+                        code.push(0x0fu8); code.push(0xb6u8) // MOVZX r32, byte [rn]
+                        x64_emit_mem_disp(code, x64_lo(rd), rn, 0)
+                    } else if a0 == 2 {
+                        x64_emit_rex_rr(code, false, rd, rn)
+                        code.push(0x0fu8); code.push(0xb7u8) // MOVZX r32, word [rn]
+                        x64_emit_mem_disp(code, x64_lo(rd), rn, 0)
+                    } else if a0 == 4 {
+                        x64_emit_rex_rr(code, false, rd, rn)
+                        code.push(0x8bu8) // MOV r32, dword [rn]
+                        x64_emit_mem_disp(code, x64_lo(rd), rn, 0)
+                    } else {
+                        x64_load_m64(code, rd, rn, 0)
+                    }
+                } else if op == pack.M_STORE {
+                    if a0 == 1 {
+                        code.push(x64.x64_rex(0, x64_hi(rm), 0, x64_hi(rn)))
+                        code.push(0x88u8) // MOV byte [rn], rm8
+                        x64_emit_mem_disp(code, x64_lo(rm), rn, 0)
+                    } else if a0 == 2 {
+                        code.push(0x66u8)
+                        x64_emit_rex_rr(code, false, rm, rn)
+                        code.push(0x89u8) // MOV word [rn], rm16
+                        x64_emit_mem_disp(code, x64_lo(rm), rn, 0)
+                    } else if a0 == 4 {
+                        x64_emit_rex_rr(code, false, rm, rn)
+                        code.push(0x89u8) // MOV dword [rn], rm32
+                        x64_emit_mem_disp(code, x64_lo(rm), rn, 0)
+                    } else {
+                        x64_store_m64(code, rn, 0, rm)
+                    }
+                } else if op == pack.M_BARRIER {
+                    // MFENCE (0F AE F0)
+                    code.push(0x0fu8); code.push(0xaeu8); code.push(0xf0u8)
+                } else if op == pack.M_CALL {
+                    if is_win64 { x64_emit_sp_imm(code, 32, true) } // Mandatory Win64 32B shadow space!
+                    code.push(0xe8u8) // CALL rel32
+                    let d_off = code.len()
+                    code.push_u32_le(0)
+                    inter_fixups.push(X64PatchSite { disp_off = d_off, next_pc = code.len(), kind = X64_FIX_CALL, target = a0 })
+                    if is_win64 { x64_emit_sp_imm(code, 32, false) }
+                } else if op == pack.M_TAILCALL {
+                    // Tear down frame & JMP rel32 -> 0 stack growth!
+                    x64_emit_epilogue(code, f)
+                    code.push(0xe9u8) // JMP rel32
+                    let d_off = code.len()
+                    code.push_u32_le(0)
+                    inter_fixups.push(X64PatchSite { disp_off = d_off, next_pc = code.len(), kind = X64_FIX_TAIL, target = a0 })
+                } else if op == pack.M_JMP {
+                    if a0 != b + 1 {
+                        code.push(0xe9u8) // JMP rel32
+                        let d_off = code.len()
+                        code.push_u32_le(0)
+                        intra_fixups.push(X64PatchSite { disp_off = d_off, next_pc = code.len(), kind = X64_FIX_JMP, target = a0 })
+                    }
+                } else if op == pack.M_BR_NZ {
+                    // TEST rn, rn; JNE rel32 (0F 85 cd)
+                    x64_emit_rex_rr(code, true, rn, rn)
+                    code.push(0x85u8)
+                    code.push(x64.x64_modrm(3, x64_lo(rn), x64_lo(rn)))
+                    code.push(0x0fu8); code.push(0x85u8)
+                    let d_off = code.len()
+                    code.push_u32_le(0)
+                    intra_fixups.push(X64PatchSite { disp_off = d_off, next_pc = code.len(), kind = X64_FIX_JNE, target = a0 })
+                    if a1 != b + 1 {
+                        code.push(0xe9u8)
+                        let f_off = code.len()
+                        code.push_u32_le(0)
+                        intra_fixups.push(X64PatchSite { disp_off = f_off, next_pc = code.len(), kind = X64_FIX_JMP, target = a1 })
+                    }
+                } else if op == pack.M_RET {
+                    x64_emit_epilogue(code, f)
+                    code.push(0xc3u8) // RET
+                } else if op == pack.M_TRAP {
+                    code.push(0x0fu8); code.push(0x0bu8) // UD2
+                } else {
+                    return Err(f"emit_x64 @{f.name}: unsupported MIR op {op}")
+                }
+
+                k += 1
+            }
+            b += 1
+        }
+
+        // Post-Emit Intra-Function rel32 Patcher + Bounds Verifier!
+        var pi = 0
+        while pi < len(intra_fixups) {
+            let fx = intra_fixups[pi]
+            if fx.target < 0 || fx.target >= len(blk_offsets) {
+                return Err(f"emit_x64 @{f.name}: branch target bb{fx.target} out of range")
+            }
+            let rel = (blk_offsets[fx.target] as Int) - fx.next_pc
+            if rel < -2147483648 || rel > 2147483647 {
+                return Err(f"emit_x64 @{f.name}: rel32 {rel} overflow")
+            }
+            code.write_u32_le(fx.disp_off, rel)
+            pi += 1
+        }
+
+        fi += 1
+    }
+
+    // Post-Emit Inter-Function CALL / TAILCALL rel32 Patcher + Bounds Verifier!
+    var ci = 0
+    while ci < len(inter_fixups) {
+        let fx = inter_fixups[ci]
+        if fx.target < 0 || fx.target >= len(fn_offsets) {
+            return Err(f"emit_x64: inter-function callee {fx.target} out of range")
+        }
+        let rel = (fn_offsets[fx.target] as Int) - fx.next_pc
+        if rel < -2147483648 || rel > 2147483647 {
+            return Err(f"emit_x64: call/tailcall rel32 {rel} overflow")
+        }
+        code.write_u32_le(fx.disp_off, rel)
+        ci += 1
+    }
+
+    Ok(em_types.EmittedModule {
+        code = code,
+        fn_names = fn_names,
+        fn_offsets = fn_offsets,
+    })
+}
