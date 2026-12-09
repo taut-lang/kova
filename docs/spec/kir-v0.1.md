@@ -1,6 +1,6 @@
 # KIR v0.1 正式规范（Kova Intermediate Representation）
 
-> **版本**：`v0.1`（Phase 1 冻结基线）
+> **版本**：`v0.1`（Phase 1–6 冻结生产规范，对应 `kova 0.7.0`）
 > **性质**：规范性设计规格，与 `ir/*.taut` 实现保持 1:1 严格对齐。
 
 ---
@@ -52,6 +52,12 @@ pub record InstData {
 | `13` | `ptr<mmio>` | target | 外设寄存器（禁止推测/消除） |
 | `14` | `ptr<shared>` | target | GPU Workgroup Shared / Threadgroup 内存 |
 | `15` | `ptr<local>` | target | GPU/NPU 线程私有片上内存 |
+| `16` | `v128` | 16 | 128-bit 向量（4×`i32` / 4×`f32`，AArch64 NEON / x86_64 SSE2 / Wasm SIMD128） |
+
+### 模块级全局数据段（`DataKind`）
+- `data @name = "...", align A`（`DataKind.Rodata = 0`）：只读常量数据（`.rodata` / `__TEXT,__const` / `.rdata`）
+- `data.mut @name = "...", align A`（`DataKind.Data = 1`）：可写已初始化全局数据（`.data` / `__DATA,__data`）
+- `bss @name = N, align A`（`DataKind.Bss = 2`）：可写零初始化全局缓冲（`.bss` / RW `__DATA` / Wasm 线性内存零区）
 
 ---
 
@@ -112,14 +118,23 @@ pub record InstData {
 | | `42` | `load` | `ty=val_ty, extra=align` / `arg0=ptr` / `0` | 读取内存（校验地址空间对齐与只读/宽度规则） |
 | | `43` | `store` | `ty=void, extra=align` / `arg0=ptr` / `arg1=val` | 写入内存（`ptr<flash>` 写操作直接静态拒绝！） |
 | | `44` | `barrier` | `ty=void, extra=scope(0..4)` / `0` / `0` | `thread/warp/block/device/system` 作用域屏障 |
+| | `45` | `sym_addr` | `ty=ptr<as0>, extra=sym_idx` / `arg0=is_fn(0\|1)` / `0` | 取全局数据段（`arg0=0`）或函数地址（`arg0=1`） |
 | **调用/多值** | `50` | `call` | `ty=ret0_ty, extra=callee_fn` / `arg0=arg_start` / `arg1=arg_count` | 调用函数，主结果为第 0 个返回值（无返回则为 `void`） |
 | | `51` | `ret_val` | `ty=retk_ty, extra=ret_index` / `arg0=call_inst_id` / `0` | 提取多值返回调用的第 `k` 个返回值 |
+| | `52` | `call_indirect` | `ty=ret_ty, extra=arg_count` / `arg0=fn_ptr` / `arg1=arg_start` | 间接函数指针调用（AArch64 `BLR` / x86_64 `CALL rm` / RV32 `JALR` / Xtensa `CALLX8` / Wasm `call_indirect`） |
 | **终结指令** | `60` | `jmp` | `ty=void, extra=target_bb` / `arg0=arg_start` / `arg1=arg_count` | 无条件跳转并传递块参数 |
 | | `61` | `br` | `ty=void` / `arg0=cond` / `arg1=pool_start` | `arg_pool[start..+6] = [t_bb, t_start, t_cnt, f_bb, f_start, f_cnt]`；支持 `hot`/`cold` |
+| | `62` | `switch` | `ty=void, extra=case_count` / `arg0=scrut` / `arg1=pool_start` | `arg_pool[start..] = [def_bb, val0, bb0, ...]`；稠密分支降级为 O(1) PC 相对跳转表 |
 | | `63` | `tailcall` | `ty=void, extra=callee_fn` / `arg0=arg_start` / `arg1=arg_count` | **保证零栈增长尾调用**（要求被调函数返回签名与当前函数一致） |
 | | `64` | `ret` | `ty=void` / `arg0=arg_start` / `arg1=ret_count` | **多值返回**（`0..N` 个值，类型须与函数返回签名严格一致） |
 | | `65` | `trap` | `ty=void` / `arg0=code` / `0` | 确定性异常中止 |
 | | `66` | `unreachable` | `ty=void` / `0` / `0` | 不可达终结 |
+| **浮点（IEEE-754）** | `70..79` | `fadd/fsub/fmul/fdiv/fneg/fcmp/sitofp/fptosi/fext/ftrunc` | `ty=f32\|f64\|i1` / `extra=fcmp_pred` | 有序比较 `oeq/one/olt/ole/ogt/oge` 与整数/浮点互转 |
+| **SIMD（128-bit）** | `80..84` | `v128_splat_i32/add_i32/mul_i32/add_f32/extract_i32` | `ty=v128\|i32` / `extra=lane` | AArch64 NEON 4S / x86_64 SSE2 / Wasm SIMD128 |
+| **原子访存** | `90` | `atomic_load` | `ty=i32\|i64, extra=MemOrder(0..4)` / `arg0=ptr` / `0` | `relaxed/acquire/release/acq_rel/seq_cst` 原子读 |
+| | `91` | `atomic_store` | `ty=void, extra=MemOrder(0..4)` / `arg0=ptr` / `arg1=val` | 原子写（静态禁止写入只读 `ptr<flash>`） |
+| | `92` | `atomic_add` | `ty=i32\|i64, extra=MemOrder(0..4)` / `arg0=ptr` / `arg1=delta` | Fetch-and-Add（AArch64 `LDAXR/STLXR` / x86_64 `LOCK XADD` / RV32A `AMOADD.W`） |
+| | `93` | `atomic_cas` | `ty=i32\|i64, extra=MemOrder(0..4)` / `arg0=ptr` / `arg1=pool_start` | `arg_pool[start..+2] = [expected, desired]`，返回旧值（AArch64 LL/SC / x86_64 `LOCK CMPXCHG` / RV32A `LR.W/SC.W` / Xtensa `S32C1I`） |
 
 ---
 

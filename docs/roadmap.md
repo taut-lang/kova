@@ -79,3 +79,20 @@
   - **Ring 2 可选模块**：`kova-mod-simt`（`mod_simt/simt.taut` + `kova emit-gpu`，生成 WebGPU WGSL / Apple Metal MSL / SPIR-V 汇编，支持 `ptr<shared>` 与 `barrier.block`）与 `kova-mod-gc`（`mod_gc/stackmap.taut` + `kova emit-stackmap`，经 `linear record UnsealedStackMap` 签发二进制 `KSM0` 安全点栈图）
   - **DWARF v4 `.debug_line` 发射器**（`backend/dwarf.taut`，`linear record UnsealedDwarfLineTable` 单调 PC 门禁）
   - **`taut-lang/taut --backend kova` 全语言集成**：支持 `Int`/`Bool`/`Float`/`Text`/POD `Record`/`Tuple`/`Enum`/`inout`/>8 参数/多跳尾调用/零 `cc` 直出及 `--lib obj|static|shared`、`--target wasm32|riscv32|xtensa|x86_64-*` 交叉编译
+
+---
+
+## Phase 6：生产级完备化、硬件仿真验收与深度生态整合（`kova 0.7.0` — 已完成 ✅）
+- [x] **KIR 核心原语补齐**：新增间接调用（`call_indirect`）、原生多路跳转表（`switch`）、可写全局段（`data.mut` / `bss`，`@ffi.repr(UInt8) DataKind`）与原子访存（`atomic_load`/`store`/`add`/`cas`，`@ffi.repr(UInt8) MemOrder`），全链路贯通 Parser/Printer/Binary `.kbc`/Verifier/Oracle/Optimizer/Legalizer 与全部 5 大后端
+- [x] **5 架构后端 & 3 OS 可执行/目标格式升级**：
+  - AArch64 `BLR` + PC 相对 32-bit 跳转表（`ADR+LDRSW+ADD+BR`）+ ARMv8 LL/SC 原子指令（`LDAR`/`STLR`/`LDAXR`/`STLXR`/`CLREX`）+ Mach-O `__DATA,__data` / RW `__DATA` 段（通过 `codesign --verify -v`）；全部 8 个 AArch64 ISA 生成器已升级为 Taut PR #191 `pub pure fn unquote_ident(nm)(...)` 语法（100% L0Fast / 0 L1-Z3）
+  - x86_64 `CALL rm` + RIP 相对跳转表（`LEA+MOVSXD+ADD+JMP`）+ `LOCK XADD`/`LOCK CMPXCHG`/`MFENCE` + ELF64/PE-COFF `.rodata`/`.data` 段重定位 + **Windows PE32+ `.exe` 真实 `kernel32.dll` `.idata`/IAT 导入表与 `_start` 跳板**
+  - RV32IM + RV32A（`AMOADD.W`/`LR.W`/`SC.W`）+ RV32F（`+f` `f32`）与 Xtensa ESP32-S3（`CALLX8`/`S32C1I`/FPU `+fp`）+ Ring 2 Wasm32 Table/Elem `call_indirect` + 线性内存 `.data`/`.bss`
+- [x] **优化器、寄存器分配与 DWARF v4 调试信息**：
+  - 单遍纯函数内联器（`opt/inline.taut`，Ring-0 强制 Post-Pass Verify）
+  - 调用边界分池（`caller_free` + `callee_free`）与循环权重驱逐寄存器分配器（`backend/regalloc.taut`，全量经独立 Kildall 符号 Post-RA 校验器证明）
+  - DWARF v4 全套调试段发射器（`.debug_abbrev`/`.debug_info`/`.debug_line`/`.eh_frame` CIE+FDE，`backend/dwarf.taut` + `kova compile --debug`），通过 Apple `xcrun llvm-dwarfdump --verify` **零错误校验**
+- [x] **`kova-link` 外部 `.o`/`.a` 静态归档支持**：纯 Taut Unix `ar` 归档解析器（支持 GNU `/` 与 macOS/BSD `#1/N` 长文件名）、Mach-O 64 / ELF64 外部符号检视器（`kova inspect`）与 Fail-Closed 外部符号闭包校验
+- [x] **生产级 `libkova` C-ABI 动态/静态库（ABI v0.7.0 = 700）**：导出 `kova_verify_kir_cstr`、`kova_compile_kir_file`、`kova_build_exe_file`、`kova_jit_eval_2_i64`、`kova_verify_rules_count` 等 8 项 C-ABI 符号，`--lib shared` **0 个 `_taut_*` 符号泄漏**、`--lib static --no-runtime` **0 捆绑运行时**，独立 C（含自动生成 `include/kova.h`）与 Rust 宿主实跑验收全绿
+- [x] **`tenon-lang --backend kova` Wave 5 升级**：保留纯标量零 `cc` 直出快路径，新增 Perceus 堆 `List`/`Bytes`/动态 `Text`（`++`/`==`）、堆返回 `Record`/`Enum`、`impl` 方法调用、完整 `CORE_SYSCALLS` 直调及多路 `match` 自动降级为原生 KIR `switch` 跳转表（`taut-llvm` 4/4 + `taut-cli --test kova_backend_e2e` 4/4 全绿）
+- [x] **真机硬件仿真与 CI**：落地 `scripts/run_qemu_tests.sh`（Apple Silicon 原生 RW `__DATA` 原子可执行 + `codesign`、`qemu-system-riscv32 -machine virt` 裸机真跑、`qemu-system-xtensa -machine sim` 裸机真跑、`wasmtime` + `Node.js`、`llvm-dwarfdump --verify`）与 `.github/workflows/ci.yml` 三平台 CI 流水线

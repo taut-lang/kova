@@ -28,35 +28,33 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ---
 
-## 当前实现状态（`kova 0.6.0` — 纯 Taut `0.5.0+` 全链路 4-ISA + Wasm + 3-OS 目标格式）
+## 当前实现状态（`kova 0.7.0` — 纯 Taut `0.5.0+` 全链路 4-ISA + Wasm + 3-OS 零 `cc` 直出 + DWARF v4 + 硬件仿真）
 
-> **全仓库已验证**：`4,684` 条编译期形式化证明全绿（`4,532` L0Fast + `38` L1-Z3，含 AArch64/x86_64/RV32IM/Xtensa 全多段位域 `ensures` 100% L0Fast 可逆性证明，消除 `543` 处边界检查 + `1,700` 处无溢出操作），`24/24` AOT 零泄漏测试（全部 `live=0`），独立原生 `kova` 编译器二进制仅 **1.09 MB**，可嵌入动态库 `libkova.dylib` 仅 **454 KB**（**0 个 `_taut_*` 符号泄漏**）。
+> **全仓库已验证**：`7,936` 条编译期形式化证明全绿（含 AArch64/x86_64/RV32IM/Xtensa 全多段位域 `ensures` 100% L0Fast 可逆性证明与 PR #191 `unquote_ident` 编译期 ISA 生成器），`36/36` AOT 零泄漏测试（全部 `live=0`），独立原生 `kova` CLI（2.2 MB）与零符号泄漏 `libkova.dylib`（1.4 MB，8 个 `_kova_*` 导出、**0 个 `_taut_*` 符号泄漏**）。
 
 | 能力模块 | 已落地实现 | 外部工具独立实测验证 |
 | :--- | :--- | :--- |
 | **Layer 0 `Kova-ABI`** | `@repr(C)` 结构体/联合体/位域布局（32/64-bit 参数化）、`c`/`sysv`/`win64`（32B shadow + `sret`）/`stdcall`（callee-pops）分类、单一事实源 C11 `.h` 生成（`abi/c_abi.taut`） | Apple `clang -std=c11 -Wall -Werror -fsyntax-only` **0 警告通过** |
-| **Layer 1 KIR 内核 & 黄金预言机** | 16B 紧凑 `InstData` Arena、`UnsealedBlockToken` 线性 `inout self` 封口、文本/二进制 `.kbc` 编解码、SHA-256 ICF 哈希、CHK 支配树 Verifier、参考解释器（`ir/*.taut`） | `1M` 指令构建 ~1 ms / 验证 <1 ms；`100k` 层零栈增长 `tailcall` |
-| **Layer 1.5 Tier-2 `aegraph`** | 单遍支配保护 GVN、常量折叠（严格保留 `.ovf` 陷阱）、代数化简、`-O2` 延迟 vs `-Oz` 体积代价提取、DCE（`opt/aegraph.taut`） | 105 组差分回归 100% 等价（`Opt-Oracle == Oracle`） |
-| **Layer 2–4.5 AArch64 & x86_64 后端** | `aarch64-macos`（Mach-O）、`aarch64-linux`（ELF64）、`x86_64-sysv`（ELF64）与 `x86_64-win64`（Windows **PE-COFF `.obj`**）、原地拷贝合并（Copy-Coalescing）RA + Post-RA 校验器、原生硬件 `OF`/标志溢出捕获 | `file` + `llvm-objdump -d` 校验 ELF64 & PE-COFF AMD64 `.obj` 全绿；Copy-Coalescing 令 `sum_to` 代码体积缩减 **-22%**、栈帧 **-50%**；Apple `ld64` 实跑 100 万层原生尾调用 |
-| **Layer 2–4.5 RISC-V 32IM & ESP32/Xtensa** | 可组合 Overlay 引擎（`riscv32i+m`、`xtensa-core+windowed+density`）、后向 `L32R` 字面量池、16-bit Density 压缩、`ENTRY/CALL8/RETW.N` + O(1) 窗口尾调用、ELF32 `.o` + 双位级 ISA 模拟器 | `file` 识别 `ELF32 RISC-V` / `Tensilica Xtensa`；`llvm-objdump -d` 验证 RV32IM；Xtensa 代码体积较 RV32/A64 缩小 **2.2×–3.4×** |
-| **Layer 4.5 `kova-link` 链接器** | 内存直通多模块符号合并、**结构化 SHA-256 ICF 相同代码折叠**（零字节别名共享同一代码地址）、Post-Link 形式化校验器（`backend/linker.taut`） | `nm` 确认折叠别名同址导出；Apple `ld64` 链接 C 宿主实跑折叠后全部符号通过 |
-| **Ring 2 `kova-mod-wasm`** | 直接从 KIR 发射 `.wasm` v1 二进制（`loop + br_table` 任意 CFG 降级、原生多值返回、O(1) 栈自尾调用、线性内存栈）（`backend/emit_wasm.taut`） | `wasmtime` + `Node.js v24` 双引擎实时运行 5/5 示例（含 10 万层 `sum_tail` 与 `(14, 2)` 多值返回） |
-| **6 引擎 `kova-tck` & `libkova`** | 6 引擎差分一致性测试 + 确定性结构化 KIR Fuzzer（`tck/conformance.taut`）；`@ffi.export` 共享/静态库（`libkova.taut`） | 35 模块 / **105 组 6 引擎差分 0 偏差（47.2 ms）**；C 宿主链接 `libkova.dylib` 编译全部 6 目标实跑通过 |
+| **Layer 1 KIR 内核 & 黄金预言机** | 16B 紧凑 `InstData` Arena、`UnsealedBlockToken` 线性封口、完整原语（`f32`/`f64`、`v128`、`data.mut`/`bss`、`sym_addr`、`call_indirect`、`switch`、`atomic_*`）、`.kbc` 编解码、SHA-256 ICF、CHK 支配树 Verifier、参考解释器（`ir/*.taut`） | `1M` 指令构建/验证毫秒级；`100k` 层零栈增长 `tailcall` |
+| **Layer 1.5 Tier-2 优化管线** | `mem2reg` SSA 提升 + 单遍纯函数内联器（`opt/inline.taut`）+ 单遍支配保护 `aegraph` GVN/常量折叠/代数化简/强度削减/LICM/DCE（`opt/aegraph.taut`） | 全链路 Post-Pass Verifier 强制门禁；105 组差分回归 100% 等价 |
+| **Layer 2–4.5 AArch64 & x86_64 后端** | `aarch64-macos`（Mach-O + **零 `cc` SHA-256 签名直出**）、`aarch64-linux`/`x86_64-linux`（ELF64）、`x86_64-win64`（PE-COFF `.obj` + **PE32+ `.exe` 真实 `kernel32.dll` IAT**）；调用边界分池 + 循环权重驱逐 + 原地拷贝合并 RA + Kildall 符号后验校验；O(1) PC 相对跳转表与硬件原子指令 | `codesign --verify -v` 校验通过并原生运行；`xcrun llvm-dwarfdump --verify` **0 错误**（`.debug_abbrev`/`.debug_info`/`.debug_line`/`.eh_frame`）；`llvm-objdump -d` 验证全绿 |
+| **Layer 2–4.5 RISC-V 32IMAF & ESP32/Xtensa** | 可组合 Overlay 引擎（`riscv32i+m+a+f`、`xtensa-core+windowed+density+fp`）、后向 `L32R` 字面量池、16-bit Density 压缩、`ENTRY/CALL8/RETW.N`、`AMOADD.W`/`LR.W`/`SC.W`/`S32C1I`、ELF32 `.o` + 双位级 ISA 模拟器 + `hooks.wasm` 勘误沙箱 | **真实 `qemu-system-riscv32 -machine virt` 与 `qemu-system-xtensa -machine sim` 裸机直接执行通过**；Xtensa 代码体积较 RV32/A64 缩小 **2.2×–3.4×** |
+| **Layer 4.5 `kova-link` 链接器** | 内存直通多模块符号合并、SHA-256 ICF 折叠、Unix `ar` 静态归档解析器（GNU & BSD `#1/N`）、Mach-O 64 / ELF64 符号检视（`kova inspect`）与 Post-Link 闭包校验（`backend/linker.taut`） | `ar rcs` + `kova inspect` + Apple `ld64` 实测全绿 |
+| **Ring 2 可选模块（Wasm / SIMT / GC）** | `kova-mod-wasm`（Table/Elem `call_indirect`、`switch`、`.data`/`.bss`、SIMD128、多值返回、O(1) 尾调用）、`kova-mod-simt`（WGSL/MSL/SPIR-V）、`kova-mod-gc`（`KSM0` 安全点栈图） | `wasmtime` + `Node.js v24` 双引擎实时运行与 Apple Silicon 100% 一致 |
+| **6 引擎 `kova-tck` & 生产级 `libkova`** | 6 引擎差分一致性 + Fuzzer（`tck/conformance.taut`）；Track-B 穷举 `QF_BV` 规则证明器（`verify/rule_prover.taut`）；`@ffi.export` 生产级 `libkova.dylib`/`libkova.a`（ABI v0.7.0 = 700）与 `tenon-lang --backend kova` 深度集成 | 35 模块 / **105 组 6 引擎差分 0 偏差**；独立 C（`include/kova.h`）与 Rust 宿主实跑 JIT/编译/可执行直出全绿 |
 
 ### 快速命令
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-taut test --backend aot main_test.taut              # 运行 24 项全量 AOT 零泄漏测试（4,684 证明）
-taut build main.taut --opt O3 -o /tmp/kova          # 构建 1.09 MB 独立 kova CLI
-/tmp/kova pack-check                                # 校验全部 5 个 Target Pack 与 Overlay（150 条规则）
-/tmp/kova tck 30                                    # 运行 6 引擎差分测试 + 30 个确定性 Fuzzer 模块
-/tmp/kova compile examples/sum_loop.kir x86_64-windows /tmp/sum.obj -O2
-/tmp/kova compile examples/sum_loop.kir wasm32 /tmp/sum.wasm -O2
-/tmp/kova compile examples/iram_mem.kir riscv32 /tmp/rv32.o -O2
-/tmp/kova compile examples/iram_mem.kir xtensa-esp32 /tmp/esp32.o -O2
-/tmp/kova link aarch64-macos /tmp/linked.o mod_a.kir mod_b.kir
-/tmp/kova emit-header examples/multi_ret_divmod.kir aarch64
+taut test --backend aot main_test.taut                     # 运行 36 项全量 AOT 零泄漏测试（7,936 证明）
+taut build main.taut --opt O2 -o ~/.local/bin/kova         # 构建独立 kova CLI
+kova pack-check && kova verify-rules && kova tck 30        # Target Pack + Track-B 14 条规则证明 + 6 引擎差分
+kova compile examples/sum_loop.kir aarch64 /tmp/s.o --debug # 发射 Mach-O arm64 + DWARF v4 (.debug_info/.eh_frame)
+kova exe examples/sum_loop.kir aarch64 /tmp/s -O2 --entry sum_to # 零 cc/ld/codesign 直出 Apple Silicon 原生可执行文件
+kova inspect /tmp/libfoo.a                                 # 解析 Unix ar 静态库与 Mach-O/ELF64 符号表
+bash examples/ffi_host/test_libkova.sh                     # 构建 libkova.dylib/.a 并运行 C & Rust 宿主集成测试
+bash scripts/run_qemu_tests.sh                             # 全量真机仿真验收（Apple Silicon + QEMU RV32/Xtensa + Wasm + DWARF）
 ```
 
 ---

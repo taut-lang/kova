@@ -1,0 +1,305 @@
+// opt/inline.taut — Layer 1.5: Pure Single-Pass Function Inliner (Ring-0 Verified Pass)
+// Inlines small single-block non-extern non-recursive callees directly into caller basic
+// blocks in a single linear pass, followed by mandatory `verify.verify_module` post-gate!
+
+import ir.types
+import ir.module
+import ir.verify
+import guard.arch as arch
+
+pub record InlineStats {
+    inlined_calls Int
+    before_insts  Int
+    after_insts   Int
+}
+
+// A callee is eligible for single-block zero-CFG-split inlining iff:
+//   - defined in-module (`!is_extern`), single basic block (`len(blocks) == 1`)
+//   - bounded size (`1 <= len(insts) <= max_insts`) and at most 1 return value
+//   - no self-recursion, no stack slots, no tailcalls/traps, ends cleanly in `OP_RET`
+pure fn callee_eligible(f module.KirFunc, fn_id Int, max_insts Int) Bool {
+    if f.is_extern || len(f.blocks) != 1 || len(f.ret_tys) > 1 {
+        return false
+    }
+    let ni = len(f.insts)
+    if ni <= 0 || ni > max_insts {
+        return false
+    }
+    var k = 0
+    while k < ni {
+        let inst = f.insts[k]
+        let op = types.inst_op(inst)
+        let extra = types.inst_extra(inst)
+        if op == types.OP_STACK_SLOT
+            || op == types.OP_TAILCALL
+            || op == types.OP_RET_VAL
+            || op == types.OP_TRAP
+            || op == types.OP_UNREACHABLE {
+            return false
+        }
+        if op == types.OP_CALL && extra == fn_id {
+            return false
+        }
+        if k < ni - 1 {
+            if types.is_terminator_op(op) {
+                return false
+            }
+        } else {
+            if op != types.OP_RET || (inst.arg1 as Int) != len(f.ret_tys) {
+                return false
+            }
+        }
+        k += 1
+    }
+    true
+}
+
+// Clone a single non-OP_PARAM instruction from `src_f[sid]` into `out_f` remapping value IDs via `vmap`.
+pure fn clone_inst_remapped(
+    inout out_f module.KirFunc,
+    src_f module.KirFunc,
+    sid Int,
+    vmap List[Int32]
+) Result[Int32, Text] {
+    let inst = src_f.insts[sid]
+    let op = types.inst_op(inst)
+    let flags = types.inst_flags(inst)
+    let ty = types.inst_ty(inst)
+    let extra = types.inst_extra(inst)
+    let a0 = inst.arg0 as Int
+    let a1 = inst.arg1 as Int
+
+    if op == types.OP_CONST_INT || op == types.OP_CONST_FLOAT {
+        let ci = out_f.add_const(src_f.consts[a0])
+        return Ok(out_f.emit(types.make_inst(op, flags, ty, extra, ci, 0)) as Int32)
+    }
+    if types.is_nullary_val_op(op) {
+        return Ok(out_f.emit(inst) as Int32)
+    }
+    if types.is_binary_val_op(op) {
+        return Ok(out_f.emit(types.make_inst(op, flags, ty, extra, vmap[a0] as Int, vmap[a1] as Int)) as Int32)
+    }
+    if types.is_unary_val_op(op) {
+        return Ok(out_f.emit(types.make_inst(op, flags, ty, extra, vmap[a0] as Int, 0)) as Int32)
+    }
+    if op == types.OP_JMP
+        || op == types.OP_SELECT
+        || op == types.OP_CALL
+        || op == types.OP_TAILCALL
+        || op == types.OP_RET {
+        var nargs List[Int32] = []
+        var ai = 0
+        while ai < a1 {
+            nargs.push(vmap[src_f.arg_pool[a0 + ai] as Int])
+            ai += 1
+        }
+        let ps = out_f.push_args(nargs)
+        return Ok(out_f.emit(types.make_inst(op, flags, ty, extra, ps, a1)) as Int32)
+    }
+    if op == types.OP_CALL_INDIRECT {
+        let rfp = vmap[a0] as Int
+        var nargs List[Int32] = []
+        var ai = 0
+        while ai < extra {
+            nargs.push(vmap[src_f.arg_pool[a1 + ai] as Int])
+            ai += 1
+        }
+        let ps = out_f.push_args(nargs)
+        return Ok(out_f.emit(types.make_inst(op, flags, ty, extra, rfp, ps)) as Int32)
+    }
+    if op == types.OP_ATOMIC_CAS {
+        let rp = vmap[a0] as Int
+        let re = vmap[src_f.arg_pool[a1] as Int]
+        let rd = vmap[src_f.arg_pool[a1 + 1] as Int]
+        let ps = out_f.push_args([re, rd])
+        return Ok(out_f.emit(types.make_inst(op, flags, ty, extra, rp, ps)) as Int32)
+    }
+    if op == types.OP_SWITCH {
+        let rs = vmap[a0] as Int
+        var sw_pool List[Int32] = [src_f.arg_pool[a1]]
+        var si = 0
+        while si < extra {
+            sw_pool.push(src_f.arg_pool[a1 + 1 + si * 2])
+            sw_pool.push(src_f.arg_pool[a1 + 2 + si * 2])
+            si += 1
+        }
+        let ps = out_f.push_args(sw_pool)
+        return Ok(out_f.emit(types.make_inst(op, flags, ty, extra, rs, ps)) as Int32)
+    }
+    if op == types.OP_BR {
+        let rc = vmap[a0] as Int
+        let t_bb = src_f.arg_pool[a1] as Int
+        let t_st = src_f.arg_pool[a1 + 1] as Int
+        let t_cn = src_f.arg_pool[a1 + 2] as Int
+        let f_bb = src_f.arg_pool[a1 + 3] as Int
+        let f_st = src_f.arg_pool[a1 + 4] as Int
+        let f_cn = src_f.arg_pool[a1 + 5] as Int
+
+        var ta List[Int32] = []
+        var ti = 0
+        while ti < t_cn {
+            ta.push(vmap[src_f.arg_pool[t_st + ti] as Int])
+            ti += 1
+        }
+        let nt_st = out_f.push_args(ta)
+
+        var fa List[Int32] = []
+        var fi = 0
+        while fi < f_cn {
+            fa.push(vmap[src_f.arg_pool[f_st + fi] as Int])
+            fi += 1
+        }
+        let nf_st = out_f.push_args(fa)
+
+        let bp = out_f.push_args([
+                t_bb as Int32, nt_st as Int32, t_cn as Int32,
+                f_bb as Int32, nf_st as Int32, f_cn as Int32,
+        ])
+        return Ok(out_f.emit(types.make_inst(op, flags, ty, extra, rc, bp)) as Int32)
+    }
+    Err(f"inline: unsupported opcode {op} in @{src_f.name}[{sid}]")
+}
+
+pure fn inline_func(
+    m module.KirModule,
+    caller_id Int,
+    eligible List[Bool],
+    inout stats InlineStats
+) Result[module.KirFunc, Text] {
+    let f = m.funcs[caller_id]
+    if f.is_extern {
+        return Ok(f)
+    }
+    let ni = len(f.insts)
+    stats.before_insts += ni
+
+    // Mark any OP_CALL referenced by OP_RET_VAL so multi-ret calls are never spliced
+    var has_ret_val = List.filled(ni, false)
+    var si = 0
+    while si < ni {
+        let ins = f.insts[si]
+        if types.inst_op(ins) == types.OP_RET_VAL {
+            let cid = ins.arg0 as Int
+            if cid >= 0 && cid < ni {
+                has_ret_val[cid] = true
+            }
+        }
+        si += 1
+    }
+
+    var out_f = module.KirFunc.new(f.name, f.cc, f.param_tys, f.ret_tys)
+    var vmap = List.filled(ni, -1i32)
+    let nb = len(f.blocks)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let b_st = blk.inst_start as Int
+        let b_cnt = blk.inst_count as Int
+        let b_pc = blk.param_count as Int
+        var ptys List[Int32] = []
+        var pk = 0
+        while pk < b_pc {
+            ptys.push(types.inst_ty(f.insts[b_st + pk]) as Int32)
+            pk += 1
+        }
+        let out_base = len(out_f.insts)
+        discard out_f.add_block(ptys)
+
+        var k = 0
+        while k < b_pc {
+            vmap[b_st + k] = (out_base + k) as Int32
+            k += 1
+        }
+
+        while k < b_cnt {
+            let sid = b_st + k
+            let inst = f.insts[sid]
+            let op = types.inst_op(inst)
+            let callee_id = types.inst_extra(inst)
+            let a0 = inst.arg0 as Int
+            let a1 = inst.arg1 as Int
+
+            let can_inline = op == types.OP_CALL
+                && !has_ret_val[sid]
+                && callee_id >= 0
+                && callee_id < len(eligible)
+                && callee_id != caller_id
+                && eligible[callee_id]
+                && a1 == len(m.funcs[callee_id].param_tys)
+                && len(out_f.insts) + len(m.funcs[callee_id].insts) <= 4096
+
+            if can_inline {
+                let callee = m.funcs[callee_id]
+                var cargs List[Int32] = []
+                var ai = 0
+                while ai < a1 {
+                    cargs.push(vmap[f.arg_pool[a0 + ai] as Int])
+                    ai += 1
+                }
+                let cni = len(callee.insts)
+                var cmap = List.filled(cni, -1i32)
+                var ci = 0
+                while ci < cni {
+                    let cinst = callee.insts[ci]
+                    let cop = types.inst_op(cinst)
+                    if cop == types.OP_PARAM {
+                        let p_idx = types.inst_extra(cinst)
+                        cmap[ci] = cargs[p_idx]
+                    } else if cop == types.OP_RET {
+                        let rcnt = cinst.arg1 as Int
+                        if rcnt == 1 {
+                            vmap[sid] = cmap[callee.arg_pool[cinst.arg0 as Int] as Int]
+                        } else {
+                            vmap[sid] = -1i32
+                        }
+                    } else {
+                        cmap[ci] = clone_inst_remapped(out_f, callee, ci, cmap)?
+                    }
+                    ci += 1
+                }
+                stats.inlined_calls += 1
+            } else {
+                vmap[sid] = clone_inst_remapped(out_f, f, sid, vmap)?
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    stats.after_insts += len(out_f.insts)
+    Ok(out_f)
+}
+
+@arch.ring0_pass
+pub pure fn inline_module(m module.KirModule, max_callee_insts Int) Result[(module.KirModule, InlineStats), Text] {
+    let nf = len(m.funcs)
+    var eligible = List.filled(nf, false)
+    var i = 0
+    while i < nf {
+        eligible[i] = callee_eligible(m.funcs[i], i, max_callee_insts)
+        i += 1
+    }
+
+    var out = module.KirModule.new(m.name)
+    out.data_blobs = m.data_blobs
+    var stats = InlineStats {
+        inlined_calls = 0,
+        before_insts = 0,
+        after_insts = 0,
+    }
+    i = 0
+    while i < nf {
+        let inf = inline_func(m, i, eligible, stats)?
+        discard out.add_func(inf)
+        i += 1
+    }
+
+    match verify.verify_module(out) {
+        Ok(_) => Ok((out, stats))
+        Err(ve) => {
+            let fn_n = ve.fn_name
+            let msg = ve.message
+            Err(f"inline post-pass verify error in @{fn_n}: {msg}")
+        }
+    }
+}
