@@ -1,0 +1,843 @@
+// backend/exe_link.taut — Layer 4.5: Zero-cc / Zero-ld Direct Native Executable Linker (`kova-link exe`)
+// Emits kernel-runnable native executables directly from Kova's `EmittedModule` with ZERO external C compiler,
+// ZERO system linker (`ld64`/`lld`), and ZERO external `codesign`:
+//   1. macOS arm64 `MH_EXECUTE` + embedded pure-Taut SHA-256 `LC_CODE_SIGNATURE` (`linear record` signing gate!)
+//   2. Linux AArch64 & x86_64 static `ELF64 ET_EXEC` (inline `svc #0` / `syscall` I/O + exit runtime)
+//   3. Windows AMD64 `PE32+` `.exe` (MZ + PE\0\0 + COFF + Optional Header + `.text`)
+//
+// Fully leverages Taut's formal verification:
+//   - Refinement types (`Page16K`, `Page4K`, `BoundedSize`) prove page alignment & non-overlap statically
+//   - `linear record UnsignedMachoExe` statically forbids returning an unsigned Apple Silicon binary!
+//   - All embedded AArch64 runtime stubs use L0Fast bitfield-verified encoders from `target.aarch64`.
+
+import std.crypto.crypto
+import target.aarch64 as a64
+import backend.emit_a64 as em_types
+
+pub type BoundedSize = Int where 0 <= self && self <= 536870912
+pub type Page16K     = Int where 16384 <= self && self <= 536887296 && (self % 16384) == 0
+pub type Page4K      = Int where 4096 <= self && self <= 536875008 && (self % 4096) == 0
+
+pub pure fn align_up_16k(n BoundedSize) Page16K
+ensures result >= n
+ensures (result % 16384) == 0
+{
+    if n == 0 {
+        16384
+    } else {
+        let rem = n % 16384
+        if rem == 0 { n } else { n + (16384 - rem) }
+    }
+}
+
+pub pure fn align_up_4k(n BoundedSize) Page4K
+ensures result >= n
+ensures (result % 4096) == 0
+{
+    if n == 0 {
+        4096
+    } else {
+        let rem = n % 4096
+        if rem == 0 { n } else { n + (4096 - rem) }
+    }
+}
+
+pure fn align_up_512(n BoundedSize) Int
+ensures result >= n && result >= 512 && (result % 512) == 0
+{
+    if n == 0 {
+        512
+    } else {
+        let rem = n % 512
+        if rem == 0 { n } else { n + (512 - rem) }
+    }
+}
+
+pure fn align_up_16(n BoundedSize) Int
+ensures result >= n && (result % 16) == 0
+{
+    let rem = n % 16
+    if rem == 0 { n } else { n + (16 - rem) }
+}
+
+pure fn push_u16_le(inout b Bytes, v Int) {
+    b.push((v & 255) as UInt8)
+    b.push(((v >> 8) & 255) as UInt8)
+}
+
+pure fn push_u32_be(inout b Bytes, v Int) {
+    b.push(((v >> 24) & 255) as UInt8)
+    b.push(((v >> 16) & 255) as UInt8)
+    b.push(((v >> 8) & 255) as UInt8)
+    b.push((v & 255) as UInt8)
+}
+
+pure fn push_u64_be(inout b Bytes, v Int) {
+    push_u32_be(b, (v >> 32) & 4294967295)
+    push_u32_be(b, v & 4294967295)
+}
+
+pure fn push_zeros(inout b Bytes, n Int) {
+    var i = 0
+    while i < n {
+        b.push(0u8)
+        i += 1
+    }
+}
+
+pure fn push_fixed_str16(inout b Bytes, s Text) {
+    let raw = s.to_bytes()
+    var i = 0
+    while i < 16 {
+        if i < raw.len() { b.push(raw[i]) } else { b.push(0u8) }
+        i += 1
+    }
+}
+
+pure fn emit_a64_word(inout b Bytes, w UInt32) {
+    b.push_u32_le(w as Int)
+}
+
+pure fn emit_a64_mov_imm64(inout code Bytes, rd a64.Reg5, val Int) {
+    let c0 = val & 65535
+    let c1 = (val >> 16) & 65535
+    let c2 = (val >> 32) & 65535
+    let c3 = (val >> 48) & 65535
+    emit_a64_word(code, a64.enc_movz_x(rd, c0, 0))
+    if c1 != 0 { emit_a64_word(code, a64.enc_movk_x(rd, c1, 1)) }
+    if c2 != 0 { emit_a64_word(code, a64.enc_movk_x(rd, c2, 2)) }
+    if c3 != 0 { emit_a64_word(code, a64.enc_movk_x(rd, c3, 3)) }
+}
+
+pure fn emit_a64_checked_b(inout code Bytes, rel_insts Int) Result[Bool, Text] {
+    if rel_insts < -33554432 || rel_insts > 33554431 {
+        return Err(f"exe_link(a64): B offset {rel_insts} overflows imm26")
+    }
+    emit_a64_word(code, a64.enc_b(rel_insts))
+    Ok(true)
+}
+
+pure fn emit_a64_checked_bl(inout code Bytes, rel_insts Int) Result[Bool, Text] {
+    if rel_insts < -33554432 || rel_insts > 33554431 {
+        return Err(f"exe_link(a64): BL offset {rel_insts} overflows imm26")
+    }
+    emit_a64_word(code, a64.enc_bl(rel_insts))
+    Ok(true)
+}
+
+pure fn emit_a64_sys_write_stdout(inout code Bytes, is_macos Bool) {
+    // Expects x1 = buf_ptr, x2 = byte_len; clobbers x0, x16/x8
+    emit_a64_word(code, a64.enc_movz_x(0, 1, 0)) // fd = 1 (stdout)
+    if is_macos {
+        emit_a64_word(code, a64.enc_movz_x(16, 4, 0)) // macOS BSD SYS_write = 4
+        emit_a64_word(code, a64.enc_svc(0x80))
+    } else {
+        emit_a64_word(code, a64.enc_movz_x(8, 64, 0)) // Linux AArch64 SYS_write = 64
+        emit_a64_word(code, a64.enc_svc(0))
+    }
+}
+
+// =========================================================================
+// 1. Inline AArch64 Runtime + Entry Stub Builder (Zero libc / Zero ld64!)
+// =========================================================================
+record LinkedTextImage {
+    text_bytes Bytes
+    entry_off  Int
+}
+
+pure fn find_fn_offset(em em_types.EmittedModule, name Text) Int {
+    var i = 0
+    while i < len(em.fn_names) {
+        if em.fn_names[i] == name {
+            return em.fn_offsets[i] as Int
+        }
+        i += 1
+    }
+    -1
+}
+
+pure fn build_a64_executable_text(
+    em em_types.EmittedModule,
+    entry_fn Text,
+    is_macos Bool,
+    print_main_ret Bool,
+    entry_returns_unit Bool
+) Result[LinkedTextImage, Text] {
+    let user_entry_rel = find_fn_offset(em, entry_fn)
+    if user_entry_rel < 0 {
+        return Err(f"exe_link(a64): entry function `@{entry_fn}` not found in module")
+    }
+
+    var text = Bytes.new()
+
+    // --- Stub 1: `stub_print_i64_core(x0 = signed i64, x1 = append_nl)` ---
+    // Formats ANY 64-bit signed integer (including 0 and INT64_MIN) into a stack buffer and calls SYS_write!
+    let off_print_core = text.len()
+    emit_a64_word(text, a64.enc_sub_imm_x(31, 31, 64))     // sub sp, sp, #64
+    emit_a64_word(text, a64.enc_str_x(29, 31, 6))          // str x29, [sp, #48]
+    emit_a64_word(text, a64.enc_str_x(30, 31, 7))          // str x30, [sp, #56]
+    emit_a64_word(text, a64.enc_add_imm_x(9, 31, 40))      // x9 = cursor = sp + 40
+    emit_a64_word(text, a64.enc_mov_x(10, 9))              // x10 = end_ptr = x9
+    emit_a64_word(text, a64.enc_cbz_x(1, 4))               // if append_nl == 0 skip 3 insts (+4)
+    emit_a64_word(text, a64.enc_sub_imm_x(9, 9, 1))        // x9 -= 1
+    emit_a64_word(text, a64.enc_movz_x(11, 10, 0))         // w11 = '\n'
+    emit_a64_word(text, a64.enc_strb_w(11, 9, 0))          // *x9 = '\n'
+    emit_a64_word(text, a64.enc_movz_x(12, 0, 0))          // x12 = is_neg = 0
+    emit_a64_word(text, a64.enc_cmp_imm_x(0, 0))           // cmp x0, #0
+    emit_a64_word(text, a64.enc_b_cond(10, 3))             // b.ge +3 (skip 2 insts)
+    emit_a64_word(text, a64.enc_movz_x(12, 1, 0))          // is_neg = 1
+    emit_a64_word(text, a64.enc_sub_x(0, 31, 0))           // x0 = -x0 (unsigned mag even for INT64_MIN!)
+    emit_a64_word(text, a64.enc_movz_x(13, 10, 0))         // x13 = 10
+    // Digit loop (8 instructions, branches -7 back to udiv):
+    emit_a64_word(text, a64.enc_udiv_x(14, 0, 13))         // q = udiv(x0, 10)
+    emit_a64_word(text, a64.enc_mul_x(15, 14, 13))         // q * 10
+    emit_a64_word(text, a64.enc_sub_x(15, 0, 15))          // rem = x0 - q*10
+    emit_a64_word(text, a64.enc_add_imm_x(15, 15, 48))     // '0' + rem
+    emit_a64_word(text, a64.enc_sub_imm_x(9, 9, 1))        // cursor -= 1
+    emit_a64_word(text, a64.enc_strb_w(15, 9, 0))          // *cursor = digit
+    emit_a64_word(text, a64.enc_mov_x(0, 14))              // x0 = q
+    emit_a64_word(text, a64.enc_cbnz_x(0, -7))             // while x0 != 0
+    // Optional minus sign:
+    emit_a64_word(text, a64.enc_cbz_x(12, 4))              // if is_neg == 0 skip 3 insts
+    emit_a64_word(text, a64.enc_sub_imm_x(9, 9, 1))        // cursor -= 1
+    emit_a64_word(text, a64.enc_movz_x(11, 45, 0))         // '-'
+    emit_a64_word(text, a64.enc_strb_w(11, 9, 0))          // *cursor = '-'
+    // Write stdout(x9, x10 - x9):
+    emit_a64_word(text, a64.enc_mov_x(1, 9))
+    emit_a64_word(text, a64.enc_sub_x(2, 10, 9))
+    emit_a64_sys_write_stdout(text, is_macos)
+    emit_a64_word(text, a64.enc_ldr_x(29, 31, 6))
+    emit_a64_word(text, a64.enc_ldr_x(30, 31, 7))
+    emit_a64_word(text, a64.enc_add_imm_x(31, 31, 64))
+    emit_a64_word(text, a64.enc_ret())
+
+    // --- Stub 2: `kova_rt_println_i64(x0)` & `kova_rt_print_i64(x0)` ---
+    let off_println_i64 = text.len()
+    emit_a64_word(text, a64.enc_movz_x(1, 1, 0))
+    discard emit_a64_checked_b(text, (off_print_core - text.len()) / 4)?
+
+    let off_print_i64 = text.len()
+    emit_a64_word(text, a64.enc_movz_x(1, 0, 0))
+    discard emit_a64_checked_b(text, (off_print_core - text.len()) / 4)?
+
+    // --- Stub 3: `stub_print_bool_core(x0 = bool, x1 = append_nl)` ---
+    let off_bool_core = text.len()
+    emit_a64_word(text, a64.enc_sub_imm_x(31, 31, 32))
+    emit_a64_word(text, a64.enc_str_x(29, 31, 2))
+    emit_a64_word(text, a64.enc_str_x(30, 31, 3))
+    emit_a64_word(text, a64.enc_cbz_x(0, 8)) // if false -> jump to false branch
+    // True branch: "true\n" = 0x0a65757274 (5 bytes, or 4 without '\n')
+    emit_a64_word(text, a64.enc_movz_x(9, 0x7274, 0))   // "tr"
+    emit_a64_word(text, a64.enc_movk_x(9, 0x6575, 1))   // "ue"
+    emit_a64_word(text, a64.enc_movk_x(9, 0x000a, 2))   // "\n"
+    emit_a64_word(text, a64.enc_str_x(9, 31, 0))
+    emit_a64_word(text, a64.enc_movz_x(2, 4, 0))
+    emit_a64_word(text, a64.enc_add_x(2, 2, 1))         // len = 4 + append_nl
+    emit_a64_word(text, a64.enc_b(7))                   // jump to write
+    // False branch: "false\n" = 0x0a65736c6166 (6 bytes, or 5 without '\n')
+    emit_a64_word(text, a64.enc_movz_x(9, 0x6166, 0))   // "fa"
+    emit_a64_word(text, a64.enc_movk_x(9, 0x736c, 1))   // "ls"
+    emit_a64_word(text, a64.enc_movk_x(9, 0x0a65, 2))   // "e\n"
+    emit_a64_word(text, a64.enc_str_x(9, 31, 0))
+    emit_a64_word(text, a64.enc_movz_x(2, 5, 0))
+    emit_a64_word(text, a64.enc_add_x(2, 2, 1))         // len = 5 + append_nl
+    // Write stdout(sp, x2)
+    emit_a64_word(text, a64.enc_mov_sp(1, 31))
+    emit_a64_sys_write_stdout(text, is_macos)
+    emit_a64_word(text, a64.enc_ldr_x(29, 31, 2))
+    emit_a64_word(text, a64.enc_ldr_x(30, 31, 3))
+    emit_a64_word(text, a64.enc_add_imm_x(31, 31, 32))
+    emit_a64_word(text, a64.enc_ret())
+
+    let off_println_bool = text.len()
+    emit_a64_word(text, a64.enc_movz_x(1, 1, 0))
+    discard emit_a64_checked_b(text, (off_bool_core - text.len()) / 4)?
+
+    let off_print_bool = text.len()
+    emit_a64_word(text, a64.enc_movz_x(1, 0, 0))
+    discard emit_a64_checked_b(text, (off_bool_core - text.len()) / 4)?
+
+    // --- Stub 4: `_kova_entry` (`LC_MAIN` / ELF `_start`) ---
+    let entry_off = text.len()
+    emit_a64_word(text, a64.enc_sub_imm_x(31, 31, 48))
+    emit_a64_word(text, a64.enc_str_x(29, 31, 3))      // [sp+24]
+    emit_a64_word(text, a64.enc_str_x(30, 31, 4))      // [sp+32]
+    emit_a64_word(text, a64.enc_str_x(19, 31, 5))      // [sp+40]
+    let call_user_site = text.len()
+    emit_a64_word(text, a64.enc_nop())                 // patched to `bl user_main`!
+    if print_main_ret {
+        if entry_returns_unit {
+            emit_a64_word(text, a64.enc_movz_x(19, 0, 0))
+        } else {
+            emit_a64_word(text, a64.enc_mov_x(19, 0))  // save return value in x19
+        }
+        // Pack `"main() => "` (10 bytes) into [sp+0..sp+10] & SYS_write(1, sp, 10)
+        // Bytes 0..8: "main() =" = 0x3d2029286e69616d
+        emit_a64_word(text, a64.enc_movz_x(9, 0x616d, 0)) // "ma"
+        emit_a64_word(text, a64.enc_movk_x(9, 0x6e69, 1)) // "in"
+        emit_a64_word(text, a64.enc_movk_x(9, 0x2928, 2)) // "()"
+        emit_a64_word(text, a64.enc_movk_x(9, 0x3d20, 3)) // " ="
+        emit_a64_word(text, a64.enc_str_x(9, 31, 0))
+        // Bytes 8..10: "> " = 0x203e
+        emit_a64_word(text, a64.enc_movz_x(9, 0x203e, 0))
+        emit_a64_word(text, a64.enc_str_x(9, 31, 1))
+        emit_a64_word(text, a64.enc_mov_sp(1, 31))
+        emit_a64_word(text, a64.enc_movz_x(2, 10, 0))
+        emit_a64_sys_write_stdout(text, is_macos)
+        // Print return value + '\n'
+        emit_a64_word(text, a64.enc_mov_x(0, 19))
+        discard emit_a64_checked_bl(text, (off_println_i64 - text.len()) / 4)?
+        emit_a64_word(text, a64.enc_movz_x(0, 0, 0))   // exit code 0!
+    } else if entry_returns_unit {
+        emit_a64_word(text, a64.enc_movz_x(0, 0, 0))
+    }
+    if is_macos {
+        emit_a64_word(text, a64.enc_ldr_x(19, 31, 5))
+        emit_a64_word(text, a64.enc_ldr_x(29, 31, 3))
+        emit_a64_word(text, a64.enc_ldr_x(30, 31, 4))
+        emit_a64_word(text, a64.enc_add_imm_x(31, 31, 48))
+        emit_a64_word(text, a64.enc_ret())
+    } else {
+        // Linux static _start: SYS_exit(x0)
+        emit_a64_word(text, a64.enc_movz_x(8, 93, 0))
+        emit_a64_word(text, a64.enc_svc(0))
+    }
+
+    // Align user code section to 16 bytes
+    while (text.len() % 16) != 0 {
+        emit_a64_word(text, a64.enc_nop())
+    }
+    let user_code_base = text.len()
+    text.append(em.code)
+
+    // Patch `bl user_main` inside `_kova_entry`
+    let user_entry_abs = user_code_base + user_entry_rel
+    let rel_entry = (user_entry_abs - call_user_site) / 4
+    if rel_entry < -33554432 || rel_entry > 33554431 {
+        return Err("exe_link(a64): entry branch offset overflows imm26")
+    }
+    text.write_u32_le(call_user_site, a64.enc_bl(rel_entry) as Int)
+
+    // Resolve ALL external runtime relocations directly in-memory (0 external symbols left!)
+    var ri = 0
+    while ri < len(em.relocs) {
+        let rel = em.relocs[ri]
+        let sidx = rel.sym_idx as Int
+        if sidx < 0 || sidx >= len(em.extern_syms) {
+            return Err(f"exe_link(a64): relocation symbol index {sidx} out of range")
+        }
+        let sname = em.extern_syms[sidx]
+        let stub_off = if sname == "kova_rt_println_i64" { off_println_i64 }
+            else if sname == "kova_rt_print_i64" { off_print_i64 }
+            else if sname == "kova_rt_println_bool" { off_println_bool }
+            else if sname == "kova_rt_print_bool" { off_print_bool }
+            else {
+                return Err(f"exe_link(a64): unresolved external symbol `@{sname}` (direct exe mode supports built-in kova_rt_* I/O; use `--lib obj` to link custom C libraries)")
+            }
+        let patch_pos = user_code_base + (rel.byte_off as Int)
+        let rel_insts = (stub_off - patch_pos) / 4
+        if rel_insts < -33554432 || rel_insts > 33554431 {
+            return Err(f"exe_link(a64): relocation to `@{sname}` overflows imm26")
+        }
+        let word = if (rel.kind as Int) == em_types.RELOC_TAIL_PC {
+            a64.enc_b(rel_insts)
+        } else {
+            a64.enc_bl(rel_insts)
+        }
+        text.write_u32_le(patch_pos, word as Int)
+        ri += 1
+    }
+
+    Ok(LinkedTextImage { text_bytes = text, entry_off = entry_off })
+}
+
+// =========================================================================
+// 2. macOS Apple Silicon Mach-O `MH_EXECUTE` + Pure-Taut Ad-Hoc SHA-256 Code Signing!
+//    `linear record UnsignedMachoExe` statically guarantees EVERY emitted macOS arm64 binary
+//    passes through `seal_with_adhoc_sha256` before escaping!
+// =========================================================================
+pub linear record UnsignedMachoExe {
+    payload       Bytes
+    text_seg_size Page16K
+    sig_fileoff   Int
+    sig_size      Int
+    ident         Text
+}
+
+pub record SignedMachoExe {
+    bytes       Bytes
+    code_slots  Int
+    sig_size    Int
+}
+
+impl UnsignedMachoExe {
+    pub pure fn seal_with_adhoc_sha256(self) SignedMachoExe {
+        // Build Big-Endian Apple CodeSignature SuperBlob + CodeDirectory v0x20400 (CS_ADHOC | CS_LINKER_SIGNED)
+        let code_limit = self.sig_fileoff
+        let n_slots = code_limit / 4096
+        let ident_raw = self.ident.to_bytes()
+        let ident_cstr_len = ident_raw.len() + 1
+        let cd_hdr_size = 88
+        let hash_offset = cd_hdr_size + ident_cstr_len
+        let cd_len = hash_offset + n_slots * 32
+        let sb_len = 20 + cd_len
+
+        var sig = Bytes.new()
+        // 1. CS_SuperBlob (12B) + 1 CS_BlobIndex (8B) = 20B
+        push_u32_be(sig, 0xfade0cc0) // CSMAGIC_EMBEDDED_SIGNATURE
+        push_u32_be(sig, sb_len)     // total SuperBlob length
+        push_u32_be(sig, 1)          // count = 1 (CSSLOT_CODEDIRECTORY)
+        push_u32_be(sig, 0)          // type = CSSLOT_CODEDIRECTORY (0)
+        push_u32_be(sig, 20)         // offset = 20
+
+        // 2. CS_CodeDirectory v0x20400 (88B fixed header)
+        push_u32_be(sig, 0xfade0c02) // CSMAGIC_CODEDIRECTORY
+        push_u32_be(sig, cd_len)
+        push_u32_be(sig, 0x00020400) // version 2.4 (execSeg fields)
+        push_u32_be(sig, 0x00020002) // flags = CS_ADHOC (0x2) | CS_LINKER_SIGNED (0x20000)
+        push_u32_be(sig, hash_offset)
+        push_u32_be(sig, cd_hdr_size) // identOffset = 88
+        push_u32_be(sig, 0)           // nSpecialSlots = 0
+        push_u32_be(sig, n_slots)     // nCodeSlots (4 KiB pages)
+        push_u32_be(sig, code_limit)  // codeLimit
+        sig.push(32u8)                // hashSize = 32 (SHA-256)
+        sig.push(2u8)                 // hashType = CS_HASHTYPE_SHA256 (2)
+        sig.push(0u8)                 // platform = 0
+        sig.push(12u8)                // pageSize = log2(4096) = 12
+        push_u32_be(sig, 0)           // spare2
+        push_u32_be(sig, 0)           // scatterOffset
+        push_u32_be(sig, 0)           // teamOffset
+        push_u32_be(sig, 0)           // spare3
+        push_u64_be(sig, 0)           // codeLimit64
+        push_u64_be(sig, 0)           // execSegBase = 0
+        push_u64_be(sig, self.text_seg_size) // execSegLimit = __TEXT segment size
+        push_u64_be(sig, 1)           // execSegFlags = CS_EXECSEG_MAIN_BINARY
+
+        // 3. Identifier C-string
+        sig.append(ident_raw)
+        sig.push(0u8)
+
+        // 4. SHA-256 hash of every 4 KiB page in payload[0..code_limit]
+        var p = 0
+        while p < n_slots {
+            let st = p * 4096
+            let en = if st + 4096 <= code_limit { st + 4096 } else { code_limit }
+            let page = self.payload[st..en]
+            let digest = crypto.crypto_sha256_bytes(page)
+            sig.append(digest)
+            p += 1
+        }
+        while sig.len() < self.sig_size {
+            sig.push(0u8)
+        }
+
+        var final_bytes = self.payload
+        final_bytes.append(sig)
+        SignedMachoExe {
+            bytes = final_bytes,
+            code_slots = n_slots,
+            sig_size = self.sig_size,
+        }
+    }
+}
+
+pub pure fn write_macho_arm64_executable(
+    em em_types.EmittedModule,
+    entry_fn Text,
+    ident Text,
+    print_main_ret Bool,
+    entry_returns_unit Bool
+) Result[SignedMachoExe, Text] {
+    let linked = build_a64_executable_text(em, entry_fn, true, print_main_ret, entry_returns_unit)?
+    let code_size = linked.text_bytes.len()
+    let text_fileoff = 1024 // 0x400 (well past 656B header+load-cmds, 16B aligned)
+    let raw_text_end = text_fileoff + code_size
+    if raw_text_end < 0 || raw_text_end > 536870912 {
+        return Err("exe_link(macho): __TEXT segment exceeds 512 MiB limit")
+    }
+    let text_seg_size = align_up_16k(raw_text_end)
+    let sig_fileoff = text_seg_size
+    let n_slots = sig_fileoff / 4096
+    let ident_len = ident.to_bytes().len() + 1
+    let raw_sig_size = 20 + 88 + ident_len + n_slots * 32
+    if raw_sig_size < 0 || raw_sig_size > 536870912 {
+        return Err("exe_link(macho): signature size overflow")
+    }
+    let sig_size = align_up_16(raw_sig_size)
+    let linkedit_vmsize = align_up_16k(sig_size)
+
+    // Deterministic 16-byte UUID from SHA-256 of machine code
+    let code_sha = crypto.crypto_sha256_bytes(linked.text_bytes)
+
+    let sizeofcmds = 72 + 152 + 72 + 48 + 24 + 80 + 32 + 24 + 24 + 24 + 56 + 16 // 624 bytes
+    let mut_out = Bytes.new()
+    var out = mut_out
+
+    // Mach-O 64 Header (32B)
+    out.push_u32_le(0xfeedfacf) // MH_MAGIC_64
+    out.push_u32_le(0x0100000c) // CPU_TYPE_ARM64
+    out.push_u32_le(0)          // CPU_SUBTYPE_ARM64_ALL
+    out.push_u32_le(2)          // MH_EXECUTE
+    out.push_u32_le(12)         // ncmds
+    out.push_u32_le(sizeofcmds) // 624
+    out.push_u32_le(0x00200085) // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    out.push_u32_le(0)          // reserved
+
+    // LC 0: LC_SEGMENT_64 __PAGEZERO (72B)
+    out.push_u32_le(0x19); out.push_u32_le(72)
+    push_fixed_str16(out, "__PAGEZERO")
+    out.push_u64_le(0)          // vmaddr
+    out.push_u64_le(4294967296) // vmsize = 4 GiB (0x100000000)
+    out.push_u64_le(0); out.push_u64_le(0)
+    out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0)
+
+    // LC 1: LC_SEGMENT_64 __TEXT (72B) + 1 section_64 __text (80B) = 152B
+    out.push_u32_le(0x19); out.push_u32_le(152)
+    push_fixed_str16(out, "__TEXT")
+    out.push_u64_le(4294967296)    // vmaddr = 0x100000000
+    out.push_u64_le(text_seg_size) // vmsize
+    out.push_u64_le(0)             // fileoff = 0
+    out.push_u64_le(text_seg_size) // filesize
+    out.push_u32_le(5); out.push_u32_le(5) // maxprot=RX, initprot=RX
+    out.push_u32_le(1); out.push_u32_le(0) // nsects=1, flags=0
+    // section_64 __text
+    push_fixed_str16(out, "__text")
+    push_fixed_str16(out, "__TEXT")
+    out.push_u64_le(4294967296 + text_fileoff) // addr
+    out.push_u64_le(code_size)                 // size
+    out.push_u32_le(text_fileoff)              // offset
+    out.push_u32_le(2)                         // align = 2^2 = 4
+    out.push_u32_le(0); out.push_u32_le(0)     // reloff, nreloc
+    out.push_u32_le(0x80000400)                // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0)
+
+    // LC 2: LC_SEGMENT_64 __LINKEDIT (72B)
+    out.push_u32_le(0x19); out.push_u32_le(72)
+    push_fixed_str16(out, "__LINKEDIT")
+    out.push_u64_le(4294967296 + text_seg_size) // vmaddr
+    out.push_u64_le(linkedit_vmsize)            // vmsize (16K aligned)
+    out.push_u64_le(sig_fileoff)                // fileoff
+    out.push_u64_le(sig_size)                   // filesize
+    out.push_u32_le(1); out.push_u32_le(1)      // maxprot=R, initprot=R
+    out.push_u32_le(0); out.push_u32_le(0)
+
+    // LC 3: LC_DYLD_INFO_ONLY (48B, zero rebases/binds/exports)
+    out.push_u32_le(0x80000022); out.push_u32_le(48)
+    push_zeros(out, 40)
+
+    // LC 4: LC_SYMTAB (24B)
+    out.push_u32_le(0x02); out.push_u32_le(24)
+    out.push_u32_le(sig_fileoff); out.push_u32_le(0)
+    out.push_u32_le(sig_fileoff); out.push_u32_le(0)
+
+    // LC 5: LC_DYSYMTAB (80B)
+    out.push_u32_le(0x0b); out.push_u32_le(80)
+    push_zeros(out, 72)
+
+    // LC 6: LC_LOAD_DYLINKER (32B): "/usr/lib/dyld"
+    out.push_u32_le(0x0e); out.push_u32_le(32); out.push_u32_le(12)
+    let dyld_s = "/usr/lib/dyld".to_bytes()
+    out.append(dyld_s)
+    push_zeros(out, 20 - dyld_s.len())
+
+    // LC 7: LC_UUID (24B)
+    out.push_u32_le(0x1b); out.push_u32_le(24)
+    var ui = 0
+    while ui < 16 {
+        out.push(code_sha[ui])
+        ui += 1
+    }
+
+    // LC 8: LC_BUILD_VERSION (24B): macOS 14.0
+    out.push_u32_le(0x32); out.push_u32_le(24)
+    out.push_u32_le(1)          // PLATFORM_MACOS
+    out.push_u32_le(0x000e0000) // minos 14.0
+    out.push_u32_le(0x000e0000) // sdk 14.0
+    out.push_u32_le(0)          // ntools
+
+    // LC 9: LC_MAIN (24B)
+    out.push_u32_le(0x80000028); out.push_u32_le(24)
+    out.push_u64_le(text_fileoff + linked.entry_off)
+    out.push_u64_le(0)
+
+    // LC 10: LC_LOAD_DYLIB (56B): "/usr/lib/libSystem.B.dylib"
+    out.push_u32_le(0x0c); out.push_u32_le(56)
+    out.push_u32_le(24)         // name offset
+    out.push_u32_le(2)          // timestamp
+    out.push_u32_le(0x054f0000) // current version 1359.0.0
+    out.push_u32_le(0x00010000) // compat version 1.0.0
+    let libsys = "/usr/lib/libSystem.B.dylib".to_bytes()
+    out.append(libsys)
+    push_zeros(out, 32 - libsys.len())
+
+    // LC 11: LC_CODE_SIGNATURE (16B)
+    out.push_u32_le(0x1d); out.push_u32_le(16)
+    out.push_u32_le(sig_fileoff)
+    out.push_u32_le(sig_size)
+
+    // Pad header area up to text_fileoff (1024B)
+    push_zeros(out, text_fileoff - out.len())
+    // Append linked __text
+    out.append(linked.text_bytes)
+    // Pad __TEXT segment to exact 16 KiB boundary (`text_seg_size == sig_fileoff`)
+    push_zeros(out, text_seg_size - out.len())
+
+    // Enforce linear signing gate: UnsignedMachoExe MUST be consumed by `seal_with_adhoc_sha256`!
+    let unsigned = UnsignedMachoExe {
+        payload = out,
+        text_seg_size = text_seg_size,
+        sig_fileoff = sig_fileoff,
+        sig_size = sig_size,
+        ident = ident,
+    }
+    Ok(unsigned.seal_with_adhoc_sha256())
+}
+
+// =========================================================================
+// 3. Static Linux ELF64 `ET_EXEC` (AArch64 & x86_64) — Zero libc / Zero ld!
+// =========================================================================
+pure fn emit_x64_syscall_write(inout code Bytes) {
+    // Expects RSI = buf, RDX = len; executes Linux x86_64 SYS_write(1, rsi, rdx)
+    code.push(0xb8u8); code.push_u32_le(1) // mov eax, 1 (SYS_write)
+    code.push(0xbfu8); code.push_u32_le(1) // mov edi, 1 (fd=stdout)
+    code.push(0x0fu8); code.push(0x05u8)   // syscall
+}
+
+pure fn build_x64_linux_executable_text(
+    em em_types.EmittedModule,
+    entry_fn Text,
+    print_main_ret Bool,
+    entry_returns_unit Bool
+) Result[LinkedTextImage, Text] {
+    let user_entry_rel = find_fn_offset(em, entry_fn)
+    if user_entry_rel < 0 {
+        return Err(f"exe_link(x64-linux): entry function `@{entry_fn}` not found")
+    }
+    var text = Bytes.new()
+
+    // --- Stub 1: `stub_print_i64_core(rdi = signed i64, rsi = append_nl)` ---
+    let off_print_core = text.len()
+    // sub rsp, 64; lea r8, [rsp+40]; mov r9, r8
+    text.push(0x48u8); text.push(0x83u8); text.push(0xecu8); text.push(64u8)
+    text.push(0x4cu8); text.push(0x8du8); text.push(0x44u8); text.push(0x24u8); text.push(40u8)
+    text.push(0x4du8); text.push(0x89u8); text.push(0xc1u8) // mov r9, r8
+    // test rsi, rsi; jz +8; dec r8; mov byte [r8], 10
+    text.push(0x48u8); text.push(0x85u8); text.push(0xf6u8)
+    text.push(0x74u8); text.push(7u8)
+    text.push(0x49u8); text.push(0xffu8); text.push(0xc8u8) // dec r8 (3B)
+    text.push(0x41u8); text.push(0xc6u8); text.push(0x00u8); text.push(10u8) // mov byte [r8], 10 (4B)
+    // xor r10d, r10d (is_neg=0); mov rax, rdi; test rax, rax; jns +6; mov r10d, 1; neg rax
+    text.push(0x45u8); text.push(0x31u8); text.push(0xd2u8)
+    text.push(0x48u8); text.push(0x89u8); text.push(0xf8u8)
+    text.push(0x48u8); text.push(0x85u8); text.push(0xc0u8)
+    text.push(0x79u8); text.push(9u8)
+    text.push(0x41u8); text.push(0xbau8); text.push_u32_le(1) // mov r10d, 1 (6B)
+    text.push(0x48u8); text.push(0xf7u8); text.push(0xd8u8)   // neg rax (3B)
+    // mov ecx, 10
+    text.push(0xb9u8); text.push_u32_le(10)
+    // Digit loop: xor edx, edx; div rcx; add dl, 48; dec r8; mov [r8], dl; test rax, rax; jnz loop
+    let loop_pos = text.len()
+    text.push(0x31u8); text.push(0xd2u8)                   // xor edx, edx
+    text.push(0x48u8); text.push(0xf7u8); text.push(0xf1u8)// div rcx
+    text.push(0x80u8); text.push(0xc2u8); text.push(48u8)  // add dl, '0'
+    text.push(0x49u8); text.push(0xffu8); text.push(0xc8u8)// dec r8
+    text.push(0x41u8); text.push(0x88u8); text.push(0x10u8)// mov [r8], dl
+    text.push(0x48u8); text.push(0x85u8); text.push(0xc0u8)// test rax, rax
+    let jnz_next = text.len() + 2
+    text.push(0x75u8); text.push(((loop_pos - jnz_next) & 255) as UInt8)
+    // test r10, r10; jz +7; dec r8; mov byte [r8], '-'
+    text.push(0x4du8); text.push(0x85u8); text.push(0xd2u8)
+    text.push(0x74u8); text.push(7u8)
+    text.push(0x49u8); text.push(0xffu8); text.push(0xc8u8)
+    text.push(0x41u8); text.push(0xc6u8); text.push(0x00u8); text.push(45u8)
+    // mov rsi, r8; mov rdx, r9; sub rdx, r8; syscall write
+    text.push(0x4cu8); text.push(0x89u8); text.push(0xc6u8)
+    text.push(0x4cu8); text.push(0x89u8); text.push(0xcau8)
+    text.push(0x4cu8); text.push(0x29u8); text.push(0xc2u8)
+    emit_x64_syscall_write(text)
+    // add rsp, 64; ret
+    text.push(0x48u8); text.push(0x83u8); text.push(0xc4u8); text.push(64u8)
+    text.push(0xc3u8)
+
+    let off_println_i64 = text.len()
+    text.push(0xbeu8); text.push_u32_le(1) // mov esi, 1
+    text.push(0xe9u8); text.push_u32_le(off_print_core - (text.len() + 4))
+
+    let off_print_i64 = text.len()
+    text.push(0x31u8); text.push(0xf6u8) // xor esi, esi
+    text.push(0xe9u8); text.push_u32_le(off_print_core - (text.len() + 4))
+
+    // --- Stub 2: `_start` ---
+    let entry_off = text.len()
+    text.push(0x48u8); text.push(0x83u8); text.push(0xecu8); text.push(8u8) // align rsp 16B
+    text.push(0xe8u8)
+    let call_disp_off = text.len()
+    text.push_u32_le(0)
+    let call_next_pc = text.len()
+    if print_main_ret {
+        if entry_returns_unit {
+            text.push(0x31u8); text.push(0xffu8) // xor edi, edi
+        } else {
+            text.push(0x48u8); text.push(0x89u8); text.push(0xc7u8) // mov rdi, rax
+        }
+        text.push(0xe8u8)
+        text.push_u32_le(off_println_i64 - (text.len() + 4))
+        text.push(0x31u8); text.push(0xffu8) // exit status 0
+    } else if entry_returns_unit {
+        text.push(0x31u8); text.push(0xffu8)
+    } else {
+        text.push(0x48u8); text.push(0x89u8); text.push(0xc7u8)
+    }
+    // Linux x86_64 SYS_exit(rdi): mov eax, 60; syscall
+    text.push(0xb8u8); text.push_u32_le(60)
+    text.push(0x0fu8); text.push(0x05u8)
+
+    while (text.len() % 16) != 0 { text.push(0x90u8) }
+    let user_base = text.len()
+    text.append(em.code)
+    text.write_u32_le(call_disp_off, (user_base + user_entry_rel) - call_next_pc)
+
+    // Patch external runtime relocations in-memory
+    var ri = 0
+    while ri < len(em.relocs) {
+        let rel = em.relocs[ri]
+        let sname = em.extern_syms[rel.sym_idx as Int]
+        let stub_off = if sname == "kova_rt_println_i64" || sname == "kova_rt_println_bool" { off_println_i64 }
+            else if sname == "kova_rt_print_i64" || sname == "kova_rt_print_bool" { off_print_i64 }
+            else { return Err(f"exe_link(x64-linux): unresolved extern `@{sname}`") }
+        let disp_pos = user_base + (rel.byte_off as Int)
+        text.write_u32_le(disp_pos, stub_off - (disp_pos + 4))
+        ri += 1
+    }
+    Ok(LinkedTextImage { text_bytes = text, entry_off = entry_off })
+}
+
+pub pure fn write_elf64_executable(
+    em em_types.EmittedModule,
+    e_machine Int,
+    entry_fn Text,
+    print_main_ret Bool,
+    entry_returns_unit Bool
+) Result[Bytes, Text] {
+    let linked = if e_machine == 183 {
+        build_a64_executable_text(em, entry_fn, false, print_main_ret, entry_returns_unit)?
+    } else {
+        build_x64_linux_executable_text(em, entry_fn, print_main_ret, entry_returns_unit)?
+    }
+
+    let load_addr = 0x400000
+    let text_off = 128 // 64B Elf64_Ehdr + 56B Elf64_Phdr + 8B pad
+    let total_size = text_off + linked.text_bytes.len()
+    let entry_va = load_addr + text_off + linked.entry_off
+
+    var out = Bytes.new()
+    // Elf64_Ehdr (64B)
+    out.push(0x7fu8); out.push(0x45u8); out.push(0x4cu8); out.push(0x46u8)
+    out.push(2u8); out.push(1u8); out.push(1u8); out.push(0u8)
+    push_zeros(out, 8)
+    push_u16_le(out, 2)          // ET_EXEC
+    push_u16_le(out, e_machine)  // EM_AARCH64 (183) or EM_X86_64 (62)
+    out.push_u32_le(1)           // EV_CURRENT
+    out.push_u64_le(entry_va)    // e_entry
+    out.push_u64_le(64)          // e_phoff
+    out.push_u64_le(0)           // e_shoff
+    out.push_u32_le(0)           // e_flags
+    push_u16_le(out, 64)         // e_ehsize
+    push_u16_le(out, 56)         // e_phentsize
+    push_u16_le(out, 1)          // e_phnum = 1
+    push_u16_le(out, 0); push_u16_le(out, 0); push_u16_le(out, 0)
+
+    // Elf64_Phdr (56B): PT_LOAD, PF_R | PF_X (5)
+    out.push_u32_le(1)           // PT_LOAD
+    out.push_u32_le(5)           // PF_R | PF_X
+    out.push_u64_le(0)           // p_offset
+    out.push_u64_le(load_addr)   // p_vaddr
+    out.push_u64_le(load_addr)   // p_paddr
+    out.push_u64_le(total_size)  // p_filesz
+    out.push_u64_le(total_size)  // p_memsz
+    out.push_u64_le(65536)       // p_align = 64 KiB (safe for both 4K x64 & 64K arm64 pages!)
+
+    push_zeros(out, text_off - out.len())
+    out.append(linked.text_bytes)
+    Ok(out)
+}
+
+// =========================================================================
+// 4. Windows PE32+ AMD64 Executable (`.exe`) — Zero MSVC / Zero lld!
+// =========================================================================
+pub pure fn write_pe64_x64_executable(
+    em em_types.EmittedModule,
+    entry_fn Text
+) Result[Bytes, Text] {
+    let user_entry_rel = find_fn_offset(em, entry_fn)
+    if user_entry_rel < 0 {
+        return Err(f"exe_link(pe64): entry function `@{entry_fn}` not found")
+    }
+    if len(em.relocs) > 0 {
+        return Err("exe_link(pe64): external imports require PE import table or `--lib obj` linking")
+    }
+    let raw_sz = em.code.len()
+    if raw_sz < 0 || raw_sz > 536870912 {
+        return Err("exe_link(pe64): code size out of bounds")
+    }
+    let file_text_sz = align_up_512(raw_sz)
+    let virt_text_sz = align_up_4k(raw_sz)
+    let size_of_image = 4096 + virt_text_sz
+
+    var out = Bytes.new()
+    // 1. DOS MZ Header (64B), e_lfanew = 0x40
+    out.push(0x4du8); out.push(0x5au8) // "MZ"
+    push_zeros(out, 58)
+    out.push_u32_le(64)                // e_lfanew = 64
+
+    // 2. PE Signature (4B) + COFF Header (20B)
+    out.push(0x50u8); out.push(0x45u8); out.push(0u8); out.push(0u8) // "PE\0\0"
+    push_u16_le(out, 0x8664)           // IMAGE_FILE_MACHINE_AMD64
+    push_u16_le(out, 1)                // NumberOfSections = 1 (.text)
+    out.push_u32_le(0)                 // TimeDateStamp (reproducible)
+    out.push_u32_le(0); out.push_u32_le(0)
+    push_u16_le(out, 240)              // SizeOfOptionalHeader (PE32+ = 240B)
+    push_u16_le(out, 0x0022)           // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // 3. PE32+ Optional Header (240B)
+    push_u16_le(out, 0x020b)           // PE32+ magic
+    out.push(14u8); out.push(0u8)      // Linker version
+    out.push_u32_le(file_text_sz)      // SizeOfCode
+    out.push_u32_le(0); out.push_u32_le(0)
+    out.push_u32_le(4096 + user_entry_rel) // AddressOfEntryPoint (RVA)
+    out.push_u32_le(4096)              // BaseOfCode
+    out.push_u64_le(5368709120)        // ImageBase = 0x140000000
+    out.push_u32_le(4096)              // SectionAlignment = 4 KiB
+    out.push_u32_le(512)               // FileAlignment = 512B
+    push_u16_le(out, 6); push_u16_le(out, 0) // MajorOSVersion=6
+    push_u16_le(out, 0); push_u16_le(out, 0)
+    push_u16_le(out, 6); push_u16_le(out, 0) // MajorSubsystemVersion=6
+    out.push_u32_le(0)                 // Win32VersionValue
+    out.push_u32_le(size_of_image)     // SizeOfImage
+    out.push_u32_le(512)               // SizeOfHeaders
+    out.push_u32_le(0)                 // CheckSum
+    push_u16_le(out, 3)                // IMAGE_SUBSYSTEM_WINDOWS_CUI (console)
+    push_u16_le(out, 0x8160)           // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+    out.push_u64_le(1048576); out.push_u64_le(4096) // Stack reserve/commit
+    out.push_u64_le(1048576); out.push_u64_le(4096) // Heap reserve/commit
+    out.push_u32_le(0)                 // LoaderFlags
+    out.push_u32_le(16)                // NumberOfRvaAndSizes
+    push_zeros(out, 128)               // 16 empty DataDirectory entries
+
+    // 4. `.text` IMAGE_SECTION_HEADER (40B)
+    let sname = ".text".to_bytes()
+    out.append(sname); push_zeros(out, 8 - sname.len())
+    out.push_u32_le(raw_sz)            // VirtualSize
+    out.push_u32_le(4096)              // VirtualAddress (RVA 0x1000)
+    out.push_u32_le(file_text_sz)      // SizeOfRawData
+    out.push_u32_le(512)               // PointerToRawData
+    out.push_u32_le(0); out.push_u32_le(0)
+    push_u16_le(out, 0); push_u16_le(out, 0)
+    out.push_u32_le(0x60000020)        // CNT_CODE | MEM_EXECUTE | MEM_READ
+
+    // Pad headers to 512B + write `.text` padded to 512B
+    push_zeros(out, 512 - out.len())
+    out.append(em.code)
+    push_zeros(out, file_text_sz - raw_sz)
+    Ok(out)
+}

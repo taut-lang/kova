@@ -4,6 +4,12 @@
 
 #if defined(__APPLE__)
 #include <crt_externs.h>
+#include <sys/stat.h>
+
+int64_t kova_os_chmod_exec(const char *path) {
+    if (!path) return -1;
+    return (int64_t)chmod(path, 0755);
+}
 
 int64_t kova_os_argc(void) {
     int *p = _NSGetArgc();
@@ -30,6 +36,15 @@ int64_t kova_os_arg_byte(int64_t idx, int64_t pos) {
     return (int64_t)(uint8_t)s[pos];
 }
 #else
+#if !defined(_WIN32)
+#include <sys/stat.h>
+int64_t kova_os_chmod_exec(const char *path) {
+    if (!path) return -1;
+    return (int64_t)chmod(path, 0755);
+}
+#else
+int64_t kova_os_chmod_exec(const char *path) { (void)path; return 0; }
+#endif
 static int g_kova_argc = 0;
 static char **g_kova_argv = NULL;
 
