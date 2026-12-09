@@ -1,0 +1,61 @@
+# Kova 演进路线图（Phased Roadmap）
+
+本路线图采用**“尽早端到端闭环 + 尽早引入异构架构压测”**的工程策略，避免陷入写两年 IR 却吐不出一行机器码的学术陷阱。
+
+---
+
+## Phase 0：架构规范与关键决策收敛（当前阶段）
+- [x] 完成核心问题剖析与总体分层架构设计（Docs `00` ~ `04`）
+- [ ] 讨论并敲定 [05-decisions-and-open-questions.md](05-decisions-and-open-questions.md) 中的 7 项核心决策（宿主语言、目标甜点、MVP 架构集等）
+- [ ] 冻结 `KIR v0.1` 规范、`KISA/KABI/KISLE v0.1` 语法草案与 `Target Contract v0.1` 接口定义
+
+---
+
+## Phase 1：KIR 核心内核与黄金语义预言机（~3–4 周）
+**目标**：拥有一个高速、可验证、可执行的 KIR 内核，作为后续所有后端正确性的基准线。
+- [ ] 平坦 SoA `FunctionArena` 与紧凑 16B `InstData` 实现
+- [ ] `.kir` 文本解析器 / 美化打印器 与 `.kbc` 紧凑二进制编解码器
+- [ ] 线性时间 IR Verifier（SSA 支配性、类型、Block 参数、地址空间检查）
+- [ ] **KIR 参考解释器**（精确实现 `poison`/`freeze`、多地址空间与全部核心指令语义）
+- [ ] 基准测试：验证 100 万条指令解析/构建/验证的内存占用与吞吐速度
+
+---
+
+## Phase 2：单管线后端骨架 + `AArch64` 原生跑通（~6–8 周）
+**目标**：不靠任何手写硬编码后端，用 `.kisa` + `.kabi` + `.kisle` 驱动产出可在 macOS Apple Silicon 上直接运行的真实 Mach-O/JIT 机器码。
+- [ ] `kova-packc`：`.kisa` / `.kabi` / `.kisle` 编译器（生成紧凑 `.ktpk` 二进制表 + ISel DFA）
+- [ ] Layer 0 `Kova-ABI` 引擎（先覆盖 AAPCS64 C ABI，与系统 `cc` 互通测试）
+- [ ] Layer 2 能力驱动 Core Legalizer（宽整数拆分、基础操作降级）
+- [ ] Layer 3 KISLE 选指引擎 + Tier 0 `FastRA` + Layer 4 二进制发射器（Mach-O / ELF）
+- [ ] **里程碑**：用 `aarch64.ktpk` 编译并本机执行算法基准与 C FFI 互调测试
+
+---
+
+## Phase 3：异构硬件极限检验 — `ESP32 / Xtensa` 与 `RISC-V Overlay`（~6–8 周）
+**目标**：用现实世界最棘手的嵌入式架构验证 Kova 的“反偏见架构”绝非纸上谈兵。
+- [ ] 核心通用嵌入式后端 Pass 实现：
+  - Constant Island / Literal Pool Placement Pass
+  - Instruction Compression & Branch Relaxation Pass
+  - 多地址空间合法化（如 IRAM 32-bit 对齐访问降级）
+  - 窗口寄存器文件约束接入 RA 与 Frame Lowering
+- [ ] **树外（独立仓库风格）编写 `xtensa-esp32.ktpk`**：不修改 Kova 核心代码一行，完成编译、ELF/BIN 生成，并在 QEMU-ESP32 或真实 ESP32 开发板上跑通 Blinky + 计算基准！
+- [ ] 编写 `riscv32` 基础包 + 私有扩展 Overlay 包，验证组合叠加机制
+- [ ] 接入可选 `hooks.wasm` 沙箱接口，用硅片勘误（Errata）补丁验证跨平台插件路径
+
+---
+
+## Phase 4：性能飞跃与形式化验证闭环（~8–10 周）
+**目标**：补齐生产级优化与自动化正确性堡垒。
+- [ ] Tier 1 融合前向优化器 + Tier 2 **`aegraph`**（单遍 GVN + 代数重写 + LICM + 目标代价提取）
+- [ ] 完整 SSA 压力感知寄存器分配器（`SsaRA`，含活跃区间拆分、合并、重物质化）
+- [ ] `-Oz` 嵌入式代码体积优化模式 + 通用 Hardware Loop Pass
+- [ ] **`kova-tck` 自动化验证套件**：`.kisa` 自动生成功能仿真器 + 结构化 IR Fuzzer + 可选 SMT（Bitwuzla/Z3）选指规则等价性校验
+- [ ] 函数级并行调度器与 BLAKE3 内容寻址增量缓存
+
+---
+
+## Phase 5：生态桥接与生产扩展
+- [ ] `x86_64`（SysV & Win64）完整 Target Pack
+- [ ] `llvm2kir` 导入器（子集起步）与 C 前端 / 自研语言前端集成
+- [ ] Target Pack Registry 规范与 `kova target add` 包管理体验
+- [ ] 与 LLVM `-O0`/`-O2`/`-Oz` 的公开编译速度、运行性能、代码体积与新架构接入工作量全面基准报告
