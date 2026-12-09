@@ -408,11 +408,108 @@ echo "  PASS (wasmtime == node == Apple Silicon == 114!)"
 # 5. DWARF v4 Mach-O `.o` (`xcrun llvm-dwarfdump --verify`) + `ar` Archive Inspection
 # -------------------------------------------------------------------------
 echo ""
-echo ">>> [5/5] DWARF v4 Mach-O .o Verification (llvm-dwarfdump --verify) + ar Archive Inspection"
+echo ">>> [5/6] DWARF v4 Mach-O .o Verification (llvm-dwarfdump --verify) + ar Archive Inspection"
 "$KOVA" compile "$TMP/apple_silicon_full.kir" aarch64 "$TMP/full_dw.o" -O2 --debug
 xcrun llvm-dwarfdump --verify "$TMP/full_dw.o"
 ar rcs "$TMP/full_lib.a" "$TMP/full_dw.o"
 "$KOVA" inspect "$TMP/full_lib.a"
 
+# -------------------------------------------------------------------------
+# 6. Bare-Metal RISC-V 64GC + Native LP64D FP on Real `qemu-system-riscv64`
+# -------------------------------------------------------------------------
 echo ""
-echo "=== ALL 5 HARDWARE / EMULATOR / DWARF / WASM END-TO-END CHECKS PASSED ==="
+echo ">>> [6/6] Bare-Metal RISC-V 64GC + Native LP64D FP on Real QEMU (qemu-system-riscv64 -machine virt)"
+cat > "$TMP/rv64_kernel.kir" <<'EOF'
+module "rv64_qemu"
+
+fn @fp_add_mul(f64, f64, f64) -> (f64) cc(c) {
+entry(f64 %a, f64 %b, f64 %c):
+    %s = fadd.f64 %a, %b
+    %p = fmul.f64 %s, %c
+    ret %p
+}
+
+fn @rv64_compute(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %z = const.i64 0
+    %one = const.i64 1
+    jmp loop(%z, %z)
+loop(i64 %i, i64 %acc):
+    %cond = icmp.sle.i1 %i, %n
+    br %cond, body(), done()
+body():
+    %nacc = add.nsw.i64 %acc, %i
+    %ni = add.nsw.i64 %i, %one
+    jmp loop(%ni, %nacc)
+done():
+    %f3 = const.f64 4613937818241073152
+    %f4 = const.f64 4616189618054758400
+    %f6 = const.f64 4618441417868443648
+    %fp = call.f64 @fp_add_mul(%f3, %f4, %f6)
+    %fi = fptosi.i64 %fp
+    %tot = add.nsw.i64 %acc, %fi
+    ret %tot
+}
+EOF
+"$KOVA" compile "$TMP/rv64_kernel.kir" riscv64 "$TMP/rv64_obj.o" -O2
+if command -v qemu-system-riscv64 >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
+    cat > "$TMP/rv64_boot.s" <<'EOF'
+.section .text.boot, "ax"
+.global _start
+_start:
+    li t0, 0x2000
+    csrs mstatus, t0
+    la sp, _stack_top
+    li a0, 10
+    call rv64_compute
+    mv s0, a0
+    li s1, 0x10000000
+    la t1, msg
+1:
+    lbu t2, 0(t1)
+    beqz t2, 2f
+    sb t2, 0(s1)
+    addi t1, t1, 1
+    j 1b
+2:
+    li t3, 10
+    div t4, s0, t3
+    rem t5, s0, t3
+    addi t4, t4, 48
+    addi t5, t5, 48
+    sb t4, 0(s1)
+    sb t5, 0(s1)
+    li t4, 10
+    sb t4, 0(s1)
+    li t0, 0x100000
+    li t1, 0x5555
+    sw t1, 0(t0)
+3:  j 3b
+.section .rodata
+msg: .asciz "KOVA_RV64_QEMU_PASS:"
+.section .bss
+.align 16
+.space 4096
+_stack_top:
+EOF
+    cat > "$TMP/rv64_link.ld" <<'EOF'
+ENTRY(_start)
+SECTIONS {
+    . = 0x80000000;
+    .text : { *(.text.boot) *(.text*) }
+    .rodata : { *(.rodata*) }
+    .bss : { *(.bss*) }
+}
+EOF
+    clang -target riscv64-unknown-elf -march=rv64imafd -mabi=lp64d -mno-relax -c "$TMP/rv64_boot.s" -o "$TMP/rv64_boot.o"
+    ld.lld -T "$TMP/rv64_link.ld" "$TMP/rv64_boot.o" "$TMP/rv64_obj.o" -o "$TMP/rv64_kernel.elf"
+    RV64_OUT=$(qemu-system-riscv64 -machine virt -bios none -nographic -kernel "$TMP/rv64_kernel.elf")
+    echo "  QEMU RV64 stdout: $RV64_OUT"
+    echo "$RV64_OUT" | grep -q "KOVA_RV64_QEMU_PASS:97"
+    echo "  PASS (real qemu-system-riscv64 executed Kova RV64GC 64-bit loop + native LP64D FP == 97!)"
+else
+    echo "  (skipped qemu-system-riscv64 execution — ELF64 object emitted)"
+fi
+
+echo ""
+echo "=== ALL 6 HARDWARE / EMULATOR / DWARF / WASM END-TO-END CHECKS PASSED ==="

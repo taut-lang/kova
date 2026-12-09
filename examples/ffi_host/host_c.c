@@ -49,8 +49,11 @@ int main(int argc, char** argv) {
     int64_t exe_sz = kova_build_exe_file((const uint8_t*)KIR_EXE, 1, 2, (const uint8_t*)"main", (const uint8_t*)out_exe);
     assert(exe_sz > 16384);
 
-    printf("C host PASS: abi=%lld, pack_rules=%lld, proved=%lld, jit(17,25)=%lld, obj=%lldB, exe=%lldB\n",
+    int64_t rv64_smoke = kova_compile_smoke_code_bytes(9, 2);
+    assert(rv64_smoke >= 8);
+
+    printf("C host PASS: abi=%lld, pack_rules=%lld, proved=%lld, jit(17,25)=%lld, obj=%lldB, exe=%lldB, rv64_smoke=%lldB\n",
            (long long)ver, (long long)pack_rules, (long long)proved, (long long)jit_res,
-           (long long)obj_sz, (long long)exe_sz);
+           (long long)obj_sz, (long long)exe_sz, (long long)rv64_smoke);
     return 0;
 }
