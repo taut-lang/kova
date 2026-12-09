@@ -1,0 +1,771 @@
+// backend/emit_wasm.taut — Ring 2 Opt-In Module (`kova-mod-wasm`): Direct WebAssembly Binary v1 Emitter
+// Compiles verified KIR (`KirModule`) directly to spec-compliant `.wasm` (`\0asm\x01\0\0\0`) bytecode
+// WITHOUT forcing structured Wasm through native register allocation:
+//   - Full `i32`/`i64` arithmetic, shifts, comparisons, `select`, casts & checked `.ovf` traps
+//   - General arbitrary-CFG Block-Parameter SSA lowering via structured `loop + br_table` dispatcher
+//   - Native Wasm Multi-Value Returns (`(i64, i64)` etc.) & O(1)-stack self-tailcall loop lowering
+//   - Linear memory (`64 KiB` page) + descending `$sp` global for `stack_slot`/`load`/`store`!
+
+import ir.types
+import ir.module
+import ir.verify
+
+const WASM_I32 Int = 0x7f
+const WASM_I64 Int = 0x7e
+
+pure fn wasm_is_i64(ty Int) Bool {
+    ty == types.TY_I64
+}
+
+pure fn wasm_valtype(ty Int) UInt8 {
+    if wasm_is_i64(ty) { 0x7eu8 } else { 0x7fu8 }
+}
+
+pure fn wasm_uleb(inout b Bytes, v Int) {
+    var cur = v
+    var more = true
+    while more {
+        let lo = cur & 127
+        cur = cur >> 7
+        if cur == 0 {
+            b.push(lo as UInt8)
+            more = false
+        } else {
+            b.push((lo | 128) as UInt8)
+        }
+    }
+}
+
+pure fn wasm_sleb(inout b Bytes, v Int) {
+    var cur = v
+    var more = true
+    while more {
+        let lo = cur & 127
+        cur = cur >> 7
+        let sign = (lo & 64) != 0
+        if (cur == 0 && !sign) || (cur == -1 && sign) {
+            b.push(lo as UInt8)
+            more = false
+        } else {
+            b.push((lo | 128) as UInt8)
+        }
+    }
+}
+
+pure fn wasm_push_section(inout out Bytes, sec_id Int, payload Bytes) {
+    out.push(sec_id as UInt8)
+    wasm_uleb(out, payload.len())
+    out.append(payload)
+}
+
+pure fn wasm_push_name(inout b Bytes, s Text) {
+    let raw = s.to_bytes()
+    wasm_uleb(b, raw.len())
+    b.append(raw)
+}
+
+pure fn wasm_local_get(inout b Bytes, idx Int) {
+    b.push(0x20u8)
+    wasm_uleb(b, idx)
+}
+
+pure fn wasm_local_set(inout b Bytes, idx Int) {
+    b.push(0x21u8)
+    wasm_uleb(b, idx)
+}
+
+pure fn wasm_i32_const(inout b Bytes, v Int) {
+    let u = v & 4294967295
+    let s32 = if u >= 2147483648 { u - 4294967296 } else { u }
+    b.push(0x41u8)
+    wasm_sleb(b, s32)
+}
+
+pure fn wasm_i64_const(inout b Bytes, v Int) {
+    b.push(0x42u8)
+    wasm_sleb(b, v)
+}
+
+pure fn wasm_emit_parallel_copy(
+    inout body Bytes,
+    f module.KirFunc,
+    dst_start Int,
+    src_pool_start Int,
+    cnt Int,
+    val_local List[Int32],
+    tmp_i32_base Int,
+    tmp_i64_base Int
+) Result[Bool, Text] {
+    if cnt <= 0 { return Ok(true) }
+    if cnt > 8 {
+        return Err(f"emit_wasm @{f.name}: block parameter count {cnt} exceeds Wasm temp copy slots (8)")
+    }
+    // Step 1: move all sources into temp locals (cycle-safe!)
+    var i = 0
+    while i < cnt {
+        let src_v = f.arg_pool[src_pool_start + i] as Int
+        let sty = types.inst_ty(f.insts[src_v])
+        wasm_local_get(body, val_local[src_v] as Int)
+        if wasm_is_i64(sty) {
+            wasm_local_set(body, tmp_i64_base + i)
+        } else {
+            wasm_local_set(body, tmp_i32_base + i)
+        }
+        i += 1
+    }
+    // Step 2: move temps into destination block-param locals
+    i = 0
+    while i < cnt {
+        let dst_v = dst_start + i
+        let dty = types.inst_ty(f.insts[dst_v])
+        if wasm_is_i64(dty) {
+            wasm_local_get(body, tmp_i64_base + i)
+        } else {
+            wasm_local_get(body, tmp_i32_base + i)
+        }
+        wasm_local_set(body, val_local[dst_v] as Int)
+        i += 1
+    }
+    Ok(true)
+}
+
+pure fn wasm_emit_inst(
+    inout body Bytes,
+    m module.KirModule,
+    f_idx Int,
+    vid Int,
+    val_local List[Int32],
+    slot_offs List[Int32],
+    sp_save_local Int,
+    sp_base_local Int,
+    has_slots Bool,
+    pc_local Int,
+    loop_depth Int,
+    tmp_i32_base Int,
+    tmp_i64_base Int,
+    ret_i32_base Int,
+    ret_i64_base Int
+) Result[Bool, Text] {
+    let f = m.funcs[f_idx]
+    let inst = f.insts[vid]
+    let op = types.inst_op(inst)
+    let flags = types.inst_flags(inst)
+    let ty = types.inst_ty(inst)
+    let extra = types.inst_extra(inst)
+    let a0 = inst.arg0 as Int
+    let a1 = inst.arg1 as Int
+    let is64 = wasm_is_i64(ty)
+    let dst_loc = val_local[vid] as Int
+    let is_ovf = (flags & types.FLAG_OVF) != 0
+
+    if op == types.OP_CONST_INT {
+        if is64 { wasm_i64_const(body, f.consts[a0]) }
+        else { wasm_i32_const(body, f.consts[a0]) }
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_POISON {
+        if is64 { wasm_i64_const(body, 0) } else { wasm_i32_const(body, 0) }
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_FREEZE {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_ADD {
+        if is_ovf && !is64 {
+            // Exact i32 signed overflow check via i64 widening!
+            wasm_local_get(body, val_local[a0] as Int); body.push(0xacu8) // i64.extend_i32_s
+            wasm_local_get(body, val_local[a1] as Int); body.push(0xacu8)
+            body.push(0x7cu8) // i64.add
+            wasm_local_set(body, tmp_i64_base)
+            wasm_local_get(body, tmp_i64_base); body.push(0xa7u8) // i32.wrap_i64
+            wasm_local_set(body, dst_loc)
+            wasm_local_get(body, dst_loc); body.push(0xacu8)
+            wasm_local_get(body, tmp_i64_base)
+            body.push(0x52u8) // i64.ne
+            body.push(0x04u8); body.push(0x40u8); body.push(0x00u8); body.push(0x0bu8) // if { unreachable }
+        } else if is_ovf && is64 {
+            // Exact i64 signed overflow: ((sum ^ a) & (sum ^ b)) < 0
+            wasm_local_get(body, val_local[a0] as Int)
+            wasm_local_get(body, val_local[a1] as Int)
+            body.push(0x7cu8) // i64.add
+            wasm_local_set(body, tmp_i64_base)
+            wasm_local_get(body, tmp_i64_base); wasm_local_get(body, val_local[a0] as Int); body.push(0x85u8) // xor
+            wasm_local_get(body, tmp_i64_base); wasm_local_get(body, val_local[a1] as Int); body.push(0x85u8) // xor
+            body.push(0x83u8) // i64.and
+            wasm_i64_const(body, 0)
+            body.push(0x53u8) // i64.lt_s
+            body.push(0x04u8); body.push(0x40u8); body.push(0x00u8); body.push(0x0bu8)
+            wasm_local_get(body, tmp_i64_base)
+            wasm_local_set(body, dst_loc)
+        } else {
+            wasm_local_get(body, val_local[a0] as Int)
+            wasm_local_get(body, val_local[a1] as Int)
+            body.push(if is64 { 0x7cu8 } else { 0x6au8 })
+            wasm_local_set(body, dst_loc)
+        }
+    } else if op == types.OP_SUB {
+        if is_ovf && !is64 {
+            wasm_local_get(body, val_local[a0] as Int); body.push(0xacu8)
+            wasm_local_get(body, val_local[a1] as Int); body.push(0xacu8)
+            body.push(0x7du8) // i64.sub
+            wasm_local_set(body, tmp_i64_base)
+            wasm_local_get(body, tmp_i64_base); body.push(0xa7u8)
+            wasm_local_set(body, dst_loc)
+            wasm_local_get(body, dst_loc); body.push(0xacu8)
+            wasm_local_get(body, tmp_i64_base); body.push(0x52u8)
+            body.push(0x04u8); body.push(0x40u8); body.push(0x00u8); body.push(0x0bu8)
+        } else if is_ovf && is64 {
+            wasm_local_get(body, val_local[a0] as Int)
+            wasm_local_get(body, val_local[a1] as Int)
+            body.push(0x7du8)
+            wasm_local_set(body, tmp_i64_base)
+            wasm_local_get(body, val_local[a0] as Int); wasm_local_get(body, val_local[a1] as Int); body.push(0x85u8)
+            wasm_local_get(body, val_local[a0] as Int); wasm_local_get(body, tmp_i64_base); body.push(0x85u8)
+            body.push(0x83u8)
+            wasm_i64_const(body, 0); body.push(0x53u8)
+            body.push(0x04u8); body.push(0x40u8); body.push(0x00u8); body.push(0x0bu8)
+            wasm_local_get(body, tmp_i64_base)
+            wasm_local_set(body, dst_loc)
+        } else {
+            wasm_local_get(body, val_local[a0] as Int)
+            wasm_local_get(body, val_local[a1] as Int)
+            body.push(if is64 { 0x7du8 } else { 0x6bu8 })
+            wasm_local_set(body, dst_loc)
+        }
+    } else if op == types.OP_MUL {
+        if is_ovf && !is64 {
+            wasm_local_get(body, val_local[a0] as Int); body.push(0xacu8)
+            wasm_local_get(body, val_local[a1] as Int); body.push(0xacu8)
+            body.push(0x7eu8) // i64.mul
+            wasm_local_set(body, tmp_i64_base)
+            wasm_local_get(body, tmp_i64_base); body.push(0xa7u8)
+            wasm_local_set(body, dst_loc)
+            wasm_local_get(body, dst_loc); body.push(0xacu8)
+            wasm_local_get(body, tmp_i64_base); body.push(0x52u8)
+            body.push(0x04u8); body.push(0x40u8); body.push(0x00u8); body.push(0x0bu8)
+        } else {
+            wasm_local_get(body, val_local[a0] as Int)
+            wasm_local_get(body, val_local[a1] as Int)
+            body.push(if is64 { 0x7eu8 } else { 0x6cu8 })
+            wasm_local_set(body, dst_loc)
+        }
+    } else if op == types.OP_SDIV {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        body.push(if is64 { 0x7fu8 } else { 0x6du8 })
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_UDIV {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        body.push(if is64 { 0x80u8 } else { 0x6eu8 })
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_SREM {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        body.push(if is64 { 0x81u8 } else { 0x6fu8 })
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_UREM {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        body.push(if is64 { 0x82u8 } else { 0x70u8 })
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_NEG {
+        if is64 {
+            wasm_i64_const(body, 0)
+            wasm_local_get(body, val_local[a0] as Int)
+            body.push(0x7du8)
+        } else {
+            wasm_i32_const(body, 0)
+            wasm_local_get(body, val_local[a0] as Int)
+            body.push(0x6bu8)
+        }
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_AND {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        body.push(if is64 { 0x83u8 } else { 0x71u8 })
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_OR {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        body.push(if is64 { 0x84u8 } else { 0x72u8 })
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_XOR {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        body.push(if is64 { 0x85u8 } else { 0x73u8 })
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_SHL {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        body.push(if is64 { 0x86u8 } else { 0x74u8 })
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_LSHR {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        body.push(if is64 { 0x88u8 } else { 0x76u8 })
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_ASHR {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        body.push(if is64 { 0x87u8 } else { 0x75u8 })
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_ICMP {
+        let op64 = wasm_is_i64(types.inst_ty(f.insts[a0]))
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        let wop = if extra == types.ICMP_EQ { if op64 { 0x51u8 } else { 0x46u8 } }
+            else if extra == types.ICMP_NE  { if op64 { 0x52u8 } else { 0x47u8 } }
+            else if extra == types.ICMP_SLT { if op64 { 0x53u8 } else { 0x48u8 } }
+            else if extra == types.ICMP_ULT { if op64 { 0x54u8 } else { 0x49u8 } }
+            else if extra == types.ICMP_SGT { if op64 { 0x55u8 } else { 0x4au8 } }
+            else if extra == types.ICMP_UGT { if op64 { 0x56u8 } else { 0x4bu8 } }
+            else if extra == types.ICMP_SLE { if op64 { 0x57u8 } else { 0x4cu8 } }
+            else if extra == types.ICMP_ULE { if op64 { 0x58u8 } else { 0x4du8 } }
+            else if extra == types.ICMP_SGE { if op64 { 0x59u8 } else { 0x4eu8 } }
+            else { if op64 { 0x5au8 } else { 0x4fu8 } }
+        body.push(wop)
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_SELECT {
+        let vc = f.arg_pool[a0] as Int
+        let vt = f.arg_pool[a0 + 1] as Int
+        let vf = f.arg_pool[a0 + 2] as Int
+        wasm_local_get(body, val_local[vt] as Int)
+        wasm_local_get(body, val_local[vf] as Int)
+        wasm_local_get(body, val_local[vc] as Int)
+        body.push(0x1bu8) // select
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_ZEXT {
+        let sty = types.inst_ty(f.insts[a0])
+        let sbw = types.int_bit_width(sty)
+        wasm_local_get(body, val_local[a0] as Int)
+        if sbw == 1 { wasm_i32_const(body, 1); body.push(0x71u8) }
+        else if sbw == 8 { wasm_i32_const(body, 255); body.push(0x71u8) }
+        else if sbw == 16 { wasm_i32_const(body, 65535); body.push(0x71u8) }
+        if is64 && !wasm_is_i64(sty) {
+            body.push(0xadu8) // i64.extend_i32_u
+        }
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_SEXT {
+        let sty = types.inst_ty(f.insts[a0])
+        let sbw = types.int_bit_width(sty)
+        wasm_local_get(body, val_local[a0] as Int)
+        if sbw == 1 {
+            wasm_i32_const(body, 31); body.push(0x74u8)
+            wasm_i32_const(body, 31); body.push(0x75u8)
+        } else if sbw == 8 {
+            wasm_i32_const(body, 24); body.push(0x74u8)
+            wasm_i32_const(body, 24); body.push(0x75u8)
+        } else if sbw == 16 {
+            wasm_i32_const(body, 16); body.push(0x74u8)
+            wasm_i32_const(body, 16); body.push(0x75u8)
+        }
+        if is64 && !wasm_is_i64(sty) {
+            body.push(0xacu8) // i64.extend_i32_s
+        }
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_TRUNC {
+        let sty = types.inst_ty(f.insts[a0])
+        let dbw = types.int_bit_width(ty)
+        wasm_local_get(body, val_local[a0] as Int)
+        if wasm_is_i64(sty) && !is64 {
+            body.push(0xa7u8) // i32.wrap_i64
+        }
+        if dbw == 1 { wasm_i32_const(body, 1); body.push(0x71u8) }
+        else if dbw == 8 { wasm_i32_const(body, 255); body.push(0x71u8) }
+        else if dbw == 16 { wasm_i32_const(body, 65535); body.push(0x71u8) }
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_STACK_SLOT {
+        wasm_local_get(body, sp_base_local)
+        wasm_i32_const(body, slot_offs[vid] as Int)
+        body.push(0x6au8) // i32.add
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_PTR_ADD {
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        if wasm_is_i64(types.inst_ty(f.insts[a1])) {
+            body.push(0xa7u8) // i32.wrap_i64
+        }
+        body.push(0x6au8)
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_LOAD {
+        let nb = types.type_byte_size(ty)
+        wasm_local_get(body, val_local[a0] as Int)
+        if nb == 1 { body.push(0x2du8); body.push(0x00u8); body.push(0x00u8) } // i32.load8_u
+        else if nb == 2 { body.push(0x2fu8); body.push(0x00u8); body.push(0x00u8) } // i32.load16_u
+        else if is64 { body.push(0x29u8); body.push(0x00u8); body.push(0x00u8) } // i64.load
+        else { body.push(0x28u8); body.push(0x00u8); body.push(0x00u8) } // i32.load
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_STORE {
+        let vty = types.inst_ty(f.insts[a1])
+        let nb = types.type_byte_size(vty)
+        wasm_local_get(body, val_local[a0] as Int)
+        wasm_local_get(body, val_local[a1] as Int)
+        if nb == 1 { body.push(0x3au8); body.push(0x00u8); body.push(0x00u8) } // i32.store8
+        else if nb == 2 { body.push(0x3bu8); body.push(0x00u8); body.push(0x00u8) } // i32.store16
+        else if wasm_is_i64(vty) { body.push(0x37u8); body.push(0x00u8); body.push(0x00u8) } // i64.store
+        else { body.push(0x36u8); body.push(0x00u8); body.push(0x00u8) } // i32.store
+    } else if op == types.OP_BARRIER {
+        // Wasm MVP is single-threaded; barrier is a no-op
+    } else if op == types.OP_CALL {
+        let callee = m.funcs[extra]
+        var ci = 0
+        while ci < a1 {
+            let av = f.arg_pool[a0 + ci] as Int
+            wasm_local_get(body, val_local[av] as Int)
+            ci += 1
+        }
+        body.push(0x10u8) // call
+        wasm_uleb(body, extra)
+        let nr = len(callee.ret_tys)
+        if nr > 8 {
+            return Err(f"emit_wasm @{f.name}: multi-value call returns {nr} > 8")
+        }
+        // Pop multi-value returns from stack in REVERSE order into ret temp locals!
+        var ri = nr - 1
+        while ri >= 0 {
+            let rty = callee.ret_tys[ri] as Int
+            if ri == 0 {
+                wasm_local_set(body, dst_loc)
+            } else if wasm_is_i64(rty) {
+                wasm_local_set(body, ret_i64_base + ri)
+            } else {
+                wasm_local_set(body, ret_i32_base + ri)
+            }
+            ri -= 1
+        }
+    } else if op == types.OP_RET_VAL {
+        if is64 {
+            wasm_local_get(body, ret_i64_base + extra)
+        } else {
+            wasm_local_get(body, ret_i32_base + extra)
+        }
+        wasm_local_set(body, dst_loc)
+    } else if op == types.OP_JMP {
+        let tgt_blk = f.blocks[extra]
+        discard wasm_emit_parallel_copy(body, f, tgt_blk.inst_start as Int, a0, a1, val_local, tmp_i32_base, tmp_i64_base)?
+        wasm_i32_const(body, extra)
+        wasm_local_set(body, pc_local)
+        body.push(0x0cu8) // br loop_depth
+        wasm_uleb(body, loop_depth)
+    } else if op == types.OP_BR {
+        let t_bb = f.arg_pool[a1] as Int
+        let t_st = f.arg_pool[a1 + 1] as Int
+        let t_cn = f.arg_pool[a1 + 2] as Int
+        let f_bb = f.arg_pool[a1 + 3] as Int
+        let f_st = f.arg_pool[a1 + 4] as Int
+        let f_cn = f.arg_pool[a1 + 5] as Int
+
+        wasm_local_get(body, val_local[a0] as Int)
+        body.push(0x04u8); body.push(0x40u8) // if (void)
+        discard wasm_emit_parallel_copy(body, f, f.blocks[t_bb].inst_start as Int, t_st, t_cn, val_local, tmp_i32_base, tmp_i64_base)?
+        wasm_i32_const(body, t_bb)
+        wasm_local_set(body, pc_local)
+        body.push(0x0cu8); wasm_uleb(body, loop_depth + 1)
+        body.push(0x05u8) // else
+        discard wasm_emit_parallel_copy(body, f, f.blocks[f_bb].inst_start as Int, f_st, f_cn, val_local, tmp_i32_base, tmp_i64_base)?
+        wasm_i32_const(body, f_bb)
+        wasm_local_set(body, pc_local)
+        body.push(0x0cu8); wasm_uleb(body, loop_depth + 1)
+        body.push(0x0bu8) // end if
+    } else if op == types.OP_TAILCALL {
+        if extra == f_idx {
+            // Self-tailcall -> O(1)-stack dispatch loop back to bb0! Works on ALL MVP Wasm engines!
+            let bb0 = f.blocks[0]
+            discard wasm_emit_parallel_copy(body, f, bb0.inst_start as Int, a0, a1, val_local, tmp_i32_base, tmp_i64_base)?
+            wasm_i32_const(body, 0)
+            wasm_local_set(body, pc_local)
+            body.push(0x0cu8)
+            wasm_uleb(body, loop_depth)
+        } else {
+            if has_slots {
+                wasm_local_get(body, sp_save_local)
+                body.push(0x24u8); wasm_uleb(body, 0) // global.set $sp
+            }
+            var ci = 0
+            while ci < a1 {
+                let av = f.arg_pool[a0 + ci] as Int
+                wasm_local_get(body, val_local[av] as Int)
+                ci += 1
+            }
+            body.push(0x10u8); wasm_uleb(body, extra)
+            body.push(0x0fu8) // return
+        }
+    } else if op == types.OP_RET {
+        if has_slots {
+            wasm_local_get(body, sp_save_local)
+            body.push(0x24u8); wasm_uleb(body, 0) // global.set $sp
+        }
+        var ri = 0
+        while ri < a1 {
+            let rv = f.arg_pool[a0 + ri] as Int
+            wasm_local_get(body, val_local[rv] as Int)
+            ri += 1
+        }
+        body.push(0x0fu8) // return
+    } else if op == types.OP_TRAP || op == types.OP_UNREACHABLE {
+        body.push(0x00u8) // unreachable
+    } else {
+        return Err(f"emit_wasm @{f.name}: unsupported KIR op {op}")
+    }
+    Ok(true)
+}
+
+pure fn wasm_emit_func_body(m module.KirModule, f_idx Int) Result[Bytes, Text] {
+    let f = m.funcs[f_idx]
+    let ni = len(f.insts)
+    let nb = len(f.blocks)
+    let n_params = len(f.param_tys)
+
+    // Check if function uses stack slots or self-tailcall
+    var total_slot_bytes = 0
+    var slot_offs = List.filled(ni, 0i32)
+    var has_self_tail = false
+    var i = 0
+    while i < ni {
+        let inst = f.insts[i]
+        let op = types.inst_op(inst)
+        if op == types.OP_STACK_SLOT {
+            let sz = inst.arg0 as Int
+            let al = inst.arg1 as Int
+            let eff_al = if al > 8 { al } else { 8 }
+            let rem = total_slot_bytes % eff_al
+            if rem != 0 { total_slot_bytes += (eff_al - rem) }
+            slot_offs[i] = total_slot_bytes as Int32
+            total_slot_bytes += sz
+        } else if op == types.OP_TAILCALL && types.inst_extra(inst) == f_idx {
+            has_self_tail = true
+        }
+        i += 1
+    }
+    let has_slots = total_slot_bytes > 0
+    if has_slots {
+        let rem16 = total_slot_bytes % 16
+        if rem16 != 0 { total_slot_bytes += (16 - rem16) }
+    }
+
+    // Assign every ValId to an `i32` or `i64` Wasm local (entry bb0 params reuse Wasm param 0..n_params-1!)
+    var val_local = List.filled(ni, -1i32)
+    var extra_i32_count = 0
+    var extra_i64_count = 0
+
+    // Count extra i32s first, then place i64s after i32s so we emit at most 2 local-decl groups!
+    var i32_vids List[Int32] = []
+    var i64_vids List[Int32] = []
+    let bb0_pc = if nb > 0 { f.blocks[0].param_count as Int } else { 0 }
+    i = 0
+    while i < ni {
+        let ty = types.inst_ty(f.insts[i])
+        if i < bb0_pc {
+            val_local[i] = i as Int32
+        } else if ty != types.TY_VOID {
+            if wasm_is_i64(ty) {
+                i64_vids.push(i as Int32)
+            } else {
+                i32_vids.push(i as Int32)
+            }
+        }
+        i += 1
+    }
+
+    // Reserve fixed scratch locals: pc_local, sp_save, sp_base, 8 copy_tmp_i32, 8 ret_i32, 8 copy_tmp_i64, 8 ret_i64
+    let i32_start = n_params
+    i = 0
+    while i < len(i32_vids) {
+        val_local[i32_vids[i] as Int] = (i32_start + i) as Int32
+        i += 1
+    }
+    let pc_local = i32_start + len(i32_vids)
+    let sp_save_local = pc_local + 1
+    let sp_base_local = pc_local + 2
+    let tmp_i32_base = pc_local + 3
+    let ret_i32_base = tmp_i32_base + 8
+    extra_i32_count = len(i32_vids) + 3 + 16
+
+    let i64_start = n_params + extra_i32_count
+    i = 0
+    while i < len(i64_vids) {
+        val_local[i64_vids[i] as Int] = (i64_start + i) as Int32
+        i += 1
+    }
+    let tmp_i64_base = i64_start + len(i64_vids)
+    let ret_i64_base = tmp_i64_base + 8
+    extra_i64_count = len(i64_vids) + 16
+
+    // Encode function body: local decls + prologue + structured CFG + end
+    var body = Bytes.new()
+    wasm_uleb(body, 2) // 2 local declaration groups (i32 group + i64 group)
+    wasm_uleb(body, extra_i32_count)
+    body.push(WASM_I32 as UInt8)
+    wasm_uleb(body, extra_i64_count)
+    body.push(WASM_I64 as UInt8)
+
+    if has_slots {
+        body.push(0x23u8); wasm_uleb(body, 0) // global.get $sp
+        wasm_local_set(body, sp_save_local)
+        wasm_local_get(body, sp_save_local)
+        wasm_i32_const(body, total_slot_bytes)
+        body.push(0x6bu8) // i32.sub
+        wasm_local_set(body, sp_base_local)
+        wasm_local_get(body, sp_base_local)
+        body.push(0x24u8); wasm_uleb(body, 0) // global.set $sp
+    }
+
+    if nb == 1 && !has_self_tail {
+        // Fast path: single-block straight-line function with ZERO dispatch loop!
+        let blk = f.blocks[0]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        var k = blk.param_count as Int
+        while k < ic {
+            discard wasm_emit_inst(
+                body, m, f_idx, st + k, val_local, slot_offs,
+                sp_save_local, sp_base_local, has_slots, pc_local, 0,
+                tmp_i32_base, tmp_i64_base, ret_i32_base, ret_i64_base
+            )?
+            k += 1
+        }
+        body.push(0x00u8) // unreachable fallback (satisfies Wasm return type validator)
+    } else {
+        // General structured dispatcher handling ANY KIR CFG & O(1)-stack self-tailcall!
+        wasm_i32_const(body, 0)
+        wasm_local_set(body, pc_local)
+        body.push(0x03u8); body.push(0x40u8) // loop (void)
+
+        // Open `nb` nested void blocks
+        var bi = 0
+        while bi < nb {
+            body.push(0x02u8); body.push(0x40u8) // block (void)
+            bi += 1
+        }
+        wasm_local_get(body, pc_local)
+        body.push(0x0eu8) // br_table
+        wasm_uleb(body, nb)
+        bi = 0
+        while bi < nb {
+            wasm_uleb(body, bi)
+            bi += 1
+        }
+        wasm_uleb(body, nb - 1) // default target
+
+        // Close each block and emit its instructions!
+        var b = 0
+        while b < nb {
+            body.push(0x0bu8) // end block $b -> target for pc == b!
+            let loop_depth = nb - 1 - b
+            let blk = f.blocks[b]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+            var k = blk.param_count as Int
+            while k < ic {
+                discard wasm_emit_inst(
+                    body, m, f_idx, st + k, val_local, slot_offs,
+                    sp_save_local, sp_base_local, has_slots, pc_local, loop_depth,
+                    tmp_i32_base, tmp_i64_base, ret_i32_base, ret_i64_base
+                )?
+                k += 1
+            }
+            body.push(0x00u8) // unreachable after terminator
+            b += 1
+        }
+
+        body.push(0x0bu8) // end loop
+        body.push(0x00u8) // unreachable
+    }
+
+    body.push(0x0bu8) // end function
+    Ok(body)
+}
+
+pub pure fn emit_wasm_module(m module.KirModule) Result[Bytes, Text] {
+    match verify.verify_module(m) {
+        Ok(_) => {}
+        Err(ve) => {
+            let fn_n = ve.fn_name
+            let vm = ve.message
+            return Err(f"emit_wasm: KIR verify failed in @{fn_n}: {vm}")
+        }
+    }
+
+    let nf = len(m.funcs)
+    var out = Bytes.new()
+    // Magic `\0asm` + Version 1
+    out.push(0x00u8); out.push(0x61u8); out.push(0x73u8); out.push(0x6du8)
+    out.push(0x01u8); out.push(0x00u8); out.push(0x00u8); out.push(0x00u8)
+
+    // Section 1: Type Section (one functype per function, supporting multi-value returns!)
+    var sec_type = Bytes.new()
+    wasm_uleb(sec_type, nf)
+    var i = 0
+    while i < nf {
+        let f = m.funcs[i]
+        sec_type.push(0x60u8) // func type
+        wasm_uleb(sec_type, len(f.param_tys))
+        var pi = 0
+        while pi < len(f.param_tys) {
+            sec_type.push(wasm_valtype(f.param_tys[pi] as Int))
+            pi += 1
+        }
+        wasm_uleb(sec_type, len(f.ret_tys))
+        var ri = 0
+        while ri < len(f.ret_tys) {
+            sec_type.push(wasm_valtype(f.ret_tys[ri] as Int))
+            ri += 1
+        }
+        i += 1
+    }
+    wasm_push_section(out, 1, sec_type)
+
+    // Section 3: Function Section
+    var sec_func = Bytes.new()
+    wasm_uleb(sec_func, nf)
+    i = 0
+    while i < nf {
+        wasm_uleb(sec_func, i)
+        i += 1
+    }
+    wasm_push_section(out, 3, sec_func)
+
+    // Section 5: Memory Section (1 page = 64 KiB for stack slots)
+    var sec_mem = Bytes.new()
+    wasm_uleb(sec_mem, 1)
+    sec_mem.push(0x00u8) // min-only limit
+    wasm_uleb(sec_mem, 1)
+    wasm_push_section(out, 5, sec_mem)
+
+    // Section 6: Global Section (mutable i32 $sp = 65536)
+    var sec_glob = Bytes.new()
+    wasm_uleb(sec_glob, 1)
+    sec_glob.push(WASM_I32 as UInt8)
+    sec_glob.push(0x01u8) // mut = true
+    wasm_i32_const(sec_glob, 65536)
+    sec_glob.push(0x0bu8) // end init expr
+    wasm_push_section(out, 6, sec_glob)
+
+    // Section 7: Export Section (export every function + "memory")
+    var sec_exp = Bytes.new()
+    wasm_uleb(sec_exp, nf + 1)
+    wasm_push_name(sec_exp, "memory")
+    sec_exp.push(0x02u8) // memory export
+    wasm_uleb(sec_exp, 0)
+    i = 0
+    while i < nf {
+        wasm_push_name(sec_exp, m.funcs[i].name)
+        sec_exp.push(0x00u8) // func export
+        wasm_uleb(sec_exp, i)
+        i += 1
+    }
+    wasm_push_section(out, 7, sec_exp)
+
+    // Section 10: Code Section
+    var sec_code = Bytes.new()
+    wasm_uleb(sec_code, nf)
+    i = 0
+    while i < nf {
+        let fbody = wasm_emit_func_body(m, i)?
+        wasm_uleb(sec_code, fbody.len())
+        sec_code.append(fbody)
+        i += 1
+    }
+    wasm_push_section(out, 10, sec_code)
+
+    Ok(out)
+}

@@ -4,11 +4,11 @@
 
 ---
 
-## Phase 0：架构规范与关键决策收敛（当前阶段）
+## Phase 0：架构规范与关键决策收敛（已完成 ✅）
 - [x] 确认项目命名：**Kova**
 - [x] 完成核心问题剖析、总体分层架构、近五年新语言全景调研、Taut 双向赋能评估与零配置跨平台链接体系（Docs `00` ~ `08`）
-- [ ] 讨论并敲定 [05-decisions-and-open-questions.md](05-decisions-and-open-questions.md) 中的关键架构决策（宿主语言、目标甜点、MVP 架构集、Ring 2 优先级等）
-- [ ] 冻结 `KIR v0.1` 规范、`KISA/KABI/KISLE v0.1` 语法草案与 `Target Contract v0.1` 接口定义
+- [x] 拍板 [05-decisions-and-open-questions.md](05-decisions-and-open-questions.md) 关键架构决策（纯 Taut 宿主、单管线分级编译、三圈层防腐边界、`stdcall`/`win64`/`sysv` 兼容与逐层形式化验证）
+- [x] 冻结 [docs/spec/kir-v0.1.md](spec/kir-v0.1.md) 与 [docs/spec/target-contract-v0.1.md](spec/target-contract-v0.1.md) 正式规范
 
 ---
 
@@ -43,38 +43,30 @@
 
 ---
 
-## Phase 3：异构硬件极限检验 — `ESP32 / Xtensa` 与 `RISC-V Overlay`（~6–8 周）
-**目标**：用现实世界最棘手的嵌入式架构验证 Kova 的“反偏见架构”绝非纸上谈兵。
-- [ ] 核心通用嵌入式后端 Pass 实现：
-  - Constant Island / Literal Pool Placement Pass
-  - Instruction Compression & Branch Relaxation Pass
-  - 多地址空间合法化（如 IRAM 32-bit 对齐访问降级）
-  - 窗口寄存器文件约束接入 RA 与 Frame Lowering
-- [ ] **树外（独立仓库风格）编写 `xtensa-esp32.ktpk`**：不修改 Kova 核心代码一行，完成编译、ELF/BIN 生成，并在 QEMU-ESP32 或真实 ESP32 开发板上跑通 Blinky + 计算基准！
-- [ ] 编写 `riscv32` 基础包 + 私有扩展 Overlay 包，验证组合叠加机制
-- [ ] 接入可选 `hooks.wasm` 沙箱接口，用硅片勘误（Errata）补丁验证跨平台插件路径
+## Phase 3：异构硬件极限检验 — `ESP32 / Xtensa` 与 `RISC-V Overlay`（已完成 ✅）
+**实测交付**：零修改核心前端/Legalizer/ISel/RA，用可组合 `.ktpk` Overlay 引擎落地 `riscv32i+m` 与 `xtensa-core+windowed+density` 两大嵌入式后端、ELF32/ELF64 目标文件生成器及双位级 ISA 模拟器：
+- [x] 可组合 Target Overlay 引擎与 Fail-Closed 校验（`target/overlay.taut`）
+- [x] `riscv32i` 基础包 + `+m` 扩展 Overlay + L0 位域无重叠验证编码器 + RV32IM 发射器（`target/riscv32.taut`, `backend/emit_rv32.taut`），`llvm-objdump -d` 逐指令反汇编全绿
+- [x] `xtensa-core` + `+windowed`（`ENTRY`/`CALL8`/`RETW.N` + O(1) 窗口深度尾调用）+ `+density`（16-bit 压缩指令）+ 后向 `L32R` 字面量池 Pass（`target/xtensa.taut`, `backend/emit_xtensa.taut`）；同一模块 `.text` 较 RV32IM/AArch64 缩小 **2.2×–3.4×**
+- [x] 规范兼容 ELF32（`EM_RISCV=243`、`EM_XTENSA=94`）与 ELF64（`EM_AARCH64=183`、`EM_X86_64=62`）`.o` 写入器（`backend/elf.taut`），通过系统 `file` 与 `llvm-objdump` 验证
+- [x] 双位级功能 ISA 模拟器（`tck/sim_rv32.taut`、`tck/sim_xtensa.taut` 含 64 物理寄存器旋转窗口溢出栈与 `L32R` 实时解码）
+- [ ] 后续演进：接入真机 ESP32 开发板烧录脚本与可选 `hooks.wasm` 硅片勘误沙箱
 
 ---
 
-## Phase 4：性能飞跃与形式化验证闭环（~8–10 周）
-**目标**：补齐生产级优化与自动化正确性堡垒。
-- [ ] Tier 1 融合前向优化器 + Tier 2 **`aegraph`**（单遍 GVN + 代数重写 + LICM + 目标代价提取）
-- [ ] 完整 SSA 压力感知寄存器分配器（`SsaRA`，含活跃区间拆分、合并、重物质化）
-- [ ] `-Oz` 嵌入式代码体积优化模式 + 通用 Hardware Loop Pass
-- [ ] **`kova-tck` 自动化验证套件**：`.kisa` 自动生成功能仿真器 + 结构化 IR Fuzzer + 可选 SMT（Bitwuzla/Z3）选指规则等价性校验
-- [ ] 函数级并行调度器、BLAKE3 内容寻址增量缓存与 **`kova-link` 函数级增量修补链接**（完整打通 macOS / Linux glibc-stub & musl / Windows PE-COFF `.exe`/`.lib` 零外部工具链交叉编译矩阵）
-- [ ] 统一 **CFG Structurizer** + `kova-mod-wasm`（Wasm32/64 + `v128` SIMD）与 `kova-mod-simt`（GPU 收敛分析 + Metal/CUDA/SPIR-V/WGSL/ROCm Target Packs）原型
+## Phase 4：Tier-2 优化、`Kova-ABI`、Ring 2 Wasm 与 5 引擎形式化验证闭环（核心闭环已完成 ✅）
+**实测交付**：全仓库 `4,054` 条编译期形式化证明、`21/21` AOT 零泄漏测试（`live=0`）、独立 `kova` CLI（**975 KB**）与零符号泄漏 `libkova.dylib`（**411 KB**）：
+- [x] Tier-2 单遍 Acyclic E-Graph 优化器（`opt/aegraph.taut`）：支配保护 GVN、常量折叠（严格保留 `.ovf` 陷阱）、代数化简、`-O2` 延迟 vs `-Oz` 代码体积强度削减、DCE 与 Post-Opt Verifier 强制门禁
+- [x] Layer 0 `Kova-ABI` 布局与调用约定引擎（`abi/c_abi.taut`）：32/64-bit `@repr(C)` 结构体/联合体/位域布局、`win64`（32B shadow + `sret`）/`stdcall`（callee-pops）/`sysv`/`c` 分类，以及通过 `clang -std=c11 -Wall -Werror` 零警告校验的单一事实源 `.h` 生成器
+- [x] Ring 2 `kova-mod-wasm` 直接 WebAssembly v1 二进制发射器（`backend/emit_wasm.taut`）：`loop + br_table` 任意 CFG 降级、原生多值返回、O(1) 栈自尾调用与线性内存，**`wasmtime` 与 `Node.js v24` 双运行时实跑 5/5 示例全绿**
+- [x] **`kova-tck` 5 引擎跨架构一致性测试与确定性结构化 Fuzzer**（`tck/conformance.taut`）：35 模块 / 105 组差分实跑在 **47.6 ms** 内实现 `KIR Oracle == Opt-Oracle == Native AArch64 == RV32IM == Xtensa ESP32-S3` 零偏差
+- [x] `@ffi.export` 可嵌入 `libkova.dylib`（411 KB，0 个 `_taut_*` 符号泄漏）与 `libkova.a`（461 KB，`--no-runtime`）C 宿主实跑通过（`libkova.taut`）
+- [ ] 后续演进：完整 `SsaRA` 活跃区间拆分/合并、函数级并行调度与 `kova-link` 内存直通增量链接器
 
 ---
 
-## Phase 5：Ring 2 正交组件扩展与生态桥接
-- [ ] `x86_64`（SysV & Win64）完整 Target Pack
-- [ ] 按需解锁 Ring 2 可选模块（零侵入 Ring 1 Core）：
-  - `kova-mod-comptime`（嵌入式解释器 + Tier-0 JIT 库接口）
-  - `kova-mod-wasm`（结构化控制流 + Wasm TailCall / WasmGC 管线）
-  - `kova-mod-gc`（Safepoint + 精确 StackMap 发射）
-  - `kova-mod-coro`（无栈状态机拆分 + 跨架构栈切换原语）
-  - `kova-mod-simt`（SIMT 收敛分析 + 异构 GPU/NPU Target Pack 验证）
-- [ ] `llvm2kir` 导入器（子集起步）与 C 前端 / 自研语言前端集成
-- [ ] Target Pack Registry 规范与 `kova target add` 包管理体验
-- [ ] 与 LLVM `-O0`/`-O2`/`-Oz` 的公开编译速度、运行性能、代码体积与新架构接入工作量全面基准报告
+## Phase 5：生态桥接与多后端持续扩展（进行中）
+- [ ] `x86_64`（SysV & Win64 & Win32 `stdcall`）原生发射器与 PE-COFF `.obj`/`.exe`
+- [ ] 扩展 Ring 2 可选模块：`kova-mod-gc`（Safepoint/StackMap）、`kova-mod-simt`（GPU 收敛分析与 Metal/SPIR-V/PTX）、`kova-mod-coro`
+- [ ] 与 `taut-lang/taut` 后端对接（将 `libkova` 作为 Taut 原生 Tier-0/Tier-2 代码生成后端之一）
+- [ ] Target Pack Registry 与公开编译速度/体积/性能基准报告

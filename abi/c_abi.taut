@@ -1,0 +1,382 @@
+// abi/c_abi.taut — Layer 0: Kova-ABI Layout Engine, Calling Convention Classifier & C99 Header Generator
+// Solves LLVM's frontend-duplicated C ABI lowering problem once and for all:
+//   1. Target-parameterized `@repr(C)` struct/union/packed layout calculator (64-bit vs 32-bit ptr_bytes)
+//   2. Calling convention classifier across `c`, `sysv`, `win64` (32B shadow space), `stdcall` (callee-pops!),
+//      `fastcc`, `tailcc`, `interrupt`, and Xtensa Windowed ABI — including automatic `sret` multi-value bridging!
+//   3. Single-source C99 `.h` header generator (`emit_c_header`) with `_Static_assert` layout verification!
+
+import std.text.builder
+import ir.types
+import ir.module
+import target.pack
+
+// C-ABI primitive / composite field kinds
+pub const C_VOID  Int = 0
+pub const C_BOOL  Int = 1
+pub const C_I8    Int = 2
+pub const C_U8    Int = 3
+pub const C_I16   Int = 4
+pub const C_U16   Int = 5
+pub const C_I32   Int = 6
+pub const C_U32   Int = 7
+pub const C_I64   Int = 8
+pub const C_U64   Int = 9
+pub const C_F32   Int = 10
+pub const C_F64   Int = 11
+pub const C_PTR   Int = 12
+
+pub record CFieldDef {
+    name     Text
+    kind     Int
+    bitwidth Int // 0 = normal field; >0 = C bitfield width
+}
+
+pub record CStructDef {
+    name     Text
+    is_union Bool
+    packed   Bool
+    fields   List[CFieldDef]
+}
+
+pub record CFieldLayout {
+    name        Text
+    byte_offset Int
+    byte_size   Int
+    bit_offset  Int
+    bit_width   Int
+}
+
+pub record CStructLayout {
+    name        Text
+    total_size  Int
+    total_align Int
+    fields      List[CFieldLayout]
+}
+
+pub record AbiLoweringPlan {
+    fn_name           Text
+    cc                Int
+    cc_name           Text
+    int_arg_reg_cap   Int
+    int_ret_reg_cap   Int
+    shadow_space      Int  // 32 bytes for Win64, 0 elsewhere
+    callee_pops_bytes Int  // >0 for Windows 32-bit `stdcall`!
+    needs_sret        Bool // true when multi-ret exceeds C ABI return-reg capacity
+    sret_struct_bytes Int
+    needs_bridge      Bool // true when bridging fastcc/multi-ret <-> C ABI
+}
+
+pure fn abi_align_up(v Int, a Int) Int {
+    if a <= 1 { return v }
+    let r = v % a
+    if r == 0 { v } else { v + (a - r) }
+}
+
+pub pure fn ctype_size_align(kind Int, ptr_bytes Int) (Int, Int) {
+    if kind == C_BOOL || kind == C_I8 || kind == C_U8 { (1, 1) }
+    else if kind == C_I16 || kind == C_U16 { (2, 2) }
+    else if kind == C_I32 || kind == C_U32 || kind == C_F32 { (4, 4) }
+    else if kind == C_I64 || kind == C_U64 || kind == C_F64 { (8, 8) }
+    else if kind == C_PTR { (ptr_bytes, ptr_bytes) }
+    else { (0, 1) }
+}
+
+pub pure fn ctype_c99_name(kind Int) Text {
+    if kind == C_VOID { "void" }
+    else if kind == C_BOOL { "bool" }
+    else if kind == C_I8 { "int8_t" }
+    else if kind == C_U8 { "uint8_t" }
+    else if kind == C_I16 { "int16_t" }
+    else if kind == C_U16 { "uint16_t" }
+    else if kind == C_I32 { "int32_t" }
+    else if kind == C_U32 { "uint32_t" }
+    else if kind == C_I64 { "int64_t" }
+    else if kind == C_U64 { "uint64_t" }
+    else if kind == C_F32 { "float" }
+    else if kind == C_F64 { "double" }
+    else { "void*" }
+}
+
+pub pure fn kir_ty_to_c99(ty Int) Text {
+    if ty == types.TY_I1 { "bool" }
+    else if ty == types.TY_I8 { "int8_t" }
+    else if ty == types.TY_I16 { "int16_t" }
+    else if ty == types.TY_I32 { "int32_t" }
+    else if ty == types.TY_I64 { "int64_t" }
+    else if ty == types.TY_PTR_AS0 || ty == types.TY_PTR_IRAM || ty == types.TY_PTR_MMIO { "void*" }
+    else if ty == types.TY_PTR_FLASH { "const void*" }
+    else { "void" }
+}
+
+// Compute exact `@repr(C)` struct / union / bitfield layout for a given `TargetPack`!
+pub pure fn compute_struct_layout(def CStructDef, p pack.TargetPack) CStructLayout {
+    let ptr_b = p.caps.ptr_bytes as Int
+    var layouts List[CFieldLayout] = []
+    var cur_off = 0
+    var max_align = 1
+    var max_size = 0
+
+    // Bitfield storage unit tracking
+    var bf_unit_off = -1
+    var bf_unit_size = 0
+    var bf_bits_used = 0
+
+    var i = 0
+    while i < len(def.fields) {
+        let fl = def.fields[i]
+        let (fsz, raw_align) = ctype_size_align(fl.kind, ptr_b)
+        let falign = if def.packed { 1 } else { raw_align }
+        if falign > max_align { max_align = falign }
+
+        if def.is_union {
+            layouts.push(CFieldLayout {
+                name = fl.name,
+                byte_offset = 0,
+                byte_size = fsz,
+                bit_offset = 0,
+                bit_width = fl.bitwidth,
+            })
+            if fsz > max_size { max_size = fsz }
+        } else if fl.bitwidth > 0 {
+            let unit_bits = fsz * 8
+            if bf_unit_off >= 0 && bf_unit_size == fsz && bf_bits_used + fl.bitwidth <= unit_bits {
+                layouts.push(CFieldLayout {
+                    name = fl.name,
+                    byte_offset = bf_unit_off,
+                    byte_size = fsz,
+                    bit_offset = bf_bits_used,
+                    bit_width = fl.bitwidth,
+                })
+                bf_bits_used += fl.bitwidth
+            } else {
+                cur_off = abi_align_up(cur_off, falign)
+                bf_unit_off = cur_off
+                bf_unit_size = fsz
+                bf_bits_used = fl.bitwidth
+                layouts.push(CFieldLayout {
+                    name = fl.name,
+                    byte_offset = cur_off,
+                    byte_size = fsz,
+                    bit_offset = 0,
+                    bit_width = fl.bitwidth,
+                })
+                cur_off += fsz
+            }
+        } else {
+            bf_unit_off = -1
+            cur_off = abi_align_up(cur_off, falign)
+            layouts.push(CFieldLayout {
+                name = fl.name,
+                byte_offset = cur_off,
+                byte_size = fsz,
+                bit_offset = 0,
+                bit_width = 0,
+            })
+            cur_off += fsz
+        }
+        i += 1
+    }
+
+    let raw_total = if def.is_union { max_size } else { cur_off }
+    let total_size = abi_align_up(raw_total, max_align)
+    CStructLayout {
+        name = def.name,
+        total_size = total_size,
+        total_align = max_align,
+        fields = layouts,
+    }
+}
+
+// Classify calling convention & C-ABI bridge / `sret` lowering for any KIR function!
+pub pure fn classify_func_abi(f module.KirFunc, p pack.TargetPack) AbiLoweringPlan {
+    let cc = f.cc
+    let n_args = len(f.param_tys)
+    let n_rets = len(f.ret_tys)
+    let ptr_b = p.caps.ptr_bytes as Int
+
+    var arg_cap = len(p.abi.arg_regs)
+    var ret_cap = len(p.abi.ret_regs)
+    var shadow = 0
+    var callee_pops = 0
+
+    if cc == types.CC_WIN64 {
+        arg_cap = 4     // RCX, RDX, R8, R9
+        ret_cap = 1     // RAX only -> multi-value > 1 requires hidden `sret` ptr!
+        shadow = 32     // Mandatory 32-byte home space on Win64!
+    } else if cc == types.CC_STDCALL {
+        arg_cap = 0     // Win32 stdcall passes ALL args right-to-left on stack!
+        ret_cap = 1     // EAX (or EDX:EAX for single i64); multi-ret requires `sret`!
+        // Callee cleans stack (`ret N`)! Each argument rounded to 4-byte slot:
+        var sbytes = 0
+        var ai = 0
+        while ai < n_args {
+            let bsz = types.type_byte_size(f.param_tys[ai] as Int)
+            sbytes += if bsz <= 4 { 4 } else { abi_align_up(bsz, 4) }
+            ai += 1
+        }
+        callee_pops = sbytes
+    } else if cc == types.CC_SYSV {
+        arg_cap = 6     // RDI, RSI, RDX, RCX, R8, R9
+        ret_cap = 2     // RAX, RDX
+    } else if cc == types.CC_C {
+        // Platform C ABI: AAPCS64 (8 args / 2 ret regs for pairs), RV32 (8 / 2), Xtensa (4 / 2)
+        if ret_cap > 2 { ret_cap = 2 }
+    }
+
+    let needs_sret = n_rets > ret_cap
+    var sret_bytes = 0
+    if needs_sret {
+        var ri = 0
+        while ri < n_rets {
+            let rty = f.ret_tys[ri] as Int
+            let rsz = if types.is_ptr_type(rty) { ptr_b } else { types.type_byte_size(rty) }
+            sret_bytes = abi_align_up(sret_bytes, if rsz > 1 { rsz } else { 1 }) + rsz
+            ri += 1
+        }
+        sret_bytes = abi_align_up(sret_bytes, ptr_b)
+        if cc == types.CC_STDCALL {
+            // Hidden `sret` pointer itself is also pushed on stack and popped by callee!
+            callee_pops += 4
+        }
+    }
+
+    let needs_bridge = needs_sret || cc == types.CC_STDCALL || cc == types.CC_WIN64
+    AbiLoweringPlan {
+        fn_name = f.name,
+        cc = cc,
+        cc_name = types.cc_name(cc),
+        int_arg_reg_cap = arg_cap,
+        int_ret_reg_cap = ret_cap,
+        shadow_space = shadow,
+        callee_pops_bytes = callee_pops,
+        needs_sret = needs_sret,
+        sret_struct_bytes = sret_bytes,
+        needs_bridge = needs_bridge,
+    }
+}
+
+// Single-source C99 `.h` header generator (`kova emit-header`) — zero hand-written FFI bindings!
+pub pure fn emit_c_header(
+    m module.KirModule,
+    structs List[CStructDef],
+    p pack.TargetPack
+) Text {
+    let tb = builder.TextBuilder.new()
+    let mname = m.name
+    let pname = p.name
+    let ptr_b = p.caps.ptr_bytes as Int
+    tb.push("/* Auto-generated by Kova-ABI (Layer 0) — DO NOT EDIT */\n")
+    tb.push(f"/* Target Pack: {pname} (ptr_bytes={ptr_b}) */\n")
+    tb.push(f"#ifndef KOVA_ABI_{mname}_H\n")
+    tb.push(f"#define KOVA_ABI_{mname}_H\n\n")
+    tb.push("#include <stdint.h>\n")
+    tb.push("#include <stddef.h>\n")
+    tb.push("#include <stdbool.h>\n\n")
+    tb.push("#if defined(_MSC_VER) && defined(_M_IX86)\n")
+    tb.push("#  define KOVA_STDCALL __stdcall\n")
+    tb.push("#elif defined(__i386__) && (defined(__GNUC__) || defined(__clang__))\n")
+    tb.push("#  define KOVA_STDCALL __attribute__((stdcall))\n")
+    tb.push("#else\n")
+    tb.push("#  define KOVA_STDCALL\n")
+    tb.push("#endif\n")
+    tb.push("#if defined(__x86_64__) && !defined(_WIN64) && (defined(__GNUC__) || defined(__clang__))\n")
+    tb.push("#  define KOVA_WIN64 __attribute__((ms_abi))\n")
+    tb.push("#else\n")
+    tb.push("#  define KOVA_WIN64\n")
+    tb.push("#endif\n\n")
+    tb.push("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+
+    // Emit `@repr(C)` struct / union definitions + compile-time `_Static_assert` layout proofs!
+    var si = 0
+    while si < len(structs) {
+        let sd = structs[si]
+        let lay = compute_struct_layout(sd, p)
+        let kw = if sd.is_union { "union" } else { "struct" }
+        let pack_attr = if sd.packed { " __attribute__((packed))" } else { "" }
+        let sname = sd.name
+        tb.push(f"typedef {kw}{pack_attr} {{\n")
+        var fi = 0
+        while fi < len(sd.fields) {
+            let fl = sd.fields[fi]
+            let ct = ctype_c99_name(fl.kind)
+            let fln = fl.name
+            if fl.bitwidth > 0 {
+                let bw = fl.bitwidth
+                tb.push(f"    {ct} {fln} : {bw};\n")
+            } else {
+                tb.push(f"    {ct} {fln};\n")
+            }
+            fi += 1
+        }
+        let tsz = lay.total_size
+        let tal = lay.total_align
+        tb.push(f"}} {sname};\n")
+        tb.push(f"_Static_assert(sizeof({sname}) == {tsz}, \"Kova-ABI size mismatch for {sname}\");\n")
+        tb.push(f"_Static_assert(_Alignof({sname}) == {tal}, \"Kova-ABI align mismatch for {sname}\");\n\n")
+        si += 1
+    }
+
+    // Emit function prototypes (including multi-value return structs & Windows `stdcall`/`win64` attrs!)
+    var i = 0
+    while i < len(m.funcs) {
+        let f = m.funcs[i]
+        let plan = classify_func_abi(f, p)
+        let fname = f.name
+        let n_rets = len(f.ret_tys)
+
+        var ret_c = "void"
+        if n_rets == 1 {
+            ret_c = kir_ty_to_c99(f.ret_tys[0] as Int)
+        } else if n_rets > 1 {
+            let rstruct = f"kova_ret_{fname}_t"
+            tb.push("typedef struct {\n")
+            var ri = 0
+            while ri < n_rets {
+                let rt_c = kir_ty_to_c99(f.ret_tys[ri] as Int)
+                tb.push(f"    {rt_c} v{ri};\n")
+                ri += 1
+            }
+            tb.push(f"}} {rstruct};\n")
+            ret_c = rstruct
+        }
+
+        let cc_attr = if f.cc == types.CC_STDCALL {
+            "KOVA_STDCALL "
+        } else if f.cc == types.CC_WIN64 {
+            "KOVA_WIN64 "
+        } else {
+            ""
+        }
+
+        if plan.needs_sret {
+            tb.push(f"/* Kova-ABI bridge: multi-value return via hidden sret ({plan.sret_struct_bytes}B) */\n")
+            tb.push(f"void {cc_attr}{fname}({ret_c}* out_sret")
+            var ai = 0
+            while ai < len(f.param_tys) {
+                let pt_c = kir_ty_to_c99(f.param_tys[ai] as Int)
+                tb.push(f", {pt_c} arg{ai}")
+                ai += 1
+            }
+            tb.push(");\n")
+        } else {
+            tb.push(f"{ret_c} {cc_attr}{fname}(")
+            if len(f.param_tys) == 0 {
+                tb.push("void")
+            } else {
+                var ai = 0
+                while ai < len(f.param_tys) {
+                    if ai > 0 { tb.push(", ") }
+                    let pt_c = kir_ty_to_c99(f.param_tys[ai] as Int)
+                    tb.push(f"{pt_c} arg{ai}")
+                    ai += 1
+                }
+            }
+            tb.push(");\n")
+        }
+        i += 1
+    }
+
+    tb.push("\n#ifdef __cplusplus\n}\n#endif\n")
+    tb.push(f"#endif /* KOVA_ABI_{mname}_H */\n")
+    tb.finish()
+}

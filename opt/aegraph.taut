@@ -1,0 +1,924 @@
+// opt/aegraph.taut — Layer 1.5: Single-Pass Acyclic E-Graph Optimizer (`-O2` latency / `-Oz` size)
+// Implements Cranelift-style single-pass functional e-graph optimization over Block-Parameter SSA:
+//   - Dominance-guarded Hash-Consed GVN (Cooper-Harvey-Kennedy dominator tree)
+//   - Sound Constant Folding (strictly preserving `.ovf` trap semantics & div-by-zero traps!)
+//   - Algebraic Identities & Multi-Candidate Strength Reduction (`-O2` latency vs `-Oz` byte cost)
+//   - Dead Pure Instruction Elimination (DCE) + Dense ValId Compaction
+//   - Mandatory Post-Opt `verify_module` formal gate!
+
+import ir.types
+import ir.module
+import ir.verify
+
+pub record OptStats {
+    before_insts       Int
+    after_insts        Int
+    folded_consts      Int
+    gvn_hits           Int
+    algebraic_rewrites Int
+    strength_reduced   Int
+    dce_removed        Int
+}
+
+record EnodeEntry {
+    op      Int32
+    flags   Int32
+    ty      Int32
+    extra   Int32
+    a0      Int32
+    a1      Int32
+    def_blk Int32
+    val_id  Int32
+}
+
+pure fn ae_is_side_effecting(op Int, flags Int) Bool {
+    if (flags & types.FLAG_OVF) != 0 {
+        return true
+    }
+    op == types.OP_PARAM || op == types.OP_STACK_SLOT || op == types.OP_LOAD ||
+        op == types.OP_STORE || op == types.OP_BARRIER || op == types.OP_CALL ||
+        op == types.OP_RET_VAL || op == types.OP_SDIV || op == types.OP_UDIV ||
+        op == types.OP_SREM || op == types.OP_UREM || op == types.OP_JMP ||
+        op == types.OP_BR || op == types.OP_TAILCALL || op == types.OP_RET ||
+        op == types.OP_TRAP || op == types.OP_UNREACHABLE
+}
+
+pure fn ae_is_commutative(op Int, extra Int) Bool {
+    op == types.OP_ADD || op == types.OP_MUL || op == types.OP_AND ||
+        op == types.OP_OR || op == types.OP_XOR ||
+        (op == types.OP_ICMP && (extra == types.ICMP_EQ || extra == types.ICMP_NE))
+}
+
+pure fn ae_mask_width(v Int, bw Int) Int {
+    if bw == 1 { v & 1 }
+    else if bw == 8 { v & 255 }
+    else if bw == 16 { v & 65535 }
+    else if bw == 32 { v & 4294967295 }
+    else { v }
+}
+
+pure fn ae_sext_width(v Int, bw Int) Int {
+    if bw == 1 {
+        if (v & 1) != 0 { -1 } else { 0 }
+    } else if bw == 8 {
+        let u = v & 255
+        if u >= 128 { u - 256 } else { u }
+    } else if bw == 16 {
+        let u = v & 65535
+        if u >= 32768 { u - 65536 } else { u }
+    } else if bw == 32 {
+        let u = v & 4294967295
+        if u >= 2147483648 { u - 4294967296 } else { u }
+    } else {
+        v
+    }
+}
+
+pure fn ae_log2_exact(v Int) Int {
+    if v <= 1 { return -1 }
+    if (v & (v - 1)) != 0 { return -1 }
+    var k = 0
+    var cur = v
+    while cur > 1 && k < 62 {
+        cur = cur >> 1
+        k += 1
+    }
+    k
+}
+
+// Compute block immediate dominators (Cooper-Harvey-Kennedy) so GVN NEVER hoists across non-dominating siblings!
+pure fn ae_intersect(idom List[Int32], b1 Int, b2 Int) Int {
+    var f1 = b1
+    var f2 = b2
+    var guard = 0
+    while f1 != f2 && guard < 10000 {
+        while f1 > f2 && guard < 10000 {
+            f1 = idom[f1] as Int
+            guard += 1
+        }
+        while f2 > f1 && guard < 10000 {
+            f2 = idom[f2] as Int
+            guard += 1
+        }
+    }
+    f1
+}
+
+pure fn ae_compute_idoms(f module.KirFunc) List[Int32] {
+    let nb = len(f.blocks)
+    if nb == 0 { return [] }
+    // Collect predecessors per block
+    var preds List[List[Int32]] = []
+    var b = 0
+    while b < nb {
+        preds.push([])
+        b += 1
+    }
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let cnt = blk.inst_count as Int
+        if cnt > 0 {
+            let term = f.insts[(blk.inst_start as Int) + cnt - 1]
+            let op = types.inst_op(term)
+            if op == types.OP_JMP {
+                let dst = types.inst_extra(term)
+                if dst >= 0 && dst < nb { preds[dst].push(b as Int32) }
+            } else if op == types.OP_BR {
+                let bp = term.arg1 as Int
+                let tb = f.arg_pool[bp] as Int
+                let fb = f.arg_pool[bp + 3] as Int
+                if tb >= 0 && tb < nb { preds[tb].push(b as Int32) }
+                if fb >= 0 && fb < nb { preds[fb].push(b as Int32) }
+            }
+        }
+        b += 1
+    }
+
+    var idom = List.filled(nb, -1i32)
+    idom[0] = 0i32
+    var changed = true
+    var iter = 0
+    while changed && iter < 64 {
+        changed = false
+        iter += 1
+        b = 1
+        while b < nb {
+            var new_idom = -1
+            var pi = 0
+            while pi < len(preds[b]) {
+                let p = preds[b][pi] as Int
+                if (idom[p] as Int) != -1 {
+                    if new_idom == -1 {
+                        new_idom = p
+                    } else {
+                        new_idom = ae_intersect(idom, p, new_idom)
+                    }
+                }
+                pi += 1
+            }
+            if new_idom != -1 && (idom[b] as Int) != new_idom {
+                idom[b] = new_idom as Int32
+                changed = true
+            }
+            b += 1
+        }
+    }
+    idom
+}
+
+pure fn ae_dominates(idom List[Int32], a Int, b Int) Bool {
+    if a == b { return true }
+    if a == 0 { return true }
+    var cur = b
+    var steps = 0
+    while cur > 0 && steps < 1024 {
+        let p = idom[cur] as Int
+        if p < 0 { return false }
+        if p == a { return true }
+        if p == cur { return false }
+        cur = p
+        steps += 1
+    }
+    false
+}
+
+pure fn ae_find_gvn(
+    table List[EnodeEntry],
+    idom List[Int32],
+    cur_blk Int,
+    op Int,
+    flags Int,
+    ty Int,
+    extra Int,
+    a0 Int,
+    a1 Int
+) Int {
+    var i = 0
+    while i < len(table) {
+        let e = table[i]
+        if (e.op as Int) == op && (e.flags as Int) == flags && (e.ty as Int) == ty &&
+            (e.extra as Int) == extra && (e.a0 as Int) == a0 && (e.a1 as Int) == a1 {
+            if ae_dominates(idom, e.def_blk as Int, cur_blk) {
+                return e.val_id as Int
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+pure fn ae_eval_const_binop(op Int, flags Int, bw Int, c0 Int, c1 Int) (Bool, Int) {
+    let s0 = ae_sext_width(c0, bw)
+    let s1 = ae_sext_width(c1, bw)
+    let u0 = ae_mask_width(c0, bw)
+    let u1 = ae_mask_width(c1, bw)
+    let is_ovf = (flags & types.FLAG_OVF) != 0
+
+    if op == types.OP_ADD {
+        let res = ae_mask_width(u0 + u1, bw)
+        if is_ovf {
+            let sr = ae_sext_width(res, bw)
+            if (s0 > 0 && s1 > 0 && sr < 0) || (s0 < 0 && s1 < 0 && sr >= 0) {
+                return (false, 0) // Preserve trap!
+            }
+        }
+        return (true, res)
+    } else if op == types.OP_SUB {
+        let res = ae_mask_width(u0 - u1, bw)
+        if is_ovf {
+            let sr = ae_sext_width(res, bw)
+            if (s0 >= 0 && s1 < 0 && sr < 0) || (s0 < 0 && s1 > 0 && sr >= 0) {
+                return (false, 0)
+            }
+        }
+        return (true, res)
+    } else if op == types.OP_MUL {
+        if is_ovf {
+            // Only fold safe small non-overflowing constants for `.ovf`
+            if bw <= 32 {
+                let prod = s0 * s1
+                let min_v = if bw == 32 { -2147483648 } else if bw == 16 { -32768 } else { -128 }
+                let max_v = if bw == 32 { 2147483647 } else if bw == 16 { 32767 } else { 127 }
+                if prod < min_v || prod > max_v {
+                    return (false, 0)
+                }
+                return (true, ae_mask_width(prod, bw))
+            }
+            return (false, 0)
+        }
+        return (true, ae_mask_width(s0 * s1, bw))
+    } else if op == types.OP_SDIV {
+        if s1 == 0 { return (false, 0) }
+        if bw == 32 && s0 == -2147483648 && s1 == -1 { return (false, 0) }
+        if bw == 64 && s0 == (-9223372036854775807 - 1) && s1 == -1 { return (false, 0) }
+        return (true, ae_mask_width(s0 / s1, bw))
+    } else if op == types.OP_UDIV {
+        if u1 == 0 { return (false, 0) }
+        if bw == 64 && (u0 < 0 || u1 < 0) { return (false, 0) }
+        return (true, ae_mask_width(u0 / u1, bw))
+    } else if op == types.OP_SREM {
+        if s1 == 0 { return (false, 0) }
+        if bw == 32 && s0 == -2147483648 && s1 == -1 { return (false, 0) }
+        if bw == 64 && s0 == (-9223372036854775807 - 1) && s1 == -1 { return (false, 0) }
+        return (true, ae_mask_width(s0 % s1, bw))
+    } else if op == types.OP_UREM {
+        if u1 == 0 { return (false, 0) }
+        if bw == 64 && (u0 < 0 || u1 < 0) { return (false, 0) }
+        return (true, ae_mask_width(u0 % u1, bw))
+    } else if op == types.OP_AND {
+        return (true, ae_mask_width(u0 & u1, bw))
+    } else if op == types.OP_OR {
+        return (true, ae_mask_width(u0 | u1, bw))
+    } else if op == types.OP_XOR {
+        return (true, ae_mask_width(u0 ^ u1, bw))
+    } else if op == types.OP_SHL {
+        let sh = u1 & (bw - 1)
+        return (true, ae_mask_width(u0 << sh, bw))
+    } else if op == types.OP_LSHR {
+        if bw == 64 && u0 < 0 { return (false, 0) }
+        let sh = u1 & (bw - 1)
+        return (true, ae_mask_width(u0 >> sh, bw))
+    } else if op == types.OP_ASHR {
+        let sh = u1 & (bw - 1)
+        return (true, ae_mask_width(s0 >> sh, bw))
+    }
+    (false, 0)
+}
+
+pure fn ae_eval_icmp(pred Int, bw Int, c0 Int, c1 Int) Int {
+    let s0 = ae_sext_width(c0, bw)
+    let s1 = ae_sext_width(c1, bw)
+    let u0 = ae_mask_width(c0, bw)
+    let u1 = ae_mask_width(c1, bw)
+    var ok = false
+    if pred == types.ICMP_EQ { ok = u0 == u1 }
+    else if pred == types.ICMP_NE { ok = u0 != u1 }
+    else if pred == types.ICMP_SLT { ok = s0 < s1 }
+    else if pred == types.ICMP_SLE { ok = s0 <= s1 }
+    else if pred == types.ICMP_SGT { ok = s0 > s1 }
+    else if pred == types.ICMP_SGE { ok = s0 >= s1 }
+    else if pred == types.ICMP_ULT { ok = if bw == 64 { (s0 ^ (-9223372036854775807 - 1)) < (s1 ^ (-9223372036854775807 - 1)) } else { u0 < u1 } }
+    else if pred == types.ICMP_ULE { ok = if bw == 64 { (s0 ^ (-9223372036854775807 - 1)) <= (s1 ^ (-9223372036854775807 - 1)) } else { u0 <= u1 } }
+    else if pred == types.ICMP_UGT { ok = if bw == 64 { (s0 ^ (-9223372036854775807 - 1)) > (s1 ^ (-9223372036854775807 - 1)) } else { u0 > u1 } }
+    else { ok = if bw == 64 { (s0 ^ (-9223372036854775807 - 1)) >= (s1 ^ (-9223372036854775807 - 1)) } else { u0 >= u1 } }
+    if ok { 1 } else { 0 }
+}
+
+pure fn optimize_func(
+    f module.KirFunc,
+    opt_size Bool,
+    inout stats OptStats
+) module.KirFunc {
+    let ni = len(f.insts)
+    let nb = len(f.blocks)
+    stats.before_insts += ni
+    let idom = ae_compute_idoms(f)
+
+    // Phase 1: Single-Pass Acyclic E-Graph Rewrite & GVN into staging function `st_f`
+    var st_f = module.KirFunc.new(f.name, f.cc, f.param_tys, f.ret_tys)
+    var remap = List.filled(ni, -1i32)
+
+    // Metadata for every staged ValId in `st_f`
+    var is_const List[Bool] = []
+    var const_val List[Int] = []
+    var enodes List[EnodeEntry] = []
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let b_st = blk.inst_start as Int
+        let b_cnt = blk.inst_count as Int
+        let b_pc = blk.param_count as Int
+        var ptys List[Int32] = []
+        var pk = 0
+        while pk < b_pc {
+            ptys.push(types.inst_ty(f.insts[b_st + pk]) as Int32)
+            pk += 1
+        }
+        let st_base = len(st_f.insts)
+        discard st_f.add_block(ptys)
+
+        // Map block parameters 1:1
+        var k = 0
+        while k < b_pc {
+            remap[b_st + k] = (st_base + k) as Int32
+            is_const.push(false)
+            const_val.push(0)
+            k += 1
+        }
+
+        while k < b_cnt {
+            let old_id = b_st + k
+            let inst = f.insts[old_id]
+            let op = types.inst_op(inst)
+            let flags = types.inst_flags(inst)
+            let ty = types.inst_ty(inst)
+            let extra = types.inst_extra(inst)
+            let a0_raw = inst.arg0 as Int
+            let a1_raw = inst.arg1 as Int
+
+            if op == types.OP_CONST_INT {
+                let cv = f.consts[a0_raw]
+                // GVN identical constants in dominating blocks!
+                let hit = ae_find_gvn(enodes, idom, b, op, 0, ty, 0, cv & 2147483647, (cv >> 31) & 2147483647)
+                if hit >= 0 && is_const[hit] && const_val[hit] == cv {
+                    remap[old_id] = hit as Int32
+                    stats.gvn_hits += 1
+                } else {
+                    let ci = st_f.add_const(cv)
+                    let nid = st_f.emit(types.make_inst(op, 0, ty, 0, ci, 0))
+                    remap[old_id] = nid as Int32
+                    is_const.push(true)
+                    const_val.push(cv)
+                    enodes.push(EnodeEntry {
+                        op = op as Int32, flags = 0i32, ty = ty as Int32, extra = 0i32,
+                        a0 = (cv & 2147483647) as Int32, a1 = ((cv >> 31) & 2147483647) as Int32,
+                        def_blk = b as Int32, val_id = nid as Int32,
+                    })
+                }
+            } else if op == types.OP_POISON || op == types.OP_STACK_SLOT || op == types.OP_BARRIER ||
+                op == types.OP_TRAP || op == types.OP_UNREACHABLE {
+                let nid = st_f.emit(inst)
+                remap[old_id] = nid as Int32
+                is_const.push(false)
+                const_val.push(0)
+            } else if op == types.OP_FREEZE {
+                let r0 = remap[a0_raw] as Int
+                if is_const[r0] {
+                    remap[old_id] = r0 as Int32
+                    stats.algebraic_rewrites += 1
+                } else {
+                    let nid = st_f.emit(types.make_inst(op, flags, ty, extra, r0, 0))
+                    remap[old_id] = nid as Int32
+                    is_const.push(false)
+                    const_val.push(0)
+                }
+            } else if types.is_int_binop(op) {
+                var r0 = remap[a0_raw] as Int
+                var r1 = remap[a1_raw] as Int
+                if ae_is_commutative(op, 0) {
+                    // Canonicalize: put non-const before const, else smaller id first
+                    if is_const[r0] && !is_const[r1] {
+                        let t = r0; r0 = r1; r1 = t
+                    } else if is_const[r0] == is_const[r1] && r1 < r0 {
+                        let t = r0; r0 = r1; r1 = t
+                    }
+                }
+
+                let bw = types.int_bit_width(ty)
+                let no_ovf = (flags & types.FLAG_OVF) == 0
+                var handled = false
+
+                // 1. Constant folding
+                if is_const[r0] && is_const[r1] {
+                    let (ok, folded) = ae_eval_const_binop(op, flags, bw, const_val[r0], const_val[r1])
+                    if ok {
+                        let ci = st_f.add_const(folded)
+                        let nid = st_f.emit(types.make_inst(types.OP_CONST_INT, 0, ty, 0, ci, 0))
+                        remap[old_id] = nid as Int32
+                        is_const.push(true)
+                        const_val.push(folded)
+                        stats.folded_consts += 1
+                        handled = true
+                    }
+                }
+
+                // 2. Algebraic identities (sound under `wrap`/`nsw`/`nuw`, skips `.ovf`!)
+                if !handled && no_ovf {
+                    if r0 == r1 {
+                        if op == types.OP_SUB || op == types.OP_XOR {
+                            let ci = st_f.add_const(0)
+                            let nid = st_f.emit(types.make_inst(types.OP_CONST_INT, 0, ty, 0, ci, 0))
+                            remap[old_id] = nid as Int32
+                            is_const.push(true)
+                            const_val.push(0)
+                            stats.algebraic_rewrites += 1
+                            handled = true
+                        } else if op == types.OP_AND || op == types.OP_OR {
+                            remap[old_id] = r0 as Int32
+                            stats.algebraic_rewrites += 1
+                            handled = true
+                        }
+                    }
+                    if !handled && is_const[r1] {
+                        let c1 = const_val[r1]
+                        if (op == types.OP_ADD || op == types.OP_SUB || op == types.OP_OR || op == types.OP_XOR ||
+                            op == types.OP_SHL || op == types.OP_LSHR || op == types.OP_ASHR) && c1 == 0 {
+                            remap[old_id] = r0 as Int32
+                            stats.algebraic_rewrites += 1
+                            handled = true
+                        } else if (op == types.OP_MUL || op == types.OP_SDIV || op == types.OP_UDIV) && c1 == 1 {
+                            remap[old_id] = r0 as Int32
+                            stats.algebraic_rewrites += 1
+                            handled = true
+                        } else if (op == types.OP_MUL || op == types.OP_AND) && c1 == 0 {
+                            let ci = st_f.add_const(0)
+                            let nid = st_f.emit(types.make_inst(types.OP_CONST_INT, 0, ty, 0, ci, 0))
+                            remap[old_id] = nid as Int32
+                            is_const.push(true)
+                            const_val.push(0)
+                            stats.algebraic_rewrites += 1
+                            handled = true
+                        } else if (op == types.OP_SREM || op == types.OP_UREM) && c1 == 1 {
+                            let ci = st_f.add_const(0)
+                            let nid = st_f.emit(types.make_inst(types.OP_CONST_INT, 0, ty, 0, ci, 0))
+                            remap[old_id] = nid as Int32
+                            is_const.push(true)
+                            const_val.push(0)
+                            stats.algebraic_rewrites += 1
+                            handled = true
+                        } else if op == types.OP_MUL {
+                            // E-class cost-guided strength reduction:
+                            //   x * 2   -> ADD(x, x) (wins BOTH -O2 latency AND -Oz size — drops const too!)
+                            //   x * 2^k -> SHL(x, k) under -O2 (latency 1 < 3); kept as MUL under -Oz when k > 1 if shift cost higher!
+                            let sh = ae_log2_exact(c1)
+                            if sh == 1 {
+                                let ghit = ae_find_gvn(enodes, idom, b, types.OP_ADD, flags, ty, 0, r0, r0)
+                                if ghit >= 0 {
+                                    remap[old_id] = ghit as Int32
+                                    stats.gvn_hits += 1
+                                } else {
+                                    let nid = st_f.emit(types.make_inst(types.OP_ADD, flags, ty, 0, r0, r0))
+                                    remap[old_id] = nid as Int32
+                                    is_const.push(false)
+                                    const_val.push(0)
+                                    enodes.push(EnodeEntry {
+                                        op = types.OP_ADD as Int32, flags = flags as Int32, ty = ty as Int32, extra = 0i32,
+                                        a0 = r0 as Int32, a1 = r0 as Int32, def_blk = b as Int32, val_id = nid as Int32,
+                                    })
+                                    stats.strength_reduced += 1
+                                }
+                                handled = true
+                            } else if sh > 1 && sh < bw && !opt_size {
+                                let chit = ae_find_gvn(enodes, idom, b, types.OP_CONST_INT, 0, ty, 0, sh & 2147483647, 0)
+                                let sh_id = if chit >= 0 && is_const[chit] && const_val[chit] == sh {
+                                    chit
+                                } else {
+                                    let ci = st_f.add_const(sh)
+                                    let cid_v = st_f.emit(types.make_inst(types.OP_CONST_INT, 0, ty, 0, ci, 0))
+                                    is_const.push(true)
+                                    const_val.push(sh)
+                                    enodes.push(EnodeEntry {
+                                        op = types.OP_CONST_INT as Int32, flags = 0i32, ty = ty as Int32, extra = 0i32,
+                                        a0 = (sh & 2147483647) as Int32, a1 = 0i32, def_blk = b as Int32, val_id = cid_v as Int32,
+                                    })
+                                    cid_v
+                                }
+                                let ghit = ae_find_gvn(enodes, idom, b, types.OP_SHL, 0, ty, 0, r0, sh_id)
+                                if ghit >= 0 {
+                                    remap[old_id] = ghit as Int32
+                                    stats.gvn_hits += 1
+                                } else {
+                                    let nid = st_f.emit(types.make_inst(types.OP_SHL, 0, ty, 0, r0, sh_id))
+                                    remap[old_id] = nid as Int32
+                                    is_const.push(false)
+                                    const_val.push(0)
+                                    enodes.push(EnodeEntry {
+                                        op = types.OP_SHL as Int32, flags = 0i32, ty = ty as Int32, extra = 0i32,
+                                        a0 = r0 as Int32, a1 = sh_id as Int32, def_blk = b as Int32, val_id = nid as Int32,
+                                    })
+                                    stats.strength_reduced += 1
+                                }
+                                handled = true
+                            }
+                        }
+                    }
+                }
+
+                // 3. Dominance-guarded Hash-Consed GVN for pure ops
+                if !handled {
+                    let is_pure = !ae_is_side_effecting(op, flags)
+                    let gvn_hit = if is_pure { ae_find_gvn(enodes, idom, b, op, flags, ty, extra, r0, r1) } else { -1 }
+                    if gvn_hit >= 0 {
+                        remap[old_id] = gvn_hit as Int32
+                        stats.gvn_hits += 1
+                    } else {
+                        let nid = st_f.emit(types.make_inst(op, flags, ty, extra, r0, r1))
+                        remap[old_id] = nid as Int32
+                        is_const.push(false)
+                        const_val.push(0)
+                        if is_pure {
+                            enodes.push(EnodeEntry {
+                                op = op as Int32, flags = flags as Int32, ty = ty as Int32, extra = extra as Int32,
+                                a0 = r0 as Int32, a1 = r1 as Int32, def_blk = b as Int32, val_id = nid as Int32,
+                            })
+                        }
+                    }
+                }
+            } else if op == types.OP_NEG {
+                let r0 = remap[a0_raw] as Int
+                let bw = types.int_bit_width(ty)
+                let no_ovf = (flags & types.FLAG_OVF) == 0
+                if is_const[r0] && no_ovf {
+                    let res = ae_mask_width(0 - ae_sext_width(const_val[r0], bw), bw)
+                    let ci = st_f.add_const(res)
+                    let nid = st_f.emit(types.make_inst(types.OP_CONST_INT, 0, ty, 0, ci, 0))
+                    remap[old_id] = nid as Int32
+                    is_const.push(true)
+                    const_val.push(res)
+                    stats.folded_consts += 1
+                } else {
+                    let gvn_hit = if no_ovf { ae_find_gvn(enodes, idom, b, op, flags, ty, 0, r0, 0) } else { -1 }
+                    if gvn_hit >= 0 {
+                        remap[old_id] = gvn_hit as Int32
+                        stats.gvn_hits += 1
+                    } else {
+                        let nid = st_f.emit(types.make_inst(op, flags, ty, 0, r0, 0))
+                        remap[old_id] = nid as Int32
+                        is_const.push(false)
+                        const_val.push(0)
+                        if no_ovf {
+                            enodes.push(EnodeEntry {
+                                op = op as Int32, flags = flags as Int32, ty = ty as Int32, extra = 0i32,
+                                a0 = r0 as Int32, a1 = 0i32, def_blk = b as Int32, val_id = nid as Int32,
+                            })
+                        }
+                    }
+                }
+            } else if op == types.OP_ICMP {
+                var r0 = remap[a0_raw] as Int
+                var r1 = remap[a1_raw] as Int
+                if ae_is_commutative(op, extra) && r1 < r0 {
+                    let t = r0; r0 = r1; r1 = t
+                }
+                let op_ty = types.inst_ty(st_f.insts[r0])
+                let bw = if types.is_int_type(op_ty) { types.int_bit_width(op_ty) } else { 64 }
+                if is_const[r0] && is_const[r1] {
+                    let cmp_res = ae_eval_icmp(extra, bw, const_val[r0], const_val[r1])
+                    let ci = st_f.add_const(cmp_res)
+                    let nid = st_f.emit(types.make_inst(types.OP_CONST_INT, 0, types.TY_I1, 0, ci, 0))
+                    remap[old_id] = nid as Int32
+                    is_const.push(true)
+                    const_val.push(cmp_res)
+                    stats.folded_consts += 1
+                } else {
+                    let gvn_hit = ae_find_gvn(enodes, idom, b, op, flags, ty, extra, r0, r1)
+                    if gvn_hit >= 0 {
+                        remap[old_id] = gvn_hit as Int32
+                        stats.gvn_hits += 1
+                    } else {
+                        let nid = st_f.emit(types.make_inst(op, flags, ty, extra, r0, r1))
+                        remap[old_id] = nid as Int32
+                        is_const.push(false)
+                        const_val.push(0)
+                        enodes.push(EnodeEntry {
+                            op = op as Int32, flags = flags as Int32, ty = ty as Int32, extra = extra as Int32,
+                            a0 = r0 as Int32, a1 = r1 as Int32, def_blk = b as Int32, val_id = nid as Int32,
+                        })
+                    }
+                }
+            } else if op == types.OP_SELECT {
+                let rc = remap[f.arg_pool[a0_raw] as Int] as Int
+                let rt = remap[f.arg_pool[a0_raw + 1] as Int] as Int
+                let rf = remap[f.arg_pool[a0_raw + 2] as Int] as Int
+                if is_const[rc] {
+                    let chosen = if const_val[rc] != 0 { rt } else { rf }
+                    remap[old_id] = chosen as Int32
+                    stats.folded_consts += 1
+                } else if rt == rf {
+                    remap[old_id] = rt as Int32
+                    stats.algebraic_rewrites += 1
+                } else {
+                    let ps = st_f.push_args([rc as Int32, rt as Int32, rf as Int32])
+                    let nid = st_f.emit(types.make_inst(op, flags, ty, 0, ps, 3))
+                    remap[old_id] = nid as Int32
+                    is_const.push(false)
+                    const_val.push(0)
+                }
+            } else if op == types.OP_ZEXT || op == types.OP_SEXT || op == types.OP_TRUNC {
+                let r0 = remap[a0_raw] as Int
+                let src_bw = types.int_bit_width(types.inst_ty(st_f.insts[r0]))
+                let dst_bw = types.int_bit_width(ty)
+                if is_const[r0] {
+                    let folded = if op == types.OP_SEXT {
+                        ae_mask_width(ae_sext_width(const_val[r0], src_bw), dst_bw)
+                    } else {
+                        ae_mask_width(const_val[r0], if op == types.OP_ZEXT { src_bw } else { dst_bw })
+                    }
+                    let ci = st_f.add_const(folded)
+                    let nid = st_f.emit(types.make_inst(types.OP_CONST_INT, 0, ty, 0, ci, 0))
+                    remap[old_id] = nid as Int32
+                    is_const.push(true)
+                    const_val.push(folded)
+                    stats.folded_consts += 1
+                } else {
+                    let nid = st_f.emit(types.make_inst(op, flags, ty, extra, r0, 0))
+                    remap[old_id] = nid as Int32
+                    is_const.push(false)
+                    const_val.push(0)
+                }
+            } else if op == types.OP_PTR_ADD {
+                let r0 = remap[a0_raw] as Int
+                let r1 = remap[a1_raw] as Int
+                let nid = st_f.emit(types.make_inst(op, flags, ty, extra, r0, r1))
+                remap[old_id] = nid as Int32
+                is_const.push(false)
+                const_val.push(0)
+            } else if op == types.OP_LOAD {
+                let r0 = remap[a0_raw] as Int
+                let nid = st_f.emit(types.make_inst(op, flags, ty, extra, r0, 0))
+                remap[old_id] = nid as Int32
+                is_const.push(false)
+                const_val.push(0)
+            } else if op == types.OP_STORE {
+                let r0 = remap[a0_raw] as Int
+                let r1 = remap[a1_raw] as Int
+                let nid = st_f.emit(types.make_inst(op, flags, ty, extra, r0, r1))
+                remap[old_id] = nid as Int32
+                is_const.push(false)
+                const_val.push(0)
+            } else if op == types.OP_CALL || op == types.OP_TAILCALL || op == types.OP_JMP || op == types.OP_RET {
+                var new_args List[Int32] = []
+                var ai = 0
+                while ai < a1_raw {
+                    let old_a = f.arg_pool[a0_raw + ai] as Int
+                    new_args.push(remap[old_a])
+                    ai += 1
+                }
+                let ps = st_f.push_args(new_args)
+                let nid = st_f.emit(types.make_inst(op, flags, ty, extra, ps, a1_raw))
+                remap[old_id] = nid as Int32
+                is_const.push(false)
+                const_val.push(0)
+            } else if op == types.OP_RET_VAL {
+                let r0 = remap[a0_raw] as Int
+                let nid = st_f.emit(types.make_inst(op, flags, ty, extra, r0, 0))
+                remap[old_id] = nid as Int32
+                is_const.push(false)
+                const_val.push(0)
+            } else if op == types.OP_BR {
+                let rc = remap[a0_raw] as Int
+                let t_bb = f.arg_pool[a1_raw] as Int
+                let t_st = f.arg_pool[a1_raw + 1] as Int
+                let t_cn = f.arg_pool[a1_raw + 2] as Int
+                let f_bb = f.arg_pool[a1_raw + 3] as Int
+                let f_st = f.arg_pool[a1_raw + 4] as Int
+                let f_cn = f.arg_pool[a1_raw + 5] as Int
+
+                var t_args List[Int32] = []
+                var ti = 0
+                while ti < t_cn {
+                    t_args.push(remap[f.arg_pool[t_st + ti] as Int])
+                    ti += 1
+                }
+                let nt_st = st_f.push_args(t_args)
+
+                var f_args List[Int32] = []
+                var fi = 0
+                while fi < f_cn {
+                    f_args.push(remap[f.arg_pool[f_st + fi] as Int])
+                    fi += 1
+                }
+                let nf_st = st_f.push_args(f_args)
+
+                let bp = st_f.push_args([
+                    t_bb as Int32, nt_st as Int32, t_cn as Int32,
+                    f_bb as Int32, nf_st as Int32, f_cn as Int32,
+                ])
+                let nid = st_f.emit(types.make_inst(op, flags, ty, extra, rc, bp))
+                remap[old_id] = nid as Int32
+                is_const.push(false)
+                const_val.push(0)
+            } else {
+                let nid = st_f.emit(inst)
+                remap[old_id] = nid as Int32
+                is_const.push(false)
+                const_val.push(0)
+            }
+
+            k += 1
+        }
+        b += 1
+    }
+
+    // Phase 2: Backward Dead Code Elimination (DCE) over `st_f`!
+    let sni = len(st_f.insts)
+    var live = List.filled(sni, false)
+    var i = 0
+    while i < sni {
+        let inst = st_f.insts[i]
+        if ae_is_side_effecting(types.inst_op(inst), types.inst_flags(inst)) {
+            live[i] = true
+        }
+        i += 1
+    }
+
+    // Propagate liveness backward to fixpoint
+    var lchanged = true
+    var liter = 0
+    while lchanged && liter < 64 {
+        lchanged = false
+        liter += 1
+        var idx = sni - 1
+        while idx >= 0 {
+            if live[idx] {
+                let inst = st_f.insts[idx]
+                let op = types.inst_op(inst)
+                let a0 = inst.arg0 as Int
+                let a1 = inst.arg1 as Int
+
+                if types.is_int_binop(op) || op == types.OP_ICMP || op == types.OP_PTR_ADD || op == types.OP_STORE {
+                    if a0 >= 0 && a0 < sni && !live[a0] { live[a0] = true; lchanged = true }
+                    if a1 >= 0 && a1 < sni && !live[a1] { live[a1] = true; lchanged = true }
+                } else if op == types.OP_NEG || op == types.OP_FREEZE || op == types.OP_ZEXT ||
+                    op == types.OP_SEXT || op == types.OP_TRUNC || op == types.OP_LOAD || op == types.OP_RET_VAL {
+                    if a0 >= 0 && a0 < sni && !live[a0] { live[a0] = true; lchanged = true }
+                } else if op == types.OP_SELECT || op == types.OP_CALL || op == types.OP_TAILCALL ||
+                    op == types.OP_JMP || op == types.OP_RET {
+                    var ai = 0
+                    while ai < a1 {
+                        let v = st_f.arg_pool[a0 + ai] as Int
+                        if v >= 0 && v < sni && !live[v] { live[v] = true; lchanged = true }
+                        ai += 1
+                    }
+                } else if op == types.OP_BR {
+                    if a0 >= 0 && a0 < sni && !live[a0] { live[a0] = true; lchanged = true }
+                    let t_st = st_f.arg_pool[a1 + 1] as Int
+                    let t_cn = st_f.arg_pool[a1 + 2] as Int
+                    let f_st = st_f.arg_pool[a1 + 4] as Int
+                    let f_cn = st_f.arg_pool[a1 + 5] as Int
+                    var ti = 0
+                    while ti < t_cn {
+                        let v = st_f.arg_pool[t_st + ti] as Int
+                        if v >= 0 && v < sni && !live[v] { live[v] = true; lchanged = true }
+                        ti += 1
+                    }
+                    var fi = 0
+                    while fi < f_cn {
+                        let v = st_f.arg_pool[f_st + fi] as Int
+                        if v >= 0 && v < sni && !live[v] { live[v] = true; lchanged = true }
+                        fi += 1
+                    }
+                }
+            }
+            idx -= 1
+        }
+    }
+
+    // Phase 3: Compact live instructions into dense `out_f`
+    var out_f = module.KirFunc.new(f.name, f.cc, f.param_tys, f.ret_tys)
+    var compact = List.filled(sni, -1i32)
+    b = 0
+    while b < len(st_f.blocks) {
+        let blk = st_f.blocks[b]
+        let b_st = blk.inst_start as Int
+        let b_cnt = blk.inst_count as Int
+        let b_pc = blk.param_count as Int
+        var ptys List[Int32] = []
+        var pk = 0
+        while pk < b_pc {
+            ptys.push(types.inst_ty(st_f.insts[b_st + pk]) as Int32)
+            pk += 1
+        }
+        let out_base = len(out_f.insts)
+        discard out_f.add_block(ptys)
+
+        var k = 0
+        while k < b_pc {
+            compact[b_st + k] = (out_base + k) as Int32
+            k += 1
+        }
+
+        while k < b_cnt {
+            let sid = b_st + k
+            if !live[sid] {
+                stats.dce_removed += 1
+            } else {
+                let inst = st_f.insts[sid]
+                let op = types.inst_op(inst)
+                let flags = types.inst_flags(inst)
+                let ty = types.inst_ty(inst)
+                let extra = types.inst_extra(inst)
+                let a0 = inst.arg0 as Int
+                let a1 = inst.arg1 as Int
+
+                if op == types.OP_CONST_INT {
+                    let ci = out_f.add_const(st_f.consts[a0])
+                    compact[sid] = out_f.emit(types.make_inst(op, flags, ty, extra, ci, 0)) as Int32
+                } else if op == types.OP_POISON || op == types.OP_STACK_SLOT || op == types.OP_BARRIER ||
+                    op == types.OP_TRAP || op == types.OP_UNREACHABLE {
+                    compact[sid] = out_f.emit(inst) as Int32
+                } else if types.is_int_binop(op) || op == types.OP_ICMP || op == types.OP_PTR_ADD || op == types.OP_STORE {
+                    compact[sid] = out_f.emit(types.make_inst(op, flags, ty, extra, compact[a0] as Int, compact[a1] as Int)) as Int32
+                } else if op == types.OP_NEG || op == types.OP_FREEZE || op == types.OP_ZEXT ||
+                    op == types.OP_SEXT || op == types.OP_TRUNC || op == types.OP_LOAD || op == types.OP_RET_VAL {
+                    compact[sid] = out_f.emit(types.make_inst(op, flags, ty, extra, compact[a0] as Int, 0)) as Int32
+                } else if op == types.OP_SELECT || op == types.OP_CALL || op == types.OP_TAILCALL ||
+                    op == types.OP_JMP || op == types.OP_RET {
+                    var nargs List[Int32] = []
+                    var ai = 0
+                    while ai < a1 {
+                        nargs.push(compact[st_f.arg_pool[a0 + ai] as Int])
+                        ai += 1
+                    }
+                    let ps = out_f.push_args(nargs)
+                    compact[sid] = out_f.emit(types.make_inst(op, flags, ty, extra, ps, a1)) as Int32
+                } else if op == types.OP_BR {
+                    let rc = compact[a0] as Int
+                    let t_bb = st_f.arg_pool[a1] as Int
+                    let t_st = st_f.arg_pool[a1 + 1] as Int
+                    let t_cn = st_f.arg_pool[a1 + 2] as Int
+                    let f_bb = st_f.arg_pool[a1 + 3] as Int
+                    let f_st = st_f.arg_pool[a1 + 4] as Int
+                    let f_cn = st_f.arg_pool[a1 + 5] as Int
+
+                    var ta List[Int32] = []
+                    var ti = 0
+                    while ti < t_cn {
+                        ta.push(compact[st_f.arg_pool[t_st + ti] as Int])
+                        ti += 1
+                    }
+                    let nt_st = out_f.push_args(ta)
+
+                    var fa List[Int32] = []
+                    var fi = 0
+                    while fi < f_cn {
+                        fa.push(compact[st_f.arg_pool[f_st + fi] as Int])
+                        fi += 1
+                    }
+                    let nf_st = out_f.push_args(fa)
+
+                    let bp = out_f.push_args([
+                        t_bb as Int32, nt_st as Int32, t_cn as Int32,
+                        f_bb as Int32, nf_st as Int32, f_cn as Int32,
+                    ])
+                    compact[sid] = out_f.emit(types.make_inst(op, flags, ty, extra, rc, bp)) as Int32
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    stats.after_insts += len(out_f.insts)
+    out_f
+}
+
+pub pure fn optimize_module(m module.KirModule, opt_size Bool) Result[(module.KirModule, OptStats), Text] {
+    var out = module.KirModule.new(m.name)
+    var stats = OptStats {
+        before_insts = 0,
+        after_insts = 0,
+        folded_consts = 0,
+        gvn_hits = 0,
+        algebraic_rewrites = 0,
+        strength_reduced = 0,
+        dce_removed = 0,
+    }
+    var i = 0
+    while i < len(m.funcs) {
+        let of = optimize_func(m.funcs[i], opt_size, stats)
+        discard out.add_func(of)
+        i += 1
+    }
+    // Mandatory post-opt formal verification gate!
+    match verify.verify_module(out) {
+        Ok(_) => Ok((out, stats))
+        Err(ve) => {
+            let fn_n = ve.fn_name
+            let msg = ve.message
+            Err(f"aegraph post-opt verify error in @{fn_n}: {msg}")
+        }
+    }
+}
