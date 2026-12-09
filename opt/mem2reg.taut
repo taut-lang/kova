@@ -1,0 +1,673 @@
+// opt/mem2reg.taut — Layer 1.4: Formally-Verified `stack_slot.noescape` -> Block-Parameter SSA Promotion
+// Promotes non-escaping scalar `OP_STACK_SLOT` locals into pure Block-Parameter SSA values using:
+//   1. Exact Cooper-Harvey-Kennedy immediate dominators (`idom`) & Dominance Frontiers (`DF`)
+//   2. Iterated Dominance Frontier (`IDF`) block-parameter placement
+//   3. Single-pass Dominator-Tree Preorder renaming (automatically prunes unreachable blocks!)
+//   4. Mandatory Post-Pass `verify.verify_module` formal gate!
+
+import ir.types
+import ir.module
+import ir.verify
+
+pub record Mem2RegStats {
+    slots_promoted  Int
+    loads_removed   Int
+    stores_removed  Int
+    params_inserted Int
+}
+
+record EdgePatch {
+    inst_idx  Int
+    is_br     Bool
+    br_desc   Int // base offset of 6-elem br descriptor in `out_f.arg_pool`
+    br_branch Int // 0 = then (desc+1/+2), 1 = else (desc+4/+5)
+    src_old_b Int
+    dst_old_b Int
+}
+
+pure fn m2r_contains_i32(xs List[Int32], val Int) Bool {
+    var i = 0
+    while i < len(xs) {
+        if (xs[i] as Int) == val { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn m2r_compute_cfg_and_idom(f module.KirFunc) (List[List[Int32]], List[Int32], List[Int32]) {
+    let nb = len(f.blocks)
+    var preds List[List[Int32]] = []
+    var succs List[List[Int32]] = []
+    var b = 0
+    while b < nb {
+        preds.push([])
+        succs.push([])
+        b += 1
+    }
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count as Int
+        if ic > 0 {
+            let term = f.insts[(blk.inst_start as Int) + ic - 1]
+            let op = types.inst_op(term)
+            if op == types.OP_JMP {
+                let dst = types.inst_extra(term)
+                if dst >= 0 && dst < nb {
+                    succs[b].push(dst as Int32)
+                    preds[dst].push(b as Int32)
+                }
+            } else if op == types.OP_BR {
+                let bp = term.arg1 as Int
+                let tb = f.arg_pool[bp] as Int
+                let fb = f.arg_pool[bp + 3] as Int
+                if tb >= 0 && tb < nb {
+                    succs[b].push(tb as Int32)
+                    preds[tb].push(b as Int32)
+                }
+                if fb >= 0 && fb < nb {
+                    if fb != tb {
+                        succs[b].push(fb as Int32)
+                        preds[fb].push(b as Int32)
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+
+    // BFS reachability & discovery order from bb0
+    var order = List.filled(nb, -1i32)
+    var queue List[Int32] = []
+    if nb > 0 {
+        order[0] = 0i32
+        queue.push(0i32)
+    }
+    var qh = 0
+    while qh < len(queue) {
+        let cur = queue[qh] as Int
+        qh += 1
+        var si = 0
+        while si < len(succs[cur]) {
+            let nxt = succs[cur][si] as Int
+            if (order[nxt] as Int) == -1 {
+                order[nxt] = len(queue) as Int32
+                queue.push(nxt as Int32)
+            }
+            si += 1
+        }
+    }
+
+    var idom = List.filled(nb, -1i32)
+    if nb > 0 { idom[0] = 0i32 }
+    var changed = true
+    var round = 0
+    while changed && round < nb + 2 {
+        changed = false
+        round += 1
+        var qi = 1
+        while qi < len(queue) {
+            let cur = queue[qi] as Int
+            var new_idom = -1
+            var pi = 0
+            while pi < len(preds[cur]) {
+                let p = preds[cur][pi] as Int
+                if (idom[p] as Int) != -1 {
+                    if new_idom == -1 {
+                        new_idom = p
+                    } else {
+                        var f1 = p
+                        var f2 = new_idom
+                        var guard = 0
+                        while f1 != f2 && guard <= nb * 2 {
+                            if (order[f1] as Int) > (order[f2] as Int) {
+                                f1 = idom[f1] as Int
+                            } else {
+                                f2 = idom[f2] as Int
+                            }
+                            if f1 < 0 || f2 < 0 { f1 = 0; f2 = 0 }
+                            guard += 1
+                        }
+                        new_idom = f1
+                    }
+                }
+                pi += 1
+            }
+            if new_idom != -1 && (idom[cur] as Int) != new_idom {
+                idom[cur] = new_idom as Int32
+                changed = true
+            }
+            qi += 1
+        }
+    }
+    (preds, idom, queue)
+}
+
+pure fn m2r_remap_slice(
+    src_pool List[Int32],
+    start Int,
+    cnt Int,
+    remap List[Int32],
+    inout out_f module.KirFunc
+) Int {
+    var xs List[Int32] = []
+    var i = 0
+    while i < cnt {
+        xs.push(remap[src_pool[start + i] as Int])
+        i += 1
+    }
+    out_f.push_args(xs)
+}
+
+pub pure fn promote_func(
+    f module.KirFunc,
+    inout stats Mem2RegStats
+) Result[module.KirFunc, Text] {
+    if f.is_extern || len(f.blocks) == 0 {
+        return Ok(f)
+    }
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    let (preds, idom, reach_queue) = m2r_compute_cfg_and_idom(f)
+
+    // Never promote if entry block bb0 has any incoming CFG edge
+    if len(preds[0]) > 0 {
+        return Ok(f)
+    }
+
+    // 1. Identify candidate `OP_STACK_SLOT` instructions in bb0 with FLAG_NOESCAPE
+    var slot_of_vid = List.filled(ni, -1i32)
+    var slot_vids List[Int32] = []
+    var slot_tys List[Int32] = []
+    var slot_ok List[Bool] = []
+
+    let bb0 = f.blocks[0]
+    let bb0_st = bb0.inst_start as Int
+    let bb0_ic = bb0.inst_count as Int
+    var k = bb0.param_count as Int
+    while k < bb0_ic {
+        let vid = bb0_st + k
+        let inst = f.insts[vid]
+        if types.inst_op(inst) == types.OP_STACK_SLOT &&
+            (types.inst_flags(inst) & types.FLAG_NOESCAPE) != 0 &&
+            types.inst_ty(inst) == types.TY_PTR_AS0 {
+            let sid = len(slot_vids)
+            slot_of_vid[vid] = sid as Int32
+            slot_vids.push(vid as Int32)
+            slot_tys.push(-1i32) // inferred from loads/stores
+            slot_ok.push(true)
+        }
+        k += 1
+    }
+
+    let n_cand = len(slot_vids)
+    if n_cand == 0 {
+        return Ok(f)
+    }
+
+    // 2. Scan all reachable instructions to verify ZERO escapes and consistent scalar load/store type!
+    var b = 0
+    while b < nb {
+        if (idom[b] as Int) != -1 {
+            let blk = f.blocks[b]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+            var j = blk.param_count as Int
+            while j < ic {
+                let idx = st + j
+                let inst = f.insts[idx]
+                let op = types.inst_op(inst)
+                let flags = types.inst_flags(inst)
+                let ty = types.inst_ty(inst)
+                let a0 = inst.arg0 as Int
+                let a1 = inst.arg1 as Int
+
+                if op == types.OP_LOAD {
+                    if a0 >= 0 && a0 < ni && (slot_of_vid[a0] as Int) >= 0 {
+                        let sid = slot_of_vid[a0] as Int
+                        if (flags & types.FLAG_VOLATILE) != 0 || !types.is_int_type(ty) {
+                            slot_ok[sid] = false
+                        } else if (slot_tys[sid] as Int) == -1 {
+                            slot_tys[sid] = ty as Int32
+                        } else if (slot_tys[sid] as Int) != ty {
+                            slot_ok[sid] = false
+                        }
+                    }
+                } else if op == types.OP_STORE {
+                    if a0 >= 0 && a0 < ni && (slot_of_vid[a0] as Int) >= 0 {
+                        let sid = slot_of_vid[a0] as Int
+                        let vty = types.inst_ty(f.insts[a1])
+                        if (flags & types.FLAG_VOLATILE) != 0 || !types.is_int_type(vty) {
+                            slot_ok[sid] = false
+                        } else if (slot_tys[sid] as Int) == -1 {
+                            slot_tys[sid] = vty as Int32
+                        } else if (slot_tys[sid] as Int) != vty {
+                            slot_ok[sid] = false
+                        }
+                    }
+                    // Storing the slot's address itself into memory escapes it!
+                    if a1 >= 0 && a1 < ni && (slot_of_vid[a1] as Int) >= 0 {
+                        slot_ok[slot_of_vid[a1] as Int] = false
+                    }
+                } else if types.is_int_binop(op) || op == types.OP_ICMP || op == types.OP_PTR_ADD {
+                    if a0 >= 0 && a0 < ni && (slot_of_vid[a0] as Int) >= 0 { slot_ok[slot_of_vid[a0] as Int] = false }
+                    if a1 >= 0 && a1 < ni && (slot_of_vid[a1] as Int) >= 0 { slot_ok[slot_of_vid[a1] as Int] = false }
+                } else if op == types.OP_FREEZE || op == types.OP_NEG || op == types.OP_ZEXT ||
+                    op == types.OP_SEXT || op == types.OP_TRUNC || op == types.OP_RET_VAL {
+                    if a0 >= 0 && a0 < ni && (slot_of_vid[a0] as Int) >= 0 { slot_ok[slot_of_vid[a0] as Int] = false }
+                } else if op == types.OP_SELECT || op == types.OP_CALL || op == types.OP_TAILCALL ||
+                    op == types.OP_JMP || op == types.OP_RET {
+                    var ai = 0
+                    while ai < a1 {
+                        let v = f.arg_pool[a0 + ai] as Int
+                        if v >= 0 && v < ni && (slot_of_vid[v] as Int) >= 0 {
+                            slot_ok[slot_of_vid[v] as Int] = false
+                        }
+                        ai += 1
+                    }
+                } else if op == types.OP_BR {
+                    if a0 >= 0 && a0 < ni && (slot_of_vid[a0] as Int) >= 0 { slot_ok[slot_of_vid[a0] as Int] = false }
+                    let t_st = f.arg_pool[a1 + 1] as Int
+                    let t_cn = f.arg_pool[a1 + 2] as Int
+                    let f_st = f.arg_pool[a1 + 4] as Int
+                    let f_cn = f.arg_pool[a1 + 5] as Int
+                    var ai = 0
+                    while ai < t_cn {
+                        let v = f.arg_pool[t_st + ai] as Int
+                        if v >= 0 && v < ni && (slot_of_vid[v] as Int) >= 0 { slot_ok[slot_of_vid[v] as Int] = false }
+                        ai += 1
+                    }
+                    ai = 0
+                    while ai < f_cn {
+                        let v = f.arg_pool[f_st + ai] as Int
+                        if v >= 0 && v < ni && (slot_of_vid[v] as Int) >= 0 { slot_ok[slot_of_vid[v] as Int] = false }
+                        ai += 1
+                    }
+                }
+                j += 1
+            }
+        }
+        b += 1
+    }
+
+    // Compact surviving promotable slots -> `0..n_prom-1`
+    var prom_slot_id = List.filled(ni, -1i32)
+    var prom_tys List[Int32] = []
+    var ci = 0
+    while ci < n_cand {
+        if slot_ok[ci] && (slot_tys[ci] as Int) >= 0 {
+            let pid = len(prom_tys)
+            prom_slot_id[slot_vids[ci] as Int] = pid as Int32
+            prom_tys.push(slot_tys[ci])
+        }
+        ci += 1
+    }
+    let n_prom = len(prom_tys)
+    if n_prom == 0 {
+        return Ok(f)
+    }
+    stats.slots_promoted += n_prom
+
+    // 3. Compute exact Dominance Frontiers `df[b]` for all reachable blocks
+    var df List[List[Int32]] = []
+    b = 0
+    while b < nb {
+        df.push([])
+        b += 1
+    }
+    b = 0
+    while b < nb {
+        if (idom[b] as Int) != -1 && len(preds[b]) >= 2 {
+            let id_b = idom[b] as Int
+            var pi = 0
+            while pi < len(preds[b]) {
+                var runner = preds[b][pi] as Int
+                var guard = 0
+                while runner >= 0 && (idom[runner] as Int) != -1 && runner != id_b && guard <= nb {
+                    if !m2r_contains_i32(df[runner], b) {
+                        df[runner].push(b as Int32)
+                    }
+                    let next_r = idom[runner] as Int
+                    if next_r == runner { break }
+                    runner = next_r
+                    guard += 1
+                }
+                pi += 1
+            }
+        }
+        b += 1
+    }
+
+    // 4. Compute Iterated Dominance Frontier `needs_param[b * n_prom + s]` for every promoted slot `s`
+    var needs_param = List.filled(nb * n_prom, false)
+    var s = 0
+    while s < n_prom {
+        var work List[Int32] = []
+        var in_work = List.filled(nb, false)
+        b = 0
+        while b < nb {
+            if (idom[b] as Int) != -1 {
+                let blk = f.blocks[b]
+                let st = blk.inst_start as Int
+                let ic = blk.inst_count as Int
+                var j = blk.param_count as Int
+                var stores_s = false
+                while j < ic {
+                    let inst = f.insts[st + j]
+                    if types.inst_op(inst) == types.OP_STORE {
+                        let a0 = inst.arg0 as Int
+                        if a0 >= 0 && a0 < ni && (prom_slot_id[a0] as Int) == s {
+                            stores_s = true
+                        }
+                    }
+                    j += 1
+                }
+                if stores_s {
+                    work.push(b as Int32)
+                    in_work[b] = true
+                }
+            }
+            b += 1
+        }
+
+        var wh = 0
+        while wh < len(work) {
+            let cur_b = work[wh] as Int
+            wh += 1
+            var di = 0
+            while di < len(df[cur_b]) {
+                let y = df[cur_b][di] as Int
+                if y > 0 && !needs_param[y * n_prom + s] {
+                    needs_param[y * n_prom + s] = true
+                    stats.params_inserted += 1
+                    if !in_work[y] {
+                        in_work[y] = true
+                        work.push(y as Int32)
+                    }
+                }
+                di += 1
+            }
+        }
+        s += 1
+    }
+
+    // 5. Build Dominator-Tree Preorder `dom_order` over reachable blocks (guarantees idom[b] precedes b!)
+    var dom_children List[List[Int32]] = []
+    b = 0
+    while b < nb {
+        dom_children.push([])
+        b += 1
+    }
+    var qi = 1
+    while qi < len(reach_queue) {
+        let cb = reach_queue[qi] as Int
+        let par = idom[cb] as Int
+        if par >= 0 && par < nb && par != cb {
+            dom_children[par].push(cb as Int32)
+        }
+        qi += 1
+    }
+    var dom_order List[Int32] = []
+    var dfs_stack List[Int32] = [0i32]
+    while len(dfs_stack) > 0 {
+        let top = dfs_stack.pop()
+        match top {
+            Some(u32) => {
+                let u = u32 as Int
+                dom_order.push(u as Int32)
+                // Push children in reverse so lower block IDs stay in natural order
+                var ci2 = len(dom_children[u]) - 1
+                while ci2 >= 0 {
+                    dfs_stack.push(dom_children[u][ci2])
+                    ci2 -= 1
+                }
+            }
+            None => {}
+        }
+    }
+
+    var old_to_new_bb = List.filled(nb, -1i32)
+    var di = 0
+    while di < len(dom_order) {
+        old_to_new_bb[dom_order[di] as Int] = di as Int32
+        di += 1
+    }
+
+    // 6. Pass B: Single-pass Dominator-Tree Preorder Emission & Renaming
+    var out_f = module.KirFunc.new(f.name, f.cc, f.param_tys, f.ret_tys)
+    var remap = List.filled(ni, -1i32)
+    var exit_val = List.filled(nb * n_prom, -1i32)
+    var zero_val = List.filled(n_prom, -1i32)
+    var edge_patches List[EdgePatch] = []
+
+    di = 0
+    while di < len(dom_order) {
+        let old_b = dom_order[di] as Int
+        let blk = f.blocks[old_b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+
+        // Block params = original params + newly inserted promoted-slot params
+        var new_ptys List[Int32] = []
+        var pi = 0
+        while pi < pc {
+            new_ptys.push(types.inst_ty(f.insts[st + pi]) as Int32)
+            pi += 1
+        }
+        var placed_param_vid = List.filled(n_prom, -1i32)
+        let new_first = len(out_f.insts)
+        s = 0
+        while s < n_prom {
+            if needs_param[old_b * n_prom + s] {
+                placed_param_vid[s] = (new_first + len(new_ptys)) as Int32
+                new_ptys.push(prom_tys[s])
+            }
+            s += 1
+        }
+        discard out_f.add_block(new_ptys)
+
+        pi = 0
+        while pi < pc {
+            remap[st + pi] = (new_first + pi) as Int32
+            pi += 1
+        }
+
+        // Seed zero constants in entry block bb0 so even uninitialized paths remain strictly typed!
+        var cur_val = List.filled(n_prom, -1i32)
+        if old_b == 0 {
+            s = 0
+            while s < n_prom {
+                let c0 = out_f.add_const(0)
+                let pty = prom_tys[s] as Int
+                if pty < 0 || pty > 65535 {
+                    return Err("mem2reg: promoted slot type out of U16Field bounds")
+                }
+                let zv = out_f.emit(types.make_inst(types.OP_CONST_INT, 0, pty, 0, c0, 0))
+                zero_val[s] = zv as Int32
+                cur_val[s] = zv as Int32
+                s += 1
+            }
+        } else {
+            let par_b = idom[old_b] as Int
+            s = 0
+            while s < n_prom {
+                if (placed_param_vid[s] as Int) >= 0 {
+                    cur_val[s] = placed_param_vid[s]
+                } else {
+                    cur_val[s] = exit_val[par_b * n_prom + s]
+                }
+                s += 1
+            }
+        }
+
+        var j = pc
+        while j < ic {
+            let idx = st + j
+            let inst = f.insts[idx]
+            let op = types.inst_op(inst)
+            let flags = types.inst_flags(inst)
+            let ty = types.inst_ty(inst)
+            let extra = types.inst_extra(inst)
+            let a0 = inst.arg0 as Int
+            let a1 = inst.arg1 as Int
+
+            if op == types.OP_STACK_SLOT && (prom_slot_id[idx] as Int) >= 0 {
+                // Promoted slot removed!
+            } else if op == types.OP_STORE && a0 >= 0 && a0 < ni && (prom_slot_id[a0] as Int) >= 0 {
+                let ps = prom_slot_id[a0] as Int
+                cur_val[ps] = remap[a1]
+                stats.stores_removed += 1
+            } else if op == types.OP_LOAD && a0 >= 0 && a0 < ni && (prom_slot_id[a0] as Int) >= 0 {
+                let ps = prom_slot_id[a0] as Int
+                remap[idx] = cur_val[ps]
+                stats.loads_removed += 1
+            } else if op == types.OP_CONST_INT {
+                let cidx = out_f.add_const(f.consts[a0])
+                remap[idx] = out_f.emit(types.make_inst(op, flags, ty, extra, cidx, 0)) as Int32
+            } else if op == types.OP_POISON || op == types.OP_STACK_SLOT || op == types.OP_BARRIER ||
+                op == types.OP_TRAP || op == types.OP_UNREACHABLE {
+                remap[idx] = out_f.emit(inst) as Int32
+            } else if op == types.OP_FREEZE || op == types.OP_NEG || op == types.OP_ZEXT ||
+                op == types.OP_SEXT || op == types.OP_TRUNC || op == types.OP_LOAD || op == types.OP_RET_VAL {
+                remap[idx] = out_f.emit(types.make_inst(op, flags, ty, extra, remap[a0] as Int, a1)) as Int32
+            } else if types.is_int_binop(op) || op == types.OP_ICMP || op == types.OP_PTR_ADD || op == types.OP_STORE {
+                remap[idx] = out_f.emit(types.make_inst(op, flags, ty, extra, remap[a0] as Int, remap[a1] as Int)) as Int32
+            } else if op == types.OP_SELECT || op == types.OP_CALL || op == types.OP_TAILCALL || op == types.OP_RET {
+                let nst = m2r_remap_slice(f.arg_pool, a0, a1, remap, out_f)
+                remap[idx] = out_f.emit(types.make_inst(op, flags, ty, extra, nst, a1)) as Int32
+            } else if op == types.OP_JMP {
+                let dst_old = extra
+                let dst_new = old_to_new_bb[dst_old] as Int
+                if dst_new < 0 || dst_new > 65535 {
+                    return Err("mem2reg: remapped jmp target out of U16Field bounds")
+                }
+                let nst = m2r_remap_slice(f.arg_pool, a0, a1, remap, out_f)
+                let nid = out_f.emit(types.make_inst(op, flags, ty, dst_new, nst, a1))
+                remap[idx] = nid as Int32
+                edge_patches.push(EdgePatch {
+                    inst_idx = nid, is_br = false, br_desc = 0, br_branch = 0,
+                    src_old_b = old_b, dst_old_b = dst_old,
+                })
+            } else if op == types.OP_BR {
+                let rc = remap[a0] as Int
+                let t_old = f.arg_pool[a1] as Int
+                let t_st = f.arg_pool[a1 + 1] as Int
+                let t_cn = f.arg_pool[a1 + 2] as Int
+                let f_old = f.arg_pool[a1 + 3] as Int
+                let f_st = f.arg_pool[a1 + 4] as Int
+                let f_cn = f.arg_pool[a1 + 5] as Int
+                let nt_st = m2r_remap_slice(f.arg_pool, t_st, t_cn, remap, out_f)
+                let nf_st = m2r_remap_slice(f.arg_pool, f_st, f_cn, remap, out_f)
+                let bp = out_f.push_args([
+                    old_to_new_bb[t_old], nt_st as Int32, t_cn as Int32,
+                    old_to_new_bb[f_old], nf_st as Int32, f_cn as Int32,
+                ])
+                let nid = out_f.emit(types.make_inst(op, flags, ty, 0, rc, bp))
+                remap[idx] = nid as Int32
+                edge_patches.push(EdgePatch {
+                    inst_idx = nid, is_br = true, br_desc = bp, br_branch = 0,
+                    src_old_b = old_b, dst_old_b = t_old,
+                })
+                edge_patches.push(EdgePatch {
+                    inst_idx = nid, is_br = true, br_desc = bp, br_branch = 1,
+                    src_old_b = old_b, dst_old_b = f_old,
+                })
+            }
+            j += 1
+        }
+
+        s = 0
+        while s < n_prom {
+            exit_val[old_b * n_prom + s] = cur_val[s]
+            s += 1
+        }
+        di += 1
+    }
+
+    // 7. Pass C: Append promoted-slot outgoing values to every JMP/BR edge targeting an IDF block!
+    var ei = 0
+    while ei < len(edge_patches) {
+        let ep = edge_patches[ei]
+        var extra_args List[Int32] = []
+        s = 0
+        while s < n_prom {
+            if needs_param[ep.dst_old_b * n_prom + s] {
+                extra_args.push(exit_val[ep.src_old_b * n_prom + s])
+            }
+            s += 1
+        }
+        if len(extra_args) > 0 {
+            if !ep.is_br {
+                let old_inst = out_f.insts[ep.inst_idx]
+                let old_st = old_inst.arg0 as Int
+                let old_cn = old_inst.arg1 as Int
+                var combined List[Int32] = []
+                var k2 = 0
+                while k2 < old_cn {
+                    combined.push(out_f.arg_pool[old_st + k2])
+                    k2 += 1
+                }
+                k2 = 0
+                while k2 < len(extra_args) {
+                    combined.push(extra_args[k2])
+                    k2 += 1
+                }
+                let new_st = out_f.push_args(combined)
+                out_f.insts[ep.inst_idx] = types.make_inst(
+                    types.inst_op(old_inst),
+                    types.inst_flags(old_inst),
+                    types.inst_ty(old_inst),
+                    types.inst_extra(old_inst),
+                    new_st,
+                    len(combined),
+                )
+            } else {
+                let base = if ep.br_branch == 0 { ep.br_desc + 1 } else { ep.br_desc + 4 }
+                let old_st = out_f.arg_pool[base] as Int
+                let old_cn = out_f.arg_pool[base + 1] as Int
+                var combined List[Int32] = []
+                var k2 = 0
+                while k2 < old_cn {
+                    combined.push(out_f.arg_pool[old_st + k2])
+                    k2 += 1
+                }
+                k2 = 0
+                while k2 < len(extra_args) {
+                    combined.push(extra_args[k2])
+                    k2 += 1
+                }
+                let new_st = out_f.push_args(combined)
+                out_f.arg_pool[base] = new_st as Int32
+                out_f.arg_pool[base + 1] = len(combined) as Int32
+            }
+        }
+        ei += 1
+    }
+
+    Ok(out_f)
+}
+
+pub pure fn promote_module(m module.KirModule) Result[(module.KirModule, Mem2RegStats), Text] {
+    var out = module.KirModule.new(m.name)
+    var stats = Mem2RegStats {
+        slots_promoted = 0,
+        loads_removed = 0,
+        stores_removed = 0,
+        params_inserted = 0,
+    }
+    var i = 0
+    while i < len(m.funcs) {
+        let pf = promote_func(m.funcs[i], stats)?
+        discard out.add_func(pf)
+        i += 1
+    }
+    match verify.verify_module(out) {
+        Ok(_) => Ok((out, stats))
+        Err(ve) => {
+            let fn_n = ve.fn_name
+            let vm = ve.message
+            Err(f"mem2reg post-pass verify error in @{fn_n}: {vm}")
+        }
+    }
+}

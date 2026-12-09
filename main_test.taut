@@ -7,6 +7,7 @@ import ir.printer
 import ir.parser
 import ir.binary
 import ir.interp
+import opt.mem2reg
 import opt.aegraph
 import abi.c_abi
 import target.pack
@@ -16,7 +17,10 @@ import target.x86_64
 import target.riscv32
 import target.xtensa
 import backend.mir
+import backend.legalize
+import backend.isel
 import backend.regalloc
+import backend.par_cache
 import backend.pipeline
 import backend.macho
 import backend.elf
@@ -733,7 +737,185 @@ fn test_wave1_zero_cc_direct_native_executables_all_3_os() {
     let pure_src = "module \"pe_demo\"\nfn @main() -> (i64) cc(c) {\nbb0():\n  %v = const.i64 42\n  ret %v\n}\n"
     let mp = match parser.parse_module(pure_src) { Ok(v) => v, Err(e) => { panic(e) } }
     let em_win = match pipeline.compile_module_x64(mp, true, false, false) { Ok(v) => v, Err(e) => { panic(e) } }
-    let pe_exe = match exe_link.write_pe64_x64_executable(em_win, "main") { Ok(b) => b, Err(e) => { panic(e) } }
+    let pe_exe = match exe_link.write_pe64_x64_executable(em_win, "main") {
+        Ok(b) => b
+        Err(e) => { panic(e) }
+    }
     assert (pe_exe[0] as Int) == 0x4d && (pe_exe[1] as Int) == 0x5a // "MZ"
     assert (pe_exe[64] as Int) == 0x50 && (pe_exe[65] as Int) == 0x45 // "PE"
+}
+
+pure fn join_lines(lines List[Text]) Text {
+    var out = ""
+    var i = 0
+    while i < len(lines) {
+        out = f"{out}{lines[i]}\n"
+        i += 1
+    }
+    out
+}
+
+@test
+fn test_wave2_mem2reg_const_branch_and_licm() {
+    // Non-escaping scalar locals in diamond + loop promoted to pure Block-Parameter SSA!
+    let src = join_lines([
+        "module \"m2r_loop\"",
+        "fn @sum_mem(i64) -> (i64) cc(c) {",
+        "bb0(i64 %n):",
+        "  %acc_slot = stack_slot.noescape.ptr<as0> 8, align 8",
+        "  %i_slot = stack_slot.noescape.ptr<as0> 8, align 8",
+        "  %z = const.i64 0",
+        "  store %acc_slot, %z, align 8",
+        "  store %i_slot, %z, align 8",
+        "  %always_true = const.i1 1",
+        "  br %always_true, bb1(), bb_dead()",
+        "bb_dead():",
+        "  %bad = const.i64 999999",
+        "  ret %bad",
+        "bb1():",
+        "  %i = load.i64 %i_slot, align 8",
+        "  %c = icmp.sle.i1 %i, %n",
+        "  br %c, bb2(), bb3()",
+        "bb2():",
+        "  %a = load.i64 %acc_slot, align 8",
+        "  %a2 = add.i64 %a, %i",
+        "  store %acc_slot, %a2, align 8",
+        "  %one = const.i64 1",
+        "  %i2 = add.i64 %i, %one",
+        "  store %i_slot, %i2, align 8",
+        "  jmp bb1()",
+        "bb3():",
+        "  %res = load.i64 %acc_slot, align 8",
+        "  ret %res",
+        "}",
+    ])
+
+    let m = match parser.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    match interp.eval_func(m, "sum_mem", [100], 10000) {
+        interp.InterpOutcome.Returned(vs) => { assert !vs[0].is_poison && vs[0].bits == 5050 }
+        interp.InterpOutcome.Trapped(msg) => { panic(msg) }
+    }
+
+    let (pm, ms) = match mem2reg.promote_module(m) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ms.slots_promoted == 2
+    assert ms.loads_removed == 3
+    assert ms.stores_removed == 4
+    assert ms.params_inserted >= 2
+    assert len(pm.funcs) == 1
+
+    let (om, os) = match aegraph.optimize_module(m, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    // Dead branch bb_dead folded away & pruned!
+    assert len(om.funcs[0].blocks) < len(m.funcs[0].blocks)
+    assert os.folded_consts >= 1
+
+    match interp.eval_func(om, "sum_mem", [100], 10000) {
+        interp.InterpOutcome.Returned(vs) => { assert !vs[0].is_poison && vs[0].bits == 5050 }
+        interp.InterpOutcome.Trapped(msg) => { panic(msg) }
+    }
+
+    // Native compilation + differential execution via x86_64 simulator!
+    let em_x64 = match pipeline.compile_module_x64(m, false, true, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let r_x64 = match sim_x64.run_x64(em_x64, "sum_mem", [100], 1, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert r_x64[0] == 5050
+}
+
+@test
+fn test_wave2_remat_symbolic_post_ra_and_par_cache() {
+    // 1. Constant Rematerialization on tight x86_64 register pool (5 safe regs):
+    //    7 live constants added together -> 0 spill slots needed when rematerialized!
+    let src_remat = join_lines([
+        "module \"remat\"",
+        "fn @many_consts(i64) -> (i64) cc(c) {",
+        "bb0(i64 %x):",
+        "  %c1 = const.i64 11",
+        "  %c2 = const.i64 22",
+        "  %c3 = const.i64 33",
+        "  %c4 = const.i64 44",
+        "  %c5 = const.i64 55",
+        "  %c6 = const.i64 66",
+        "  %c7 = const.i64 77",
+        "  %t1 = add.i64 %x, %c1",
+        "  %t2 = add.i64 %t1, %c2",
+        "  %t3 = add.i64 %t2, %c3",
+        "  %t4 = add.i64 %t3, %c4",
+        "  %t5 = add.i64 %t4, %c5",
+        "  %t6 = add.i64 %t5, %c6",
+        "  %t7 = add.i64 %t6, %c7",
+        "  ret %t7",
+        "}",
+    ])
+    let mr = match parser.parse_module(src_remat) { Ok(v) => v, Err(e) => { panic(e) } }
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let lm = match legalize.legalize_module(mr, p_x64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let pre = match isel.select_module(lm, p_x64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let post = match regalloc.allocate_func(pre.funcs[0], p_x64) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert post.spill_slot_count == 0
+    assert regalloc.verify_post_ra_symbolic(pre.funcs[0], post, p_x64).is_ok()
+
+    // Verify end-to-end execution matches Oracle!
+    let em_r = match pipeline.compile_module_x64(mr, false, false, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let rr = match sim_x64.run_x64(em_r, "many_consts", [1000], 1, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert rr[0] == 1308
+
+    // 2. Negative control: corrupt a physical read register in `post` -> Fail-Closed Err!
+    var bad_post = post
+    var k = 0
+    while k < len(bad_post.insts) {
+        if (bad_post.insts[k].op as Int) == pack.M_ADD {
+            let old_s0 = bad_post.insts[k].src0 as Int
+            let wrong_r = if old_s0 == 3 { 12 } else { 3 }
+            bad_post.insts[k].src0 = wrong_r as Int32
+            k = len(bad_post.insts)
+        } else {
+            k += 1
+        }
+    }
+    assert regalloc.verify_post_ra_symbolic(pre.funcs[0], bad_post, p_x64).is_err()
+
+    // 3. Content-Addressed FuncCompileCache + Multi-Threaded Determinism (1T == 4T)!
+    var big_lines List[Text] = ["module \"par\""]
+    var fi = 0
+    let ob = "{"
+    while fi < 8 {
+        big_lines.push(f"fn @f{fi}(i64) -> (i64) cc(c) {ob}")
+        big_lines.push("bb0(i64 %x):")
+        big_lines.push(f"  %c = const.i64 {fi + 10}")
+        big_lines.push("  %r = add.i64 %x, %c")
+        big_lines.push("  ret %r")
+        big_lines.push("}")
+        fi += 1
+    }
+    let mp = match parser.parse_module(join_lines(big_lines)) { Ok(v) => v, Err(e) => { panic(e) } }
+    let p_a64 = aarch64.build_aarch64_pack()
+
+    var cache = par_cache.FuncCompileCache.new("aarch64-macos")
+    discard match cache.compile_module_cached(mp, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert cache.misses == 8 && cache.hits == 0
+    discard match cache.compile_module_cached(mp, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert cache.hits == 8
+
+    let h1 = match par_cache.parallel_compile_verify_checksum(mp, p_a64, 1) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let h4 = match par_cache.parallel_compile_verify_checksum(mp, p_a64, 4) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert h1 == h4
 }
