@@ -12,12 +12,12 @@
 
 ---
 
-## Phase 0.5：Taut 宿主就绪度探针（Host Readiness Spike，~2–3 天）
-**目标**：若决策选用 Taut 实现 Kova，用 4 项最小真实基准验证消除所有底盘不确定性（全绿再全面动工）。
-- [ ] 100 万条 16B `InstData` 平坦 SoA Arena 压测（验证零装箱、L0 边界检查自动擦除、`live_objects == 0`）
-- [ ] `std.sync` 多线程并发读取共享只读上下文 + 独立 FunctionArena 并行压测
-- [ ] `@ffi.export` 导出 `libkova.a` + `kova.h`，分别在独立 C 与 Rust 程序中链接调用（验证零符号冲突）
-- [ ] macOS Apple Silicon `MAP_JIT` 极薄 FFI 探针（动态写入并执行 `arm64` 机器指令）
+## Phase 0.5：Taut 宿主就绪度探针（Host Readiness Spike — 已完成 ✅）
+**结论**：4/4 探针真机全绿通过，详见 [09-phase0.5-spike-report.md](09-phase0.5-spike-report.md)（复现：`bash spikes/host-readiness/run_all.sh`）。
+- [x] 100 万条 16B Pure SoA Arena 压测（构建 4.8ms / 验证 0.84ms，零单指令堆分配 `allocs=4, live=0`，L0 100% 边界检查擦除，`UnsealedBlock -> SealedBlock` 线性门禁通过）
+- [x] `std.sync` 多线程并发读取共享只读上下文 + 独立 FunctionArena 并行压测（8M 指令 8 核 4.94ms / **7.81× 线性加速**，哈希比特一致，`live=0`）
+- [x] `@ffi.export` 导出 44 KB `libkova_probe.a` + `kova_probe.h` + `kova_probe.rs`，分别在独立 C 与 Rust 宿主中链接执行 10,000 次 FFI 调用零冲突
+- [x] macOS Apple Silicon `MAP_JIT` 65 行 C shim 探针（纯 Taut 精化类型校验 AArch64 编码器 24.4 µs 发射并原生执行 `add` 与 1M 次 `sum` 循环）
 
 ---
 

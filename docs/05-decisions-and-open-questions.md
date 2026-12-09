@@ -7,7 +7,7 @@
 ## 已敲定基础架构决策（Confirmed Baseline）
 
 - **[DECIDED] 项目命名**：**`Kova`**（目录 `/Users/lijie/source/cpunion/kova`，CLI `kova`，文本 IR `.kir`，二进制 IR `.kbc`，目标包 `.ktpk`）。
-- **[DECIDED] 一号标杆用户与宿主实现路线**：以 **`taut-lang/taut`** 作为 Kova 一号标杆用户（同时保持 KIR/ABI/Target Contract 100% 语言无关，由双前端 CI 防腐）；宿主实现锁定 **pinned 稳定版 Taut**，并先执行 **Phase 0.5（4 项 Host Readiness Spike 门禁）**，探针全绿即坚定采用 **纯 Taut + 极薄系统 C shim** 实现 Kova，充分发挥 Taut L0~L3 形式化验证与最终全栈自举红利。
+- **[DECIDED] 一号标杆用户与宿主实现语言（Phase 0.5 探针 4/4 全绿通过！）**：以 **`taut-lang/taut`** 作为 Kova 一号标杆用户（双前端 CI 防过拟合）；宿主实现正式定型为 **Pinned `taut 0.4.0`（Pure SoA `List[Int32]`/`UInt32`/`Bytes` Arena）+ 极薄系统 C shim**，完整实测数据见 [09-phase0.5-spike-report.md](09-phase0.5-spike-report.md)。
 - **[DECIDED] 双向 FFI 与声明式 C-ABI 桥接 Pass（`kova-abi-bridge`）**：Layer 0 除原生 C ABI 降级外，内置双向 C-ABI 桥接合成 Pass，允许语言内部保持极速私有 ABI，在导入/导出/C 回调边界自动合成零样板 Thunk + 可选边界钩子，并单源生成 `.h` 与结构化 ABI 元数据。
 - **[DECIDED] 拒绝 `llvm.coro.*` 黑盒协程拆分反模式**：无栈协程状态机降级留在前端/语言 MIR（天然精确 GC 友好、RC 平衡可证、调度头完全灵活）；Kova Core 通过保证 `tailcall` + SROA 帧消除 + `hot/cold` 跳转表 + 循环回边轻量抢占/安全点轮询提供极致底座；Ring 2 `kova-mod-coro` 仅聚焦精确 GC 兼容的有栈切换与定界延续原语。
 - **[DECIDED] 内置高速增量链接器与零配置跨平台编译体系（`kova-link` + `.ktpk` × `.kplat` + `kova-builtins.kbc`）**：Kova 从 Day 1 即为通用交叉编译器——内存直通免 `.o` 落盘、函数级增量修补、默认 GC-Sections/ICF、KB 级 OS/板级符号桩（Linux glibc 版本桩 / Windows `.def` / macOS `.tbd` + 内置 ad-hoc 签名 / MCU 声明式内存表）与按需即时编译的便携 `kova-builtins.kbc`（消灭 `compiler-rt` 依赖），详见 [08-cross-compilation-and-linking.md](08-cross-compilation-and-linking.md)。
@@ -22,9 +22,9 @@
 
 ---
 
-## Decision 2 [DECIDED -> Gated by Phase 0.5 Spike]：宿主实现语言
+## Decision 2 [DECIDED]：宿主实现语言
 
-> 已确定方案：**Pinned 稳定版 Taut（通过 Phase 0.5 四项探针门禁后正式定型）+ 极薄系统 C shim（`MAP_JIT`/Wasm 宿主胶水）**；若某项探针发现 Taut 缺口，则定向反哺修复 Taut 后再进 Phase 1，仅在出现无法短期解决的结构阻塞时才回退至 Rust 备选。完整对比见 [07-taut-synergy-and-self-hosting.md](07-taut-synergy-and-self-hosting.md)。
+> **已通过真机实测正式定型**：**Pinned `taut 0.4.0` + 极薄跨平台系统 C shim**（~65 行 `MAP_JIT` 内存页胶水），核心热数组采用 **Pure SoA（`List[Int32]` / `List[UInt32]` / `Bytes`）** 确保精确 16B/inst、零单指令堆分配、100% L0 边界消除与 8 核 7.81× 扩展。详见 [09-phase0.5-spike-report.md](09-phase0.5-spike-report.md)。
 
 ---
 

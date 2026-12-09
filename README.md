@@ -41,4 +41,5 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 7. [06-language-landscape-and-boundaries.md](docs/06-language-landscape-and-boundaries.md) — **近五年新语言全景调研与三圈层边界（2021–2026）**：覆盖 AI 算子/异构（Mojo/Triton/TileLang/Helion/cuTile/Slang/Bend）、AI 原生/Agent（MoonBit/BAML/DSPy）、现代系统/效应/Wasm 语言（Zig/Hylo/Koka/Roc/Lean 4/Verse）的后端诉求与严格防过度拟合边界。
 8. [07-taut-synergy-and-self-hosting.md](docs/07-taut-synergy-and-self-hosting.md) — **与 Taut 的双向赋能、内置高速链接与宿主实现评估**：以 `taut-lang/taut`（已对齐最新 `D-16`/`D-18`）为一号标杆用户的需求映射与防腐边界、Taut 形式化验证对 Kova 的 5 大赋能，以及用纯 Taut 实现 Kova 的工程可行性与 3 天探针门禁。
 9. [08-cross-compilation-and-linking.md](docs/08-cross-compilation-and-linking.md) — **零配置跨平台编译与内置增量链接**：`.ktpk`（架构包）× `.kplat`（KB 级 OS/板级符号桩）正交解耦、`kova-link` 内存直通增量链接（ELF/Mach-O+ad-hoc签名/PE-COFF/Wasm）、以及按需即时编译的 `kova-builtins.kbc`（消灭 `compiler-rt` 地狱）。
-10. [roadmap.md](docs/roadmap.md) — **演进路线图**：从 Phase 0 / 0.5 探针到 MVP 闭环的渐进式工程验证计划。
+10. [09-phase0.5-spike-report.md](docs/09-phase0.5-spike-report.md) — **Phase 0.5 宿主就绪度探针实测报告（4/4 全绿）**：100 万条 Pure SoA Arena 零堆分配 + L0 边界全消除、8 核 7.81× 线性并行扩展、44 KB `libkova.a` C/Rust 双宿主互通、Apple Silicon `MAP_JIT` 24.4 µs 动态执行原生 AArch64 机器码。
+11. [roadmap.md](docs/roadmap.md) — **演进路线图**：从 Phase 0 / 0.5 探针到 MVP 闭环的渐进式工程验证计划。
