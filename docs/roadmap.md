@@ -5,8 +5,9 @@
 ---
 
 ## Phase 0：架构规范与关键决策收敛（当前阶段）
-- [x] 完成核心问题剖析与总体分层架构设计（Docs `00` ~ `04`）
-- [ ] 讨论并敲定 [05-decisions-and-open-questions.md](05-decisions-and-open-questions.md) 中的 7 项核心决策（宿主语言、目标甜点、MVP 架构集等）
+- [x] 确认项目命名：**Kova**
+- [x] 完成核心问题剖析、总体分层架构设计与近五年新语言全景边界调研（Docs `00` ~ `06`）
+- [ ] 讨论并敲定 [05-decisions-and-open-questions.md](05-decisions-and-open-questions.md) 中的关键架构决策（宿主语言、目标甜点、MVP 架构集、Ring 2 优先级等）
 - [ ] 冻结 `KIR v0.1` 规范、`KISA/KABI/KISLE v0.1` 语法草案与 `Target Contract v0.1` 接口定义
 
 ---
@@ -54,8 +55,14 @@
 
 ---
 
-## Phase 5：生态桥接与生产扩展
+## Phase 5：Ring 2 正交组件扩展与生态桥接
 - [ ] `x86_64`（SysV & Win64）完整 Target Pack
+- [ ] 按需解锁 Ring 2 可选模块（零侵入 Ring 1 Core）：
+  - `kova-mod-comptime`（嵌入式解释器 + Tier-0 JIT 库接口）
+  - `kova-mod-wasm`（结构化控制流 + Wasm TailCall / WasmGC 管线）
+  - `kova-mod-gc`（Safepoint + 精确 StackMap 发射）
+  - `kova-mod-coro`（无栈状态机拆分 + 跨架构栈切换原语）
+  - `kova-mod-simt`（SIMT 收敛分析 + 异构 GPU/NPU Target Pack 验证）
 - [ ] `llvm2kir` 导入器（子集起步）与 C 前端 / 自研语言前端集成
 - [ ] Target Pack Registry 规范与 `kova target add` 包管理体验
 - [ ] 与 LLVM `-O0`/`-O2`/`-Oz` 的公开编译速度、运行性能、代码体积与新架构接入工作量全面基准报告

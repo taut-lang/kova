@@ -1,6 +1,6 @@
 # 05. 关键架构决策议题（ADRs & Open Questions）
 
-在编写第一行核心代码前，以下 **7 个高杠杆架构决策**会深刻决定 Kova 未来几年的工程走向、代码复杂度与生态落地路径。每项已附上方案对比与初步倾向，欢迎逐项讨论拍板。
+在编写第一行核心代码前，以下 **高杠杆架构决策**会深刻决定 Kova 未来几年的工程走向、代码复杂度与生态落地路径。每项已附上方案对比与初步倾向，欢迎逐项讨论拍板。
 
 ---
 
@@ -85,10 +85,23 @@ Kova 本身是后端/中端基础设施，需要前端来验证和产生真实�
 
 ---
 
-## Decision 7：项目命名与定位范围确认
+## Decision 7：Ring 2 正交可选组件的建设优先级（结合近五年新语言调研）
 
-- 当前暂定名 **`Kova`**（目录 `/Users/lijie/source/cpunion/kova`，CLI `kova`，文本 IR `.kir`，二进制 IR `.kbc`，目标包 `.ktpk`）。
-- 是否保留 `Kova`，还是你有更心仪的命名？
-- 本项目当前预期是：
-  1. 先把核心架构规范（Spec）与关键数据结构/DSL 语法打磨透彻，再进代码实现；还是
-  2. 拍板决策后尽快进入 Phase 1（写 KIR Arena + 解析器 + 解释器 + 验证器原型）以代码反哺设计？
+依据 [06-language-landscape-and-boundaries.md](06-language-landscape-and-boundaries.md)，Kova 严格把高阶范式支撑隔离为 5 个零侵入的 Ring 2 可选模块。在 Ring 1（Core MVP）跑通后，你最希望优先孵化哪 1~2 个 Ring 2 模块？
+
+- **`kova-mod-comptime`**：把 KIR 解释器 + Tier-0 JIT 暴露为可嵌入库，直接服务 Zig/Mojo 风格 `comptime` 与 AI Agent 极速执行/验证闭环（研发边际成本最低，因为解释器本就是 `kova-tck` 必需品）。
+- **`kova-mod-wasm`**：面向 MoonBit/Roc/AI Agent 沙箱的一等 Wasm 后端管线（结构化控制流 + TailCall + 可选 WasmGC）。
+- **`kova-mod-gc`**：一等精确 GC Safepoint / StackMap 发射（服务托管型现代语言）。
+- **`kova-mod-coro`**：无栈状态机拆分 + 跨架构栈切换 / 代数效应延续原语（服务 Koka/Rust/Zig async/Actor）。
+- **`kova-mod-simt`**：SIMT 收敛分析 + 异步 DMA/多级片上内存 + GPU/NPU Target Pack（服务 AI 算子与异构加速器）。
+
+> **初步建议**：Phase 1~3 紧盯 **Ring 1 Core + `kova-mod-comptime`（顺带零成本产出）**；Phase 4~5 根据首要用户场景优先解锁 **`kova-mod-wasm`（AI Agent 沙箱 / 现代多目标）** 或 **`kova-mod-simt`（异构 AI 算子/边缘 NPU）**。
+
+---
+
+## Decision 8：启动节奏确认（命名已定为 `Kova`）
+
+- [x] **项目命名已确认为 `Kova`**（目录 `/Users/lijie/source/cpunion/kova`，CLI `kova`，文本 IR `.kir`，二进制 IR `.kbc`，目标包 `.ktpk`）。
+- **推进节奏待确认**：
+  1. 先继续深挖冻结 `KIR v0.1`、`KISA/KABI/KISLE v0.1` 与 `Target Contract v0.1` 详细规范文档，再开始写代码；还是
+  2. 拍板宿主语言与核心决策后，立刻启动 Phase 1（写 KIR Flat Arena + 解析器 + 验证器 + 参考解释器代码原型），用真实代码反哺并打磨后续规范？

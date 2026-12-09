@@ -117,4 +117,16 @@ CacheKey = BLAKE3(
   └──> Cached CompiledArtifact { machine_code, relocs, stack_map, debug_info }
 ```
 
-在开发迭代（`-O0`/`-O1`）甚至 CI 增量构建中，未受实质语义影响的函数直接以微秒级命中缓存，绕过全部优化、选指与寄存器分配。
+在开发迭代（`-O0`/`-O1`）甚至 CI 增量构建中，未受实质语义影响的函数直接以微秒级命中缓存，绕过全部优化、选指与寄存器分配。同时，对于 Rust / Zig / Mojo 等重度泛型单态化语言产生的大量同构函数（如不同指针类型的容器实例化），规范化后的 `CanonicalKIR` 哈希天然重合，直接实现**编译期跨函数去重（ICF）**，大幅缓解单态化编译爆炸。
+
+---
+
+## 五、三圈层模块化边界（防止未来演化为第二个单体巨兽）
+
+为了在支持现代多元编程语言（系统语言、AI 算子/异构计算、托管 GC、代数效应/协程、Wasm 沙箱）的同时彻底杜绝内核膨胀，Kova 在横向管线之外施加严格的**三圈层组件隔离**：
+
+- **Ring 1（Universal Core）**：上述 `Layer 0 ~ Layer 4` 极简通用内核，永远保持小而稳（~60 核心 Op + 保证尾调用 + 多值返回 + 多地址空间 + 干净别名/效应标注 + `f16/bf16` 与作用域屏障）。
+- **Ring 2（Opt-In Composable Modules）**：按需加载、不使用即零开销的正交能力模块——`kova-mod-gc`（Safepoint/StackMap）、`kova-mod-coro`（协程状态机与栈切换）、`kova-mod-simt`（SIMT 收敛分析与异构内存降级）、`kova-mod-wasm`（结构化控制流与 WasmGC/FX）、`kova-mod-comptime`（可嵌入 KIR 解释器与 Tier-0 JIT）。
+- **Ring 3（Strictly Outside Kova）**：前端类型/借用系统、AI Prompt/Agent 编排（BAML/DSPy 类）、高层张量切块与自动微分/自动调度（Triton/Helion/Exo 类）、以及具体 GC/协程运行时策略。**Kova 明确不做无限自定义方言的第二个 MLIR**。
+
+> 详细语言全景调研与准入门槛见 [06-language-landscape-and-boundaries.md](06-language-landscape-and-boundaries.md)。

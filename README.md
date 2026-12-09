@@ -1,7 +1,7 @@
 # Kova
 
-> **暂定项目名**：`Kova`（源于 *kovati*「锻造」与 *kova*「坚实」）
-> **定位**：面向现代多架构与异构硬件的新一代模块化、高速、可插拔编译器基础设施（LLVM 架构的从零反思与重构）。
+> **项目名**：`Kova`（源于 *kovati*「锻造」与 *kova*「坚实」，已确认）
+> **定位**：面向现代多架构、异构硬件与新一代编程语言（系统语言 / AI 算子与边缘推理 / 托管与函数式 / Wasm 沙箱）的模块化、高速、可插拔编译器基础设施。
 
 ---
 
@@ -24,6 +24,7 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 | **缓慢** | 函数级天然无锁并行、Arena 批量回收、分级编译（Tier 0 直通极速 / Tier 1 / Tier 2 基于 **aegraph** 单遍融合代数化简+GVN+LICM）、内置内容寻址增量缓存 |
 | **各 Arch 不一致** | **内置声明式 ABI 引擎**（前端不再写 Target ABI 降级）、**能力驱动统一 Legalizer**、`.kisa` 操作语义驱动 SMT 规则校验 + 自动功能仿真器（`kova-tck`） |
 | **硬件支持困难** | **Out-of-Tree First 的 Target Pack（`.ktpk`）** + **可组合指令集 Overlay**（如 `riscv32 + esp-pie`、`xtensa-core + windowed + density`）+ 原生支持非标准硬件原语（多地址空间、窗口寄存器、常量池 Island、硬件循环）+ 跨平台 Wasm 沙箱逃生钩子 |
+| **多范式语言演进（防过度拟合）** | **三圈层边界模型**：极简正交 Core（Ring 1：含保证尾调用、多值返回、低精度浮点与作用域屏障、函数级去重）+ 按需零侵入组件（Ring 2：`gc`/`coro`/`simt`/`wasm`/`comptime`）+ 严守上层界线（Ring 3：不做第二个 MLIR，不内置语言策略） |
 
 ---
 
@@ -36,5 +37,6 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 3. [02-ir-and-optimization.md](docs/02-ir-and-optimization.md) — **数据导向 IR 与分级优化**：平坦 SoA 内存布局、Block-Parameter SSA、多地址空间语义、Poison/Freeze 模型、Tier 0~3 优化与 `aegraph` 设计。
 4. [03-target-pack-and-hardware.md](docs/03-target-pack-and-hardware.md) — **Target Pack 与硬件可插拔体系**：`.ktpk` 结构、`.kisa`/`.kisle` 声明式描述、Overlay 扩展机制，以及 **ESP32 / Xtensa 端到端架构压力测试**。
 5. [04-abi-and-consistency.md](docs/04-abi-and-consistency.md) — **跨架构一致性与可验证性**：内置 `Kova-ABI` 引擎、能力驱动 Legalizer、基于操作语义的 SMT 校验与 Target Conformance Kit（`kova-tck`）。
-6. [05-decisions-and-open-questions.md](docs/05-decisions-and-open-questions.md) — **关键架构决策议题（待讨论）**：需要共同拍板的 7 个核心方向性决策（定位、宿主语言、优化/速度权衡、插件机制、LLVM IR 桥接、MVP 验证目标、命名）。
-7. [roadmap.md](docs/roadmap.md) — **演进路线图**：从 Phase 0 到 MVP 闭环的渐进式工程验证计划。
+6. [05-decisions-and-open-questions.md](docs/05-decisions-and-open-questions.md) — **关键架构决策议题（待讨论）**：需要共同拍板的核心方向性决策（定位、宿主语言、优化/速度权衡、插件机制、前端桥接、MVP 目标架构、Ring 2 组件优先级）。
+7. [06-language-landscape-and-boundaries.md](docs/06-language-landscape-and-boundaries.md) — **近五年新语言全景调研与三圈层边界（2021–2026）**：覆盖 AI 算子/异构（Mojo/Triton/TileLang/Helion/cuTile/Slang/Bend）、AI 原生/Agent（MoonBit/BAML/DSPy）、现代系统/效应/Wasm 语言（Zig/Hylo/Koka/Roc/Lean 4/Verse）的后端诉求与严格防过度拟合边界。
+8. [roadmap.md](docs/roadmap.md) — **演进路线图**：从 Phase 0 到 MVP 闭环的渐进式工程验证计划。

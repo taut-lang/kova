@@ -98,11 +98,12 @@ exit(i32 %result):
 
 拒绝 LLVM 的指令 + 数千个历史遗留 Intrinsic 膨胀：
 - **整数/位运算（~18）**：`add/sub/mul/sdiv/udiv/srem/urem`、`and/or/xor/shl/lshr/ashr`、`clz/ctz/popcnt/bswap/bitrev`、`add_carry/mul_wide`（供 Legalizer 统一表达多字宽算术）
-- **浮点运算（~10）**：`fadd/fsub/fmul/fdiv/fsqrt/fma/fmin/fmax/fneg/fabs` + 显式舍入/FMA 标志
+- **浮点运算（~10）**：`fadd/fsub/fmul/fdiv/fsqrt/fma/fmin/fmax/fneg/fabs` + 显式舍入/FMA 标志，标准类型位宽原生纳入 **`f16`/`bf16`/`f32`/`f64`**（无硬件支持时由 Core Legalizer 统一自动升降级，赋能边缘 AI 与异构计算）
 - **比较与选择（~4）**：`icmp`、`fcmp`、`select`、`freeze`
 - **类型转换（~6）**：`zext/sext/trunc/bitcast/itof/ftoi`
-- **内存与同步（~8）**：`stack_slot`、`ptr.add`、`load`、`store`、`memcpy/memset`、`atomic.rmw`、`atomic.cmpxchg`、`fence`
-- **控制流（~6）**：`jmp`、`br`、`switch`、`call`、`tailcall`、`ret`、`trap`、`unreachable`
+- **内存与同步（~8）**：`stack_slot`（可选 `noescape` 标注）、`ptr.add`、`load`、`store`、`memcpy/memset`、`atomic.rmw`、`atomic.cmpxchg`、`fence`/`barrier`（原生携带显式执行作用域 `scope(thread | warp | block | device | system)`，CPU 与 GPU/NPU 语义统一）
+- **控制流（~7）**：`jmp`、`br`（自带 2-bit `hot`/`cold` 分支提示，指导冷热段分离）、`switch`、`call`、**`tailcall`**（配合 `tailcc` 跨架构保证不爆栈，赋能函数式/代数效应/Actor/状态机）、`ret`（原生支持**多值返回**，服务 `Result`/`fallible`/`(v, ok)`）、`trap`、`unreachable`
+- **别名与效应标注（轻量正交元数据）**：用显式 `alias_scope` 与正交效应位集 `effect(pure | read | write | alloc | sync)` 替代 LLVM 脆弱且相互冲突的几十个属性，服务 Rust/Hylo/Austral/Lean 4/Roc 的所有权与 RC 优化
 - **向量与目标扩展（~6）**：固定/可伸缩 SIMD 原语（`splat/extract/insert/shuffle/vreduce`）+ 强类型命名空间 `target.op("xtensa.pie.mac", ...)`（由 Target Pack 声明式校验其类型与副作用，而非黑盒字符串！）
 
 ### 4. 干净的未定义行为模型（消灭 `undef` 历史债务）
