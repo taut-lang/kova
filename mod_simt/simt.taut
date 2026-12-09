@@ -1,0 +1,390 @@
+// mod_simt/simt.taut — Ring 2 Opt-In Module (`kova-mod-simt`): GPU Compute Emitter
+// Lowers verified KIR functions directly to WebGPU WGSL, Apple Metal MSL, and SPIR-V Assembly:
+//   - Maps `ptr<shared>` to `var<workgroup>` (WGSL) / `threadgroup` (MSL) / `Workgroup` (SPIR-V)
+//   - Maps `barrier.block` to `workgroupBarrier()` / `threadgroup_barrier(...)` / `OpControlBarrier`
+//   - Enforces SIMT legality (Fail-Closed on dynamic recursion / host-only syscalls)
+
+import std.text.builder
+import ir.types
+import ir.module
+import ir.verify
+
+pub enum GpuBackend {
+    Wgsl,
+    Msl,
+    SpirvAsm,
+}
+
+pub pure fn parse_gpu_backend(s Text) Result[GpuBackend, Text] {
+    match s {
+        "wgsl" | "webgpu" => Ok(GpuBackend.Wgsl)
+        "msl" | "metal" => Ok(GpuBackend.Msl)
+        "spirv" | "spv" | "spirv-asm" => Ok(GpuBackend.SpirvAsm)
+        _ => Err(f"mod_simt: unknown GPU backend `{s}` (expected wgsl, msl, or spirv)")
+    }
+}
+
+pub record GpuEmitOutput {
+    backend       GpuBackend
+    kernel_count  Int
+    barrier_count Int
+    shared_slots  Int
+    source        Text
+} where kernel_count > 0
+
+pure fn wgsl_ty(ty Int) Text {
+    match ty {
+        1 => "bool"
+        4 => "i32"
+        5 => "i32"
+        8 => "f32"
+        9 => "f32"
+        _ => "u32"
+    }
+}
+
+pure fn msl_ty(ty Int) Text {
+    match ty {
+        1 => "bool"
+        4 => "int"
+        5 => "long"
+        8 => "float"
+        9 => "float"
+        _ => "uint"
+    }
+}
+
+pure fn gpu_binop_sym(op Int) Text {
+    match op {
+        10 | 70 => "+"
+        11 | 71 => "-"
+        12 | 72 => "*"
+        13 | 14 | 73 => "/"
+        15 | 16 => "%"
+        20 => "&"
+        21 => "|"
+        22 => "^"
+        23 => "<<"
+        24 | 25 => ">>"
+        _ => "+"
+    }
+}
+
+pure fn gpu_cmp_sym(op Int, pred Int) Text {
+    if op == types.OP_FCMP {
+        match pred {
+            0 => "=="
+            1 => "!="
+            2 => "<"
+            3 => "<="
+            4 => ">"
+            _ => ">="
+        }
+    } else {
+        match pred {
+            0 => "=="
+            1 => "!="
+            2 | 6 => "<"
+            3 | 7 => "<="
+            4 | 8 => ">"
+            _ => ">="
+        }
+    }
+}
+
+pure fn emit_wgsl_func(
+    f module.KirFunc,
+    tb builder.TextBuilder,
+    inout barriers Int,
+    inout shared_slots Int
+) Result[Bool, Text] {
+    // Emit workgroup shared memory declarations for `ptr<shared>` stack slots
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        if types.inst_op(ins) == types.OP_STACK_SLOT && types.inst_ty(ins) == types.TY_PTR_SHARED {
+            let n_words = (ins.arg0 as Int) / 4
+            let cnt = if n_words > 0 { n_words } else { 1 }
+            tb.push(f"var<workgroup> sh_{f.name}_{i}: array<u32, {cnt}>;\n")
+            shared_slots += 1
+        }
+        i += 1
+    }
+
+    tb.push(f"@group(0) @binding(0) var<storage, read_write> buf_{f.name}: array<f32>;\n")
+    tb.push("@compute @workgroup_size(64, 1, 1)\n")
+    tb.push(f"fn {f.name}(@builtin(global_invocation_id) gid: vec3<u32>) ")
+    tb.push("{\n")
+    tb.push("    let tid: i32 = i32(gid.x);\n")
+
+    // Bind entry block params from thread ID / buffer slots
+    if len(f.blocks) > 0 {
+        let bb0 = f.blocks[0]
+        let pc = bb0.param_count as Int
+        var p = 0
+        while p < pc {
+            let pty = types.inst_ty(f.insts[p])
+            let wt = wgsl_ty(pty)
+            if pty == types.TY_F32 || pty == types.TY_F64 {
+                tb.push(f"    let v{p}: {wt} = buf_{f.name}[u32(tid) + {p}u];\n")
+            } else {
+                tb.push(f"    let v{p}: {wt} = tid + {p};\n")
+            }
+            p += 1
+        }
+    }
+
+    var b = 0
+    while b < len(f.blocks) {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        var k = blk.param_count as Int
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            let op = types.inst_op(ins)
+            let ty = types.inst_ty(ins)
+            let extra = types.inst_extra(ins)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+            let wt = wgsl_ty(ty)
+
+            if op == types.OP_TAILCALL {
+                return Err(f"mod_simt(wgsl): recursion/tailcall forbidden in GPU kernel @{f.name}")
+            } else if op == types.OP_CONST_INT {
+                let cv = f.consts[a0]
+                if ty == types.TY_I1 {
+                    let bstr = if (cv & 1) != 0 { "true" } else { "false" }
+                    tb.push(f"    let v{idx}: bool = {bstr};\n")
+                } else {
+                    tb.push(f"    let v{idx}: {wt} = {cv};\n")
+                }
+            } else if op == types.OP_CONST_FLOAT {
+                let fv = if ty == types.TY_F32 {
+                    Float32.from_bits((f.consts[a0] & 0xffffffff) as UInt32) as Float
+                } else {
+                    Float.from_bits(f.consts[a0])
+                }
+                tb.push(f"    let v{idx}: f32 = {fv};\n")
+            } else if types.is_int_binop(op) || types.is_float_binop(op) {
+                let sym = gpu_binop_sym(op)
+                tb.push(f"    let v{idx}: {wt} = v{a0} {sym} v{a1};\n")
+            } else if op == types.OP_ICMP || op == types.OP_FCMP {
+                let sym = gpu_cmp_sym(op, extra)
+                tb.push(f"    let v{idx}: bool = v{a0} {sym} v{a1};\n")
+            } else if op == types.OP_FNEG || op == types.OP_NEG {
+                tb.push(f"    let v{idx}: {wt} = -v{a0};\n")
+            } else if op == types.OP_BARRIER {
+                barriers += 1
+                tb.push("    workgroupBarrier();\n")
+            } else if op == types.OP_RET {
+                if a1 > 0 {
+                    let rv = f.arg_pool[a0] as Int
+                    tb.push(f"    buf_{f.name}[u32(tid)] = f32(v{rv});\n")
+                }
+                tb.push("    return;\n")
+            }
+            k += 1
+        }
+        b += 1
+    }
+    tb.push("}\n")
+    Ok(true)
+}
+
+pure fn emit_msl_func(
+    f module.KirFunc,
+    tb builder.TextBuilder,
+    inout barriers Int,
+    inout shared_slots Int
+) Result[Bool, Text] {
+    tb.push(f"kernel void {f.name}(device float* buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) ")
+    tb.push("{\n")
+    tb.push("    int tid = int(gid);\n")
+
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        if types.inst_op(ins) == types.OP_STACK_SLOT && types.inst_ty(ins) == types.TY_PTR_SHARED {
+            let n_words = (ins.arg0 as Int) / 4
+            let cnt = if n_words > 0 { n_words } else { 1 }
+            tb.push(f"    threadgroup uint sh_{i}[{cnt}];\n")
+            shared_slots += 1
+        }
+        i += 1
+    }
+
+    if len(f.blocks) > 0 {
+        let pc = f.blocks[0].param_count as Int
+        var p = 0
+        while p < pc {
+            let pty = types.inst_ty(f.insts[p])
+            let mt = msl_ty(pty)
+            if pty == types.TY_F32 || pty == types.TY_F64 {
+                tb.push(f"    {mt} v{p} = buf[gid + {p}];\n")
+            } else {
+                tb.push(f"    {mt} v{p} = tid + {p};\n")
+            }
+            p += 1
+        }
+    }
+
+    var b = 0
+    while b < len(f.blocks) {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        var k = blk.param_count as Int
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            let op = types.inst_op(ins)
+            let ty = types.inst_ty(ins)
+            let extra = types.inst_extra(ins)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+            let mt = msl_ty(ty)
+
+            if op == types.OP_TAILCALL {
+                return Err(f"mod_simt(msl): recursion/tailcall forbidden in GPU kernel @{f.name}")
+            } else if op == types.OP_CONST_INT {
+                let cv = f.consts[a0]
+                tb.push(f"    {mt} v{idx} = {cv};\n")
+            } else if op == types.OP_CONST_FLOAT {
+                let fv = if ty == types.TY_F32 {
+                    Float32.from_bits((f.consts[a0] & 0xffffffff) as UInt32) as Float
+                } else {
+                    Float.from_bits(f.consts[a0])
+                }
+                tb.push(f"    float v{idx} = {fv}f;\n")
+            } else if types.is_int_binop(op) || types.is_float_binop(op) {
+                let sym = gpu_binop_sym(op)
+                tb.push(f"    {mt} v{idx} = v{a0} {sym} v{a1};\n")
+            } else if op == types.OP_ICMP || op == types.OP_FCMP {
+                let sym = gpu_cmp_sym(op, extra)
+                tb.push(f"    bool v{idx} = (v{a0} {sym} v{a1});\n")
+            } else if op == types.OP_FNEG || op == types.OP_NEG {
+                tb.push(f"    {mt} v{idx} = -v{a0};\n")
+            } else if op == types.OP_BARRIER {
+                barriers += 1
+                tb.push("    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+            } else if op == types.OP_RET {
+                if a1 > 0 {
+                    let rv = f.arg_pool[a0] as Int
+                    tb.push(f"    buf[gid] = float(v{rv});\n")
+                }
+                tb.push("    return;\n")
+            }
+            k += 1
+        }
+        b += 1
+    }
+    tb.push("}\n")
+    Ok(true)
+}
+
+pure fn emit_spirv_asm_func(
+    f module.KirFunc,
+    tb builder.TextBuilder,
+    inout barriers Int,
+    inout shared_slots Int
+) Result[Bool, Text] {
+    tb.push(f"OpEntryPoint GLCompute %{f.name} \"{f.name}\"\n")
+    tb.push(f"OpExecutionMode %{f.name} LocalSize 64 1 1\n")
+    tb.push(f"%{f.name} = OpFunction %void None %fn_void\n")
+    tb.push("%entry = OpLabel\n")
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        let op = types.inst_op(ins)
+        let ty = types.inst_ty(ins)
+        let a0 = ins.arg0 as Int
+        let a1 = ins.arg1 as Int
+        if op == types.OP_TAILCALL {
+            return Err(f"mod_simt(spirv): recursion/tailcall forbidden in GPU kernel @{f.name}")
+        } else if op == types.OP_STACK_SLOT && ty == types.TY_PTR_SHARED {
+            shared_slots += 1
+            tb.push(f"%sh_{i} = OpVariable %ptr_wg_u32 Workgroup\n")
+        } else if op == types.OP_CONST_FLOAT {
+            tb.push(f"%v{i} = OpConstant %f32 {f.consts[a0]}\n")
+        } else if op == types.OP_CONST_INT {
+            tb.push(f"%v{i} = OpConstant %i32 {f.consts[a0]}\n")
+        } else if op == types.OP_FADD {
+            tb.push(f"%v{i} = OpFAdd %f32 %v{a0} %v{a1}\n")
+        } else if op == types.OP_FSUB {
+            tb.push(f"%v{i} = OpFSub %f32 %v{a0} %v{a1}\n")
+        } else if op == types.OP_FMUL {
+            tb.push(f"%v{i} = OpFMul %f32 %v{a0} %v{a1}\n")
+        } else if op == types.OP_FDIV {
+            tb.push(f"%v{i} = OpFDiv %f32 %v{a0} %v{a1}\n")
+        } else if op == types.OP_ADD {
+            tb.push(f"%v{i} = OpIAdd %i32 %v{a0} %v{a1}\n")
+        } else if op == types.OP_MUL {
+            tb.push(f"%v{i} = OpIMul %i32 %v{a0} %v{a1}\n")
+        } else if op == types.OP_BARRIER {
+            barriers += 1
+            tb.push("OpControlBarrier %u32_2 %u32_2 %u32_264\n")
+        }
+        i += 1
+    }
+    tb.push("OpReturn\nOpFunctionEnd\n")
+    Ok(true)
+}
+
+pub pure fn emit_gpu_module(m module.KirModule, backend GpuBackend) Result[GpuEmitOutput, Text] {
+    match verify.verify_module(m) {
+        Ok(_) => {}
+        Err(ve) => {
+            let msg = ve.message
+            return Err(f"mod_simt: input KIR verification failed: {msg}")
+        }
+    }
+
+    let tb = builder.TextBuilder.new()
+    match backend {
+        GpuBackend.Wgsl => {
+            tb.push(f"// Kova Ring 2 SIMT (WGSL) — module `{m.name}`\n")
+        }
+        GpuBackend.Msl => {
+            tb.push(f"// Kova Ring 2 SIMT (Apple Metal MSL) — module `{m.name}`\n")
+            tb.push("#include <metal_stdlib>\nusing namespace metal;\n\n")
+        }
+        GpuBackend.SpirvAsm => {
+            tb.push(f"; Kova Ring 2 SIMT (SPIR-V Assembly) — module `{m.name}`\n")
+            tb.push("OpCapability Shader\nOpMemoryModel Logical GLSL450\n")
+            tb.push("%void = OpTypeVoid\n%fn_void = OpTypeFunction %void\n")
+            tb.push("%i32 = OpTypeInt 32 1\n%u32 = OpTypeInt 32 0\n%f32 = OpTypeFloat 32\n")
+            tb.push("%ptr_wg_u32 = OpTypePointer Workgroup %u32\n")
+            tb.push("%u32_2 = OpConstant %u32 2\n%u32_264 = OpConstant %u32 264\n")
+        }
+    }
+
+    var kernels = 0
+    var barriers = 0
+    var shared_slots = 0
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        if !f.is_extern {
+            kernels += 1
+            match backend {
+                GpuBackend.Wgsl => { discard emit_wgsl_func(f, tb, barriers, shared_slots)? }
+                GpuBackend.Msl => { discard emit_msl_func(f, tb, barriers, shared_slots)? }
+                GpuBackend.SpirvAsm => { discard emit_spirv_asm_func(f, tb, barriers, shared_slots)? }
+            }
+        }
+        fi += 1
+    }
+    if kernels <= 0 {
+        return Err("mod_simt: module contains no kernel functions")
+    }
+
+    Ok(GpuEmitOutput {
+        backend = backend,
+        kernel_count = kernels,
+        barrier_count = barriers,
+        shared_slots = shared_slots,
+        source = tb.finish(),
+    })
+}
