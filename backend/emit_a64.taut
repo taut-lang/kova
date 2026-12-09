@@ -1,0 +1,399 @@
+// backend/emit_a64.taut — Layer 4: AArch64 Binary Emitter + Post-Emit Branch/Reloc Bounds Verifier
+// Consumes Post-RA verified `MirModule` + `TargetPack`, emits raw AArch64 machine code into `Bytes`
+// using L0-verified encoders from `target.aarch64`, and patches all block/call/tailcall branches.
+
+import target.pack
+import target.aarch64 as a64
+import backend.mir
+
+pub record EmittedModule {
+    code       Bytes
+    fn_names   List[Text]
+    fn_offsets List[Int32] // byte offset of each function in `code`
+}
+
+const FIX_B    Int = 1
+const FIX_CBNZ Int = 2
+const FIX_BL   Int = 3
+const FIX_TAIL Int = 4
+
+record PatchSite {
+    byte_off Int
+    kind     Int
+    target   Int // block_id (intra-fn) or fn_idx (inter-fn)
+    reg      Int // rt for CBNZ
+}
+
+pure fn clamp_reg5(r Int) a64.Reg5 {
+    if r >= 0 && r <= 31 { r } else { 0 }
+}
+
+pure fn align16(v Int) Int {
+    let rem = v % 16
+    if rem == 0 { v } else { v + (16 - rem) }
+}
+
+pure fn emit_u32(inout code Bytes, w UInt32) {
+    code.push_u32_le(w as Int)
+}
+
+pure fn emit_mov_imm64(inout code Bytes, rd a64.Reg5, val Int) {
+    if val >= 0 && val <= 65535 {
+        emit_u32(code, a64.enc_movz_x(rd, val, 0))
+        return
+    }
+    if val < 0 && val >= -65536 {
+        let inv = (~val) & 65535
+        emit_u32(code, a64.enc_movn_x(rd, inv, 0))
+        return
+    }
+    let c0 = val & 65535
+    let c1 = (val >> 16) & 65535
+    let c2 = (val >> 32) & 65535
+    let c3 = (val >> 48) & 65535
+    emit_u32(code, a64.enc_movz_x(rd, c0, 0))
+    if c1 != 0 { emit_u32(code, a64.enc_movk_x(rd, c1, 1)) }
+    if c2 != 0 { emit_u32(code, a64.enc_movk_x(rd, c2, 2)) }
+    if c3 != 0 { emit_u32(code, a64.enc_movk_x(rd, c3, 3)) }
+}
+
+pure fn emit_sp_adjust(inout code Bytes, frame_size Int, is_sub Bool) {
+    if frame_size <= 0 { return }
+    if frame_size <= 4095 {
+        if is_sub {
+            emit_u32(code, a64.enc_sub_imm_x(31, 31, frame_size))
+        } else {
+            emit_u32(code, a64.enc_add_imm_x(31, 31, frame_size))
+        }
+    } else {
+        // Materialize large frame_size in x16 and adjust SP in chunks of 4080
+        var rem = frame_size
+        while rem > 0 {
+            let step = if rem > 4080 { 4080 } else { rem }
+            if is_sub {
+                emit_u32(code, a64.enc_sub_imm_x(31, 31, step))
+            } else {
+                emit_u32(code, a64.enc_add_imm_x(31, 31, step))
+            }
+            rem -= step
+        }
+    }
+}
+
+pure fn emit_prologue(inout code Bytes, f mir.MirFunc) {
+    let fsz = f.frame_size
+    emit_sp_adjust(code, fsz, true)
+    // Save fp (x29) at [sp + 0] and lr (x30) at [sp + 8]
+    emit_u32(code, a64.enc_str_x(29, 31, 0))
+    emit_u32(code, a64.enc_str_x(30, 31, 1))
+    emit_u32(code, a64.enc_mov_sp(29, 31))
+    // Save used callee-saved regs at [sp + 16 + c*8]
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let cr = clamp_reg5(f.used_callee_regs[c] as Int)
+        let slot = 2 + c
+        if slot <= 4095 {
+            emit_u32(code, a64.enc_str_x(cr, 31, slot))
+        }
+        c += 1
+    }
+}
+
+pure fn emit_epilogue(inout code Bytes, f mir.MirFunc) {
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let cr = clamp_reg5(f.used_callee_regs[c] as Int)
+        let slot = 2 + c
+        if slot <= 4095 {
+            emit_u32(code, a64.enc_ldr_x(cr, 31, slot))
+        }
+        c += 1
+    }
+    emit_u32(code, a64.enc_ldr_x(29, 31, 0))
+    emit_u32(code, a64.enc_ldr_x(30, 31, 1))
+    emit_sp_adjust(code, f.frame_size, false)
+}
+
+pub pure fn emit_aarch64_module(mm mir.MirModule, p pack.TargetPack) Result[EmittedModule, Text] {
+    if (p.arch_id as Int) != pack.ARCH_AARCH64 {
+        return Err(f"emit_a64: expected AArch64 TargetPack, got `{p.name}`")
+    }
+    var code = Bytes.new()
+    var fn_names List[Text] = []
+    var fn_offsets List[Int32] = []
+    var inter_fixups List[PatchSite] = []
+
+    var fi = 0
+    while fi < len(mm.funcs) {
+        let f = mm.funcs[fi]
+        if !f.is_allocated {
+            return Err(f"emit_a64: function @{f.name} was not register-allocated")
+        }
+        fn_names.push(f.name)
+        fn_offsets.push(code.len() as Int32)
+
+        let callee_bytes = align16(len(f.used_callee_regs) * 8)
+        let spill_base = 16 + callee_bytes
+        let local_base = spill_base + align16(f.spill_slot_count * 8)
+
+        emit_prologue(code, f)
+
+        var blk_offsets = List.filled(len(f.blocks), 0i32)
+        var intra_fixups List[PatchSite] = []
+
+        var b = 0
+        while b < len(f.blocks) {
+            blk_offsets[b] = code.len() as Int32
+            let blk = f.blocks[b]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+
+            var k = 0
+            while k < ic {
+                let inst = f.insts[st + k]
+                let op = inst.op as Int
+                let rd = clamp_reg5(inst.dst as Int)
+                let rn = clamp_reg5(inst.src0 as Int)
+                let rm = clamp_reg5(inst.src1 as Int)
+                let a0 = inst.aux0 as Int
+                let a1 = inst.aux1 as Int
+
+                if op == pack.M_NOP {
+                    emit_u32(code, a64.enc_nop())
+                } else if op == pack.M_MOV_IMM {
+                    emit_mov_imm64(code, rd, f.imms[a0])
+                } else if op == pack.M_COPY {
+                    if rd != rn {
+                        emit_u32(code, a64.enc_mov_x(rd, rn))
+                    }
+                } else if op == pack.M_SPILL {
+                    let off_slots = (spill_base + a0 * 8) / 8
+                    if off_slots < 0 || off_slots > 4095 {
+                        return Err(f"emit_a64 @{f.name}: spill offset out of range")
+                    }
+                    emit_u32(code, a64.enc_str_x(rn, 31, off_slots))
+                } else if op == pack.M_RELOAD {
+                    let off_slots = (spill_base + a0 * 8) / 8
+                    if off_slots < 0 || off_slots > 4095 {
+                        return Err(f"emit_a64 @{f.name}: reload offset out of range")
+                    }
+                    emit_u32(code, a64.enc_ldr_x(rd, 31, off_slots))
+                } else if op == pack.M_SLOT_ADDR {
+                    let total_off = local_base + a0
+                    if total_off >= 0 && total_off <= 4095 {
+                        emit_u32(code, a64.enc_add_imm_x(rd, 31, total_off))
+                    } else {
+                        emit_mov_imm64(code, 16, total_off)
+                        emit_u32(code, a64.enc_mov_sp(rd, 31))
+                        emit_u32(code, a64.enc_add_x(rd, rd, 16))
+                    }
+                } else if op == pack.M_ADD {
+                    emit_u32(code, a64.enc_add_x(rd, rn, rm))
+                } else if op == pack.M_ADD_OVF {
+                    if a0 == 32 {
+                        emit_u32(code, a64.enc_adds_w(rd, rn, rm))
+                        emit_u32(code, a64.enc_b_cond(7, 2)) // B.VC +8 (skip BRK)
+                        emit_u32(code, a64.enc_brk(1))
+                    } else if a0 == 8 {
+                        emit_u32(code, a64.enc_sxtb_x(16, rn))
+                        emit_u32(code, a64.enc_sxtb_x(17, rm))
+                        emit_u32(code, a64.enc_add_x(16, 16, 17))
+                        emit_u32(code, a64.enc_sxtb_x(17, 16))
+                        emit_u32(code, a64.enc_cmp_x(16, 17))
+                        emit_u32(code, a64.enc_b_cond(0, 2)) // B.EQ +8
+                        emit_u32(code, a64.enc_brk(1))
+                        emit_u32(code, a64.enc_uxtb_x(rd, 16))
+                    } else if a0 == 16 {
+                        emit_u32(code, a64.enc_sxth_x(16, rn))
+                        emit_u32(code, a64.enc_sxth_x(17, rm))
+                        emit_u32(code, a64.enc_add_x(16, 16, 17))
+                        emit_u32(code, a64.enc_sxth_x(17, 16))
+                        emit_u32(code, a64.enc_cmp_x(16, 17))
+                        emit_u32(code, a64.enc_b_cond(0, 2))
+                        emit_u32(code, a64.enc_brk(1))
+                        emit_u32(code, a64.enc_uxth_x(rd, 16))
+                    } else {
+                        emit_u32(code, a64.enc_adds_x(rd, rn, rm))
+                        emit_u32(code, a64.enc_b_cond(7, 2)) // B.VC +8
+                        emit_u32(code, a64.enc_brk(1))
+                    }
+                } else if op == pack.M_SUB {
+                    emit_u32(code, a64.enc_sub_x(rd, rn, rm))
+                } else if op == pack.M_SUB_OVF {
+                    if a0 == 32 {
+                        emit_u32(code, a64.enc_subs_w(rd, rn, rm))
+                        emit_u32(code, a64.enc_b_cond(7, 2))
+                        emit_u32(code, a64.enc_brk(1))
+                    } else {
+                        emit_u32(code, a64.enc_subs_x(rd, rn, rm))
+                        emit_u32(code, a64.enc_b_cond(7, 2))
+                        emit_u32(code, a64.enc_brk(1))
+                    }
+                } else if op == pack.M_MUL {
+                    emit_u32(code, a64.enc_mul_x(rd, rn, rm))
+                } else if op == pack.M_MUL_OVF {
+                    // Aliasing-safe exact 64x64 signed mul overflow: SMULH(rn, rm) == ASR(MUL(rn, rm), 63)
+                    emit_u32(code, a64.enc_mul_x(16, rn, rm))
+                    emit_u32(code, a64.enc_smulh_x(17, rn, rm))
+                    emit_u32(code, a64.enc_mov_x(rd, 16))
+                    emit_u32(code, a64.enc_asr_imm_x(16, rd, 63))
+                    emit_u32(code, a64.enc_cmp_x(16, 17))
+                    emit_u32(code, a64.enc_b_cond(0, 2)) // B.EQ +8
+                    emit_u32(code, a64.enc_brk(1))
+                } else if op == pack.M_SDIV {
+                    // Guard div-by-zero deterministically (`cbnz rm, +8; brk #2`)
+                    emit_u32(code, a64.enc_cbnz_x(rm, 2))
+                    emit_u32(code, a64.enc_brk(2))
+                    emit_u32(code, a64.enc_sdiv_x(rd, rn, rm))
+                } else if op == pack.M_UDIV {
+                    emit_u32(code, a64.enc_cbnz_x(rm, 2))
+                    emit_u32(code, a64.enc_brk(2))
+                    emit_u32(code, a64.enc_udiv_x(rd, rn, rm))
+                } else if op == pack.M_NEG {
+                    emit_u32(code, a64.enc_sub_x(rd, 31, rn))
+                } else if op == pack.M_NEG_OVF {
+                    emit_u32(code, a64.enc_subs_x(rd, 31, rn))
+                    emit_u32(code, a64.enc_b_cond(7, 2))
+                    emit_u32(code, a64.enc_brk(1))
+                } else if op == pack.M_AND {
+                    emit_u32(code, a64.enc_and_x(rd, rn, rm))
+                } else if op == pack.M_OR {
+                    emit_u32(code, a64.enc_orr_x(rd, rn, rm))
+                } else if op == pack.M_XOR {
+                    emit_u32(code, a64.enc_eor_x(rd, rn, rm))
+                } else if op == pack.M_SHL {
+                    emit_u32(code, a64.enc_lslv_x(rd, rn, rm))
+                } else if op == pack.M_LSHR {
+                    emit_u32(code, a64.enc_lsrv_x(rd, rn, rm))
+                } else if op == pack.M_ASHR {
+                    emit_u32(code, a64.enc_asrv_x(rd, rn, rm))
+                } else if op == pack.M_ICMP_SET {
+                    let cond = a64.icmp_to_arm_cond(a0)
+                    emit_u32(code, a64.enc_cmp_x(rn, rm))
+                    emit_u32(code, a64.enc_cset_x(rd, cond))
+                } else if op == pack.M_SELECT {
+                    let rc = clamp_reg5(a0)
+                    emit_u32(code, a64.enc_cmp_imm_x(rc, 0))
+                    emit_u32(code, a64.enc_csel_x(rd, rn, rm, 1)) // NE -> rn else rm
+                } else if op == pack.M_ZEXT {
+                    if a0 == 8 { emit_u32(code, a64.enc_uxtb_x(rd, rn)) }
+                    else if a0 == 16 { emit_u32(code, a64.enc_uxth_x(rd, rn)) }
+                    else if a0 == 32 { emit_u32(code, a64.enc_uxtw_x(rd, rn)) }
+                    else if rd != rn { emit_u32(code, a64.enc_mov_x(rd, rn)) }
+                } else if op == pack.M_SEXT {
+                    if a0 == 8 { emit_u32(code, a64.enc_sxtb_x(rd, rn)) }
+                    else if a0 == 16 { emit_u32(code, a64.enc_sxth_x(rd, rn)) }
+                    else if a0 == 32 { emit_u32(code, a64.enc_sxtw_x(rd, rn)) }
+                    else if rd != rn { emit_u32(code, a64.enc_mov_x(rd, rn)) }
+                } else if op == pack.M_TRUNC {
+                    if a1 == 8 { emit_u32(code, a64.enc_uxtb_x(rd, rn)) }
+                    else if a1 == 16 { emit_u32(code, a64.enc_uxth_x(rd, rn)) }
+                    else if a1 == 32 { emit_u32(code, a64.enc_uxtw_x(rd, rn)) }
+                    else if rd != rn { emit_u32(code, a64.enc_mov_x(rd, rn)) }
+                } else if op == pack.M_LOAD {
+                    if a0 == 1 { emit_u32(code, a64.enc_ldrb_w(rd, rn, 0)) }
+                    else if a0 == 2 { emit_u32(code, a64.enc_ldrh_w(rd, rn, 0)) }
+                    else if a0 == 4 { emit_u32(code, a64.enc_ldr_w(rd, rn, 0)) }
+                    else { emit_u32(code, a64.enc_ldr_x(rd, rn, 0)) }
+                } else if op == pack.M_STORE {
+                    if a0 == 1 { emit_u32(code, a64.enc_strb_w(rm, rn, 0)) }
+                    else if a0 == 2 { emit_u32(code, a64.enc_strh_w(rm, rn, 0)) }
+                    else if a0 == 4 { emit_u32(code, a64.enc_str_w(rm, rn, 0)) }
+                    else { emit_u32(code, a64.enc_str_x(rm, rn, 0)) }
+                } else if op == pack.M_BARRIER {
+                    emit_u32(code, a64.enc_dmb_ish())
+                } else if op == pack.M_CALL {
+                    inter_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_BL, target = a0, reg = 0 })
+                    emit_u32(code, a64.enc_nop())
+                } else if op == pack.M_TAILCALL {
+                    // Tear down current frame cleanly, then branch directly to callee -> 0 stack growth!
+                    emit_epilogue(code, f)
+                    inter_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_TAIL, target = a0, reg = 0 })
+                    emit_u32(code, a64.enc_nop())
+                } else if op == pack.M_JMP {
+                    // Omit fallthrough jump if jumping to immediately next block!
+                    if a0 != b + 1 {
+                        intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_B, target = a0, reg = 0 })
+                        emit_u32(code, a64.enc_nop())
+                    }
+                } else if op == pack.M_BR_NZ {
+                    intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_CBNZ, target = a0, reg = rn })
+                    emit_u32(code, a64.enc_nop())
+                    if a1 != b + 1 {
+                        intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_B, target = a1, reg = 0 })
+                        emit_u32(code, a64.enc_nop())
+                    }
+                } else if op == pack.M_RET {
+                    emit_epilogue(code, f)
+                    emit_u32(code, a64.enc_ret())
+                } else if op == pack.M_TRAP {
+                    let imm = if a0 >= 0 && a0 <= 65535 { a0 } else { 0 }
+                    emit_u32(code, a64.enc_brk(imm))
+                } else {
+                    return Err(f"emit_a64 @{f.name}: unsupported MIR op {op}")
+                }
+
+                k += 1
+            }
+            b += 1
+        }
+
+        // Post-Emit Intra-Function Branch Patcher + Bounds Verifier!
+        var pi = 0
+        while pi < len(intra_fixups) {
+            let fx = intra_fixups[pi]
+            if fx.target < 0 || fx.target >= len(blk_offsets) {
+                return Err(f"emit_a64 @{f.name}: branch target bb{fx.target} out of range")
+            }
+            let target_off = blk_offsets[fx.target] as Int
+            let rel_bytes = target_off - fx.byte_off
+            if (rel_bytes % 4) != 0 {
+                return Err(f"emit_a64 @{f.name}: unaligned branch target offset {rel_bytes}")
+            }
+            let rel_insts = rel_bytes / 4
+            if fx.kind == FIX_B {
+                if rel_insts < -33554432 || rel_insts > 33554431 {
+                    return Err(f"emit_a64 @{f.name}: B offset {rel_insts} overflows imm26")
+                }
+                let word = a64.enc_b(rel_insts)
+                code.write_u32_le(fx.byte_off, word as Int)
+            } else {
+                if rel_insts < -262144 || rel_insts > 262143 {
+                    return Err(f"emit_a64 @{f.name}: CBNZ offset {rel_insts} overflows imm19")
+                }
+                let word = a64.enc_cbnz_x(clamp_reg5(fx.reg), rel_insts)
+                code.write_u32_le(fx.byte_off, word as Int)
+            }
+            pi += 1
+        }
+
+        fi += 1
+    }
+
+    // Post-Emit Inter-Function Call / Tailcall Patcher + Bounds Verifier!
+    var ci = 0
+    while ci < len(inter_fixups) {
+        let fx = inter_fixups[ci]
+        if fx.target < 0 || fx.target >= len(fn_offsets) {
+            return Err(f"emit_a64: inter-function callee index {fx.target} out of range")
+        }
+        let target_off = fn_offsets[fx.target] as Int
+        let rel_bytes = target_off - fx.byte_off
+        if (rel_bytes % 4) != 0 {
+            return Err(f"emit_a64: unaligned call offset {rel_bytes}")
+        }
+        let rel_insts = rel_bytes / 4
+        if rel_insts < -33554432 || rel_insts > 33554431 {
+            return Err(f"emit_a64: call/tailcall offset {rel_insts} overflows imm26")
+        }
+        let word = if fx.kind == FIX_BL { a64.enc_bl(rel_insts) } else { a64.enc_b(rel_insts) }
+        code.write_u32_le(fx.byte_off, word as Int)
+        ci += 1
+    }
+
+    Ok(EmittedModule {
+        code = code,
+        fn_names = fn_names,
+        fn_offsets = fn_offsets,
+    })
+}

@@ -44,4 +44,5 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 10. [09-phase0.5-spike-report.md](docs/09-phase0.5-spike-report.md) — **Phase 0.5 宿主就绪度探针实测报告（4/4 全绿）**：16B 紧凑 `List[InstData]` 1.05ms/1M 构建 + 0.68ms/1M 验证、8 核 8.3× 并行、0 符号泄漏 `--lib shared` / `--no-runtime`、Apple Silicon `MAP_JIT` 14.6 µs 零拷贝执行 + 100% L0Fast 位域无重叠证明。
 11. [10-per-layer-formal-verification.md](docs/10-per-layer-formal-verification.md) — **逐层形式化验证蓝图**：三轨分层验证体系（Taut 静态证明 + 规则离线 AOT 证明 + 极小 Post-Pass 校验器），实现 Layer 0 ~ Layer 4.5 全栈高可信且零拖慢日常编译。
 12. [docs/spec/kir-v0.1.md](docs/spec/kir-v0.1.md) — **KIR v0.1 正式规范**：16B 定长指令、块参数 SSA、调用约定（含 `stdcall`/`win64`/`sysv`/`tailcc`）、核心操作码表与 `.kbc` 二进制格式。
-13. [roadmap.md](docs/roadmap.md) — **演进路线图**：从 Phase 0 / 0.5 探针到 Phase 1（已完成）及后续 MVP 闭环的渐进式工程验证计划。
+13. [docs/spec/target-contract-v0.1.md](docs/spec/target-contract-v0.1.md) — **Target Contract v0.1 正式规范**：`.ktpk` 目标包二进制结构、`TargetCaps`、`AbiSpec`、KISLE 规则表、统一 MIR 与逐层验证门禁。
+14. [roadmap.md](docs/roadmap.md) — **演进路线图**：Phase 0 / 0.5 / 1 / 2（`AArch64` 原生 JIT 与零警告 Mach-O `.o`）均已跑通，即将进入 Phase 3（`ESP32/Xtensa` & `RISC-V Overlay`）。

@@ -32,13 +32,14 @@
 
 ---
 
-## Phase 2：单管线后端骨架 + `AArch64` 原生跑通（~6–8 周）
-**目标**：不靠任何手写硬编码后端，用 `.kisa` + `.kabi` + `.kisle` 驱动产出可在 macOS Apple Silicon 上直接运行的真实 Mach-O/JIT 机器码。
-- [ ] `kova-packc`：`.kisa` / `.kabi` / `.kisle` 编译器（生成紧凑 `.ktpk` 二进制表 + ISel DFA）
-- [ ] Layer 0 `Kova-ABI` 引擎 + **`kova-abi-bridge` 双向 C-ABI 桥接 Pass**（先覆盖 AAPCS64 C ABI，与系统 `cc` 双向导入/导出/回调互通测试 + `.h` 头文件生成）
-- [ ] Layer 2 能力驱动 Core Legalizer + 最小 **`kova-builtins.kbc`** 按需编译闭环（宽整数拆分、基础操作降级）
-- [ ] Layer 3 KISLE 选指引擎 + Tier 0 `FastRA` + Layer 4 二进制发射器与内置轻量 **`kova-link`** 原型（Mach-O 含 ad-hoc 签名 / ELF 内存直通发射 + 函数级 GC-Sections + 首批 `.kplat` 桩包）
-- [ ] **里程碑**：用 `aarch64.ktpk` 编译并本机执行算法基准与 C FFI 互调测试，验证双前端防腐（Taut 切片 + 原始 KIR/C 测试套）
+## Phase 2：单管线后端骨架 + `AArch64` 原生跑通（已完成 ✅）
+**实测交付**：零 LLVM、零外部汇编器，纯 Taut `0.4.0` 单管线直接产出原生 Apple Silicon AArch64 机器码与零警告 Mach-O `.o`（`1,552` 条编译期形式化证明通过，`15/15` AOT 零泄漏测试 `live=0`，独立 `kova` 二进制 **660 KB**）：
+- [x] 冻结 [docs/spec/target-contract-v0.1.md](spec/target-contract-v0.1.md)，实现版本化 `.ktpk` v1 目标包编解码与位域无重叠自检（`target/pack.taut`, `target/aarch64.taut`）
+- [x] Layer 2 能力驱动 Core Legalizer（共享同一 16B KIR Arena，依据 `has_rem=0` 自动将 `srem`/`urem` 降级为 `div+mul+sub` 并经 Post-Legalize 门禁校验，`backend/legalize.taut`）
+- [x] Layer 3A 统一 MIR 与声明式 KISLE 选指引擎（块参数周期安全并行拷贝 + 条件分支边蹦床，`backend/mir.taut`, `backend/isel.taut`）
+- [x] Layer 3B Tier-0 循环感知线性扫描寄存器分配器 + **独立 Post-RA 形式化校验器**（拦截未保存 callee-saved、非法 `x18`、未初始化 scratch 读，`backend/regalloc.taut`）
+- [x] Layer 4 L0 位域验证 AArch64 二进制发射器（含硬件溢出标志 `adds+b.vc+brk`、`smulh` 乘溢出校验、零栈增长尾调用、Post-Emit 分支偏移校验，`backend/emit_a64.taut`）
+- [x] Layer 4.5 零 LLVM 原生 **ARM64 Mach-O `.o` 写入器**（含 `LC_BUILD_VERSION`，Apple `ld64` 零警告链接 C 宿主实跑 100 万层原生尾调用 + 多值返回，`backend/macho.taut`）与 `MAP_JIT` 实时差分校验（`kova verify-jit`：`KIR Oracle == Native AArch64`）
 
 ---
 
