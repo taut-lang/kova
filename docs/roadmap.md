@@ -6,9 +6,18 @@
 
 ## Phase 0：架构规范与关键决策收敛（当前阶段）
 - [x] 确认项目命名：**Kova**
-- [x] 完成核心问题剖析、总体分层架构设计与近五年新语言全景边界调研（Docs `00` ~ `06`）
+- [x] 完成核心问题剖析、总体分层架构、近五年新语言全景调研与 Taut 双向赋能评估（Docs `00` ~ `07`）
 - [ ] 讨论并敲定 [05-decisions-and-open-questions.md](05-decisions-and-open-questions.md) 中的关键架构决策（宿主语言、目标甜点、MVP 架构集、Ring 2 优先级等）
 - [ ] 冻结 `KIR v0.1` 规范、`KISA/KABI/KISLE v0.1` 语法草案与 `Target Contract v0.1` 接口定义
+
+---
+
+## Phase 0.5：Taut 宿主就绪度探针（Host Readiness Spike，~2–3 天）
+**目标**：若决策选用 Taut 实现 Kova，用 4 项最小真实基准验证消除所有底盘不确定性（全绿再全面动工）。
+- [ ] 100 万条 16B `InstData` 平坦 SoA Arena 压测（验证零装箱、L0 边界检查自动擦除、`live_objects == 0`）
+- [ ] `std.sync` 多线程并发读取共享只读上下文 + 独立 FunctionArena 并行压测
+- [ ] `@ffi.export` 导出 `libkova.a` + `kova.h`，分别在独立 C 与 Rust 程序中链接调用（验证零符号冲突）
+- [ ] macOS Apple Silicon `MAP_JIT` 极薄 FFI 探针（动态写入并执行 `arm64` 机器指令）
 
 ---
 
@@ -27,8 +36,8 @@
 - [ ] `kova-packc`：`.kisa` / `.kabi` / `.kisle` 编译器（生成紧凑 `.ktpk` 二进制表 + ISel DFA）
 - [ ] Layer 0 `Kova-ABI` 引擎（先覆盖 AAPCS64 C ABI，与系统 `cc` 互通测试）
 - [ ] Layer 2 能力驱动 Core Legalizer（宽整数拆分、基础操作降级）
-- [ ] Layer 3 KISLE 选指引擎 + Tier 0 `FastRA` + Layer 4 二进制发射器（Mach-O / ELF）
-- [ ] **里程碑**：用 `aarch64.ktpk` 编译并本机执行算法基准与 C FFI 互调测试
+- [ ] Layer 3 KISLE 选指引擎 + Tier 0 `FastRA` + Layer 4 二进制发射器与内置轻量 **`kova-link`** 原型（Mach-O / ELF 内存直通发射 + 函数级 GC-Sections）
+- [ ] **里程碑**：用 `aarch64.ktpk` 编译并本机执行算法基准与 C FFI 互调测试，验证双前端防腐（Taut 切片 + 原始 KIR/C 测试套）
 
 ---
 
@@ -51,7 +60,8 @@
 - [ ] 完整 SSA 压力感知寄存器分配器（`SsaRA`，含活跃区间拆分、合并、重物质化）
 - [ ] `-Oz` 嵌入式代码体积优化模式 + 通用 Hardware Loop Pass
 - [ ] **`kova-tck` 自动化验证套件**：`.kisa` 自动生成功能仿真器 + 结构化 IR Fuzzer + 可选 SMT（Bitwuzla/Z3）选指规则等价性校验
-- [ ] 函数级并行调度器与 BLAKE3 内容寻址增量缓存
+- [ ] 函数级并行调度器、BLAKE3 内容寻址增量缓存与 **`kova-link` 函数级增量修补链接**（含 Windows PE/COFF `.exe`/`.lib` 原生交叉链接支持）
+- [ ] 统一 **CFG Structurizer** + `kova-mod-wasm`（Wasm32/64 + `v128` SIMD）与 `kova-mod-simt`（GPU 收敛分析 + Metal/CUDA/SPIR-V/WGSL/ROCm Target Packs）原型
 
 ---
 

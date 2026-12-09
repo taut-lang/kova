@@ -21,14 +21,16 @@
 
 ## Decision 2：宿主实现语言选择（Host Implementation Language）
 
+结合 [07-taut-synergy-and-self-hosting.md](07-taut-synergy-and-self-hosting.md) 对 `taut-lang/taut`（`v0.4.0`）的实测盘点，核心候选调整为 **Taut（强推荐候选 1）** 与 **Rust（稳健候选 2）**：
+
 | 语言 | 优势 | 劣势 / 风险 |
 | :--- | :--- | :--- |
-| **Rust（推荐候选 1）** | 极佳的代数数据类型（enum/match）与内存布局控制（Arena/SoA）、零成本抽象、成熟的 Wasmtime/Wasmi 嵌入生态（支撑 `hooks.wasm`）、单二进制分发、天然防并发数据竞争 | 编译器自身构建速度略慢于 Go/Zig；借用检查器对图/链表类结构有门槛（但 Kova 采用 Flat Index Arena，恰好完全规避了 Rust 生命周期痛点！） |
-| **Zig（推荐候选 2）** | 极致的底层内存布局与 Arena 控制、`comptime` 元编程强、自身编译极快、内置交叉编译与 C 互操作无敌 | 语言仍在 1.0 前演进；Wasm 运行时与 SMT 绑定生态不如 Rust 成熟 |
-| **Go** | 开发极快、并发极简、编译极快 | GC 对超高吞吐 Arena 编译器存在尾延迟与内存开销，缺乏零开销泛型值类型控制，嵌入式/C 库链接（作为 `libkova` 被其他编译器调用）较笨重 |
-| **C++20/23** | 与现存编译器/SMT 库零胶水对接 | 构建系统复杂、内存安全心智负担重，容易重蹈 LLVM 的工程演进覆辙 |
+| **Taut（推荐候选 1，带 3 天 Spike 门禁）** | **降维级差异化优势**：L0 零标注消除平坦 Arena 边界检查、`linear record` 静态锁死 IR 阶段门禁、`BvBoundsUnsat` 校验指令位图与重定位不溢出、`decreases`/`@verify.model_check` 证明 Pass 终止性、零依赖复用 6-Theory Proof Kernel 彻底闭环 Taut 最后一个编译后端 TCB；且实测 1.12× Clang `-O3`、支持非装箱 `List[PodRecord]` 与多线程、可 `@ffi.export` 导出 `libkova.a`，远期可实现 **0% Rust / 0% LLVM 全栈自举** | 需锁定 pinned 稳定版 `taut` 规避“双变量调试”；JIT 内存页与 Wasm 沙箱宿主需 ~300 行极薄 C shim；外部社区贡献核心门槛较高（但外部厂商仅写 `.kisa`/`.kisle`/`hooks.wasm`、前端仅调 `libkova.h`，核心语言完全解耦） |
+| **Rust（推荐候选 2）** | 极佳的代数数据类型与内存布局控制、Wasmtime 生态零胶水嵌入、直接融入 Taut 当前 Rust 编译器 Workspace（零 FFI）、社区熟悉度最高 | 无法在编译期零开销静态证明 Arena 越界消除、位图范围、Pass 终止性与管线线性状态机；最终仍残留 Rust 工具链依赖，无法实现 Taut 全栈自举 |
+| **Zig** | 极致的底层内存布局、`comptime` 强、交叉编译无敌 | 1.0 前变动频繁、无形式化证明与 Wasm 生态优势 |
+| **Go / C++20** | Go 开发快；C++ 与旧生态零胶水 | Go GC 对超高吞吐 Arena 与 `libkova.a` 嵌入不利；C++ 易重蹈 LLVM 安全与构建泥潭 |
 
-> **初步建议**：**Rust**（结合 Index-based Flat Arena 避开生命周期摩擦）或 **Zig**（如果极度看重零依赖 C 库输出与极速自举构建）。
+> **初步建议**：优先走 **「Phase 0.5：3 天 Taut Host Readiness Spike」**（实测 100 万指令 Flat Arena 零泄漏吞吐、多线程扩展、`libkova.a` 跨 C/Rust FFI 链接、Apple Silicon `MAP_JIT` 执行）。4 项探针全绿即坚定采用 **纯 Taut + 极薄系统 C shim** 实现 Kova，将 **Taut 作为一号标杆用户 + 实现语言**，同时严格通过双前端 CI（Taut + 独立 C/KIR 测试套）防止任何过拟合！
 
 ---
 
@@ -95,7 +97,7 @@ Kova 本身是后端/中端基础设施，需要前端来验证和产生真实�
 - **`kova-mod-coro`**：无栈状态机拆分 + 跨架构栈切换 / 代数效应延续原语（服务 Koka/Rust/Zig async/Actor）。
 - **`kova-mod-simt`**：SIMT 收敛分析 + 异步 DMA/多级片上内存 + GPU/NPU Target Pack（服务 AI 算子与异构加速器）。
 
-> **初步建议**：Phase 1~3 紧盯 **Ring 1 Core + `kova-mod-comptime`（顺带零成本产出）**；Phase 4~5 根据首要用户场景优先解锁 **`kova-mod-wasm`（AI Agent 沙箱 / 现代多目标）** 或 **`kova-mod-simt`（异构 AI 算子/边缘 NPU）**。
+> **初步建议**：Phase 1~3 紧盯 **Ring 1 Core（含 `kova-link` 内置高速链接）+ `kova-mod-comptime`（顺带零成本产出）**；若以 **Taut 作为一号标杆用户**，Phase 4 优先解锁 **`kova-mod-wasm` + `kova-mod-simt`（共享统一 CFG Structurizer，一次性接管 Wasm32/64 与 Metal/CUDA/SPIR-V/WGSL/ROCm GPU 底层发射）**！
 
 ---
 

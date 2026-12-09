@@ -21,7 +21,7 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 | 痛点 | Kova 的第一性原理设计 |
 | :--- | :--- |
 | **臃肿** | 数据导向平坦 Arena IR（SoA + `u32` 句柄）、Block-Parameter SSA（彻底取消 Phi）、**单一统一管线**（绝不再裂变多套 ISel） |
-| **缓慢** | 函数级天然无锁并行、Arena 批量回收、分级编译（Tier 0 直通极速 / Tier 1 / Tier 2 基于 **aegraph** 单遍融合代数化简+GVN+LICM）、内置内容寻址增量缓存 |
+| **缓慢** | 函数级天然无锁并行、Arena 批量回收、分级编译（Tier 0 直通极速 / Tier 1 / Tier 2 基于 **aegraph** 单遍融合代数化简+GVN+LICM）、内置内容寻址增量缓存、**内置内存直通高速增量链接器（`kova-link`）** |
 | **各 Arch 不一致** | **内置声明式 ABI 引擎**（前端不再写 Target ABI 降级）、**能力驱动统一 Legalizer**、`.kisa` 操作语义驱动 SMT 规则校验 + 自动功能仿真器（`kova-tck`） |
 | **硬件支持困难** | **Out-of-Tree First 的 Target Pack（`.ktpk`）** + **可组合指令集 Overlay**（如 `riscv32 + esp-pie`、`xtensa-core + windowed + density`）+ 原生支持非标准硬件原语（多地址空间、窗口寄存器、常量池 Island、硬件循环）+ 跨平台 Wasm 沙箱逃生钩子 |
 | **多范式语言演进（防过度拟合）** | **三圈层边界模型**：极简正交 Core（Ring 1：含保证尾调用、多值返回、低精度浮点与作用域屏障、函数级去重）+ 按需零侵入组件（Ring 2：`gc`/`coro`/`simt`/`wasm`/`comptime`）+ 严守上层界线（Ring 3：不做第二个 MLIR，不内置语言策略） |
@@ -39,4 +39,5 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 5. [04-abi-and-consistency.md](docs/04-abi-and-consistency.md) — **跨架构一致性与可验证性**：内置 `Kova-ABI` 引擎、能力驱动 Legalizer、基于操作语义的 SMT 校验与 Target Conformance Kit（`kova-tck`）。
 6. [05-decisions-and-open-questions.md](docs/05-decisions-and-open-questions.md) — **关键架构决策议题（待讨论）**：需要共同拍板的核心方向性决策（定位、宿主语言、优化/速度权衡、插件机制、前端桥接、MVP 目标架构、Ring 2 组件优先级）。
 7. [06-language-landscape-and-boundaries.md](docs/06-language-landscape-and-boundaries.md) — **近五年新语言全景调研与三圈层边界（2021–2026）**：覆盖 AI 算子/异构（Mojo/Triton/TileLang/Helion/cuTile/Slang/Bend）、AI 原生/Agent（MoonBit/BAML/DSPy）、现代系统/效应/Wasm 语言（Zig/Hylo/Koka/Roc/Lean 4/Verse）的后端诉求与严格防过度拟合边界。
-8. [roadmap.md](docs/roadmap.md) — **演进路线图**：从 Phase 0 到 MVP 闭环的渐进式工程验证计划。
+8. [07-taut-synergy-and-self-hosting.md](docs/07-taut-synergy-and-self-hosting.md) — **与 Taut 的双向赋能、内置高速链接与宿主实现评估**：以 `taut-lang/taut` 为一号标杆用户的需求映射与防腐边界、内置增量链接器 `kova-link`、Taut 形式化验证对 Kova 的 5 大赋能，以及用纯 Taut 实现 Kova 的工程可行性与 3 天探针门禁。
+9. [roadmap.md](docs/roadmap.md) — **演进路线图**：从 Phase 0 / 0.5 探针到 MVP 闭环的渐进式工程验证计划。

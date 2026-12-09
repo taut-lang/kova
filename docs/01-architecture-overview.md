@@ -15,7 +15,7 @@ flowchart TD
     L1["Layer 1: KIR (Kova Mid-Level SSA IR)<br/>Block-Args SSA · Explicit AddrSpace · Tier 0~3 Opt / aegraph"]
     L2["Layer 2: LIR (Legalized SSA IR)<br/>Same Flat Arena · Capability-Driven Generic Legalizer"]
     L3["Layer 3: MIR (Machine SSA -> Post-RA MIR)<br/>KISLE Declarative ISel · Unified RA · Shared MCU/DSP Passes"]
-    L4["Layer 4: Direct Binary Emitter<br/>Auto-Generated Encoder · Relocations · ELF/Mach-O/COFF/RawBin"]
+    L4["Layer 4: Direct Binary Emitter & kova-link<br/>Auto-Generated Encoder · 内存直通增量链接 · GC-Sections/ICF · ELF/Mach-O/PE-COFF/Wasm/RawBin"]
 
     TP["Loadable Target Pack (.ktpk)<br/>isa.kisa + abi.kabi + isel.kisle + optional hooks.wasm"]
     OV["Extension Overlays<br/>e.g. +rv32c, +esp-pie, +esp32-errata"]
@@ -37,7 +37,7 @@ flowchart TD
 | **Layer 1: KIR** | 规范化高/中层 SSA 函数 | 优化后的 KIR 函数 | 严格 Block-Parameter SSA；无隐式目标寄存器；仅含显式 `poison/freeze`；显式地址空间 |
 | **Layer 2: LIR** | KIR + Target 能力声明 | 所有值类型与操作均为目标**合法（Legal）**的 SSA | **与 KIR 共用同一平坦 Arena 数据结构**（只是合法子集标记），零建图/拆图税 |
 | **Layer 3: MIR** | 合法 LIR | 物理寄存器已分配、指令尺寸与偏移已确定的机器指令序列 | RA 前保持虚拟寄存器 SSA（支持高效 coalescing 与 remat）；RA 后显式帧布局、常量池与分支松弛完成 |
-| **Layer 4: Emit** | Post-RA MIR | 目标文件（ELF / Mach-O / COFF）或裸机镜像 / JIT 内存页 | 编码位图直接源自 `.kisa` 单一事实源；支持可选内置极速重定位/静态链接 |
+| **Layer 4: Emit & Link** | Post-RA MIR | 目标文件、裸机镜像、JIT 内存页，或经内置 **`kova-link`** 内存直通增量链接生成的最终可执行文件/库（ELF / Mach-O / PE-COFF / Wasm） | 编码位图直接源自 `.kisa` 单一事实源；免 `.o` 磁盘往返，默认函数级 GC-Sections 与 ICF，保障极速链接与极小体积 |
 
 ---
 
@@ -126,7 +126,7 @@ CacheKey = BLAKE3(
 为了在支持现代多元编程语言（系统语言、AI 算子/异构计算、托管 GC、代数效应/协程、Wasm 沙箱）的同时彻底杜绝内核膨胀，Kova 在横向管线之外施加严格的**三圈层组件隔离**：
 
 - **Ring 1（Universal Core）**：上述 `Layer 0 ~ Layer 4` 极简通用内核，永远保持小而稳（~60 核心 Op + 保证尾调用 + 多值返回 + 多地址空间 + 干净别名/效应标注 + `f16/bf16` 与作用域屏障）。
-- **Ring 2（Opt-In Composable Modules）**：按需加载、不使用即零开销的正交能力模块——`kova-mod-gc`（Safepoint/StackMap）、`kova-mod-coro`（协程状态机与栈切换）、`kova-mod-simt`（SIMT 收敛分析与异构内存降级）、`kova-mod-wasm`（结构化控制流与 WasmGC/FX）、`kova-mod-comptime`（可嵌入 KIR 解释器与 Tier-0 JIT）。
+- **Ring 2（Opt-In Composable Modules）**：按需加载、不使用即零开销的正交能力模块——`kova-mod-gc`（Safepoint/StackMap）、`kova-mod-coro`（协程状态机与栈切换）、`kova-mod-simt`（SIMT 收敛分析与异构内存降级）、`kova-mod-wasm`（WasmGC/FX 与结构化控制流；其核心 **CFG Structurizer** 与 `kova-mod-simt` 的 SPIR-V/WGSL/Metal 发射共享复用）、`kova-mod-comptime`（可嵌入 KIR 解释器与 Tier-0 JIT）。
 - **Ring 3（Strictly Outside Kova）**：前端类型/借用系统、AI Prompt/Agent 编排（BAML/DSPy 类）、高层张量切块与自动微分/自动调度（Triton/Helion/Exo 类）、以及具体 GC/协程运行时策略。**Kova 明确不做无限自定义方言的第二个 MLIR**。
 
 > 详细语言全景调研与准入门槛见 [06-language-landscape-and-boundaries.md](06-language-landscape-and-boundaries.md)。
