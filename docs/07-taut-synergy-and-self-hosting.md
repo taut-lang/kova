@@ -1,6 +1,6 @@
 # 07. 与 Taut 的双向赋能、内置高速链接与宿主实现评估
 
-本文结合 **`taut-lang/taut`**（当前 `v0.4.0`，零 GC、MVS+Perceus、渐进形式化 L0~L3、单源 GPU Kernel/Tile-IR、Stage-3==Stage-4 比特级自举）的真实架构与需求，深入回答三个关键问题：
+本文结合 **`taut-lang/taut`**（已追踪至最新主干提交 `a2940e4`，含 `D-01`~`D-18`：零 GC、MVS+Perceus、渐进形式化 L0~L3、6-Theory 零依赖证明内核 + Alethe L1 回放 + Layer-3 De Bruijn/Iris 分离逻辑、双层完备性审计 `D-16`、统一 M:N 无栈异步调度与循环抢占 `D-18`、单源 GPU Kernel/Tile-IR、Stage-3==Stage-4 比特级自举）的真实架构与需求，深入回答三个关键问题：
 
 1. **Taut 作为一号标杆用户（First Customer），需要 Kova 提供什么？如何防止 Kova 向 Taut 过度拟合？**
 2. **Taut 的渐进式形式化验证能力，对 Kova 自身的编译器工程能带来什么实质性帮助？**
@@ -29,6 +29,8 @@
 | **MVS + Perceus RC + `@mem.fip` + SROA** | 通用 `alias_scope` + `noescape` 栈槽 + 2-bit `hot/cold` 分支提示（RC=1 快路径内联、慢路径推入冷段）+ `tailcall`（**Core 绝不出现 Perceus 概念！**） | Ring 1 Core | Rust、Hylo、Lean 4、Roc、Swift、Koka |
 | **便携一等 SIMD (`f32x4/8`, `u8x16` + 16B bitmask probe)** | 统一固定/可伸缩向量原语 + `vmovemask` 级位掩码探测，跨 NEON / AVX2 / RVV / Wasm32 `v128` 一致降级 | Ring 1 Core | Rust、Zig、Odin、MoonBit、数据处理 |
 | **全平台（含 Windows MSVC / iOS / Android / MCU / Xtensa ESP32）** | Target Pack (`.ktpk`) + `kova-link` 跨平台原生目标格式发射 + 通用 Constant Island / 压缩 / 多地址空间 | Ring 1 Core + `.ktpk` | 所有系统与嵌入式语言 |
+| **统一 M:N 无栈异步与循环回边抢占（`D-18`）** | **坚决不重复 `llvm.coro.*` 黑盒拆分坑！** 无栈状态机留在 Taut 前端（天然零 GC 盲区、Perceus 平衡可证）；Kova 提供保证 `tailcall` + SROA + **`relaxed atomic load + cold branch` 循环回边轻量轮询原语**（一举兼容 Taut 异步抢占、Go 抢占与 GC Safepoint）+ 链接期弱符号/常量折叠实现单线程 0 调度器体积膨胀 | Ring 1 Core + `kova-link` | Rust/Zig async、Go、MoonBit/JVM Safepoint |
+| **双向 C FFI 导入/导出与多语言互调（Python/ObjC/Swift/Kotlin）** | `Kova-ABI` + **`kova-abi-bridge` 声明式桥接 Pass**：保持内部极速私有 ABI，自动在导入/导出/回调边界合成 C-ABI Thunk + 可选阻塞/GC 边界钩子（如 `ENTER_BLOCKING`/`EXIT_BLOCKING`），并单源生成 `.h` / JSON ABI 元数据 | Ring 1 Core (Layer 0) | Rust、Zig、Odin、MoonBit、所有系统语言 |
 | **单源 GPU (`@gpu.kernel` -> Metal / CUDA / SPIR-V / WGSL / ROCm)** | **`kova-mod-simt`**（收敛/一致性分析 + 多级片上内存 `global/shared/local` + `f16/bf16` + Subgroup/MMA 原语）+ **共享 CFG Structurizer**（同时服务 Wasm、SPIR-V、WGSL、Metal！）+ GPU Target Packs | Ring 2 (`kova-mod-simt` + `kova-mod-wasm`) | Slang、Rust-GPU、Triton/TileLang 下层、Zig GPU |
 | **高层 `@gpu.graph` Tile-IR 与硬件自动调优（14.5 TFLOPS GEMM）** | **严格留在 Ring 3（Taut 前端或独立伴生库）**，调优切块后降级到 `KIR + kova-mod-simt` | Ring 3 (Outside Kova) | Triton、Helion、Exo 2、cuTile |
 | **`ghost` 0 字节擦除 / 精化类型 / 线性类型检查** | **严格留在 Ring 3（Taut 前端）**，只向 Kova 传递擦除后的干净 KIR + 已证属性（`nsw` / `noalias` / `uniform`） | Ring 3 (Outside Kova) | Lean 4、Verus、Austral |
@@ -72,11 +74,15 @@ Kova 将轻量、高可靠、经形式化验证的 **CFG Structurizer** 设计�
 3. **指令编码位图、立即数范围与重定位溢出证明（`BvBoundsUnsat`）**：
    - 汇编器、`.kisa` 位图打包、分支松弛偏移（如 Xtensa `L32R` `-262144..-4` 4 字节对齐、AArch64 `±128MB`、RV32C `±2KB`）和 ELF/Mach-O/PE-COFF 写入是编译器最容易出现静默截断 Bug 的区域。
    - Taut 的精确 `i128` 位向量证明内核可直接静态保证位域无重叠、移位不越界、重定位偏移不静默截断。
-4. **不动点 Pass 终止性证明（`decreases` + `@verify.model_check`）**：
-   - 后端经典死循环陷阱（如 **Constant Island 穿插 ↔ 分支松弛** 互相把对方顶出寻址范围导致震荡、RA 合并循环、`aegraph` 饱和预算）可用 Taut 的 `decreases` 与有界状态机模型检验静态证明单调收敛与必终止。
-5. **直接复用 Taut 的零依赖 6-Theory Proof Kernel，彻底闭环“源码 → 机器码”可信链**：
-   - Kova 的 `kova-tck` 与 `.kisle` 选指规则等价性验证可直接复用 Taut 成熟的 `FarkasUnsat` / `EufUnsat` / `BvBoundsUnsat` / `AletheUnsat` 零依赖核验内核；
-   - 最终实现史无前例的端到端低 TCB 链路：
+4. **不动点 Pass 终止性与并行调度器公平性证明（`decreases` + `@verify.model_check` + Tarjan-SCC / DPOR）**：
+   - Taut 最新提交 `#161`/`#162` 刚刚用 `@verify.model_check`（7/7 通过，含 Tarjan-SCC Lasso 饥饿负控、P/M 所有权与 `detach M` 无死锁验证）形式化验证了自身的 M:N work-stealing 调度器（`examples/protocols/mn_scheduler_protocol.taut`）！
+   - 同套能力可直接用于 Kova 内部最易潜伏极端并发与死循环 Bug 的核心模块：
+     - **Constant Island 穿插 ↔ 分支松弛** 单调收敛与必终止证明（`decreases`）；
+     - **Kova 并行工作窃取编译池 + 函数级增量缓存失效状态机** 的并发无竞态、无死锁、无饥饿模型检验（含 Source-DPOR 与负控变异）；
+     - **Layer-3 Iris 并发分离逻辑**（`PCM` / `GhostCell` / `AtomicInvariant`，0 字节运行期擦除）用于证明无锁只读 `GlobalContext` 与并发增量缓存索引的内存与线性化安全。
+5. **直接复用 Taut 的零依赖 6-Theory Proof Kernel、Alethe L1 回放、Alive2 窄整数 TV 与 `D-16` 双层完备性审计**：
+   - Taut 最新进展（`#155`–`#160`）已建成零依赖 6-Theory Proof Kernel（含 `AletheUnsat` 零求解器 L1 证明离线回放）、覆盖 8/16/32/64 位窄整数与无界循环的 Alive2 风格 `QF_BV` Translation Validation、以及 **Layered Completeness Auditor v2（零通配符穷举 + 2-Way Pairwise Covering Array）**。
+   - Kova 的 `kova-tck` 与 `.kisle` 选指规则等价性验证可直接复用这套成熟方法论与零依赖核验内核，并彻底闭环“源码 → 机器码”可信链：
      ```
      Taut 源码 --(L0~L3 证明)--> Taut MIR --(TV 等价校验)--> Kova KIR
        --(经验证的 aegraph & KISLE + .kisa 操作语义 + BvBounds 编码校验)--> 机器码

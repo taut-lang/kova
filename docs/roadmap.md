@@ -6,7 +6,7 @@
 
 ## Phase 0：架构规范与关键决策收敛（当前阶段）
 - [x] 确认项目命名：**Kova**
-- [x] 完成核心问题剖析、总体分层架构、近五年新语言全景调研与 Taut 双向赋能评估（Docs `00` ~ `07`）
+- [x] 完成核心问题剖析、总体分层架构、近五年新语言全景调研、Taut 双向赋能评估与零配置跨平台链接体系（Docs `00` ~ `08`）
 - [ ] 讨论并敲定 [05-decisions-and-open-questions.md](05-decisions-and-open-questions.md) 中的关键架构决策（宿主语言、目标甜点、MVP 架构集、Ring 2 优先级等）
 - [ ] 冻结 `KIR v0.1` 规范、`KISA/KABI/KISLE v0.1` 语法草案与 `Target Contract v0.1` 接口定义
 
@@ -34,9 +34,9 @@
 ## Phase 2：单管线后端骨架 + `AArch64` 原生跑通（~6–8 周）
 **目标**：不靠任何手写硬编码后端，用 `.kisa` + `.kabi` + `.kisle` 驱动产出可在 macOS Apple Silicon 上直接运行的真实 Mach-O/JIT 机器码。
 - [ ] `kova-packc`：`.kisa` / `.kabi` / `.kisle` 编译器（生成紧凑 `.ktpk` 二进制表 + ISel DFA）
-- [ ] Layer 0 `Kova-ABI` 引擎（先覆盖 AAPCS64 C ABI，与系统 `cc` 互通测试）
-- [ ] Layer 2 能力驱动 Core Legalizer（宽整数拆分、基础操作降级）
-- [ ] Layer 3 KISLE 选指引擎 + Tier 0 `FastRA` + Layer 4 二进制发射器与内置轻量 **`kova-link`** 原型（Mach-O / ELF 内存直通发射 + 函数级 GC-Sections）
+- [ ] Layer 0 `Kova-ABI` 引擎 + **`kova-abi-bridge` 双向 C-ABI 桥接 Pass**（先覆盖 AAPCS64 C ABI，与系统 `cc` 双向导入/导出/回调互通测试 + `.h` 头文件生成）
+- [ ] Layer 2 能力驱动 Core Legalizer + 最小 **`kova-builtins.kbc`** 按需编译闭环（宽整数拆分、基础操作降级）
+- [ ] Layer 3 KISLE 选指引擎 + Tier 0 `FastRA` + Layer 4 二进制发射器与内置轻量 **`kova-link`** 原型（Mach-O 含 ad-hoc 签名 / ELF 内存直通发射 + 函数级 GC-Sections + 首批 `.kplat` 桩包）
 - [ ] **里程碑**：用 `aarch64.ktpk` 编译并本机执行算法基准与 C FFI 互调测试，验证双前端防腐（Taut 切片 + 原始 KIR/C 测试套）
 
 ---
@@ -60,7 +60,7 @@
 - [ ] 完整 SSA 压力感知寄存器分配器（`SsaRA`，含活跃区间拆分、合并、重物质化）
 - [ ] `-Oz` 嵌入式代码体积优化模式 + 通用 Hardware Loop Pass
 - [ ] **`kova-tck` 自动化验证套件**：`.kisa` 自动生成功能仿真器 + 结构化 IR Fuzzer + 可选 SMT（Bitwuzla/Z3）选指规则等价性校验
-- [ ] 函数级并行调度器、BLAKE3 内容寻址增量缓存与 **`kova-link` 函数级增量修补链接**（含 Windows PE/COFF `.exe`/`.lib` 原生交叉链接支持）
+- [ ] 函数级并行调度器、BLAKE3 内容寻址增量缓存与 **`kova-link` 函数级增量修补链接**（完整打通 macOS / Linux glibc-stub & musl / Windows PE-COFF `.exe`/`.lib` 零外部工具链交叉编译矩阵）
 - [ ] 统一 **CFG Structurizer** + `kova-mod-wasm`（Wasm32/64 + `v128` SIMD）与 `kova-mod-simt`（GPU 收敛分析 + Metal/CUDA/SPIR-V/WGSL/ROCm Target Packs）原型
 
 ---

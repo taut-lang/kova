@@ -1,36 +1,30 @@
 # 05. 关键架构决策议题（ADRs & Open Questions）
 
-在编写第一行核心代码前，以下 **高杠杆架构决策**会深刻决定 Kova 未来几年的工程走向、代码复杂度与生态落地路径。每项已附上方案对比与初步倾向，欢迎逐项讨论拍板。
+本文记录 Kova 的核心架构决策状态：**已敲定项**标记为 `[DECIDED]`，**待进一步拍板项**标记为 `[OPEN]`，供持续对齐与迭代冻结。
 
 ---
 
-## Decision 1：项目定位与第一阶段主战场（Primary Wedge）
+## 已敲定基础架构决策（Confirmed Baseline）
 
-编译器基础设施如果没有清晰的“切入楔子（Wedge）”，极易贪大求全陷入泥潭。
-
-- **选项 A（通用系统语言现代后端）**：
-  面向自研语言（或 Rust/Zig/C 子集），主打「比 LLVM 快 10x 的开发体验 + 接近 `-O2` 的发布性能 + 无痛跨架构 + 嵌入式一体支持」。
-- **选项 B（嵌入式 / MCU / 定制 RISC-V & Xtensa 硬件优先）**：
-  直接切入 LLVM 最痛的薄弱地带——以 ESP32（Xtensa + RISC-V）与定制 MCU/DSP 为首发样板，主打 `-Oz` 极小体积、可组合 Overlay、树外秒级支持新芯片。
-- **选项 C（LLVM IR 极速/嵌入式替代后端）**：
-  直接消费 LLVM IR（或子集）作为输入，前端完全复用现有 Clang/rustc，Kova 专注取代 LLVM 臃肿的后端（SelectionDAG/MIR/MC）。
-
-> **初步建议**：采用 **A + B 融合架构设计**，前期优先以 **独立干净的 KIR + 自研极简前端/测试前端 + 可选 LLVM IR 子集导入器** 启动。原因：若直接绑定 LLVM IR 作为主 IR，会被 LLVM 的历史包袱（`undef`、缺失 ABI 抽象、庞杂 intrinsic、奇异类型）拖回泥潭；但提供一个轻量 `llvm2kir` 转换器可以借力大量现有测试基准。
+- **[DECIDED] 项目命名**：**`Kova`**（目录 `/Users/lijie/source/cpunion/kova`，CLI `kova`，文本 IR `.kir`，二进制 IR `.kbc`，目标包 `.ktpk`）。
+- **[DECIDED] 一号标杆用户与宿主实现路线**：以 **`taut-lang/taut`** 作为 Kova 一号标杆用户（同时保持 KIR/ABI/Target Contract 100% 语言无关，由双前端 CI 防腐）；宿主实现锁定 **pinned 稳定版 Taut**，并先执行 **Phase 0.5（4 项 Host Readiness Spike 门禁）**，探针全绿即坚定采用 **纯 Taut + 极薄系统 C shim** 实现 Kova，充分发挥 Taut L0~L3 形式化验证与最终全栈自举红利。
+- **[DECIDED] 双向 FFI 与声明式 C-ABI 桥接 Pass（`kova-abi-bridge`）**：Layer 0 除原生 C ABI 降级外，内置双向 C-ABI 桥接合成 Pass，允许语言内部保持极速私有 ABI，在导入/导出/C 回调边界自动合成零样板 Thunk + 可选边界钩子，并单源生成 `.h` 与结构化 ABI 元数据。
+- **[DECIDED] 拒绝 `llvm.coro.*` 黑盒协程拆分反模式**：无栈协程状态机降级留在前端/语言 MIR（天然精确 GC 友好、RC 平衡可证、调度头完全灵活）；Kova Core 通过保证 `tailcall` + SROA 帧消除 + `hot/cold` 跳转表 + 循环回边轻量抢占/安全点轮询提供极致底座；Ring 2 `kova-mod-coro` 仅聚焦精确 GC 兼容的有栈切换与定界延续原语。
+- **[DECIDED] 内置高速增量链接器与零配置跨平台编译体系（`kova-link` + `.ktpk` × `.kplat` + `kova-builtins.kbc`）**：Kova 从 Day 1 即为通用交叉编译器——内存直通免 `.o` 落盘、函数级增量修补、默认 GC-Sections/ICF、KB 级 OS/板级符号桩（Linux glibc 版本桩 / Windows `.def` / macOS `.tbd` + 内置 ad-hoc 签名 / MCU 声明式内存表）与按需即时编译的便携 `kova-builtins.kbc`（消灭 `compiler-rt` 依赖），详见 [08-cross-compilation-and-linking.md](08-cross-compilation-and-linking.md)。
 
 ---
 
-## Decision 2：宿主实现语言选择（Host Implementation Language）
+## Decision 1 [OPEN]：外部前端冷启动与双前端防腐策略
 
-结合 [07-taut-synergy-and-self-hosting.md](07-taut-synergy-and-self-hosting.md) 对 `taut-lang/taut`（`v0.4.0`）的实测盘点，核心候选调整为 **Taut（强推荐候选 1）** 与 **Rust（稳健候选 2）**：
+- 已确认 **Taut** 为一号主干接入前端；为防止 Kova 向 Taut 隐性过拟合，第二条验证通道如何选择？
+  - **选项 A（推荐）**：同时维护一个极简 **独立 C 子集 / 原始 KIR 测试前端**（用来验证 `Kova-ABI` 与 `kova-abi-bridge` 对纯 C 生态的独立完备性），在 Phase 4 后再按需补轻量 `llvm2kir` 子集导入器借力外部基准。
+  - **选项 B**：在早期就同步投入 `llvm2kir` 导入器（注意：LLVM IR 已丢失原始 C ABI，仍需单独的 C/KIR 测试测 Layer 0）。
 
-| 语言 | 优势 | 劣势 / 风险 |
-| :--- | :--- | :--- |
-| **Taut（推荐候选 1，带 3 天 Spike 门禁）** | **降维级差异化优势**：L0 零标注消除平坦 Arena 边界检查、`linear record` 静态锁死 IR 阶段门禁、`BvBoundsUnsat` 校验指令位图与重定位不溢出、`decreases`/`@verify.model_check` 证明 Pass 终止性、零依赖复用 6-Theory Proof Kernel 彻底闭环 Taut 最后一个编译后端 TCB；且实测 1.12× Clang `-O3`、支持非装箱 `List[PodRecord]` 与多线程、可 `@ffi.export` 导出 `libkova.a`，远期可实现 **0% Rust / 0% LLVM 全栈自举** | 需锁定 pinned 稳定版 `taut` 规避“双变量调试”；JIT 内存页与 Wasm 沙箱宿主需 ~300 行极薄 C shim；外部社区贡献核心门槛较高（但外部厂商仅写 `.kisa`/`.kisle`/`hooks.wasm`、前端仅调 `libkova.h`，核心语言完全解耦） |
-| **Rust（推荐候选 2）** | 极佳的代数数据类型与内存布局控制、Wasmtime 生态零胶水嵌入、直接融入 Taut 当前 Rust 编译器 Workspace（零 FFI）、社区熟悉度最高 | 无法在编译期零开销静态证明 Arena 越界消除、位图范围、Pass 终止性与管线线性状态机；最终仍残留 Rust 工具链依赖，无法实现 Taut 全栈自举 |
-| **Zig** | 极致的底层内存布局、`comptime` 强、交叉编译无敌 | 1.0 前变动频繁、无形式化证明与 Wasm 生态优势 |
-| **Go / C++20** | Go 开发快；C++ 与旧生态零胶水 | Go GC 对超高吞吐 Arena 与 `libkova.a` 嵌入不利；C++ 易重蹈 LLVM 安全与构建泥潭 |
+---
 
-> **初步建议**：优先走 **「Phase 0.5：3 天 Taut Host Readiness Spike」**（实测 100 万指令 Flat Arena 零泄漏吞吐、多线程扩展、`libkova.a` 跨 C/Rust FFI 链接、Apple Silicon `MAP_JIT` 执行）。4 项探针全绿即坚定采用 **纯 Taut + 极薄系统 C shim** 实现 Kova，将 **Taut 作为一号标杆用户 + 实现语言**，同时严格通过双前端 CI（Taut + 独立 C/KIR 测试套）防止任何过拟合！
+## Decision 2 [DECIDED -> Gated by Phase 0.5 Spike]：宿主实现语言
+
+> 已确定方案：**Pinned 稳定版 Taut（通过 Phase 0.5 四项探针门禁后正式定型）+ 极薄系统 C shim（`MAP_JIT`/Wasm 宿主胶水）**；若某项探针发现 Taut 缺口，则定向反哺修复 Taut 后再进 Phase 1，仅在出现无法短期解决的结构阻塞时才回退至 Rust 备选。完整对比见 [07-taut-synergy-and-self-hosting.md](07-taut-synergy-and-self-hosting.md)。
 
 ---
 
@@ -101,9 +95,9 @@ Kova 本身是后端/中端基础设施，需要前端来验证和产生真实�
 
 ---
 
-## Decision 8：启动节奏确认（命名已定为 `Kova`）
+## Decision 8 [OPEN]：下一步立刻推进的动作
 
-- [x] **项目命名已确认为 `Kova`**（目录 `/Users/lijie/source/cpunion/kova`，CLI `kova`，文本 IR `.kir`，二进制 IR `.kbc`，目标包 `.ktpk`）。
-- **推进节奏待确认**：
-  1. 先继续深挖冻结 `KIR v0.1`、`KISA/KABI/KISLE v0.1` 与 `Target Contract v0.1` 详细规范文档，再开始写代码；还是
-  2. 拍板宿主语言与核心决策后，立刻启动 Phase 1（写 KIR Flat Arena + 解析器 + 验证器 + 参考解释器代码原型），用真实代码反哺并打磨后续规范？
+- [x] 项目命名（`Kova`）、宿主路线（Taut + Phase 0.5 Spike）、C-ABI Bridge、`kova-link` 与协程边界已定型。
+- **待你拍板下一步先后顺序**：
+  1. **路线 A（规格先行）**：先把 `KIR v0.1`、`KISA/KABI/KISLE v0.1` 与 `Target Contract v0.1` 写到精确可实现级别，再跑 Phase 0.5 Taut 探针；
+  2. **路线 B（探针先行，推荐）**：先立刻跑 **Phase 0.5 的 4 项 Taut Host Readiness Spike**（用真实编译器/基准结果验证底盘零盲区），同时顺手沉淀 `KIR v0.1` 内存结构体与规范！

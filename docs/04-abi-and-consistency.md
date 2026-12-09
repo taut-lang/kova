@@ -36,9 +36,27 @@ fn @add(%Point %a, %Point %b) -> %Point cc("C") {
 - 可变参数（`va_list`）与中断处理函数（`cc("interrupt")`）的保存策略
 
 **结果**：
-1. 任何语言前端（C、Rust、Zig、自研新语言）接入 Kova 时，**ABI 代码量为 0**；
+1. 任何语言前端（C、Rust、Zig、Taut、自研新语言）接入 Kova 时，**C ABI 降级代码量为 0**；
 2. 任何新硬件 Target Pack 发布时，只需写一份几百行的 `.kabi`，**所有前端瞬间自动获得该芯片的完整 C FFI 互操作能力**；
 3. 跨架构 ABI 测试只需针对 `Kova-ABI` + `.kabi` 集中做一次，即可覆盖全部前端。
+
+### 双向 FFI 互操作与声明式 C-ABI 桥接 Pass（`kova-abi-bridge`）
+
+现代语言（Taut、Rust、Zig、Odin、Swift、MoonBit 等）内部几乎都倾向使用**更高效的私有调用约定**（如多返回值放寄存器、`(ptr, len)` 切片拆寄存器传递、`Result<T, E>` 非装箱传递、专用寄存器常驻 `Context`/`Arena`/GC 指针、保证尾调用 `tailcc`），而不愿为了兼容 C 让整个程序内部都背负笨重的 C ABI 枷锁。
+
+为此，Layer 0 除了常规直接按 `cc("C")` 编译外，额外内置可复用的 **双向 C-ABI 桥接合成 Pass（`kova-abi-bridge`）**：
+
+1. **导入方向（Internal → C Import）**：
+   - 完整支持目标平台精确 `@repr(C)` 布局（字段偏移、对齐、`union`、C 风格 `: N` 位域、平台标量 `c_int`/`c_long`/`size_t`、`varargs`）与各类 C 调用约定（`sysv`/`win64`/`aapcs`/`cdecl`/`stdcall`/`xtensa-windowed`/`xtensa-call0`）；
+   - 自动在跨越 C 边界前后保存/恢复语言内部常驻上下文寄存器，并支持语言声明可选的**边界进入/退出轻量钩子**（例如 GC 线程状态切换、或 Taut D-18 的 `ENTER_BLOCKING`/`EXIT_BLOCKING` 阻塞保护）。
+2. **导出与回调方向（C Export / C Callback → Internal）**：
+   - 语言内部全部函数保持极速私有 ABI（如 `cc("fast")` / `cc("lang_custom")`）；
+   - 当某个函数标记为 C 导出（`export cc("C")`）或被取地址作为 C 回调指针（如传给 `qsort`、`pthread_create`、Python C-API、ESP-IDF ISR）时，`kova-abi-bridge` **自动合成一层极薄的 C-ABI Adapter Thunk**：
+     - 入口按目标架构精确 C ABI 解包参数与隐藏 `sret`；
+     - 按前端声明的**类型封送映射规则**完成轻量转换（如把 C `(ptr, len)` 拆进内部切片寄存器、将内部 `Result<T, E>` 封送为 C 错误码 + out-param 或 `@repr(C)` 结构体、挂载可选边界异常拦截/栈对齐）；
+     - 通过 `tailcall` 或直接内联调用内部高速函数本体（**业务函数零重复编译**）。
+3. **单一事实源头文件与绑定元数据生成（`kova emit-abi`）**：
+   - 因为 `Kova-ABI` 掌握所有目标平台的精确 `@repr(C)` 布局与导出符号签名，可直接产出比特级准确的 **`.h` C 头文件** 与 **结构化 ABI JSON 描述符**（供 Python / Swift / Kotlin / Rust / TypeScript 绑定生成器消费），彻底消灭“手写头文件与实际二进制 ABI 漂移”的顽疾。
 
 ---
 
@@ -85,8 +103,9 @@ Target 只有在拥有“比通用降级更优的特殊指令”时，才需要�
 Kova 内建 `kova-tck`（Target Conformance Kit）：
 1. **KIR 参考解释器**：作为全局语义黄金标准（Golden Oracle），直接执行任意 KIR 程序并记录内存轨迹与返回值。
 2. **`.kisa` 自动生成的轻量功能仿真器**：直接读取 Target Pack 的 `isa.bin`（位图解码 + 操作语义），无需 QEMU、无需物理开发板，即可直接执行编译产物。
-3. **自动化差分与模糊测试**：
-   - 包含数千个覆盖极端边界的微测试（整数溢出、多字宽运算、复杂结构体 C ABI、深递归窗口溢出、长函数字面量池越界、非对齐访存、分支松弛边界）；
-   - 同时支持 **结构化 IR Fuzzer**（随机生成合法无 UB 的 KIR 函数），同时喂给 `KIR 解释器` 与 `Kova 编译产物 -> KISA 仿真器（或真机/QEMU）`，逐比特比对结果！
+3. **自动化完备性审计与差分模糊测试（借鉴 Taut `D-16` 双层完备性框架）**：
+   - **Layer A（100% 穷举笛卡尔完备性门禁）**：针对每个 `.ktpk` Target Pack，静态穷举检查 `KIR Core Op × 合法/非法位宽 × AddrSpace × CallingConv` 全矩阵，零通配符遗漏，确保每条合法化与 ABI 规则都显式闭合；
+   - **Layer B（确定性 2-Way Pairwise Covering Array + 多路差分校验）**：正交组合 `OptTier × CallingConv × ControlFlow × OverflowMode × RegPressure × Spill/ConstantIsland` 维度（含显式负控测试），同时喂给 `KIR 解释器`、`Tier-0 JIT`、`Tier-2 AOT` 与 `KISA 功能仿真器（或真机/QEMU）`，逐比特比对返回值与内存轨迹；
+   - **结构化 IR Fuzzer（`--deep` 模式）**：持续生成随机合法无 UB 的 KIR 函数，覆盖深递归窗口溢出、长函数字面量池越界、非对齐访存、分支松弛震荡边界与复杂 C-ABI 结构体互调。
 
 > **工程意义**：当 Espressif 或芯片初创公司开发完一个新 Target Pack 时，只要跑绿 `kova-tck --pack mychip.ktpk`，就能在流片之前、在零真机 CI 环境下，获得接近 Tier-1 架构的正确性信心。

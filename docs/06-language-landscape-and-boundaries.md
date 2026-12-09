@@ -159,11 +159,15 @@ flowchart TB
    - 能力：在 KIR 中引入受控 `gc_ptr`（作为独立地址空间/派生指针约束），提供统一的 Safepoint 插入 Pass、写屏障（Write Barrier）钩子，以及与架构无关的精确 **StackMap 二进制段**发射。
    - 边界：绝不内置堆分配器或 GC 回收器实现。
 
-2. **`kova-mod-coro`（协程、代数效应与栈切换支撑）**
-   - 面向：Koka、Effekt、Rust/Zig/Swift async、Verse、轻量线程运行时。
-   - 能力提供两条清晰路径：
-     - *无栈路径（Stackless）*：通用 KIR 挂起点拆分 Pass，将协程函数降级为紧凑状态机结构 + 恢复函数；
-     - *有栈/延续路径（Stackful / Delimited）*：抽象跨架构的 `stack_switch` / `cont_resume` 底层原语（由 Target Pack 提供极简几条汇编模板，在 Wasm 上直接映射到 WasmFX）。
+2. **`kova-mod-coro`（有栈协程、定界延续与精确 GC 兼容栈切换 — 明确拒绝 `llvm.coro.*` 反模式！）**
+   - **深刻吸取 LLVM Coroutines (`llvm.coro.*`) 的惨痛教训**：
+     Rust、Zig、Taut 等现代系统语言最终全部放弃/避开 `llvm.coro.*`，转而在语言前端/MIR 层自己实现无栈状态机，根因有三：
+     1. *极度不灵活*：LLVM 在优化管线中段黑盒拆分（`CoroSplit`），锁死了帧布局与调度器接口，无法满足各语言对自定义 `Future`/M:N 调度头（如 Taut 64B `TautTask`）、借用/持锁/`mutate` 跨挂起静态检查以及精细取消路径的要求；
+     2. *性能与体积差*：中端拆分干扰 SROA 与别名分析，经常把大量无需跨挂起的值塞进膨胀帧，且 `CoroElide` 堆消除启发式极不稳定；
+     3. *精确 GC 与 RC 几乎无法正确处理*：黑盒拆出的不透明字节块帧丢失了类型指针元数据，与 `gc.statepoint` 根本无法良好组合，精确 GC 扫描和 Perceus RC 平衡极易出洞。
+   - **Kova 的清晰双轨分工**：
+     - **无栈协程（Stackless Async — 如 Taut / Rust / Zig）留在前端/语言 MIR（Ring 3）**：前端直接将 `async fn` 降级为**普通强类型状态机结构体 + `poll` 函数**送入 KIR！这样一来，挂起帧里的每个 GC 指针只是普通结构体字段（精确 GC 扫描零魔法），Perceus RC 与取消路径完全透明可验证；而 Kova Core 通过 **保证尾调用 `tailcall`（对称转移不爆栈）+ 激进 SROA/`noescape` 帧消除 + 紧凑跳转表 + `hot/cold` 冷热分支分离 + 循环回边轻量抢占/安全点轮询（relaxed load + cold branch，同时服务 Taut M:N 异步循环抢占、Go 抢占与 JVM/MoonBit GC 安全点！）** 让前端无栈协程跑出极致性能！
+     - **`kova-mod-coro`（Ring 2）只做干净、精确 GC 友好的有栈切换与延续原语**：专为需要真正有栈协程/代数效应/绿色线程的语言（Go、Koka、OCaml 5、WasmFX）提供极简 `stack_create` / `stack_switch` / `cont_resume` 底层机制，原生与 `kova-mod-gc` 的 StackMap 栈帧链式遍历无缝协作，在 Wasm 上直接映射 WasmFX。
 
 3. **`kova-mod-simt`（异构 GPU / NPU / AI Kernel 底层支撑）**
    - 面向：Triton、TileLang、cuTile、Slang、Mojo、AscendC、自研 NPU/DSP 编译器后端。
@@ -191,7 +195,7 @@ flowchart TB
    Kova 只维护**一套**精简、稳定、文档完备、所有优化器与后端都深度理解的 KIR。领域特定优化（Tensor 融合、借用检查、SQL 计划、Prompt 编排）属于前端或独立上层库，降级后再进入 Kova。
 2. **不做 AI Prompt / Agent 框架（如 BAML / DSPy 的语义层）**：
    这类语言的核心是自然语言模板、结构化采样与评测循环，Kova 仅通过「极速增量编译 + 跨 Native/Wasm 沙箱交付」服务它们的编译后执行层。
-3. **不做语言绑定型运行时（No Embedded Runtime Policy）**：
-   不捆绑任何特定 GC、特定 Async Executor、特定标准库或异常处理 ABI 政策——全部通过机制钩子交还给语言作者。
+3. **不做语言绑定型运行时，也不做黑盒中端协程拆分（No Embedded Runtime Policy & No `llvm.coro.*`）**：
+   不捆绑任何特定 GC、特定 Async Executor、特定标准库或异常处理 ABI 政策；**坚决拒绝 LLVM 式的黑盒不透明中端协程拆分**——无栈状态机归前端类型化降级，Kova 只提供极致高速的通用底座机制与可选的精确 GC 兼容栈切换原语。
 4. **不牺牲嵌入式 / 裸机一等体验**：
    任何 Ring 2 模块都不得破坏「零运行时依赖编译到 64KB Flash 的 ESP32/MCU」这一底线能力。
