@@ -1,0 +1,661 @@
+// ir/interp.taut — KIR v0.1 Reference Interpreter (Golden Semantic Oracle)
+// Implements:
+//   - Exact width-aware arithmetic (i1/i8/i16/i32/i64), wrap / nsw / nuw / ovf checked traps
+//   - Strict `poison` propagation & deterministic `freeze` (NO `undef`!)
+//   - Multi-addrspace virtual stack memory (`as0`/`iram`/`flash`/`mmio`/`shared`/`local`)
+//   - First-class multi-value returns (`ret %a, %b` + `ret_val`)
+//   - Guaranteed zero-stack-growth iterative `tailcall` trampoline (supports 100k+ deep recursion!)
+
+import ir.types
+import ir.module
+
+pub record InterpValue {
+    bits      Int
+    is_poison Bool
+}
+
+pub enum InterpOutcome {
+    Returned(List[InterpValue])
+    Trapped(Text)
+}
+
+// =========================================================================
+// Exact Width-Aware Bitwise & Overflow Arithmetic Helpers
+// =========================================================================
+pure fn width_mask(w Int) Int {
+    if w == 1 { 1 }
+    else if w == 8 { 255 }
+    else if w == 16 { 65535 }
+    else if w == 32 { 4294967295 }
+    else { -1 } // 64-bit all-ones
+}
+
+pure fn trunc_to_width(v Int, w Int) Int {
+    if w >= 64 { v } else { v & width_mask(w) }
+}
+
+pure fn sext_from_width(v Int, w Int) Int {
+    if w >= 64 {
+        return v
+    }
+    let shift = 64 - w
+    (v << shift) >> shift
+}
+
+pure fn signed_min(w Int) Int {
+    if w == 1 { -1 }
+    else if w == 8 { -128 }
+    else if w == 16 { -32768 }
+    else if w == 32 { -2147483648 }
+    else { -9223372036854775807 - 1 }
+}
+
+pure fn signed_max(w Int) Int {
+    if w == 1 { 0 }
+    else if w == 8 { 127 }
+    else if w == 16 { 32767 }
+    else if w == 32 { 2147483647 }
+    else { 9223372036854775807 }
+}
+
+pure fn unsigned_lt(a Int, b Int, w Int) Bool {
+    if w < 64 {
+        trunc_to_width(a, w) < trunc_to_width(b, w)
+    } else {
+        (a as UInt64) < (b as UInt64)
+    }
+}
+
+// Signed add overflow check at exact bit width `w` (1..=64) without triggering host overflow
+pure fn add_signed_overflows(a Int, b Int, w Int) Bool {
+    let sa = sext_from_width(a, w)
+    let sb = sext_from_width(b, w)
+    if w < 64 {
+        let s = sa.wrapping_add(sb)
+        s < signed_min(w) || s > signed_max(w)
+    } else {
+        let r = sa.wrapping_add(sb)
+        ((sa >= 0 && sb >= 0 && r < 0) || (sa < 0 && sb < 0 && r >= 0))
+    }
+}
+
+pure fn add_unsigned_overflows(a Int, b Int, w Int) Bool {
+    if w < 64 {
+        let ua = trunc_to_width(a, w)
+        let ub = trunc_to_width(b, w)
+        (ua + ub) > width_mask(w)
+    } else {
+        let r = a.wrapping_add(b)
+        (r as UInt64) < (a as UInt64)
+    }
+}
+
+pure fn sub_signed_overflows(a Int, b Int, w Int) Bool {
+    let sa = sext_from_width(a, w)
+    let sb = sext_from_width(b, w)
+    if w < 64 {
+        let s = sa.wrapping_sub(sb)
+        s < signed_min(w) || s > signed_max(w)
+    } else {
+        let r = sa.wrapping_sub(sb)
+        ((sa >= 0 && sb < 0 && r < 0) || (sa < 0 && sb >= 0 && r >= 0))
+    }
+}
+
+pure fn sub_unsigned_overflows(a Int, b Int, w Int) Bool {
+    unsigned_lt(a, b, w)
+}
+
+pure fn mul_signed_overflows(a Int, b Int, w Int) Bool {
+    let sa = sext_from_width(a, w)
+    let sb = sext_from_width(b, w)
+    if sa == 0 || sb == 0 {
+        return false
+    }
+    if w < 64 {
+        let prod = sa.wrapping_mul(sb)
+        prod < signed_min(w) || prod > signed_max(w)
+    } else {
+        let smin = -9223372036854775807 - 1
+        if (sa == smin && sb == -1) || (sb == smin && sa == -1) {
+            return true
+        }
+        let prod = sa.wrapping_mul(sb)
+        (prod / sa) != sb
+    }
+}
+
+pure fn mul_unsigned_overflows(a Int, b Int, w Int) Bool {
+    if w < 64 {
+        let ua = trunc_to_width(a, w)
+        let ub = trunc_to_width(b, w)
+        ua.wrapping_mul(ub) > width_mask(w)
+    } else {
+        let ua = a as UInt64
+        let ub = b as UInt64
+        if ua == 0u64 || ub == 0u64 {
+            return false
+        }
+        let prod = (a.wrapping_mul(b)) as UInt64
+        (prod / ua) != ub
+    }
+}
+
+// Synthetic pointer encoding: upper 16 bits = ptr TypeId (addrspace), lower 48 bits = byte offset
+const PTR_OFF_MASK Int = 281474976710655 // (1 << 48) - 1
+
+pure fn make_ptr(addrspace_ty Int, offset Int) Int {
+    (addrspace_ty << 48) | (offset & PTR_OFF_MASK)
+}
+
+pure fn ptr_addrspace(p Int) Int {
+    (p >> 48) & 65535
+}
+
+pure fn ptr_offset(p Int) Int {
+    p & PTR_OFF_MASK
+}
+
+pure fn mem_load_le(mem Bytes, off Int, nbytes Int) Result[Int, Text] {
+    if off < 0 || off + nbytes > mem.len() {
+        return Err(f"memory load out of bounds at offset {off} (size {nbytes})")
+    }
+    if nbytes == 1 {
+        Ok(mem[off] as Int)
+    } else if nbytes == 2 {
+        Ok(mem.read_u16_le(off) as Int)
+    } else if nbytes == 4 {
+        Ok(mem.read_u32_le(off) as Int)
+    } else if nbytes == 8 {
+        Ok(mem.read_u64_le(off) as Int)
+    } else {
+        Err(f"unsupported load size {nbytes}")
+    }
+}
+
+pure fn mem_store_le(inout mem Bytes, off Int, nbytes Int, val Int) Result[Bool, Text] {
+    if off < 0 || off + nbytes > mem.len() {
+        return Err(f"memory store out of bounds at offset {off} (size {nbytes})")
+    }
+    if nbytes == 1 {
+        mem[off] = (val & 255) as UInt8
+        Ok(true)
+    } else if nbytes == 2 {
+        mem.write_u16_le(off, val)
+        Ok(true)
+    } else if nbytes == 4 {
+        mem.write_u32_le(off, val)
+        Ok(true)
+    } else if nbytes == 8 {
+        mem.write_u64_le(off, val)
+        Ok(true)
+    } else {
+        Err(f"unsupported store size {nbytes}")
+    }
+}
+
+// =========================================================================
+// Core Interpreter Loop (Iterative Tailcall Trampoline + Multi-Value Return)
+// =========================================================================
+pub pure fn eval_func_inner(
+    m module.KirModule,
+    start_fn_idx Int,
+    init_args List[InterpValue],
+    inout mem Bytes,
+    depth Int,
+    max_steps Int
+) InterpOutcome {
+    if depth > 256 {
+        return Trapped("maximum call stack depth exceeded (use `tailcall` for deep recursion)")
+    }
+
+    var cur_fn_idx = start_fn_idx
+    var incoming = init_args
+    var total_steps = 0
+
+    // Outer trampoline loop: handles `OP_TAILCALL` with ZERO host stack growth!
+    while true {
+        if cur_fn_idx < 0 || cur_fn_idx >= len(m.funcs) {
+            return Trapped(f"invalid function index {cur_fn_idx}")
+        }
+        let f = m.funcs[cur_fn_idx]
+        let ni = len(f.insts)
+        let nb = len(f.blocks)
+        if nb == 0 {
+            return Trapped(f"function @{f.name} has no basic blocks")
+        }
+
+        // Dense ValId storage for current activation
+        var val_bits = List.filled(ni, 0)
+        var val_poison = List.filled(ni, false)
+        // Multi-return buffer for most recent `OP_CALL` in this activation
+        var last_call_id = -1
+        var last_call_rets List[InterpValue] = []
+
+        var cur_bb = 0
+        var jumped_tailcall = false
+
+        // Basic-block execution loop
+        while !jumped_tailcall {
+            if cur_bb < 0 || cur_bb >= nb {
+                return Trapped(f"invalid block bb{cur_bb} in @{f.name}")
+            }
+            let blk = f.blocks[cur_bb]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+            let pc = blk.param_count as Int
+            if len(incoming) != pc {
+                return Trapped(f"bb{cur_bb} in @{f.name}: expected {pc} block args, got {len(incoming)}")
+            }
+
+            // Bind incoming block parameters
+            var p = 0
+            while p < pc {
+                let iv = incoming[p]
+                val_bits[st + p] = iv.bits
+                val_poison[st + p] = iv.is_poison
+                p += 1
+            }
+
+            // Execute body & terminator
+            var k = pc
+            var block_done = false
+            while k < ic && !block_done {
+                total_steps += 1
+                if max_steps > 0 && total_steps > max_steps {
+                    return Trapped("interpreter step budget exceeded")
+                }
+
+                let idx = st + k
+                let inst = f.insts[idx]
+                let op = types.inst_op(inst)
+                let flags = types.inst_flags(inst)
+                let ty = types.inst_ty(inst)
+                let extra = types.inst_extra(inst)
+                let a0 = inst.arg0 as Int
+                let a1 = inst.arg1 as Int
+
+                if op == types.OP_CONST_INT {
+                    let w = types.int_bit_width(ty)
+                    val_bits[idx] = trunc_to_width(f.consts[a0], w)
+                    val_poison[idx] = false
+                } else if op == types.OP_POISON {
+                    val_bits[idx] = 0
+                    val_poison[idx] = true
+                } else if op == types.OP_FREEZE {
+                    if val_poison[a0] {
+                        val_bits[idx] = 0
+                        val_poison[idx] = false
+                    } else {
+                        val_bits[idx] = val_bits[a0]
+                        val_poison[idx] = false
+                    }
+                } else if op == types.OP_ADD || op == types.OP_SUB || op == types.OP_MUL {
+                    let w = types.int_bit_width(ty)
+                    let p0 = val_poison[a0]
+                    let p1 = val_poison[a1]
+                    if p0 || p1 {
+                        val_bits[idx] = 0
+                        val_poison[idx] = true
+                    } else {
+                        let lhs = val_bits[a0]
+                        let rhs = val_bits[a1]
+                        let ovf_s = if op == types.OP_ADD { add_signed_overflows(lhs, rhs, w) }
+                            else if op == types.OP_SUB { sub_signed_overflows(lhs, rhs, w) }
+                            else { mul_signed_overflows(lhs, rhs, w) }
+                        let ovf_u = if op == types.OP_ADD { add_unsigned_overflows(lhs, rhs, w) }
+                            else if op == types.OP_SUB { sub_unsigned_overflows(lhs, rhs, w) }
+                            else { mul_unsigned_overflows(lhs, rhs, w) }
+
+                        if (flags & types.FLAG_OVF) != 0 && ovf_s {
+                            return Trapped(f"checked integer overflow at @{f.name}:%v{idx}")
+                        }
+                        let poisoned = ((flags & types.FLAG_NSW) != 0 && ovf_s) ||
+                            ((flags & types.FLAG_NUW) != 0 && ovf_u)
+                        if poisoned {
+                            val_bits[idx] = 0
+                            val_poison[idx] = true
+                        } else {
+                            let raw = if op == types.OP_ADD { lhs.wrapping_add(rhs) }
+                                else if op == types.OP_SUB { lhs.wrapping_sub(rhs) }
+                                else { lhs.wrapping_mul(rhs) }
+                            val_bits[idx] = trunc_to_width(raw, w)
+                            val_poison[idx] = false
+                        }
+                    }
+                } else if op == types.OP_SDIV || op == types.OP_SREM {
+                    let w = types.int_bit_width(ty)
+                    if val_poison[a0] || val_poison[a1] {
+                        return Trapped(f"division on poison at @{f.name}:%v{idx}")
+                    }
+                    let sa = sext_from_width(val_bits[a0], w)
+                    let sb = sext_from_width(val_bits[a1], w)
+                    if sb == 0 || (sa == signed_min(w) && sb == -1) {
+                        return Trapped(f"signed division/remainder trap at @{f.name}:%v{idx}")
+                    }
+                    let res = if op == types.OP_SDIV { sa / sb } else { sa % sb }
+                    val_bits[idx] = trunc_to_width(res, w)
+                    val_poison[idx] = false
+                } else if op == types.OP_UDIV || op == types.OP_UREM {
+                    let w = types.int_bit_width(ty)
+                    if val_poison[a0] || val_poison[a1] {
+                        return Trapped(f"unsigned division on poison at @{f.name}:%v{idx}")
+                    }
+                    let ua = trunc_to_width(val_bits[a0], w) as UInt64
+                    let ub = trunc_to_width(val_bits[a1], w) as UInt64
+                    if ub == 0u64 {
+                        return Trapped(f"unsigned division by zero at @{f.name}:%v{idx}")
+                    }
+                    let res = if op == types.OP_UDIV { (ua / ub) as Int } else { (ua % ub) as Int }
+                    val_bits[idx] = trunc_to_width(res, w)
+                    val_poison[idx] = false
+                } else if op == types.OP_NEG {
+                    let w = types.int_bit_width(ty)
+                    if val_poison[a0] {
+                        val_bits[idx] = 0
+                        val_poison[idx] = true
+                    } else {
+                        let sa = sext_from_width(val_bits[a0], w)
+                        let ovf = (sa == signed_min(w))
+                        if (flags & types.FLAG_OVF) != 0 && ovf {
+                            return Trapped(f"checked neg overflow at @{f.name}:%v{idx}")
+                        }
+                        if (flags & types.FLAG_NSW) != 0 && ovf {
+                            val_bits[idx] = 0
+                            val_poison[idx] = true
+                        } else {
+                            val_bits[idx] = trunc_to_width(0.wrapping_sub(sa), w)
+                            val_poison[idx] = false
+                        }
+                    }
+                } else if op == types.OP_AND || op == types.OP_OR || op == types.OP_XOR {
+                    let w = types.int_bit_width(ty)
+                    if val_poison[a0] || val_poison[a1] {
+                        val_bits[idx] = 0
+                        val_poison[idx] = true
+                    } else {
+                        let l = val_bits[a0]
+                        let r = val_bits[a1]
+                        let res = if op == types.OP_AND { l & r } else if op == types.OP_OR { l | r } else { l ^ r }
+                        val_bits[idx] = trunc_to_width(res, w)
+                        val_poison[idx] = false
+                    }
+                } else if op == types.OP_SHL || op == types.OP_LSHR || op == types.OP_ASHR {
+                    let w = types.int_bit_width(ty)
+                    if val_poison[a0] || val_poison[a1] {
+                        val_bits[idx] = 0
+                        val_poison[idx] = true
+                    } else {
+                        let sh = val_bits[a1]
+                        if sh < 0 || sh >= w {
+                            if (flags & types.FLAG_OVF) != 0 {
+                                return Trapped(f"shift amount {sh} out of range for i{w} at @{f.name}:%v{idx}")
+                            }
+                            val_bits[idx] = 0
+                            val_poison[idx] = true
+                        } else {
+                            let res = if op == types.OP_SHL {
+                                trunc_to_width(val_bits[a0] << sh, w)
+                            } else if op == types.OP_LSHR {
+                                ((trunc_to_width(val_bits[a0], w) as UInt64) >> (sh as UInt64)) as Int
+                            } else {
+                                trunc_to_width(sext_from_width(val_bits[a0], w) >> sh, w)
+                            }
+                            val_bits[idx] = res
+                            val_poison[idx] = false
+                        }
+                    }
+                } else if op == types.OP_ICMP {
+                    if val_poison[a0] || val_poison[a1] {
+                        val_bits[idx] = 0
+                        val_poison[idx] = true
+                    } else {
+                        let op_ty = types.inst_ty(f.insts[a0])
+                        let w = if types.is_int_type(op_ty) { types.int_bit_width(op_ty) } else { 64 }
+                        let l = trunc_to_width(val_bits[a0], w)
+                        let r = trunc_to_width(val_bits[a1], w)
+                        let sl = sext_from_width(l, w)
+                        let sr = sext_from_width(r, w)
+                        let res = if extra == types.ICMP_EQ { l == r }
+                            else if extra == types.ICMP_NE { l != r }
+                            else if extra == types.ICMP_SLT { sl < sr }
+                            else if extra == types.ICMP_SLE { sl <= sr }
+                            else if extra == types.ICMP_SGT { sl > sr }
+                            else if extra == types.ICMP_SGE { sl >= sr }
+                            else if extra == types.ICMP_ULT { unsigned_lt(l, r, w) }
+                            else if extra == types.ICMP_ULE { unsigned_lt(l, r, w) || l == r }
+                            else if extra == types.ICMP_UGT { unsigned_lt(r, l, w) }
+                            else { unsigned_lt(r, l, w) || l == r }
+                        val_bits[idx] = if res { 1 } else { 0 }
+                        val_poison[idx] = false
+                    }
+                } else if op == types.OP_SELECT {
+                    let vc = f.arg_pool[a0] as Int
+                    let vt = f.arg_pool[a0 + 1] as Int
+                    let vf = f.arg_pool[a0 + 2] as Int
+                    if val_poison[vc] {
+                        val_bits[idx] = 0
+                        val_poison[idx] = true
+                    } else if (val_bits[vc] & 1) != 0 {
+                        val_bits[idx] = val_bits[vt]
+                        val_poison[idx] = val_poison[vt]
+                    } else {
+                        val_bits[idx] = val_bits[vf]
+                        val_poison[idx] = val_poison[vf]
+                    }
+                } else if op == types.OP_ZEXT {
+                    let src_w = types.int_bit_width(types.inst_ty(f.insts[a0]))
+                    let dst_w = types.int_bit_width(ty)
+                    if val_poison[a0] {
+                        val_bits[idx] = 0
+                        val_poison[idx] = true
+                    } else {
+                        val_bits[idx] = trunc_to_width(trunc_to_width(val_bits[a0], src_w), dst_w)
+                        val_poison[idx] = false
+                    }
+                } else if op == types.OP_SEXT {
+                    let src_w = types.int_bit_width(types.inst_ty(f.insts[a0]))
+                    let dst_w = types.int_bit_width(ty)
+                    if val_poison[a0] {
+                        val_bits[idx] = 0
+                        val_poison[idx] = true
+                    } else {
+                        val_bits[idx] = trunc_to_width(sext_from_width(val_bits[a0], src_w), dst_w)
+                        val_poison[idx] = false
+                    }
+                } else if op == types.OP_TRUNC {
+                    let dst_w = types.int_bit_width(ty)
+                    if val_poison[a0] {
+                        val_bits[idx] = 0
+                        val_poison[idx] = true
+                    } else {
+                        val_bits[idx] = trunc_to_width(val_bits[a0], dst_w)
+                        val_poison[idx] = false
+                    }
+                } else if op == types.OP_STACK_SLOT {
+                    // Align current virtual stack cursor and reserve `a0` zeroed bytes
+                    let align = if a1 > 0 { a1 } else { 1 }
+                    var cur_off = mem.len()
+                    let rem = cur_off % align
+                    if rem != 0 {
+                        let pad = align - rem
+                        var pi = 0
+                        while pi < pad {
+                            mem.push(0u8)
+                            pi += 1
+                        }
+                        cur_off = mem.len()
+                    }
+                    var zi = 0
+                    while zi < a0 {
+                        mem.push(0u8)
+                        zi += 1
+                    }
+                    val_bits[idx] = make_ptr(ty, cur_off)
+                    val_poison[idx] = false
+                } else if op == types.OP_PTR_ADD {
+                    if val_poison[a0] || val_poison[a1] {
+                        val_bits[idx] = 0
+                        val_poison[idx] = true
+                    } else {
+                        let base_as = ptr_addrspace(val_bits[a0])
+                        let base_off = ptr_offset(val_bits[a0])
+                        let off_w = types.int_bit_width(types.inst_ty(f.insts[a1]))
+                        let delta = sext_from_width(val_bits[a1], off_w)
+                        val_bits[idx] = make_ptr(base_as, base_off.wrapping_add(delta))
+                        val_poison[idx] = false
+                    }
+                } else if op == types.OP_LOAD {
+                    if val_poison[a0] {
+                        return Trapped(f"load from poison pointer at @{f.name}:%v{idx}")
+                    }
+                    let as_ty = ptr_addrspace(val_bits[a0])
+                    let off = ptr_offset(val_bits[a0])
+                    let nbytes = types.type_byte_size(ty)
+                    if as_ty == types.TY_PTR_IRAM && ((off % 4) != 0 || nbytes < 4) {
+                        return Trapped(f"unaligned or sub-32bit IRAM load at offset {off}")
+                    }
+                    match mem_load_le(mem, off, nbytes) {
+                        Ok(loaded) => {
+                            let w = if types.is_int_type(ty) { types.int_bit_width(ty) } else { 64 }
+                            val_bits[idx] = trunc_to_width(loaded, w)
+                            val_poison[idx] = false
+                        }
+                        Err(msg) => { return Trapped(msg) }
+                    }
+                } else if op == types.OP_STORE {
+                    if val_poison[a0] {
+                        return Trapped(f"store to poison pointer at @{f.name}:%v{idx}")
+                    }
+                    let as_ty = ptr_addrspace(val_bits[a0])
+                    let off = ptr_offset(val_bits[a0])
+                    if as_ty == types.TY_PTR_FLASH {
+                        return Trapped("runtime trap: store to read-only ptr<flash>")
+                    }
+                    let vty = types.inst_ty(f.insts[a1])
+                    let nbytes = types.type_byte_size(vty)
+                    if as_ty == types.TY_PTR_IRAM && ((off % 4) != 0 || nbytes < 4) {
+                        return Trapped(f"unaligned or sub-32bit IRAM store at offset {off}")
+                    }
+                    match mem_store_le(mem, off, nbytes, val_bits[a1]) {
+                        Ok(_) => {}
+                        Err(msg) => { return Trapped(msg) }
+                    }
+                } else if op == types.OP_BARRIER {
+                    // Single-lane interpreter: barrier is a valid no-op synchronization point
+                } else if op == types.OP_CALL {
+                    var call_args List[InterpValue] = []
+                    var ci = 0
+                    while ci < a1 {
+                        let vid = f.arg_pool[a0 + ci] as Int
+                        call_args.push(InterpValue { bits = val_bits[vid], is_poison = val_poison[vid] })
+                        ci += 1
+                    }
+                    match eval_func_inner(m, extra, call_args, mem, depth + 1, max_steps) {
+                        Returned(rets) => {
+                            last_call_id = idx
+                            last_call_rets = rets
+                            if len(last_call_rets) > 0 {
+                                val_bits[idx] = last_call_rets[0].bits
+                                val_poison[idx] = last_call_rets[0].is_poison
+                            }
+                        }
+                        Trapped(msg) => { return Trapped(msg) }
+                    }
+                } else if op == types.OP_RET_VAL {
+                    if a0 != last_call_id || extra < 0 || extra >= len(last_call_rets) {
+                        return Trapped(f"ret_val %{idx} out of sync with call %{a0}")
+                    }
+                    val_bits[idx] = last_call_rets[extra].bits
+                    val_poison[idx] = last_call_rets[extra].is_poison
+                } else if op == types.OP_JMP {
+                    var next_args List[InterpValue] = []
+                    var ai = 0
+                    while ai < a1 {
+                        let vid = f.arg_pool[a0 + ai] as Int
+                        next_args.push(InterpValue { bits = val_bits[vid], is_poison = val_poison[vid] })
+                        ai += 1
+                    }
+                    incoming = next_args
+                    cur_bb = extra
+                    block_done = true
+                } else if op == types.OP_BR {
+                    if val_poison[a0] {
+                        return Trapped(f"branch on poison value at @{f.name}:%v{idx}")
+                    }
+                    let take_then = (val_bits[a0] & 1) != 0
+                    let dst_bb = if take_then { f.arg_pool[a1] as Int } else { f.arg_pool[a1 + 3] as Int }
+                    let arg_st = if take_then { f.arg_pool[a1 + 1] as Int } else { f.arg_pool[a1 + 4] as Int }
+                    let arg_cn = if take_then { f.arg_pool[a1 + 2] as Int } else { f.arg_pool[a1 + 5] as Int }
+                    var next_args List[InterpValue] = []
+                    var ai = 0
+                    while ai < arg_cn {
+                        let vid = f.arg_pool[arg_st + ai] as Int
+                        next_args.push(InterpValue { bits = val_bits[vid], is_poison = val_poison[vid] })
+                        ai += 1
+                    }
+                    incoming = next_args
+                    cur_bb = dst_bb
+                    block_done = true
+                } else if op == types.OP_TAILCALL {
+                    // Zero-stack-growth trampoline handoff!
+                    var tail_args List[InterpValue] = []
+                    var ci = 0
+                    while ci < a1 {
+                        let vid = f.arg_pool[a0 + ci] as Int
+                        tail_args.push(InterpValue { bits = val_bits[vid], is_poison = val_poison[vid] })
+                        ci += 1
+                    }
+                    cur_fn_idx = extra
+                    incoming = tail_args
+                    jumped_tailcall = true
+                    block_done = true
+                } else if op == types.OP_RET {
+                    var rets List[InterpValue] = []
+                    var ri = 0
+                    while ri < a1 {
+                        let vid = f.arg_pool[a0 + ri] as Int
+                        rets.push(InterpValue { bits = val_bits[vid], is_poison = val_poison[vid] })
+                        ri += 1
+                    }
+                    return Returned(rets)
+                } else if op == types.OP_TRAP {
+                    return Trapped(f"explicit trap({a0}) at @{f.name}:%v{idx}")
+                } else if op == types.OP_UNREACHABLE {
+                    return Trapped(f"reached unreachable at @{f.name}:%v{idx}")
+                } else {
+                    return Trapped(f"unimplemented opcode {op} in interpreter")
+                }
+
+                k += 1
+            }
+        }
+    }
+    Trapped("unreachable")
+}
+
+pub pure fn eval_func(
+    m module.KirModule,
+    fn_name Text,
+    raw_args List[Int],
+    max_steps Int
+) InterpOutcome {
+    let fidx = m.find_func(fn_name)
+    if fidx < 0 {
+        return Trapped(f"function @{fn_name} not found in module")
+    }
+    let f = m.funcs[fidx]
+    if len(raw_args) != len(f.param_tys) {
+        return Trapped(f"@{fn_name} expects {len(f.param_tys)} arg(s), got {len(raw_args)}")
+    }
+    var init_vals List[InterpValue] = []
+    var i = 0
+    while i < len(raw_args) {
+        let ty = f.param_tys[i] as Int
+        let w = if types.is_int_type(ty) { types.int_bit_width(ty) } else { 64 }
+        init_vals.push(InterpValue { bits = trunc_to_width(raw_args[i], w), is_poison = false })
+        i += 1
+    }
+    var mem = Bytes.new()
+    eval_func_inner(m, fidx, init_vals, mem, 0, max_steps)
+}

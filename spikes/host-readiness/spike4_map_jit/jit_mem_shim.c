@@ -42,6 +42,11 @@ void kova_jit_write_begin(int64_t ptr, int64_t size) {
 #endif
 }
 
+void kova_jit_write_bytes(int64_t dst_ptr, const uint8_t *src, int64_t byte_len) {
+    if (dst_ptr == 0 || src == NULL || byte_len <= 0) return;
+    memcpy((uint8_t *)(uintptr_t)dst_ptr, src, (size_t)byte_len);
+}
+
 void kova_jit_write_u32(int64_t ptr, int64_t byte_offset, int64_t word) {
     if (ptr == 0 || byte_offset < 0) return;
     uint32_t v = (uint32_t)word;

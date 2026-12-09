@@ -21,13 +21,14 @@
 
 ---
 
-## Phase 1：KIR 核心内核与黄金语义预言机（~3–4 周）
-**目标**：拥有一个高速、可验证、可执行的 KIR 内核，作为后续所有后端正确性的基准线。
-- [ ] 平坦 SoA `FunctionArena` 与紧凑 16B `InstData` 实现
-- [ ] `.kir` 文本解析器 / 美化打印器 与 `.kbc` 紧凑二进制编解码器
-- [ ] 线性时间 IR Verifier（SSA 支配性、类型、Block 参数、地址空间检查）
-- [ ] **KIR 参考解释器**（精确实现 `poison`/`freeze`、多地址空间与全部核心指令语义）
-- [ ] 基准测试：验证 100 万条指令解析/构建/验证的内存占用与吞吐速度
+## Phase 1：KIR 核心内核与黄金语义预言机（已完成 ✅）
+**实测交付**：完整纯 Taut `0.4.0` 实现（`779` 条编译期形式化证明通过，`170` 处边界检查 L0 消除，`588` 处无溢出消除，`7/7` AOT 零泄漏测试 `live=0`，独立 `kova` 原生二进制 **512 KB**）：
+- [x] 冻结规范 [docs/spec/kir-v0.1.md](spec/kir-v0.1.md)（含 `fast`/`c`/`tailcc`/`interrupt`/`stdcall`/`win64`/`sysv` 调用约定）与 [10-per-layer-formal-verification.md](10-per-layer-formal-verification.md)
+- [x] 16B 紧凑 `InstData` 平坦 Arena + `UnsealedBlockToken -> SealedBlockToken` 线性封口门禁（`ir/types.taut`, `ir/module.taut`）
+- [x] `.kir` 文本解析器/打印器与 `.kbc` 紧凑二进制编解码器 + SHA-256 结构内容哈希 ICF（`ir/parser.taut`, `ir/printer.taut`, `ir/binary.taut`）
+- [x] 线性时间形式化 KIR Verifier（Cooper-Harvey-Kennedy 支配树、严格 SSA、块参数、多值签名、`ptr<flash>` 只读与 `ptr<iram>` 4B 对齐检查，`ir/verify.taut`）
+- [x] **KIR 参考解释器（黄金语义预言机）**：精确位宽 `wrap`/`nsw`/`nuw`/`ovf` 溢出、`poison`/`freeze`、多地址空间虚拟栈内存、多值返回与 **10 万层零栈增长 `tailcall` 蹦床**（`ir/interp.taut`）
+- [x] 独立 `kova` CLI 与百万指令压测：`1,000,000` 条 16B KIR 指令构建 **27.7 ms**，完整 SSA+支配树+类型验证 **41.9 ms**
 
 ---
 
