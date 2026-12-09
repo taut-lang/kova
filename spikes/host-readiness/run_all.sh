@@ -10,16 +10,16 @@ echo "=== Using Taut: $("$TAUT" --version) ($TAUT) ==="
 
 echo ""
 echo ">>> [Spike 1] 1M Flat SoA/AoS Arena + L0 Bounds Elision + Linear IR Gate"
-"$TAUT" check "$SCRIPT_DIR/spike1_flat_arena.taut" --profile-proofs
-"$TAUT" test --backend aot "$SCRIPT_DIR/spike1_flat_arena.taut"
-"$TAUT" build "$SCRIPT_DIR/spike1_flat_arena.taut" --opt O3 -o "$TMP/spike1"
+"$TAUT" check "$SCRIPT_DIR/spike1_flat_arena/spike1_flat_arena.taut" --profile-proofs
+"$TAUT" test --backend aot "$SCRIPT_DIR/spike1_flat_arena/spike1_flat_arena.taut"
+"$TAUT" build "$SCRIPT_DIR/spike1_flat_arena/spike1_flat_arena.taut" --opt O3 -o "$TMP/spike1"
 "$TMP/spike1"
 
 echo ""
 echo ">>> [Spike 2] Multi-Threaded Parallel Function Arena (8M insts, 1/2/4/8 threads)"
-"$TAUT" check "$SCRIPT_DIR/spike2_parallel_compile.taut" >/dev/null
-"$TAUT" test --backend aot "$SCRIPT_DIR/spike2_parallel_compile.taut"
-"$TAUT" build "$SCRIPT_DIR/spike2_parallel_compile.taut" --opt O3 -o "$TMP/spike2"
+"$TAUT" check "$SCRIPT_DIR/spike2_parallel_compile/spike2_parallel_compile.taut" >/dev/null
+"$TAUT" test --backend aot "$SCRIPT_DIR/spike2_parallel_compile/spike2_parallel_compile.taut"
+"$TAUT" build "$SCRIPT_DIR/spike2_parallel_compile/spike2_parallel_compile.taut" --opt O3 -o "$TMP/spike2"
 "$TMP/spike2"
 
 echo ""
