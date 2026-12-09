@@ -25,8 +25,9 @@ pure fn emit_parallel_copies(inout mf mir.MirFunc, dsts List[Int32], srcs List[I
     var temps List[Int32] = []
     var i = 0
     while i < n {
-        let t = mf.alloc_vreg()
-        mf.emit(mir.make_mir(pack.M_COPY, t, srcs[i] as Int, -1, 0, 0))
+        let sv = srcs[i] as Int
+        let t = mf.alloc_vreg_class(mf.get_vreg_class(sv))
+        mf.emit(mir.make_mir(pack.M_COPY, t, sv, -1, 0, 0))
         temps.push(t as Int32)
         i += 1
     }
@@ -45,6 +46,204 @@ record PendingEdgeTrampoline {
     src_vregs   List[Int32]
 }
 
+record FusionPlan {
+    skip_inst  List[Bool]  // true iff instruction was 100% folded into its consumer(s)
+    mem_base   List[Int32] // >= 0: fused base ValId for OP_LOAD / OP_STORE
+    mem_disp   List[Int32] // fused byte offset for OP_LOAD / OP_STORE
+    alu_imm_op List[Int32] // > 0: pack.M_ADD_IMM or pack.M_SUB_IMM
+    alu_imm_v  List[Int32] // other operand ValId for fused M_ADD_IMM / M_SUB_IMM
+    alu_imm_k  List[Int32] // immediate constant value (0..=2047)
+}
+
+pure fn small_const_val(f module.KirFunc, v Int) (Bool, Int) {
+    if v < 0 || v >= len(f.insts) {
+        return (false, 0)
+    }
+    let ins = f.insts[v]
+    if types.inst_op(ins) != types.OP_CONST_INT {
+        return (false, 0)
+    }
+    let val = f.consts[ins.arg0 as Int]
+    if val >= 0 && val <= 2047 {
+        (true, val)
+    } else {
+        (false, 0)
+    }
+}
+
+pure fn inc_use(inout uses List[Int32], v Int) {
+    if v >= 0 && v < len(uses) {
+        uses[v] = ((uses[v] as Int) + 1) as Int32
+    }
+}
+
+pure fn analyze_fusions(f module.KirFunc) FusionPlan {
+    let ni = len(f.insts)
+    var total_uses = List.filled(ni, 0i32)
+    var fused_uses = List.filled(ni, 0i32)
+    var skip_inst = List.filled(ni, false)
+    var mem_base = List.filled(ni, -1i32)
+    var mem_disp = List.filled(ni, 0i32)
+    var alu_imm_op = List.filled(ni, 0i32)
+    var alu_imm_v = List.filled(ni, -1i32)
+    var alu_imm_k = List.filled(ni, 0i32)
+
+    // Pass 1: exact total use count for every ValId across the entire function
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        let op = types.inst_op(ins)
+        let extra = types.inst_extra(ins)
+        let a0 = ins.arg0 as Int
+        let a1 = ins.arg1 as Int
+        if types.is_binary_val_op(op) {
+            inc_use(total_uses, a0)
+            inc_use(total_uses, a1)
+        } else if types.is_unary_val_op(op) {
+            inc_use(total_uses, a0)
+        } else if op == types.OP_SELECT || op == types.OP_CALL || op == types.OP_TAILCALL
+            || op == types.OP_JMP || op == types.OP_RET
+        {
+            var ai = 0
+            while ai < a1 {
+                inc_use(total_uses, f.arg_pool[a0 + ai] as Int)
+                ai += 1
+            }
+        } else if op == types.OP_CALL_INDIRECT {
+            inc_use(total_uses, a0)
+            var ai = 0
+            while ai < extra {
+                inc_use(total_uses, f.arg_pool[a1 + ai] as Int)
+                ai += 1
+            }
+        } else if op == types.OP_ATOMIC_CAS {
+            inc_use(total_uses, a0)
+            inc_use(total_uses, f.arg_pool[a1] as Int)
+            inc_use(total_uses, f.arg_pool[a1 + 1] as Int)
+        } else if op == types.OP_SWITCH {
+            inc_use(total_uses, a0)
+        } else if op == types.OP_BR {
+            inc_use(total_uses, a0)
+            let t_st = f.arg_pool[a1 + 1] as Int
+            let t_cn = f.arg_pool[a1 + 2] as Int
+            let f_st = f.arg_pool[a1 + 4] as Int
+            let f_cn = f.arg_pool[a1 + 5] as Int
+            var ti = 0
+            while ti < t_cn {
+                inc_use(total_uses, f.arg_pool[t_st + ti] as Int)
+                ti += 1
+            }
+            var fi = 0
+            while fi < f_cn {
+                inc_use(total_uses, f.arg_pool[f_st + fi] as Int)
+                fi += 1
+            }
+        }
+        i += 1
+    }
+
+    // Pass 2: Addressing-mode fusion for `OP_LOAD` / `OP_STORE` of `OP_PTR_ADD(base, const_disp)`
+    i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        let op = types.inst_op(ins)
+        if op == types.OP_LOAD || op == types.OP_STORE {
+            let nbytes = if op == types.OP_LOAD {
+                types.type_byte_size(types.inst_ty(ins))
+            } else {
+                types.type_byte_size(types.inst_ty(f.insts[ins.arg1 as Int]))
+            }
+            let ptr_v = ins.arg0 as Int
+            if ptr_v >= 0 && ptr_v < ni && types.inst_op(f.insts[ptr_v]) == types.OP_PTR_ADD {
+                let pa = f.insts[ptr_v]
+                let off_v = pa.arg1 as Int
+                let (ok_c, disp) = small_const_val(f, off_v)
+                if ok_c && nbytes > 0 && (disp % nbytes) == 0 && (disp / nbytes) <= 255 {
+                    mem_base[i] = pa.arg0
+                    mem_disp[i] = disp as Int32
+                    inc_use(fused_uses, ptr_v)
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Mark 100%-fused `OP_PTR_ADD` instructions as skipped & credit their constant offset use!
+    i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if types.inst_op(ins) == types.OP_PTR_ADD
+            && (total_uses[i] as Int) > 0
+            && (fused_uses[i] as Int) == (total_uses[i] as Int)
+        {
+            skip_inst[i] = true
+            inc_use(fused_uses, ins.arg1 as Int)
+        }
+        i += 1
+    }
+
+    // Pass 3: Immediate arithmetic fusion for non-overflow `OP_ADD` / `OP_SUB` / `OP_PTR_ADD` (32/64-bit)
+    i = 0
+    while i < ni {
+        if !skip_inst[i] {
+            let ins = f.insts[i]
+            let op = types.inst_op(ins)
+            let flags = types.inst_flags(ins)
+            let ty = types.inst_ty(ins)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+            let is_32_64 = ty == types.TY_I32 || ty == types.TY_I64 || types.is_ptr_type(ty)
+            if flags == 0 && is_32_64 && (op == types.OP_ADD || op == types.OP_PTR_ADD) {
+                let (ok1, k1) = small_const_val(f, a1)
+                if ok1 {
+                    alu_imm_op[i] = pack.M_ADD_IMM as Int32
+                    alu_imm_v[i] = a0 as Int32
+                    alu_imm_k[i] = k1 as Int32
+                    inc_use(fused_uses, a1)
+                } else if op == types.OP_ADD {
+                    let (ok0, k0) = small_const_val(f, a0)
+                    if ok0 {
+                        alu_imm_op[i] = pack.M_ADD_IMM as Int32
+                        alu_imm_v[i] = a1 as Int32
+                        alu_imm_k[i] = k0 as Int32
+                        inc_use(fused_uses, a0)
+                    }
+                }
+            } else if flags == 0 && is_32_64 && op == types.OP_SUB {
+                let (ok1, k1) = small_const_val(f, a1)
+                if ok1 {
+                    alu_imm_op[i] = pack.M_SUB_IMM as Int32
+                    alu_imm_v[i] = a0 as Int32
+                    alu_imm_k[i] = k1 as Int32
+                    inc_use(fused_uses, a1)
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Mark 100%-fused `OP_CONST_INT` instructions as skipped so zero dead MOVZ/MOV imm is emitted!
+    i = 0
+    while i < ni {
+        if types.inst_op(f.insts[i]) == types.OP_CONST_INT
+            && (total_uses[i] as Int) > 0
+            && (fused_uses[i] as Int) == (total_uses[i] as Int)
+        {
+            skip_inst[i] = true
+        }
+        i += 1
+    }
+
+    FusionPlan {
+        skip_inst = skip_inst,
+        mem_base = mem_base,
+        mem_disp = mem_disp,
+        alu_imm_op = alu_imm_op,
+        alu_imm_v = alu_imm_v,
+        alu_imm_k = alu_imm_k,
+    }
+}
+
 pub pure fn select_func(m module.KirModule, f_idx Int, p pack.TargetPack) Result[mir.MirFunc, Text] {
     let f = m.funcs[f_idx]
     if f.is_extern {
@@ -54,10 +253,34 @@ pub pure fn select_func(m module.KirModule, f_idx Int, p pack.TargetPack) Result
     let nb = len(f.blocks)
 
     var mf = mir.MirFunc.new(f.name, f.cc, len(f.param_tys), len(f.ret_tys))
-    // 1:1 dense virtual register mapping: KIR ValId `i` -> MIR vreg `i`!
+    // 1:1 dense virtual register mapping: KIR ValId `i` -> MIR vreg `i`, tagged with native RegClass!
+    let has_fp = mir.abi_has_native_fp(p)
     mf.vreg_count = ni
+    mf.vreg_class = List.filled(ni, pack.REG_CLASS_GPR as Int32)
+    if has_fp {
+        var vi = 0
+        while vi < ni {
+            if types.is_float_type(types.inst_ty(f.insts[vi])) {
+                mf.vreg_class[vi] = pack.REG_CLASS_FPR as Int32
+            }
+            vi += 1
+        }
+    }
+
+    var param_classes List[Int32] = []
+    var pci = 0
+    while pci < len(f.param_tys) {
+        let cls = if has_fp && types.is_float_type(f.param_tys[pci] as Int) {
+            pack.REG_CLASS_FPR
+        } else {
+            pack.REG_CLASS_GPR
+        }
+        param_classes.push(cls as Int32)
+        pci += 1
+    }
 
     var pending_tramps List[PendingEdgeTrampoline] = []
+    let fplan = analyze_fusions(f)
 
     var b = 0
     while b < nb {
@@ -67,15 +290,16 @@ pub pure fn select_func(m module.KirModule, f_idx Int, p pack.TargetPack) Result
         let pc = blk.param_count as Int
         discard mf.add_block()
 
-        // Entry block bb0 binds incoming ABI register args (0..cap) and stack args (cap..pc)
+        // Entry block bb0 binds incoming ABI register args (GPR & FPR) and overflow stack args
         if b == 0 {
-            let cap = len(p.abi.arg_regs)
             var pi = 0
             while pi < pc {
-                if pi < cap {
-                    mf.emit(mir.make_mir(mir.M_ARG_IN, st + pi, -1, -1, pi, 0))
+                let (pr, slot_or_bank) = mir.abi_assign_arg_from_classes(p, param_classes, pi)
+                let pcls = if pi < len(param_classes) { param_classes[pi] as Int } else { pack.REG_CLASS_GPR }
+                if pr >= 0 {
+                    mf.emit(mir.make_mir(mir.M_ARG_IN, st + pi, -1, -1, slot_or_bank, pcls))
                 } else {
-                    mf.emit(mir.make_mir(mir.M_STACK_ARG_IN, st + pi, -1, -1, pi - cap, 0))
+                    mf.emit(mir.make_mir(mir.M_STACK_ARG_IN, st + pi, -1, -1, slot_or_bank, pcls))
                 }
                 pi += 1
             }
@@ -84,6 +308,10 @@ pub pure fn select_func(m module.KirModule, f_idx Int, p pack.TargetPack) Result
         var k = pc
         while k < ic {
             let idx = st + k
+            if fplan.skip_inst[idx] {
+                k += 1
+                continue
+            }
             let inst = f.insts[idx]
             let op = types.inst_op(inst)
             let flags = types.inst_flags(inst)
@@ -203,12 +431,18 @@ pub pure fn select_func(m module.KirModule, f_idx Int, p pack.TargetPack) Result
                     | types.OP_LSHR
                     | types.OP_ASHR
                     | types.OP_PTR_ADD => {
-                    let mop = pack.match_isel_rule(p, op, flags)
-                    if mop < 0 {
-                        return Err(f"isel @{f.name}: no KISLE rule in pack `{p.name}` for op={op} flags={flags}")
+                    let fused_op = fplan.alu_imm_op[idx] as Int
+                    if fused_op > 0 {
+                        let bw = if types.is_int_type(ty) { types.int_bit_width(ty) } else { (p.caps.ptr_bytes as Int) * 8 }
+                        mf.emit(mir.make_mir(fused_op, idx, fplan.alu_imm_v[idx] as Int, -1, fplan.alu_imm_k[idx] as Int, bw))
+                    } else {
+                        let mop = pack.match_isel_rule(p, op, flags)
+                        if mop < 0 {
+                            return Err(f"isel @{f.name}: no KISLE rule in pack `{p.name}` for op={op} flags={flags}")
+                        }
+                        let bw = if types.is_int_type(ty) { types.int_bit_width(ty) } else { 64 }
+                        mf.emit(mir.make_mir(mop, idx, a0, a1, bw, 0))
                     }
-                    let bw = if types.is_int_type(ty) { types.int_bit_width(ty) } else { 64 }
-                    mf.emit(mir.make_mir(mop, idx, a0, a1, bw, 0))
                 }
                 types.OP_NEG => {
                     let mop = pack.match_isel_rule(p, op, flags)
@@ -247,11 +481,15 @@ pub pure fn select_func(m module.KirModule, f_idx Int, p pack.TargetPack) Result
                 }
                 types.OP_LOAD => {
                     let nbytes = types.type_byte_size(ty)
-                    mf.emit(mir.make_mir(pack.M_LOAD, idx, a0, -1, nbytes, extra))
+                    let base_v = if (fplan.mem_base[idx] as Int) >= 0 { fplan.mem_base[idx] as Int } else { a0 }
+                    let disp = fplan.mem_disp[idx] as Int
+                    mf.emit(mir.make_mir(pack.M_LOAD, idx, base_v, -1, nbytes, disp))
                 }
                 types.OP_STORE => {
                     let nbytes = types.type_byte_size(types.inst_ty(f.insts[a1]))
-                    mf.emit(mir.make_mir(pack.M_STORE, -1, a0, a1, nbytes, extra))
+                    let base_v = if (fplan.mem_base[idx] as Int) >= 0 { fplan.mem_base[idx] as Int } else { a0 }
+                    let disp = fplan.mem_disp[idx] as Int
+                    mf.emit(mir.make_mir(pack.M_STORE, -1, base_v, a1, nbytes, disp))
                 }
                 types.OP_BARRIER => {
                     mf.emit(mir.make_mir(pack.M_BARRIER, -1, -1, -1, extra, 0))
@@ -269,7 +507,30 @@ pub pure fn select_func(m module.KirModule, f_idx Int, p pack.TargetPack) Result
                     mf.emit(mir.make_mir(pack.M_CALL, dst_reg, a1, len(callee.ret_tys), extra, p_st))
                 }
                 types.OP_RET_VAL => {
-                    mf.emit(mir.make_mir(mir.M_CALL_RET_IN, idx, -1, -1, extra, 0))
+                    // Determine exact bank index & reg class from preceding OP_CALL's callee return types
+                    var rcls = if has_fp && types.is_float_type(ty) { pack.REG_CLASS_FPR } else { pack.REG_CLASS_GPR }
+                    var bank_i = extra
+                    if has_fp {
+                        // Look up the call producing `a0` to compute exact per-bank return index
+                        let call_inst = f.insts[a0]
+                        if types.inst_op(call_inst) == types.OP_CALL {
+                            let callee = m.funcs[types.inst_extra(call_inst)]
+                            var rclasses List[Int32] = []
+                            var ri = 0
+                            while ri < len(callee.ret_tys) {
+                                let rc = if types.is_float_type(callee.ret_tys[ri] as Int) {
+                                    pack.REG_CLASS_FPR
+                                } else {
+                                    pack.REG_CLASS_GPR
+                                }
+                                rclasses.push(rc as Int32)
+                                ri += 1
+                            }
+                            let (_, bi) = mir.abi_assign_ret_from_classes(p, rclasses, extra)
+                            bank_i = bi
+                        }
+                    }
+                    mf.emit(mir.make_mir(mir.M_CALL_RET_IN, idx, -1, -1, bank_i, rcls))
                 }
                 types.OP_JMP => {
                     let target_blk = f.blocks[extra]
@@ -347,9 +608,6 @@ pub pure fn select_func(m module.KirModule, f_idx Int, p pack.TargetPack) Result
                     mf.emit(mir.make_mir(pack.M_SWITCH, -1, a0, -1, p_st, extra))
                 }
                 types.OP_TAILCALL => {
-                    if a1 > len(p.abi.arg_regs) {
-                        return Err(f"isel @{f.name}: tailcall exceeds ABI arg regs")
-                    }
                     var targs List[Int32] = []
                     var ci = 0
                     while ci < a1 {
@@ -357,10 +615,14 @@ pub pure fn select_func(m module.KirModule, f_idx Int, p pack.TargetPack) Result
                         ci += 1
                     }
                     let p_st = mf.push_args(targs)
+                    if mir.abi_call_stack_arg_count(p, mf, p_st, a1) > 0 {
+                        return Err(f"isel @{f.name}: tailcall exceeds ABI arg regs")
+                    }
                     mf.emit(mir.make_mir(pack.M_TAILCALL, -1, a1, -1, extra, p_st))
                 }
                 types.OP_RET => {
-                    if a1 > len(p.abi.ret_regs) {
+                    let max_rets = len(p.abi.ret_regs) + len(p.abi.fp_ret_regs)
+                    if a1 > max_rets {
                         return Err(f"isel @{f.name}: multi-value ret ({a1}) exceeds ABI ret regs")
                     }
                     var rvals List[Int32] = []

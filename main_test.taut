@@ -11,11 +11,13 @@ import opt.mem2reg
 import opt.inline
 import opt.aegraph
 import abi.c_abi
+import abi.lower_call
 import target.pack
 import target.overlay
 import target.aarch64
 import target.x86_64
 import target.riscv32
+import target.riscv64
 import target.xtensa
 import backend.mir
 import backend.legalize
@@ -28,6 +30,7 @@ import backend.elf
 import backend.coff
 import backend.exe_link
 import backend.linker
+import backend.ext_link
 import backend.emit_wasm
 import tck.sim_x64
 import tck.sim_rv32
@@ -36,6 +39,7 @@ import tck.conformance
 import verify.rule_prover
 import mod_simt.simt
 import mod_gc.stackmap
+import mod_coro.coro
 import backend.emit_a64
 import target.hooks_wasm
 import backend.dwarf
@@ -883,7 +887,8 @@ fn test_wave2_remat_symbolic_post_ra_and_par_cache() {
     var bad_post = post
     var k = 0
     while k < len(bad_post.insts) {
-        if (bad_post.insts[k].op as Int) == pack.M_ADD {
+        let bop = bad_post.insts[k].op as Int
+        if bop == pack.M_ADD || bop == pack.M_ADD_IMM {
             let old_s0 = bad_post.insts[k].src0 as Int
             let wrong_r = if old_s0 == 3 { 12 } else { 3 }
             bad_post.insts[k].src0 = wrong_r as Int32
@@ -1610,4 +1615,483 @@ fn test_wave11_ar_archive_object_inspector_and_pe_iat() {
     // Optional header starts at 64 + 24 = 88; DataDirectory starts at 88 + 112 = 200; [1] at 208
     assert (pe_exe.read_u32_le(208) as Int) == 8192 // idata_rva = 0x2000
     assert (pe_exe.read_u32_le(212) as Int) == 40
+}
+
+@test
+fn test_step3_multiclass_fpr_native_zero_shuttle_and_c_abi() {
+    // True multi-register-class GPR + FPR allocation:
+    //   - `@fma_step(f64, f64, f64) -> (f64)` stays 100% in hardware `d0..d31` (ZERO GPR FMOV shuttles!)
+    //   - `@fp_call_loop(i64)` keeps `f64` values live across calls (triggers callee-saved `d8..d15`!)
+    //     + exercises `select.f64` (`FCSEL`), `store.f64`/`load.f64` (`STR/LDR Dd`), and MAP_JIT execution!
+    let src = join_lines([
+            "module \"step3_fpr\"",
+            "fn @fma_step(f64, f64, f64) -> (f64) cc(c) {",
+            "bb0(f64 %a, f64 %b, f64 %c):",
+            "  %p = fmul.f64 %a, %b",
+            "  %s = fadd.f64 %p, %c",
+            "  ret %s",
+            "}",
+            "fn @fp_call_loop(i64) -> (i64) cc(c) {",
+            "bb0(i64 %n):",
+            "  %slot = stack_slot.ptr<local> 8, align 8",
+            "  %z = const.f64 0.0",
+            "  %step = const.f64 1.5",
+            "  %bias = const.f64 2.0",
+            "  %c0 = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  store %slot, %z",
+            "  jmp bb1(%c0, %z)",
+            "bb1(i64 %i, f64 %acc):",
+            "  %cond = icmp.slt.i1 %i, %n",
+            "  br %cond, bb2(), bb3(%acc)",
+            "bb2():",
+            "  %prev = load.f64 %slot",
+            "  %fi = sitofp.f64 %i",
+            "  %nxt = call.f64 @fma_step(%fi, %step, %prev)",
+            "  %gt = fcmp.ogt.i1 %nxt, %bias",
+            "  %chosen = select.f64 %gt, %nxt, %bias",
+            "  store %slot, %chosen",
+            "  %acc2 = fadd.f64 %acc, %chosen",
+            "  %ni = add.i64 %i, %c1",
+            "  jmp bb1(%ni, %acc2)",
+            "bb3(f64 %final):",
+            "  %res = fptosi.i64 %final",
+            "  ret %res",
+            "}",
+    ])
+    let m = match parser.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert verify.verify_module(m).is_ok()
+
+    // 1. Differential test: Golden Oracle vs real Apple Silicon MAP_JIT execution!
+    let want = match interp.eval_func(m, "fp_call_loop", [6], 10000) {
+        interp.InterpOutcome.Returned(vs) => vs[0].bits
+        interp.InterpOutcome.Trapped(e) => { panic(e) }
+    }
+    let got_list = match pipeline.jit_exec_aarch64(m, "fp_call_loop", [6]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let got = got_list[0]
+    assert got == want && got > 0
+
+    // 2. Inspect allocated MIR of `@fp_call_loop` on AArch64: MUST use callee-saved FPR (`d8..d15`, >= 64)!
+    let p_a64 = aarch64.build_aarch64_pack()
+    let lir = match legalize.legalize_module(m, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let mm = match isel.select_module(lir, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let am = match regalloc.allocate_module(mm, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let f_loop = am.funcs[1]
+    var has_fp_callee = false
+    var ci = 0
+    while ci < len(f_loop.used_callee_regs) {
+        if (f_loop.used_callee_regs[ci] as Int) >= pack.FPR_REG_BASE {
+            has_fp_callee = true
+        }
+        ci += 1
+    }
+    assert has_fp_callee
+
+    // 3. Inspect emitted AArch64 instructions of `@fma_step`: ZERO `FMOV X, D` or `FMOV D, X` shuttles!
+    let em_a64 = match emit_a64.emit_aarch64_module(am, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let fma_start = em_a64.fn_offsets[0] as Int
+    let fma_end = em_a64.fn_offsets[1] as Int
+    var off = fma_start
+    var gpr_fp_shuttles = 0
+    while off + 4 <= fma_end {
+        let w = em_a64.code.read_u32_le(off) as Int
+        let masked = w & 0xfffffc00
+        if masked == 0x9e660000 || masked == 0x9e670000 || masked == 0x1e260000 || masked == 0x1e270000 {
+            gpr_fp_shuttles += 1
+        }
+        off += 4
+    }
+    assert gpr_fp_shuttles == 0
+
+    // 4. Verify x86_64 SysV & Win64 both compile cleanly with Kildall symbolic post-RA verification!
+    let em_sysv = match pipeline.compile_module_x64(m, false, false, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_win64 = match pipeline.compile_module_x64(m, true, false, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert em_sysv.code.len() > 40 && em_win64.code.len() > 40
+}
+
+@test
+fn test_step4_multiblock_inliner_and_addressing_fusion() {
+    // 1. Multi-block CFG splicing inliner: 3-block branching callee `@clamp_inc` inlined inside loop!
+    let src_mb = join_lines([
+            "module \"step4_mb_inline\"",
+            "fn @clamp_inc(i64, i64) -> (i64) cc(fast) {",
+            "bb0(i64 %x, i64 %hi):",
+            "  %c1 = const.i64 1",
+            "  %nx = add.i64 %x, %c1",
+            "  %over = icmp.sgt.i1 %nx, %hi",
+            "  br %over, bb1(), bb2()",
+            "bb1():",
+            "  ret %hi",
+            "bb2():",
+            "  ret %nx",
+            "}",
+            "fn @run_clamped(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %n, i64 %hi):",
+            "  %c0 = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  jmp bb1(%c0, %c0)",
+            "bb1(i64 %i, i64 %acc):",
+            "  %lt = icmp.slt.i1 %i, %n",
+            "  br %lt, bb2(), bb3(%acc)",
+            "bb2():",
+            "  %v = call.i64 @clamp_inc(%i, %hi)",
+            "  %acc2 = add.i64 %acc, %v",
+            "  %i2 = add.i64 %i, %c1",
+            "  jmp bb1(%i2, %acc2)",
+            "bb3(i64 %res):",
+            "  ret %res",
+            "}",
+    ])
+    let m_mb = match parser.parse_module(src_mb) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert verify.verify_module(m_mb).is_ok()
+    let (m_inlined, istats) = match inline.inline_module(m_mb, 32) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert istats.inlined_calls >= 1 && istats.inlined_multi_block >= 1
+    assert verify.verify_module(m_inlined).is_ok()
+
+    // Differential check: unoptimized Oracle == inlined Oracle == AArch64 MAP_JIT!
+    let want_mb = match interp.eval_func(m_mb, "run_clamped", [8, 4], 10000) {
+        interp.InterpOutcome.Returned(vs) => vs[0].bits
+        interp.InterpOutcome.Trapped(e) => { panic(e) }
+    }
+    let want_inl = match interp.eval_func(m_inlined, "run_clamped", [8, 4], 10000) {
+        interp.InterpOutcome.Returned(vs) => vs[0].bits
+        interp.InterpOutcome.Trapped(e) => { panic(e) }
+    }
+    assert want_mb == want_inl && want_mb == 26 // (1+2+3+4+4+4+4+4) = 26
+    let (m_opt, _) = match aegraph.optimize_module(m_mb, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    let jit_mb = match pipeline.jit_exec_aarch64(m_opt, "run_clamped", [8, 4]) {
+        Ok(v) => v[0]
+        Err(e) => { panic(e) }
+    }
+    assert jit_mb == 26
+
+    // 2. Immediate arithmetic (`M_ADD_IMM`) + Addressing-mode fusion (`M_LOAD`/`M_STORE [base + #disp]`)!
+    let src_fuse = join_lines([
+            "module \"step4_fuse\"",
+            "fn @struct_sum(i32, i32) -> (i32) cc(c) {",
+            "bb0(i32 %a, i32 %b):",
+            "  %buf = stack_slot.ptr<local> 16, align 8",
+            "  %off4 = const.i64 4",
+            "  %off8 = const.i64 8",
+            "  %p4 = ptr_add.ptr<local> %buf, %off4",
+            "  %p8 = ptr_add.ptr<local> %buf, %off8",
+            "  %c10 = const.i32 10",
+            "  %a1 = add.i32 %a, %c10",
+            "  store %p4, %a1",
+            "  store %p8, %b",
+            "  %x = load.i32 %p4",
+            "  %y = load.i32 %p8",
+            "  %s = add.i32 %x, %y",
+            "  ret %s",
+            "}",
+    ])
+    let mf_mod = match parser.parse_module(src_fuse) { Ok(v) => v, Err(e) => { panic(e) } }
+    let p_a64 = aarch64.build_aarch64_pack()
+    let lir_f = match legalize.legalize_module(mf_mod, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let mir_f = match isel.select_module(lir_f, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    var saw_add_imm = false
+    var saw_disp_load = false
+    var saw_disp_store = false
+    var mi = 0
+    while mi < len(mir_f.funcs[0].insts) {
+        let ins = mir_f.funcs[0].insts[mi]
+        let op = ins.op as Int
+        if op == pack.M_ADD_IMM && (ins.aux0 as Int) == 10 { saw_add_imm = true }
+        if op == pack.M_LOAD && (ins.aux1 as Int) == 8 { saw_disp_load = true }
+        if op == pack.M_STORE && (ins.aux1 as Int) == 4 { saw_disp_store = true }
+        mi += 1
+    }
+    assert saw_add_imm && saw_disp_load && saw_disp_store
+
+    // Verify fused code executes bit-exact across ALL 5 engines (Oracle + AArch64 + x64 + RV32 + Xtensa)!
+    let jit_f = match pipeline.jit_exec_aarch64(mf_mod, "struct_sum", [15, 27]) {
+        Ok(v) => v[0]
+        Err(e) => { panic(e) }
+    }
+    assert jit_f == 52 // (15 + 10) + 27 = 52
+    let em_x = match pipeline.compile_module_x64(mf_mod, false, false, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    let rx = match sim_x64.run_x64(em_x, "struct_sum", [15, 27], 1, false) { Ok(v) => v[0], Err(e) => { panic(e) } }
+    assert rx == 52
+    let em_r = match pipeline.compile_module_rv32(mf_mod, false, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    let rr = match sim_rv32.run_rv32(em_r, "struct_sum", [15, 27], 1) { Ok(v) => v[0], Err(e) => { panic(e) } }
+    assert rr == 52
+    let xr = match pipeline.compile_module_xtensa(mf_mod, false, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    let rxt = match sim_xtensa.run_xtensa(xr.em, "struct_sum", [15, 27], 1) { Ok(v) => v[0], Err(e) => { panic(e) } }
+    assert rxt == 52
+}
+
+@test
+fn test_step5_dwarf_elf_seh_coro_sret_and_rv64gc() {
+    // 1. Multi-OS DWARF v4 (formal params + ELF64 `.debug_*`/`.eh_frame`) + Win64 COFF SEH (`.xdata`/`.pdata`)
+    let src_dbg = join_lines([
+            "module \"step5_dbg\"",
+            "fn @add2(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %a, i64 %b):",
+            "  %s = add.i64 %a, %b",
+            "  ret %s",
+            "}",
+    ])
+    let md = match parser.parse_module(src_dbg) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_a64 = match pipeline.compile_module_aarch64(md) { Ok(v) => v, Err(e) => { panic(e) } }
+    var dwu = dwarf.UnsealedDwarfUnit.new("step5.kir", true)
+    dwu.add_func_with_params("add2", 0, em_a64.code.len(), 5, ["a", "b"])
+    let vdw = match dwu.seal(em_a64.code.len()) { Ok(v) => v, Err(e) => { panic(e) } }
+    let elf_dw = elf.write_elf64_object_with_dwarf(em_a64, elf.EM_AARCH64, vdw)
+    assert elf_dw.len() > em_a64.code.len() + 400
+    assert (elf_dw[0] as Int) == 0x7f && (elf_dw[1] as Int) == 0x45 // \x7fELF
+
+    let em_win = match pipeline.compile_module_x64(md, true, false, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    let coff_seh = coff.write_coff_object_with_seh(em_win, coff.IMAGE_FILE_MACHINE_AMD64)
+    assert coff_seh.read_u16_le(2) == 3u16 // 3 sections: .text, .xdata, .pdata
+
+    // 2. Ring-2 Stackless Coroutine State-Machine Lowering (`mod_coro/coro.taut`) + Real Apple Silicon Execution!
+    let spec = coro.CoroSpec {
+        name = "stepper",
+        saved_tys = [types.TY_I64 as Int32, types.TY_PTR_AS0 as Int32],
+        stages = [
+            coro.CoroStage { yield_add = 10, is_final = false },
+            coro.CoroStage { yield_add = 20, is_final = false },
+            coro.CoroStage { yield_add = 30, is_final = true },
+        ],
+    }
+    let (cm, clayout) = match coro.lower_coro_state_machine(spec) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert clayout.total_bytes == 24 && len(clayout.gc_ptr_offsets) == 1 && clayout.gc_ptr_offsets[0] == 16
+
+    // Build a driver function that allocates a 24B stack frame and polls the state machine 3 times!
+    var cm_drv = cm
+    var drv = module.KirFunc.new("drive_coro", types.CC_C, [types.TY_I64 as Int32], [types.TY_I64 as Int32])
+    discard drv.add_block([types.TY_I64 as Int32])
+    let v_fr = drv.emit(types.make_inst(types.OP_STACK_SLOT, 0, types.TY_PTR_AS0, 0, 24, 8))
+    let p_init = drv.push_args([v_fr as Int32, 0i32])
+    discard drv.emit(types.make_inst(types.OP_CALL, 0, types.TY_VOID, 0, p_init, 2)) // stepper_init(fr, n)
+    let c1 = drv.add_const(1)
+    let v_1 = drv.emit(types.make_inst(types.OP_CONST_INT, 0, types.TY_I64, 0, c1, 0))
+    let p1 = drv.push_args([v_fr as Int32, v_1 as Int32])
+    let st1 = drv.emit(types.make_inst(types.OP_CALL, 0, types.TY_I64, 1, p1, 2))
+    let y1 = drv.emit(types.make_inst(types.OP_RET_VAL, 0, types.TY_I64, 1, st1, 0))
+    let p2 = drv.push_args([v_fr as Int32, y1 as Int32])
+    let st2 = drv.emit(types.make_inst(types.OP_CALL, 0, types.TY_I64, 1, p2, 2))
+    let y2 = drv.emit(types.make_inst(types.OP_RET_VAL, 0, types.TY_I64, 1, st2, 0))
+    let p3 = drv.push_args([v_fr as Int32, y2 as Int32])
+    let st3 = drv.emit(types.make_inst(types.OP_CALL, 0, types.TY_I64, 1, p3, 2))
+    let y3 = drv.emit(types.make_inst(types.OP_RET_VAL, 0, types.TY_I64, 1, st3, 0))
+    // Combine status flags + final payload: st1==0, st2==0, st3==1; y3 = (((n+1+10)*2 + 20)*2 + 30)
+    let s12 = drv.emit(types.make_inst(types.OP_ADD, 0, types.TY_I64, 0, st1, st2))
+    let s123 = drv.emit(types.make_inst(types.OP_ADD, 0, types.TY_I64, 0, s12, st3))
+    let ans = drv.emit(types.make_inst(types.OP_ADD, 0, types.TY_I64, 0, y3, s123))
+    let r_p = drv.push_args([ans as Int32])
+    discard drv.emit(types.make_inst(types.OP_RET, 0, types.TY_VOID, 0, r_p, 1))
+    discard cm_drv.add_func(drv)
+    assert verify.verify_module(cm_drv).is_ok()
+
+    // Execute state machine on BOTH Golden Oracle AND real Apple Silicon MAP_JIT!
+    // n=5 -> y1=5+1+10=16, y2=16+16+20=52, y3=52+52+30=134; s123=0+0+1=1 -> ans=135!
+    let coro_oracle = match interp.eval_func(cm_drv, "drive_coro", [5], 10000) {
+        interp.InterpOutcome.Returned(vs) => vs[0].bits
+        interp.InterpOutcome.Trapped(e) => { panic(e) }
+    }
+    let coro_jit = match pipeline.jit_exec_aarch64(cm_drv, "drive_coro", [5]) {
+        Ok(v) => v[0]
+        Err(e) => { panic(e) }
+    }
+    assert coro_oracle == 135 && coro_jit == 135
+
+    // 3. Kova-ABI `sret` Multi-Value Bridge Lowering (`abi/lower_call.taut`)!
+    let src_sret = join_lines([
+            "module \"step5_sret\"",
+            "fn @triple(i64) -> (i64, i64, i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %c1 = const.i64 1",
+            "  %c2 = const.i64 2",
+            "  %y = add.i64 %x, %c1",
+            "  %z = add.i64 %x, %c2",
+            "  ret %x, %y, %z",
+            "}",
+    ])
+    let ms = match parser.parse_module(src_sret) { Ok(v) => v, Err(e) => { panic(e) } }
+    let p_win = x86_64.build_x86_64_win64_pack()
+    let (ms_bridged, nb) = match lower_call.lower_c_abi_sret_bridges(ms, p_win) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert nb == 1 && ms_bridged.find_func("triple_c_sret") >= 0
+    assert verify.verify_module(ms_bridged).is_ok()
+
+    // 4. `RV64GC` 64-bit RISC-V Target Pack self-verification + `.ktpk` v2 roundtrip + L0Fast encoders!
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+    assert pack.verify_target_pack(p_rv64).is_ok()
+    let rv64_dec = match pack.decode_target_pack(pack.encode_target_pack(p_rv64)) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert rv64_dec.name == "riscv64gc" && (rv64_dec.caps.ptr_bytes as Int) == 8
+        && (rv64_dec.abi.fp_phys_reg_count as Int) == 32
+    assert (riscv64.rv64_ld(10, 2, 16) as Int) != 0 && (riscv64.rv64_fadd_d(10, 11, 12) as Int) != 0
+}
+
+@test
+fn test_step6_real_external_o_a_binary_merge_and_zero_ld_exe() {
+    // Module A (caller + callback): calls external `@ext_twice(x)` and exports `@kova_cb(y) = y + 7`!
+    let src_app = join_lines([
+            "module \"step6_app\"",
+            "extern fn @ext_twice(i64) -> (i64) cc(c)",
+            "fn @kova_cb(i64) -> (i64) cc(c) {",
+            "bb0(i64 %y):",
+            "  %c7 = const.i64 7",
+            "  %r = add.i64 %y, %c7",
+            "  ret %r",
+            "}",
+            "fn @main() -> (i64) cc(c) {",
+            "bb0():",
+            "  %c20 = const.i64 20",
+            "  %res = call.i64 @ext_twice(%c20)",
+            "  ret %res",
+            "}",
+    ])
+    // Module B (external library): exports `@ext_twice(x) = kova_cb(x * 2)`!
+    let src_lib = join_lines([
+            "module \"step6_lib\"",
+            "extern fn @kova_cb(i64) -> (i64) cc(c)",
+            "fn @ext_twice(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %d = add.i64 %x, %x",
+            "  %r = call.i64 @kova_cb(%d)",
+            "  ret %r",
+            "}",
+    ])
+    let m_app = match parser.parse_module(src_app) { Ok(v) => v, Err(e) => { panic(e) } }
+    let m_lib = match parser.parse_module(src_lib) { Ok(v) => v, Err(e) => { panic(e) } }
+
+    // 1. Mach-O 64 arm64 `.o` wrapped in a Unix `.a` archive -> extract -> binary merge -> signed MH_EXECUTE!
+    let em_app_a64 = match pipeline.compile_module_aarch64(m_app) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_lib_a64 = match pipeline.compile_module_aarch64(m_lib) { Ok(v) => v, Err(e) => { panic(e) } }
+    let lib_macho_o = macho.write_macho_arm64_object(em_lib_a64)
+
+    // Pack `lib_macho_o` into a genuine Unix `!<arch>\n` archive!
+    var ar = Bytes.new()
+    ar.append("!<arch>\n".to_bytes())
+    ar.append("libhelper.o/    0           0     0     100644  ".to_bytes())
+    let sz_s = f"{lib_macho_o.len()}"
+    ar.append(sz_s.to_bytes())
+    var pad_n = 10 - sz_s.len()
+    while pad_n > 0 {
+        ar.push(32u8)
+        pad_n -= 1
+    }
+    ar.push(0x60u8)
+    ar.push(0x0au8)
+    ar.append(lib_macho_o)
+    if (lib_macho_o.len() % 2) != 0 {
+        ar.push(0x0au8)
+    }
+
+    let exts_a64 = match ext_link.extract_external_file("libhelper.a", ar) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert len(exts_a64) == 1 && exts_a64[0].format == "Mach-O 64"
+    let merged_a64 = match ext_link.merge_emitted_with_external_objects(em_app_a64, exts_a64, true) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    // ALL bidirectional cross-object calls (`@main -> @ext_twice -> @kova_cb`) must now be 100% resolved!
+    assert len(merged_a64.extern_syms) == 0 && len(merged_a64.relocs) == 0
+    let signed = match exe_link.write_macho_arm64_executable(merged_a64, "main", "step6_test", true, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert signed.bytes.len() >= 16384 && signed.code_slots >= 4
+
+    // 2. ELF64 x86_64 `.o` -> extract -> binary merge -> standalone static ELF64 ET_EXEC!
+    let em_app_x64 = match pipeline.compile_module_x64(m_app, false, false, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_lib_x64 = match pipeline.compile_module_x64(m_lib, false, false, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    let lib_elf_o = elf.write_elf64_object(em_lib_x64, elf.EM_X86_64)
+    let exts_x64 = match ext_link.extract_external_file("libhelper_x64.o", lib_elf_o) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert len(exts_x64) == 1 && exts_x64[0].format == "ELF64"
+    let merged_x64 = match ext_link.merge_emitted_with_external_objects(em_app_x64, exts_x64, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert len(merged_x64.extern_syms) == 0 && len(merged_x64.relocs) == 0
+    let elf_exe = match exe_link.write_elf64_executable(merged_x64, elf.EM_X86_64, "main", true, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert elf_exe.len() > 256 && (elf_exe[0] as Int) == 0x7f
+}
+
+@test
+fn test_step7_spilled_mul_ovf_large_frame_and_critical_edge_ra_o2() {
+    // 1. Hardware-verified AArch64 encodings added for >32KB frames, spilled mul.ovf, and +/-16MB PIC fn ptrs:
+    assert (aarch64.enc_add_sp_uxtx(17, 17) as Int) == 0x8b3163f1
+    assert (aarch64.enc_add_sp_uxtx(16, 16) as Int) == 0x8b3063f0
+    assert (aarch64.enc_cmp_x_asr63(17, 16) as Int) == 0xeb90fe3f
+    assert (aarch64.enc_add_imm_lsl12_x(0, 0, 0x123) as Int) == 0x91448c00
+    assert (aarch64.enc_sub_imm_lsl12_x(0, 0, 0x123) as Int) == 0xd1448c00
+
+    // 2. Critical-edge backward-live-interval across two calls + spilled mul.ovf.i64 under high pressure!
+    let src =
+    "module \"step7_ra_reg\"\n"
+        ++ "fn @id(i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %x):\n"
+        ++ "    ret %x\n"
+        ++ "}\n"
+        ++ "fn @crit_mul(i64, i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %a, i64 %b):\n"
+        ++ "    %c0 = const.i64 0\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %c3 = const.i64 3\n"
+        ++ "    %c4 = const.i64 4\n"
+        ++ "    %c5 = const.i64 5\n"
+        ++ "    %c6 = const.i64 6\n"
+        ++ "    %c7 = const.i64 7\n"
+        ++ "    %v1 = add.ovf.i64 %a, %c1\n"
+        ++ "    %v2 = add.ovf.i64 %a, %c2\n"
+        ++ "    %v3 = add.ovf.i64 %a, %c3\n"
+        ++ "    %v4 = add.ovf.i64 %a, %c4\n"
+        ++ "    %v5 = add.ovf.i64 %a, %c5\n"
+        ++ "    %v6 = add.ovf.i64 %a, %c6\n"
+        ++ "    %v7 = add.ovf.i64 %a, %c7\n"
+        ++ "    %v8 = add.ovf.i64 %b, %c1\n"
+        ++ "    %v9 = add.ovf.i64 %b, %c2\n"
+        ++ "    %v10 = add.ovf.i64 %b, %c3\n"
+        ++ "    %v11 = add.ovf.i64 %b, %c4\n"
+        ++ "    %v12 = add.ovf.i64 %b, %c5\n"
+        ++ "    %cond = icmp.sgt.i1 %a, %c0\n"
+        ++ "    br %cond, merge(%v1), alt()\n"
+        ++ "merge(i64 %p):\n"
+        ++ "    %k1 = call.i64 @id(%v2)\n"
+        ++ "    %k2 = call.i64 @id(%v3)\n"
+        ++ "    %m1 = mul.ovf.i64 %v1, %v8\n"
+        ++ "    %m2 = mul.ovf.i64 %v4, %v9\n"
+        ++ "    %m3 = mul.ovf.i64 %v5, %v10\n"
+        ++ "    %m4 = mul.ovf.i64 %v6, %v11\n"
+        ++ "    %m5 = mul.ovf.i64 %v7, %v12\n"
+        ++ "    %s1 = add.ovf.i64 %k1, %k2\n"
+        ++ "    %s2 = add.ovf.i64 %m1, %m2\n"
+        ++ "    %s3 = add.ovf.i64 %m3, %m4\n"
+        ++ "    %s4 = add.ovf.i64 %m5, %p\n"
+        ++ "    %s5 = add.ovf.i64 %s1, %s2\n"
+        ++ "    %s6 = add.ovf.i64 %s3, %s4\n"
+        ++ "    %out = add.ovf.i64 %s5, %s6\n"
+        ++ "    ret %out\n"
+        ++ "alt():\n"
+        ++ "    jmp merge(%v12)\n"
+        ++ "}\n"
+
+    let m = match parser.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (m_opt, _) = match aegraph.optimize_module(m, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em0 = match pipeline.compile_module_aarch64(m) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em2 = match pipeline.compile_module_aarch64(m_opt) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_rv = match pipeline.compile_module_rv32(m_opt, false, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert em0.code.len() > 0 && em2.code.len() > 0 && em_rv.code.len() > 0
+
+    // Differential check: KIR Oracle == Native Apple Silicon (-O0 & -O2) on BOTH branches!
+    let o_pos = match interp.eval_func(m, "crit_mul", [5, 3], 10000) {
+        interp.InterpOutcome.Returned(vs) => vs[0].bits
+        interp.InterpOutcome.Trapped(msg) => { panic(msg) }
+    }
+    let o_neg = match interp.eval_func(m, "crit_mul", [-2, 3], 10000) {
+        interp.InterpOutcome.Returned(vs) => vs[0].bits
+        interp.InterpOutcome.Trapped(msg) => { panic(msg) }
+    }
+    let j0_pos = match pipeline.jit_exec_aarch64(m, "crit_mul", [5, 3]) { Ok(v) => v[0], Err(e) => { panic(e) } }
+    let j2_pos = match pipeline.jit_exec_aarch64(m_opt, "crit_mul", [5, 3]) { Ok(v) => v[0], Err(e) => { panic(e) } }
+    let j2_neg = match pipeline.jit_exec_aarch64(m_opt, "crit_mul", [-2, 3]) { Ok(v) => v[0], Err(e) => { panic(e) } }
+    assert j0_pos == o_pos && j2_pos == o_pos && j2_neg == o_neg
 }

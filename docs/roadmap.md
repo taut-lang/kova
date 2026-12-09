@@ -96,3 +96,15 @@
 - [x] **生产级 `libkova` C-ABI 动态/静态库（ABI v0.7.0 = 700）**：导出 `kova_verify_kir_cstr`、`kova_compile_kir_file`、`kova_build_exe_file`、`kova_jit_eval_2_i64`、`kova_verify_rules_count` 等 8 项 C-ABI 符号，`--lib shared` **0 个 `_taut_*` 符号泄漏**、`--lib static --no-runtime` **0 捆绑运行时**，独立 C（含自动生成 `include/kova.h`）与 Rust 宿主实跑验收全绿
 - [x] **`tenon-lang --backend kova` Wave 5 升级**：保留纯标量零 `cc` 直出快路径，新增 Perceus 堆 `List`/`Bytes`/动态 `Text`（`++`/`==`）、堆返回 `Record`/`Enum`、`impl` 方法调用、完整 `CORE_SYSCALLS` 直调及多路 `match` 自动降级为原生 KIR `switch` 跳转表（`taut-llvm` 4/4 + `taut-cli --test kova_backend_e2e` 4/4 全绿）
 - [x] **真机硬件仿真与 CI**：落地 `scripts/run_qemu_tests.sh`（Apple Silicon 原生 RW `__DATA` 原子可执行 + `codesign`、`qemu-system-riscv32 -machine virt` 裸机真跑、`qemu-system-xtensa -machine sim` 裸机真跑、`wasmtime` + `Node.js`、`llvm-dwarfdump --verify`）与 `.github/workflows/ci.yml` 三平台 CI 流水线
+
+---
+
+## Phase 7：架构巩固重构、多类 FPR、真实 `.o`/`.a` 二进制合并与 Stage-1/Stage-2 自举（`kova 0.8.0` — 已完成 ✅）
+**实测交付（`kova 0.8.0`）**：`9,082` 条编译期形式化证明（`8,869 L0-fast + 213 L1-Z3`，SHA-256 验证收据零污点 `taint_reasons == []`）、`41/41` AOT 零泄漏测试（全部 `live=0`），完成全栈架构巩固与 **17,500 行 Kova 编译器自身的 Stage-1/Stage-2 100% SHA-256 比特级自举不动点**：
+- [x] **目标中立边界与核心文件拆分**：抽取 `backend/emitted.taut`（消除对特定架构的倒置依赖）、升级 `.ktpk` v2 完整 `AbiSpec`（消除 `isel`/`regalloc`/`post_ra_verify` 硬编码架构分支）；拆分 `backend/post_ra_verify.taut`、共享支配树 `opt/dom.taut` 及模块化可执行发射器 `backend/exe_{common,macho,elf,pe}.taut`
+- [x] **多寄存器类 `GPR`/`FPR` 原生浮点码生成**：`FPR_REG_BASE = 64` 独立寄存器银行（`d0..d7`/`d8..d15` 与 `xmm0..xmm7`），AArch64/x86_64 直接发射原生 FP 运算与 C-ABI 浮点传参，零 GPR-FP 往返搬运，全量经 Kildall 符号后验校验器验证
+- [x] **多块 CFG 拼接内联、寻址模式融合与 LLVM 实测基准**：`opt/inline.taut` 支持多块 CFG 拼接与块参数重写，`isel` 融合 `M_ADD_IMM`/`M_SUB_IMM` 与 `[base + #disp]` 偏移寻址；Apple Silicon `-O2` 实测（`scripts/bench_vs_llvm.sh`）在浮点（`273.4ms` vs `278.1ms`）与内联（`282.4ms` vs `293.5ms`）基准均超越 LLVM `-O2` 且产物体积小 **2×**
+- [x] **全平台调试/异常元数据、Ring-2 无栈协程与 `RV64GC`**：DWARF v4 扩展至 Mach-O + ELF64（AArch64/x86_64）并补齐 `DW_TAG_formal_parameter`（三者均通过 `xcrun llvm-dwarfdump --verify: No errors.`）；Win64 PE-COFF 发射真实 `.xdata`/`.pdata` SEH 展开信息（`llvm-objdump -h -r` 通过）；新增 Ring-2 `mod_coro/coro.taut` 无栈协程状态机降级、`abi/lower_call.taut` Kova-ABI `sret` 桥接与 `target/riscv64.taut`（`RV64GC` LP64D Target Pack）
+- [x] **真实外部 `.o`/`.a` 二进制段合并（零 `ld64`）**：`backend/ext_link.taut` 支持直接提取 Mach-O 64 / ELF64 `.o` 与 Unix `.a` 静态归档的代码/只读/可写数据段及 Clang `-O2` 分离式 `PAGE21`/`PAGEOFF12` 重定位，经 `kova exe --ext` 实现与 C/Rust 静态库的双向跨目标调用与零 `ld64` 签名直出（3.4 ms 通过 `codesign --verify -v` 原生执行）
+- [x] **Taut `--backend kova` 全语言升级与 Stage-1/Stage-2 比特级自举**：升级 `tenon-lang/crates/taut-llvm/src/kova/`（每记录字段布局 + 失败关闭 `field_slot_checked` 槽位门禁、闭包捕获、`Float.from_bits`/`f32_to_bits`、H10 `with_bytes_slice`/`with_text_cstr`、`@ffi.c_src` 伴随 C 链接），同步修复实战捕获的 AArch64 >32KB 栈帧 UXTX 寻址、`M_MUL_OVF` 溢出寄存器别名、±16MB PIC 函数指针及 `regalloc` 关键边后向活区间分配缺陷——`taut build main.taut --backend kova` 成功自举编译全部 822 个函数 / 6.99 MB KIR，且 Stage-0 与 Stage-1 产物在 `-O0`（`1,951,296B`）与 `-O2`（`4,346,368B`）下均达成 **100% SHA-256 比特级一致**
+- [x] **CI 验证收据与防回归闭环**：`.github/workflows/ci.yml` 接入 `taut check --tests --receipt-out` SHA-256 验证收据零污点审计与零 `ld64` 外部 C `.a` 合并执行验收

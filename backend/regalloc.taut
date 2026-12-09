@@ -7,6 +7,7 @@
 
 import target.pack
 import backend.mir
+import backend.post_ra_verify
 import guard.arch as arch
 
 pure fn contains_i32(xs List[Int32], val Int) Bool {
@@ -21,11 +22,55 @@ pure fn contains_i32(xs List[Int32], val Int) Bool {
 }
 
 pure fn is_arg_or_ret_reg(abi pack.AbiSpec, r Int) Bool {
-    contains_i32(abi.arg_regs, r) || contains_i32(abi.ret_regs, r)
+    if r >= pack.FPR_REG_BASE {
+        let fr = r - pack.FPR_REG_BASE
+        contains_i32(abi.fp_arg_regs, fr) || contains_i32(abi.fp_ret_regs, fr)
+    } else {
+        contains_i32(abi.arg_regs, r) || contains_i32(abi.ret_regs, r)
+    }
 }
 
 pure fn is_callee_saved(abi pack.AbiSpec, r Int) Bool {
-    contains_i32(abi.callee_saved_regs, r)
+    if r >= pack.FPR_REG_BASE {
+        contains_i32(abi.fp_callee_saved_regs, r - pack.FPR_REG_BASE)
+    } else {
+        contains_i32(abi.callee_saved_regs, r)
+    }
+}
+
+pure fn pop_free_with_hint(inout pool List[Int32], want_reg Int) Int {
+    if len(pool) == 0 {
+        return -1
+    }
+    var pick_idx = 0
+    if want_reg >= 0 {
+        var hi = 0
+        while hi < len(pool) {
+            if (pool[hi] as Int) == want_reg {
+                pick_idx = hi
+                hi = len(pool)
+            } else {
+                hi += 1
+            }
+        }
+    }
+    let chosen = pool[pick_idx] as Int
+    var shrunk List[Int32] = []
+    var fi = 0
+    while fi < len(pool) {
+        if fi != pick_idx { shrunk.push(pool[fi]) }
+        fi += 1
+    }
+    pool = shrunk
+    chosen
+}
+
+pure fn scratch_for(mf mir.MirFunc, v Int, has_fp Bool, gpr_s Int, fpr_s Int) Int {
+    if has_fp && v >= 0 && mf.get_vreg_class(v) == pack.REG_CLASS_FPR {
+        fpr_s
+    } else {
+        gpr_s
+    }
 }
 
 pure fn align_up(v Int, align Int) Int {
@@ -180,10 +225,13 @@ pure fn compute_live_intervals(mf mir.MirFunc) (List[Int32], List[Int32], List[I
         i += 1
     }
 
-    // Loop back-edge extension: if any block `b` branches/jumps backward to target `t <= b`,
-    // any vreg defined at or before `t_end` and still alive into the loop extends through `b_end`!
+    // Loop & non-RPO back-edge extension (fixpoint): if any block `b` branches/jumps backward
+    // to target `t <= b` (including loops AND critical-edge trampoline blocks appended after `t`),
+    // any vreg crossing the backward edge extends BOTH forward to `b_end` AND backward to `t_st`!
+    var changed = true
     var round = 0
-    while round < 2 {
+    while changed && round < nb + 2 {
+        changed = false
         var b = 0
         while b < nb {
             let blk = mf.blocks[b]
@@ -219,8 +267,18 @@ pure fn compute_live_intervals(mf mir.MirFunc) (List[Int32], List[Int32], List[I
                     while v < nv {
                         let vs = iv_start[v] as Int
                         let ve = iv_end[v] as Int
-                        if vs != -1 && vs <= b_end && ve >= t_st && ve < b_end {
-                            iv_end[v] = b_end as Int32
+                        if vs != -1 {
+                            // Value defined before/inside `[t_st, b_end]` and still live into `t_st` -> extend end to `b_end`
+                            if vs <= b_end && ve >= t_st && ve < b_end {
+                                iv_end[v] = b_end as Int32
+                                changed = true
+                            }
+                            // Value defined/live in back-edge block `b` (`ve >= b_st`) and used/defined after `t_st` ->
+                            // it enters `back_target` at `t_st`, so extend `iv_start` backward to `t_st`!
+                            if vs > t_st && vs <= b_end && ve >= b_st {
+                                iv_start[v] = t_st as Int32
+                                changed = true
+                            }
                         }
                         v += 1
                     }
@@ -346,12 +404,8 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
         di += 1
     }
 
-    // Build Call-Boundary Partitioned safe physical register pools:
-    //   - Both pools are disjoint from ABI arg/ret regs (x0..x7) so call/tailcall/ret copies NEVER cycle!
-    //   - `caller_free`: volatile caller-saved regs (e.g. AArch64 x9..x15), available to `!crosses_call[v]`
-    //                    even inside non-leaf functions, avoiding callee-saved prologue save/restore!
-    //   - `callee_free`: non-volatile callee-saved regs (e.g. AArch64 x19..x28), required by `crosses_call[v]`
-    //                    and used as overflow for `!crosses_call[v]`.
+    // Build Call-Boundary Partitioned safe physical register pools for BOTH GPR and FPR banks:
+    let has_fp = mir.abi_has_native_fp(p)
     var caller_free List[Int32] = []
     var callee_free List[Int32] = []
     var ri = 0
@@ -365,6 +419,22 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
             }
         }
         ri += 1
+    }
+    var fp_caller_free List[Int32] = []
+    var fp_callee_free List[Int32] = []
+    if has_fp {
+        var fri = 0
+        while fri < len(p.abi.fp_alloc_regs) {
+            let pr = pack.FPR_REG_BASE + (p.abi.fp_alloc_regs[fri] as Int)
+            if !is_arg_or_ret_reg(p.abi, pr) {
+                if is_callee_saved(p.abi, pr) {
+                    fp_callee_free.push(pr as Int32)
+                } else {
+                    fp_caller_free.push(pr as Int32)
+                }
+            }
+            fri += 1
+        }
     }
 
     // Copy-coalescing hint map: if `M_COPY dst, src` exists, prefer assigning `dst` the same
@@ -422,15 +492,22 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
         let cv = order[oi] as Int
         let cs = iv_start[cv] as Int
         let need_callee = crosses_call[cv]
+        let is_fp = has_fp && mf.get_vreg_class(cv) == pack.REG_CLASS_FPR
 
-        // Expire old active intervals whose `iv_end < cs` into their matching class pool
+        // Expire old active intervals whose `iv_end < cs` into their matching (GPR/FPR) class pool
         var next_active List[Int32] = []
         var ai = 0
         while ai < len(active_vregs) {
             let av = active_vregs[ai] as Int
             if (iv_end[av] as Int) < cs {
                 let freed = vreg_reg[av] as Int
-                if is_callee_saved(p.abi, freed) {
+                if freed >= pack.FPR_REG_BASE {
+                    if is_callee_saved(p.abi, freed) {
+                        fp_callee_free.push(freed as Int32)
+                    } else {
+                        fp_caller_free.push(freed as Int32)
+                    }
+                } else if is_callee_saved(p.abi, freed) {
                     callee_free.push(freed as Int32)
                 } else {
                     caller_free.push(freed as Int32)
@@ -442,13 +519,15 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
         }
         active_vregs = next_active
 
-        // Copy-Coalescing Fast Path: reuse `partner`'s physical register IN-PLACE if partner dies
-        // right at `cs` AND `partner`'s register class satisfies `need_callee`!
+        // Copy-Coalescing Fast Path: reuse `partner`'s physical register IN-PLACE if same class & compatible!
         var coalesced_reg = -1
         let partner = copy_hint[cv] as Int
         if partner >= 0 && partner < nv {
             let preg = vreg_reg[partner] as Int
-            if preg >= 0 && (iv_end[partner] as Int) == cs && (!need_callee || is_callee_saved(p.abi, preg)) {
+            let preg_is_fp = preg >= pack.FPR_REG_BASE
+            if preg >= 0 && preg_is_fp == is_fp && (iv_end[partner] as Int) == cs
+                && (!need_callee || is_callee_saved(p.abi, preg))
+            {
                 var pruned List[Int32] = []
                 var pi = 0
                 var found_p = false
@@ -471,53 +550,21 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
             vreg_reg[cv] = coalesced_reg as Int32
             active_vregs.push(cv as Int32)
         } else {
-            // Try preferred pool first: `!need_callee` tries `caller_free` then `callee_free`;
-            // `need_callee` uses ONLY `callee_free`.
             var chosen = -1
             let want_reg = if partner >= 0 && partner < nv { vreg_reg[partner] as Int } else { -1 }
 
-            if !need_callee && len(caller_free) > 0 {
-                var pick_idx = 0
-                if want_reg >= 0 {
-                    var hi = 0
-                    while hi < len(caller_free) {
-                        if (caller_free[hi] as Int) == want_reg {
-                            pick_idx = hi
-                            hi = len(caller_free)
-                        } else {
-                            hi += 1
-                        }
-                    }
+            if is_fp {
+                if !need_callee && len(fp_caller_free) > 0 {
+                    chosen = pop_free_with_hint(fp_caller_free, want_reg)
+                } else if len(fp_callee_free) > 0 {
+                    chosen = pop_free_with_hint(fp_callee_free, want_reg)
                 }
-                chosen = caller_free[pick_idx] as Int
-                var shrunk List[Int32] = []
-                var fi = 0
-                while fi < len(caller_free) {
-                    if fi != pick_idx { shrunk.push(caller_free[fi]) }
-                    fi += 1
+            } else {
+                if !need_callee && len(caller_free) > 0 {
+                    chosen = pop_free_with_hint(caller_free, want_reg)
+                } else if len(callee_free) > 0 {
+                    chosen = pop_free_with_hint(callee_free, want_reg)
                 }
-                caller_free = shrunk
-            } else if len(callee_free) > 0 {
-                var pick_idx = 0
-                if want_reg >= 0 {
-                    var hi = 0
-                    while hi < len(callee_free) {
-                        if (callee_free[hi] as Int) == want_reg {
-                            pick_idx = hi
-                            hi = len(callee_free)
-                        } else {
-                            hi += 1
-                        }
-                    }
-                }
-                chosen = callee_free[pick_idx] as Int
-                var shrunk List[Int32] = []
-                var fi = 0
-                while fi < len(callee_free) {
-                    if fi != pick_idx { shrunk.push(callee_free[fi]) }
-                    fi += 1
-                }
-                callee_free = shrunk
             }
 
             if chosen >= 0 {
@@ -531,15 +578,17 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
                 vreg_remat_imm[cv] = imm_def_idx[cv]
                 vreg_remat_bw[cv] = imm_def_bw[cv]
             } else {
-                // Step 1 Eviction: evict a compatible active single-def constant vreg to remat!
+                // Step 1 Eviction: evict a same-class compatible active single-def constant vreg to remat!
                 var evict_idx = -1
                 var ei = 0
                 while ei < len(active_vregs) {
                     let av = active_vregs[ei] as Int
                     let areg = vreg_reg[av] as Int
-                    if (def_count[av] as Int) == 1
+                    if (areg >= pack.FPR_REG_BASE) == is_fp
+                        && (def_count[av] as Int) == 1
                         && (imm_def_idx[av] as Int) >= 0
-                        && (!need_callee || is_callee_saved(p.abi, areg)) {
+                        && (!need_callee || is_callee_saved(p.abi, areg))
+                    {
                         evict_idx = ei
                         ei = len(active_vregs)
                     } else {
@@ -555,8 +604,7 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
                     active_vregs[evict_idx] = cv as Int32
                     vreg_reg[cv] = freed_reg as Int32
                 } else {
-                    // Step 2 Eviction (Loop-Weighted Priority): evict lowest-weight compatible active vreg
-                    // if `cv` has strictly higher use weight (keeps hot loop variables in registers!)
+                    // Step 2 Eviction (Loop-Weighted Priority): evict lowest-weight same-class active vreg
                     let cv_w = use_weight[cv] as Int
                     var best_ev = -1
                     var best_w = cv_w
@@ -565,9 +613,11 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
                         let av = active_vregs[ei] as Int
                         let areg = vreg_reg[av] as Int
                         let aw = use_weight[av] as Int
-                        if (iv_start[av] as Int) < cs
+                        if (areg >= pack.FPR_REG_BASE) == is_fp
+                            && (iv_start[av] as Int) < cs
                             && aw < best_w
-                            && (!need_callee || is_callee_saved(p.abi, areg)) {
+                            && (!need_callee || is_callee_saved(p.abi, areg))
+                        {
                             best_w = aw
                             best_ev = ei
                         }
@@ -582,7 +632,6 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
                         active_vregs[best_ev] = cv as Int32
                         vreg_reg[cv] = freed_reg as Int32
                     } else {
-                        // Spill `cv` to a dedicated stack slot!
                         vreg_slot[cv] = spill_count as Int32
                         spill_count += 1
                     }
@@ -608,13 +657,13 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
     //   [sp + out_arg_bytes + 16 .. +callee_end)      : saved callee-saved regs
     //   [sp + spill_base .. +local_base)              : spill slots
     //   [sp + local_base .. +frame_size)              : OP_STACK_SLOT local slots
-    let arg_cap = len(p.abi.arg_regs)
     var max_out_stack_args = 0
     var oi_chk = 0
     while oi_chk < len(mf.insts) {
         let ins = mf.insts[oi_chk]
-        if ((ins.op as Int) == pack.M_CALL || (ins.op as Int) == pack.M_CALL_INDIRECT) && (ins.src0 as Int) > arg_cap {
-            let extra_args = (ins.src0 as Int) - arg_cap
+        let iop = ins.op as Int
+        if iop == pack.M_CALL || iop == pack.M_CALL_INDIRECT {
+            let extra_args = mir.abi_call_stack_arg_count(p, mf, ins.aux1 as Int, ins.src0 as Int)
             if extra_args > max_out_stack_args {
                 max_out_stack_args = extra_args
             }
@@ -622,7 +671,8 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
         oi_chk += 1
     }
     let slot_bytes = if (p.caps.ptr_bytes as Int) == 4 { 4 } else { 8 }
-    let shadow_bytes = if p.name == "x86_64-win64" && max_out_stack_args > 0 { 32 } else { 0 }
+    let shadow_cfg = p.abi.caller_shadow_bytes as Int
+    let shadow_bytes = if shadow_cfg > 0 && max_out_stack_args > 0 { shadow_cfg } else { 0 }
     let out_arg_bytes = if max_out_stack_args > 0 {
         align_up(shadow_bytes + max_out_stack_args * slot_bytes, 16)
     } else {
@@ -638,6 +688,8 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
     let s0_reg = p.abi.scratch0_reg as Int
     let s1_reg = p.abi.scratch1_reg as Int
     let s2_fallback = p.abi.arg_regs[0] as Int
+    let fs0_reg = if has_fp { pack.FPR_REG_BASE + (p.abi.fp_scratch0_reg as Int) } else { s0_reg }
+    let fs1_reg = if has_fp { pack.FPR_REG_BASE + (p.abi.fp_scratch1_reg as Int) } else { s1_reg }
 
     var b = 0
     let nb = len(mf.blocks)
@@ -658,7 +710,11 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
             let a1 = inst.aux1 as Int
 
             if op == mir.M_ARG_IN {
-                let abi_r = p.abi.arg_regs[a0] as Int
+                let abi_r = if has_fp && a1 == pack.REG_CLASS_FPR && a0 < len(p.abi.fp_arg_regs) {
+                    pack.FPR_REG_BASE + (p.abi.fp_arg_regs[a0] as Int)
+                } else {
+                    p.abi.arg_regs[a0] as Int
+                }
                 let pr = vreg_reg[dst] as Int
                 if pr >= 0 {
                     out.emit(mir.make_mir(pack.M_COPY, pr, abi_r, -1, 0, 0))
@@ -666,7 +722,11 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
                     out.emit(mir.make_mir(pack.M_SPILL, -1, abi_r, -1, vreg_slot[dst] as Int, 0))
                 }
             } else if op == mir.M_CALL_RET_IN {
-                let abi_r = p.abi.ret_regs[a0] as Int
+                let abi_r = if has_fp && a1 == pack.REG_CLASS_FPR && a0 < len(p.abi.fp_ret_regs) {
+                    pack.FPR_REG_BASE + (p.abi.fp_ret_regs[a0] as Int)
+                } else {
+                    p.abi.ret_regs[a0] as Int
+                }
                 let pr = vreg_reg[dst] as Int
                 if pr >= 0 {
                     out.emit(mir.make_mir(pack.M_COPY, pr, abi_r, -1, 0, 0))
@@ -675,58 +735,82 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
                 }
             } else if op == pack.M_MOV_IMM {
                 if (vreg_remat_imm[dst] as Int) < 0 {
-                    let pr = if vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { s0_reg }
+                    let ds0 = scratch_for(mf, dst, has_fp, s0_reg, fs0_reg)
+                    let pr = if vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { ds0 }
                     out.emit(mir.make_mir(op, pr, -1, -1, a0, a1))
-                    finish_write(out, dst, vreg_reg, vreg_slot, s0_reg)
+                    finish_write(out, dst, vreg_reg, vreg_slot, ds0)
                 }
             } else if op == pack.M_SLOT_ADDR || op == pack.M_SYM_ADDR || op == mir.M_STACK_ARG_IN {
-                let pr = if vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { s0_reg }
+                let ds0 = scratch_for(mf, dst, has_fp, s0_reg, fs0_reg)
+                let pr = if vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { ds0 }
                 out.emit(mir.make_mir(op, pr, -1, -1, a0, a1))
-                finish_write(out, dst, vreg_reg, vreg_slot, s0_reg)
+                finish_write(out, dst, vreg_reg, vreg_slot, ds0)
             } else if op == pack.M_COPY {
-                let ps0 = materialize_read(out, src0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, s0_reg)
-                let pd = if vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { s1_reg }
-                if pd != ps0 {
-                    out.emit(mir.make_mir(pack.M_COPY, pd, ps0, -1, 0, 0))
-                }
+                let ss0 = scratch_for(mf, src0, has_fp, s0_reg, fs0_reg)
+                let ds1 = scratch_for(mf, dst, has_fp, s1_reg, fs1_reg)
+                let ps0 = materialize_read(out, src0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, ss0)
+                let pd = if vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { ds1 }
+                // Coalesced copies (`pd == ps0`) emit 0 machine bytes in every emitter while preserving
+                // strict 1:1 witness alignment for Track C symbolic Post-RA verification!
+                out.emit(mir.make_mir(pack.M_COPY, pd, ps0, -1, 0, 0))
                 finish_write(out, dst, vreg_reg, vreg_slot, pd)
             } else if mir.mir_is_unary_op(op) {
-                let ps0 = materialize_read(out, src0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, s0_reg)
-                let pd = if vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { s0_reg }
+                let ss0 = scratch_for(mf, src0, has_fp, s0_reg, fs0_reg)
+                let ds0 = scratch_for(mf, dst, has_fp, s0_reg, fs0_reg)
+                let ps0 = materialize_read(out, src0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, ss0)
+                let pd = if vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { ds0 }
                 out.emit(mir.make_mir(op, pd, ps0, -1, a0, a1))
-                finish_write(out, dst, vreg_reg, vreg_slot, s0_reg)
+                finish_write(out, dst, vreg_reg, vreg_slot, ds0)
             } else if op == pack.M_STORE || op == pack.M_ATOMIC_STORE {
-                let ps0 = materialize_read(out, src0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, s0_reg)
-                let ps1 = materialize_read(out, src1, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, s1_reg)
+                let ss0 = scratch_for(mf, src0, has_fp, s0_reg, fs0_reg)
+                let ss1 = scratch_for(mf, src1, has_fp, s1_reg, fs1_reg)
+                let ps0 = materialize_read(out, src0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, ss0)
+                let ps1 = materialize_read(out, src1, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, ss1)
                 out.emit(mir.make_mir(op, -1, ps0, ps1, a0, a1))
             } else if op == pack.M_SELECT || op == pack.M_ATOMIC_CAS {
-                // 3-operand read: src0, src1, aux0 (cond/desired); guarantee 3 distinct physical regs!
-                let pc = materialize_read(out, a0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, s0_reg)
-                let pt = materialize_read(out, src0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, s1_reg)
-                let pf_scratch = if pc != s0_reg { s0_reg } else if pt != s1_reg { s1_reg } else { s2_fallback }
+                let sc_s = scratch_for(mf, a0, has_fp, s0_reg, fs0_reg)
+                let st_s = scratch_for(mf, src0, has_fp, s1_reg, fs1_reg)
+                let pc = materialize_read(out, a0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, sc_s)
+                let pt = materialize_read(out, src0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, st_s)
+                let sf_base = scratch_for(mf, src1, has_fp, s0_reg, fs0_reg)
+                let pf_scratch = if pc != sf_base && pt != sf_base {
+                    sf_base
+                } else if has_fp && mf.get_vreg_class(src1) == pack.REG_CLASS_FPR {
+                    fs1_reg
+                } else if pt != s1_reg {
+                    s1_reg
+                } else {
+                    s2_fallback
+                }
                 let pf = materialize_read(out, src1, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, pf_scratch)
-                let pd = if vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { s0_reg }
+                let ds0 = scratch_for(mf, dst, has_fp, s0_reg, fs0_reg)
+                let pd = if vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { ds0 }
                 out.emit(mir.make_mir(op, pd, pt, pf, pc, a1))
-                finish_write(out, dst, vreg_reg, vreg_slot, s0_reg)
+                finish_write(out, dst, vreg_reg, vreg_slot, ds0)
             } else if op == pack.M_CALL || op == pack.M_CALL_INDIRECT {
-                // For indirect calls, move fn_ptr into `s1_reg` BEFORE arg regs are populated!
                 if op == pack.M_CALL_INDIRECT {
                     emit_to_fixed_reg(out, s1_reg, src1, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw)
                 }
-                // Store overflow stack args (ci >= arg_cap) first, then load register args 0..min(src0, arg_cap)
-                var ci = arg_cap
+                // Pass 1: store overflow stack args first
+                var ci = 0
                 while ci < src0 {
-                    let av = mf.arg_pool[a1 + ci] as Int
-                    let ps = materialize_read(out, av, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, s0_reg)
-                    out.emit(mir.make_mir(mir.M_STACK_ARG_OUT, -1, ps, -1, ci - arg_cap, 0))
+                    let (target_r, stk_slot) = mir.abi_assign_call_arg(p, mf, a1, src0, ci)
+                    if target_r < 0 {
+                        let av = mf.arg_pool[a1 + ci] as Int
+                        let as0 = scratch_for(mf, av, has_fp, s0_reg, fs0_reg)
+                        let ps = materialize_read(out, av, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, as0)
+                        out.emit(mir.make_mir(mir.M_STACK_ARG_OUT, -1, ps, -1, stk_slot, 0))
+                    }
                     ci += 1
                 }
-                let reg_cnt = if src0 < arg_cap { src0 } else { arg_cap }
+                // Pass 2: materialize register args directly into GPR / FPR ABI argument registers!
                 ci = 0
-                while ci < reg_cnt {
-                    let av = mf.arg_pool[a1 + ci] as Int
-                    let target_r = p.abi.arg_regs[ci] as Int
-                    emit_to_fixed_reg(out, target_r, av, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw)
+                while ci < src0 {
+                    let (target_r, _) = mir.abi_assign_call_arg(p, mf, a1, src0, ci)
+                    if target_r >= 0 {
+                        let av = mf.arg_pool[a1 + ci] as Int
+                        emit_to_fixed_reg(out, target_r, av, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw)
+                    }
                     ci += 1
                 }
                 if op == pack.M_CALL_INDIRECT {
@@ -735,7 +819,12 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
                     out.emit(mir.make_mir(pack.M_CALL, -1, src0, src1, a0, 0))
                 }
                 if dst >= 0 {
-                    let ret0_r = p.abi.ret_regs[0] as Int
+                    let ret0_r = if has_fp && mf.get_vreg_class(dst) == pack.REG_CLASS_FPR
+                        && len(p.abi.fp_ret_regs) > 0 {
+                        pack.FPR_REG_BASE + (p.abi.fp_ret_regs[0] as Int)
+                    } else {
+                        p.abi.ret_regs[0] as Int
+                    }
                     let pd = vreg_reg[dst] as Int
                     if pd >= 0 {
                         out.emit(mir.make_mir(pack.M_COPY, pd, ret0_r, -1, 0, 0))
@@ -746,9 +835,11 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
             } else if op == pack.M_TAILCALL {
                 var ci = 0
                 while ci < src0 {
-                    let av = mf.arg_pool[a1 + ci] as Int
-                    let target_r = p.abi.arg_regs[ci] as Int
-                    emit_to_fixed_reg(out, target_r, av, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw)
+                    let (target_r, _) = mir.abi_assign_call_arg(p, mf, a1, src0, ci)
+                    if target_r >= 0 {
+                        let av = mf.arg_pool[a1 + ci] as Int
+                        emit_to_fixed_reg(out, target_r, av, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw)
+                    }
                     ci += 1
                 }
                 out.emit(mir.make_mir(pack.M_TAILCALL, -1, src0, -1, a0, 0))
@@ -756,7 +847,7 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
                 var rj = 0
                 while rj < a1 {
                     let rv = mf.arg_pool[a0 + rj] as Int
-                    let target_r = p.abi.ret_regs[rj] as Int
+                    let (target_r, _) = mir.abi_assign_ret_val(p, mf, a0, a1, rj)
                     emit_to_fixed_reg(out, target_r, rv, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw)
                     rj += 1
                 }
@@ -767,12 +858,15 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
             } else if op == pack.M_JMP || op == pack.M_TRAP || op == pack.M_BARRIER || op == pack.M_NOP {
                 out.emit(inst)
             } else {
-                // General 2-operand ALU / CMP_SET instruction
-                let ps0 = materialize_read(out, src0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, s0_reg)
-                let ps1 = materialize_read(out, src1, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, s1_reg)
-                let pd = if dst >= 0 && vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { s0_reg }
+                // General 2-operand ALU / FP / CMP_SET instruction
+                let ss0 = scratch_for(mf, src0, has_fp, s0_reg, fs0_reg)
+                let ss1 = scratch_for(mf, src1, has_fp, s1_reg, fs1_reg)
+                let ds0 = scratch_for(mf, dst, has_fp, s0_reg, fs0_reg)
+                let ps0 = materialize_read(out, src0, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, ss0)
+                let ps1 = materialize_read(out, src1, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, ss1)
+                let pd = if dst >= 0 && vreg_reg[dst] >= 0i32 { vreg_reg[dst] as Int } else { ds0 }
                 out.emit(mir.make_mir(op, pd, ps0, ps1, a0, a1))
-                finish_write(out, dst, vreg_reg, vreg_slot, s0_reg)
+                finish_write(out, dst, vreg_reg, vreg_slot, ds0)
             }
 
             k += 1
@@ -780,699 +874,18 @@ pub pure fn allocate_func(mf mir.MirFunc, p pack.TargetPack) Result[mir.MirFunc,
         b += 1
     }
 
-    discard verify_post_ra(out, p)?
-    discard verify_post_ra_symbolic(mf, out, p)?
+    discard post_ra_verify.check_post_ra(out, p)?
+    discard post_ra_verify.check_post_ra_symbolic(mf, out, p)?
     Ok(out)
 }
 
-// =========================================================================
-// Independent Verified Post-RA Checker (Doc 10, Track C — Minimal TCB!)
-// Independently checks every physical register, frame alignment, spill bound,
-// callee-saved closure, and intra-block scratch def-before-use invariant!
-// =========================================================================
-pure fn check_phys_reg(r Int, arch_id Int, abi pack.AbiSpec, fn_name Text, idx Int, is_write Bool) Result[Bool, Text] {
-    let nregs = abi.phys_reg_count as Int
-    if r < 0 || r >= nregs {
-        return Err(f"post-ra @{fn_name}[{idx}]: physical reg r{r} out of bounds (0..{nregs})")
-    }
-    if is_write && (r == (abi.sp_reg as Int) || r == (abi.fp_reg as Int) || r == (abi.lr_reg as Int)) {
-        return Err(f"post-ra @{fn_name}[{idx}]: illegal write to reserved SP/FP/LR reg r{r}")
-    }
-    // macOS AArch64 platform register x18 must NEVER be touched!
-    if arch_id == pack.ARCH_AARCH64 && r == 18 {
-        return Err(f"post-ra @{fn_name}[{idx}]: illegal use of platform-reserved x18")
-    }
-    Ok(true)
-}
-
+// Re-export Track C independent post-RA verifiers from `backend.post_ra_verify`
 pub pure fn verify_post_ra(post mir.MirFunc, p pack.TargetPack) Result[Bool, Text] {
-    if !post.is_allocated {
-        return Err(f"post-ra @{post.name}: MirFunc not marked allocated")
-    }
-    let align = p.abi.stack_align as Int
-    if align > 0 && (post.frame_size % align) != 0 {
-        return Err(f"post-ra @{post.name}: frame_size {post.frame_size} not aligned to {align}")
-    }
-    let s0 = p.abi.scratch0_reg as Int
-    let s1 = p.abi.scratch1_reg as Int
-
-    var b = 0
-    while b < len(post.blocks) {
-        let blk = post.blocks[b]
-        let st = blk.inst_start as Int
-        let ic = blk.inst_count as Int
-        var s0_def = false
-        var s1_def = false
-        var k = 0
-        while k < ic {
-            let idx = st + k
-            let inst = post.insts[idx]
-            let op = inst.op as Int
-            let d = inst.dst as Int
-            let r0 = inst.src0 as Int
-            let r1 = inst.src1 as Int
-            let a0 = inst.aux0 as Int
-
-            if op == mir.M_ARG_IN || op == mir.M_CALL_RET_IN {
-                return Err(f"post-ra @{post.name}[{idx}]: unlowered pseudo-op {op} survived RA")
-            }
-            if op == pack.M_SPILL || op == pack.M_RELOAD {
-                if a0 < 0 || a0 >= post.spill_slot_count {
-                    return Err(f"post-ra @{post.name}[{idx}]: spill slot {a0} out of range (0..{post.spill_slot_count})")
-                }
-            }
-            let arch_id = p.arch_id as Int
-            // Check reads & scratch def-before-use
-            if !mir.mir_reads_no_vregs(op) && op != pack.M_CALL && op != pack.M_CALL_INDIRECT &&
-            op != pack.M_TAILCALL && op != pack.M_RET {
-                if r0 >= 0 {
-                    discard check_phys_reg(r0, arch_id, p.abi, post.name, idx, false)?
-                    if (r0 == s0 && !s0_def) || (r0 == s1 && !s1_def) {
-                        return Err(f"post-ra @{post.name}[{idx}]: read of uninitialized scratch reg r{r0}")
-                    }
-                }
-                if r1 >= 0 {
-                    discard check_phys_reg(r1, arch_id, p.abi, post.name, idx, false)?
-                    if (r1 == s0 && !s0_def) || (r1 == s1 && !s1_def) {
-                        return Err(f"post-ra @{post.name}[{idx}]: read of uninitialized scratch reg r{r1}")
-                    }
-                }
-                if op == pack.M_SELECT || op == pack.M_ATOMIC_CAS {
-                    discard check_phys_reg(a0, arch_id, p.abi, post.name, idx, false)?
-                    if (a0 == s0 && !s0_def) || (a0 == s1 && !s1_def) {
-                        return Err(f"post-ra @{post.name}[{idx}]: 3-op read uninitialized scratch r{a0}")
-                    }
-                }
-            } else if op == pack.M_CALL_INDIRECT {
-                discard check_phys_reg(r1, arch_id, p.abi, post.name, idx, false)?
-                if (r1 == s0 && !s0_def) || (r1 == s1 && !s1_def) {
-                    return Err(f"post-ra @{post.name}[{idx}]: indirect call read uninitialized scratch r{r1}")
-                }
-            }
-            // Check write & callee-saved registration invariant
-            if d >= 0 {
-                discard check_phys_reg(d, arch_id, p.abi, post.name, idx, true)?
-                if is_callee_saved(p.abi, d) && !contains_i32(post.used_callee_regs, d) {
-                    return Err(f"post-ra @{post.name}[{idx}]: writes callee-saved r{d} without prologue save!")
-                }
-                if d == s0 { s0_def = true }
-                if d == s1 { s1_def = true }
-            }
-            if op == pack.M_CALL || op == pack.M_CALL_INDIRECT {
-                s0_def = false
-                s1_def = false
-            }
-            k += 1
-        }
-        b += 1
-    }
-    Ok(true)
-}
-
-// =========================================================================
-// Track C: Independent Post-RA Symbolic Value-Flow Checker (Kildall Fixed-Point)
-// Proves independently of the allocator's internal tables that:
-//   1. Every physical register read in `post` holds the exact symbolic pre-RA
-//      vreg (or exact single-def rematerialized constant) required by `pre`.
-//   2. Every `M_CALL` clobbers all caller-saved registers (fail-closed if any
-//      live value attempts to cross a call in a volatile register).
-//   3. Every `M_SPILL` / `M_RELOAD` preserves symbolic vreg identity across CFG edges.
-//   4. Every elided copy-coalesced `M_COPY` preserves exact value identity.
-// =========================================================================
-const SYM_TOP Int = -2
-const SYM_UNKNOWN Int = -1
-const SYM_ARG_BASE Int = -1000
-const SYM_RET_BASE Int = -2000
-const SYM_IMM_BASE Int = -10000
-
-pure fn sym_meet(a Int, b Int) Int {
-    if a == SYM_TOP {
-        b
-    } else if b == SYM_TOP {
-        a
-    } else if a == b {
-        a
-    } else {
-        SYM_UNKNOWN
-    }
-}
-
-pure fn sym_matches_vreg(actual Int, want_v Int, single_imm List[Int32]) Bool {
-    if actual == want_v {
-        return true
-    }
-    if want_v >= 0 && want_v < len(single_imm) {
-        let im = single_imm[want_v] as Int
-        if im >= 0 && actual == (SYM_IMM_BASE - im) {
-            return true
-        }
-    }
-    false
-}
-
-pure fn advance_reloads(
-    post mir.MirFunc,
-    inout pk Int,
-    p_end Int,
-    s0 Int,
-    s1 Int,
-    inout phys List[Int32],
-    slot List[Int32]
-) {
-    while pk < p_end {
-        let ins = post.insts[pk]
-        let op = ins.op as Int
-        let d = ins.dst as Int
-        if op == pack.M_RELOAD && d >= 0 && d < len(phys) {
-            let sl = ins.aux0 as Int
-            if sl >= 0 && sl < len(slot) {
-                phys[d] = slot[sl]
-            } else {
-                phys[d] = SYM_UNKNOWN as Int32
-            }
-            pk += 1
-        } else if op == pack.M_MOV_IMM && d >= 0 && d < len(phys) &&
-        (d == s0 || d == s1) &&
-        (pk + 1 >= p_end || (post.insts[pk + 1].op as Int) != pack.M_SPILL) {
-            phys[d] = (SYM_IMM_BASE - (ins.aux0 as Int)) as Int32
-            pk += 1
-        } else {
-            return
-        }
-    }
-}
-
-pure fn advance_abi_setup(
-    post mir.MirFunc,
-    inout pk Int,
-    p_end Int,
-    stop_op Int,
-    inout phys List[Int32],
-    slot List[Int32]
-) {
-    while pk < p_end {
-        let ins = post.insts[pk]
-        let op = ins.op as Int
-        if op == stop_op {
-            return
-        }
-        if op == mir.M_STACK_ARG_OUT {
-            pk += 1
-            continue
-        }
-        let d = ins.dst as Int
-        if d < 0 || d >= len(phys) {
-            return
-        }
-        if op == pack.M_COPY {
-            let sr = ins.src0 as Int
-            if sr >= 0 && sr < len(phys) {
-                phys[d] = phys[sr]
-            } else {
-                phys[d] = SYM_UNKNOWN as Int32
-            }
-            pk += 1
-        } else if op == pack.M_RELOAD {
-            let sl = ins.aux0 as Int
-            if sl >= 0 && sl < len(slot) {
-                phys[d] = slot[sl]
-            } else {
-                phys[d] = SYM_UNKNOWN as Int32
-            }
-            pk += 1
-        } else if op == pack.M_MOV_IMM {
-            phys[d] = (SYM_IMM_BASE - (ins.aux0 as Int)) as Int32
-            pk += 1
-        } else {
-            return
-        }
-    }
-}
-
-pure fn simulate_block_symbolic(
-    pre mir.MirFunc,
-    post mir.MirFunc,
-    b Int,
-    p pack.TargetPack,
-    single_imm List[Int32],
-    inout phys List[Int32],
-    inout slot List[Int32],
-    check_reads Bool
-) Result[Bool, Text] {
-    let pre_blk = pre.blocks[b]
-    let post_blk = post.blocks[b]
-    let pre_st = pre_blk.inst_start as Int
-    let pre_ic = pre_blk.inst_count as Int
-    let post_st = post_blk.inst_start as Int
-    let post_end = post_st + (post_blk.inst_count as Int)
-    let nregs = len(phys)
-    let nslots = len(slot)
-    let s0 = p.abi.scratch0_reg as Int
-    let s1 = p.abi.scratch1_reg as Int
-    var pk = post_st
-
-    var ik = 0
-    while ik < pre_ic {
-        let pi = pre.insts[pre_st + ik]
-        let op = pi.op as Int
-        let dst = pi.dst as Int
-        let src0 = pi.src0 as Int
-        let src1 = pi.src1 as Int
-        let a0 = pi.aux0 as Int
-        let a1 = pi.aux1 as Int
-
-        if op == mir.M_ARG_IN {
-            if pk >= post_end {
-                return Err(f"post-ra sym @{pre.name} bb{b}: missing lowering for M_ARG_IN")
-            }
-            let qi = post.insts[pk]
-            let qop = qi.op as Int
-            let want_arg = SYM_ARG_BASE - a0
-            let abi_r = p.abi.arg_regs[a0] as Int
-            if qop == pack.M_COPY && (qi.src0 as Int) == abi_r {
-                if check_reads && (phys[abi_r] as Int) != want_arg {
-                    return Err(f"post-ra sym @{pre.name} bb{b}: arg reg r{abi_r} clobbered before M_ARG_IN {a0}")
-                }
-                phys[qi.dst as Int] = dst as Int32
-                pk += 1
-            } else if qop == pack.M_SPILL && (qi.src0 as Int) == abi_r {
-                if check_reads && (phys[abi_r] as Int) != want_arg {
-                    return Err(f"post-ra sym @{pre.name} bb{b}: arg reg r{abi_r} clobbered before spill")
-                }
-                slot[qi.aux0 as Int] = dst as Int32
-                pk += 1
-            } else {
-                return Err(f"post-ra sym @{pre.name} bb{b}: unexpected op {qop} for M_ARG_IN")
-            }
-        } else if op == mir.M_CALL_RET_IN {
-            if pk >= post_end {
-                return Err(f"post-ra sym @{pre.name} bb{b}: missing lowering for M_CALL_RET_IN")
-            }
-            let qi = post.insts[pk]
-            let qop = qi.op as Int
-            let want_ret = SYM_RET_BASE - a0
-            let abi_r = p.abi.ret_regs[a0] as Int
-            if qop == pack.M_COPY && (qi.src0 as Int) == abi_r {
-                if check_reads && (phys[abi_r] as Int) != want_ret {
-                    return Err(f"post-ra sym @{pre.name} bb{b}: ret reg r{abi_r} clobbered before M_CALL_RET_IN {a0}")
-                }
-                phys[qi.dst as Int] = dst as Int32
-                pk += 1
-            } else if qop == pack.M_SPILL && (qi.src0 as Int) == abi_r {
-                if check_reads && (phys[abi_r] as Int) != want_ret {
-                    return Err(f"post-ra sym @{pre.name} bb{b}: ret reg r{abi_r} clobbered before spill")
-                }
-                slot[qi.aux0 as Int] = dst as Int32
-                pk += 1
-            } else {
-                return Err(f"post-ra sym @{pre.name} bb{b}: unexpected op {qop} for M_CALL_RET_IN")
-            }
-        } else if op == pack.M_MOV_IMM {
-            var emitted = false
-            if pk < post_end {
-                let qi = post.insts[pk]
-                if (qi.op as Int) == pack.M_MOV_IMM && (qi.aux0 as Int) == a0 && (qi.aux1 as Int) == a1 {
-                    let qd = qi.dst as Int
-                    if (qd != s0 && qd != s1) ||
-                    (pk + 1 < post_end && (post.insts[pk + 1].op as Int) == pack.M_SPILL && (post.insts[pk + 1].src0 as Int) == qd) {
-                        emitted = true
-                        phys[qd] = dst as Int32
-                        pk += 1
-                        if pk < post_end && (post.insts[pk].op as Int) == pack.M_SPILL
-                            && (post.insts[pk].src0 as Int) == qd {
-                            slot[post.insts[pk].aux0 as Int] = dst as Int32
-                            pk += 1
-                        }
-                    }
-                }
-            }
-            if !emitted && check_reads {
-                if dst < 0 || dst >= len(single_imm) || (single_imm[dst] as Int) != a0 {
-                    return Err(f"post-ra sym @{pre.name} bb{b}: dropped M_MOV_IMM for non-rematerializable v{dst}")
-                }
-            }
-        } else if op == pack.M_SLOT_ADDR || op == pack.M_SYM_ADDR || op == mir.M_STACK_ARG_IN {
-            if pk >= post_end || (post.insts[pk].op as Int) != op {
-                return Err(f"post-ra sym @{pre.name} bb{b}: missing op {op}")
-            }
-            let qd = post.insts[pk].dst as Int
-            phys[qd] = dst as Int32
-            pk += 1
-            if pk < post_end && (post.insts[pk].op as Int) == pack.M_SPILL && (post.insts[pk].src0 as Int) == qd {
-                slot[post.insts[pk].aux0 as Int] = dst as Int32
-                pk += 1
-            }
-        } else if op == pack.M_COPY {
-            advance_reloads(post, pk, post_end, s0, s1, phys, slot)
-            var matched_copy = false
-            if pk < post_end && (post.insts[pk].op as Int) == pack.M_COPY {
-                let qi = post.insts[pk]
-                let qr0 = qi.src0 as Int
-                let qd = qi.dst as Int
-                if sym_matches_vreg(phys[qr0] as Int, src0, single_imm) {
-                    phys[qd] = dst as Int32
-                    pk += 1
-                    if pk < post_end &&
-                    (post.insts[pk].op as Int) == pack.M_SPILL &&
-                    (post.insts[pk].src0 as Int) == qd {
-                        slot[post.insts[pk].aux0 as Int] = dst as Int32
-                        pk += 1
-                    }
-                    matched_copy = true
-                }
-            }
-            if !matched_copy {
-                // Copy-coalesced in-place (or spilled after elided copy): re-tag physical reg holding `src0` as `dst`
-                var found_r = -1
-                var r = 0
-                while r < nregs {
-                    if sym_matches_vreg(phys[r] as Int, src0, single_imm) {
-                        found_r = r
-                        r = nregs
-                    } else {
-                        r += 1
-                    }
-                }
-                if found_r >= 0 {
-                    phys[found_r] = dst as Int32
-                    if pk < post_end && (post.insts[pk].op as Int) == pack.M_SPILL
-                        && (post.insts[pk].src0 as Int) == found_r {
-                        slot[post.insts[pk].aux0 as Int] = dst as Int32
-                        pk += 1
-                    }
-                } else if check_reads {
-                    return Err(f"post-ra sym @{pre.name} bb{b}: elided M_COPY v{dst}<-v{src0} but v{src0} not in any phys reg")
-                }
-            }
-        } else if op == pack.M_CALL || op == pack.M_CALL_INDIRECT {
-            advance_abi_setup(post, pk, post_end, op, phys, slot)
-            if pk >= post_end || (post.insts[pk].op as Int) != op {
-                return Err(f"post-ra sym @{pre.name} bb{b}: missing call op {op}")
-            }
-            if check_reads {
-                if op == pack.M_CALL_INDIRECT {
-                    let fp_reg = post.insts[pk].src1 as Int
-                    if !sym_matches_vreg(phys[fp_reg] as Int, src1, single_imm) {
-                        return Err(f"post-ra sym @{pre.name} bb{b}: M_CALL_INDIRECT fn_ptr r{fp_reg} mismatch")
-                    }
-                }
-                let reg_cap = len(p.abi.arg_regs)
-                let reg_cnt = if src0 < reg_cap { src0 } else { reg_cap }
-                var ci = 0
-                while ci < reg_cnt {
-                    let av = pre.arg_pool[a1 + ci] as Int
-                    let tr = p.abi.arg_regs[ci] as Int
-                    if !sym_matches_vreg(phys[tr] as Int, av, single_imm) {
-                        return Err(f"post-ra sym @{pre.name} bb{b}: M_CALL arg{ci} in r{tr} holds {phys[tr]}, expected v{av}")
-                    }
-                    ci += 1
-                }
-            }
-            pk += 1
-            // ABI Call Clobber: invalidate EVERY non-callee-saved register!
-            var r = 0
-            while r < nregs {
-                if !is_callee_saved(p.abi, r) {
-                    phys[r] = SYM_UNKNOWN as Int32
-                }
-                r += 1
-            }
-            var rj = 0
-            while rj < len(p.abi.ret_regs) {
-                let rr = p.abi.ret_regs[rj] as Int
-                if rr >= 0 && rr < nregs {
-                    phys[rr] = (SYM_RET_BASE - rj) as Int32
-                }
-                rj += 1
-            }
-            if dst >= 0 {
-                if pk >= post_end {
-                    return Err(f"post-ra sym @{pre.name} bb{b}: missing call return capture for v{dst}")
-                }
-                let ret0 = p.abi.ret_regs[0] as Int
-                let qi = post.insts[pk]
-                if (qi.op as Int) == pack.M_COPY && (qi.src0 as Int) == ret0 {
-                    phys[qi.dst as Int] = dst as Int32
-                    pk += 1
-                } else if (qi.op as Int) == pack.M_SPILL && (qi.src0 as Int) == ret0 {
-                    slot[qi.aux0 as Int] = dst as Int32
-                    pk += 1
-                } else {
-                    return Err(f"post-ra sym @{pre.name} bb{b}: invalid call ret capture op {qi.op}")
-                }
-            }
-        } else if op == pack.M_TAILCALL {
-            advance_abi_setup(post, pk, post_end, pack.M_TAILCALL, phys, slot)
-            if pk >= post_end || (post.insts[pk].op as Int) != pack.M_TAILCALL {
-                return Err(f"post-ra sym @{pre.name} bb{b}: missing M_TAILCALL")
-            }
-            if check_reads {
-                var ci = 0
-                while ci < src0 {
-                    let av = pre.arg_pool[a1 + ci] as Int
-                    let tr = p.abi.arg_regs[ci] as Int
-                    if !sym_matches_vreg(phys[tr] as Int, av, single_imm) {
-                        return Err(f"post-ra sym @{pre.name} bb{b}: M_TAILCALL arg{ci} in r{tr} holds {phys[tr]}, expected v{av}")
-                    }
-                    ci += 1
-                }
-            }
-            pk += 1
-        } else if op == pack.M_RET {
-            advance_abi_setup(post, pk, post_end, pack.M_RET, phys, slot)
-            if pk >= post_end || (post.insts[pk].op as Int) != pack.M_RET {
-                return Err(f"post-ra sym @{pre.name} bb{b}: missing M_RET")
-            }
-            if check_reads {
-                var rj = 0
-                while rj < a1 {
-                    let rv = pre.arg_pool[a0 + rj] as Int
-                    let tr = p.abi.ret_regs[rj] as Int
-                    if !sym_matches_vreg(phys[tr] as Int, rv, single_imm) {
-                        return Err(f"post-ra sym @{pre.name} bb{b}: M_RET val{rj} in r{tr} holds {phys[tr]}, expected v{rv}")
-                    }
-                    rj += 1
-                }
-            }
-            pk += 1
-        } else if op == pack.M_JMP || op == pack.M_TRAP || op == pack.M_BARRIER || op == pack.M_NOP {
-            if pk >= post_end || (post.insts[pk].op as Int) != op {
-                return Err(f"post-ra sym @{pre.name} bb{b}: expected control op {op}")
-            }
-            pk += 1
-        } else {
-            advance_reloads(post, pk, post_end, s0, s1, phys, slot)
-            // Also allow fallback arg0 reload/remat for 3-way spilled M_SELECT / M_ATOMIC_CAS
-            if (op == pack.M_SELECT || op == pack.M_ATOMIC_CAS) && pk < post_end {
-                let fb = p.abi.arg_regs[0] as Int
-                let qop = post.insts[pk].op as Int
-                if (qop == pack.M_RELOAD || qop == pack.M_MOV_IMM) && (post.insts[pk].dst as Int) == fb {
-                    if qop == pack.M_RELOAD {
-                        let sl = post.insts[pk].aux0 as Int
-                        phys[fb] = if sl >= 0 && sl < nslots { slot[sl] } else { SYM_UNKNOWN as Int32 }
-                    } else {
-                        phys[fb] = (SYM_IMM_BASE - (post.insts[pk].aux0 as Int)) as Int32
-                    }
-                    pk += 1
-                }
-            }
-            if pk >= post_end || (post.insts[pk].op as Int) != op {
-                return Err(f"post-ra sym @{pre.name} bb{b}: op mismatch (pre={op}, post_idx={pk})")
-            }
-            let qi = post.insts[pk]
-            if check_reads {
-                if src0 >= 0 && !sym_matches_vreg(phys[qi.src0 as Int] as Int, src0, single_imm) {
-                    return Err(f"post-ra sym @{pre.name} bb{b} op={op}: src0 r{qi.src0} holds {phys[qi.src0 as Int]}, expected v{src0}")
-                }
-                if src1 >= 0 && !sym_matches_vreg(phys[qi.src1 as Int] as Int, src1, single_imm) {
-                    return Err(f"post-ra sym @{pre.name} bb{b} op={op}: src1 r{qi.src1} holds {phys[qi.src1 as Int]}, expected v{src1}")
-                }
-                if (op == pack.M_SELECT || op == pack.M_ATOMIC_CAS)
-                    && !sym_matches_vreg(phys[qi.aux0 as Int] as Int, a0, single_imm) {
-                    return Err(f"post-ra sym @{pre.name} bb{b} 3-op: aux0 r{qi.aux0} holds {phys[qi.aux0 as Int]}, expected v{a0}")
-                }
-            }
-            let qd = qi.dst as Int
-            if dst >= 0 && qd >= 0 {
-                phys[qd] = dst as Int32
-            }
-            pk += 1
-            if dst >= 0 && pk < post_end && (post.insts[pk].op as Int) == pack.M_SPILL
-                && (post.insts[pk].src0 as Int) == qd {
-                slot[post.insts[pk].aux0 as Int] = dst as Int32
-                pk += 1
-            }
-        }
-        ik += 1
-    }
-    if pk != post_end {
-        return Err(f"post-ra sym @{pre.name} bb{b}: trailing unconsumed post-RA instructions ({pk} != {post_end})")
-    }
-    Ok(true)
+    post_ra_verify.check_post_ra(post, p)
 }
 
 pub pure fn verify_post_ra_symbolic(pre mir.MirFunc, post mir.MirFunc, p pack.TargetPack) Result[Bool, Text] {
-    if pre.is_extern {
-        return Ok(true)
-    }
-    let nb = len(pre.blocks)
-    if nb != len(post.blocks) {
-        return Err(f"post-ra sym @{pre.name}: block count mismatch ({nb} != {len(post.blocks)})")
-    }
-    if nb == 0 {
-        return Ok(true)
-    }
-
-    // Independently discover single-def M_MOV_IMM vregs from `pre`
-    let nv = pre.vreg_count
-    var def_cnt = List.filled(nv, 0i32)
-    var single_imm = List.filled(nv, -1i32)
-    var di = 0
-    while di < len(pre.insts) {
-        let ins = pre.insts[di]
-        let op = ins.op as Int
-        let d = ins.dst as Int
-        if d >= 0 && d < nv && (mir.mir_has_dst(op) || op == pack.M_CALL || op == pack.M_CALL_INDIRECT) {
-            def_cnt[d] = ((def_cnt[d] as Int) + 1) as Int32
-            if op == pack.M_MOV_IMM && (def_cnt[d] as Int) == 1 {
-                single_imm[d] = ins.aux0
-            } else {
-                single_imm[d] = -1i32
-            }
-        }
-        di += 1
-    }
-
-    let nregs = p.abi.phys_reg_count as Int
-    let nslots = post.spill_slot_count
-    var entry_phys = List.filled(nb * nregs, SYM_TOP as Int32)
-    var entry_slot = List.filled(nb * nslots, SYM_TOP as Int32)
-    var visited = List.filled(nb, 0i32)
-
-    // Initialize entry block bb0: incoming ABI arg registers carry SYM_ARG(i)
-    visited[0] = 1i32
-    var r0 = 0
-    while r0 < nregs {
-        entry_phys[r0] = SYM_UNKNOWN as Int32
-        r0 += 1
-    }
-    var ai = 0
-    while ai < len(p.abi.arg_regs) {
-        let ar = p.abi.arg_regs[ai] as Int
-        if ar >= 0 && ar < nregs {
-            entry_phys[ar] = (SYM_ARG_BASE - ai) as Int32
-        }
-        ai += 1
-    }
-    var si = 0
-    while si < nslots {
-        entry_slot[si] = SYM_UNKNOWN as Int32
-        si += 1
-    }
-
-    // Phase 1: Kildall forward CFG fixed-point to converge sound block-entry states
-    var changed = true
-    var iter = 0
-    while changed && iter < nb * 4 + 8 {
-        changed = false
-        var b = 0
-        while b < nb {
-            if (visited[b] as Int) == 1 {
-                var phys = List.filled(nregs, SYM_UNKNOWN as Int32)
-                var r = 0
-                while r < nregs {
-                    phys[r] = entry_phys[b * nregs + r]
-                    r += 1
-                }
-                var slot = List.filled(nslots, SYM_UNKNOWN as Int32)
-                var s = 0
-                while s < nslots {
-                    slot[s] = entry_slot[b * nslots + s]
-                    s += 1
-                }
-                discard simulate_block_symbolic(pre, post, b, p, single_imm, phys, slot, false)?
-
-                // Propagate exit state along terminator edges of block `b`
-                let blk = pre.blocks[b]
-                let ic = blk.inst_count as Int
-                if ic > 0 {
-                    let term = pre.insts[(blk.inst_start as Int) + ic - 1]
-                    let top = term.op as Int
-                    var succs List[Int32] = []
-                    if top == pack.M_JMP {
-                        succs.push(term.aux0)
-                    } else if top == pack.M_BR_NZ {
-                        succs.push(term.aux0)
-                        succs.push(term.aux1)
-                    } else if top == pack.M_SWITCH {
-                        let p0 = term.aux0 as Int
-                        let nc = term.aux1 as Int
-                        succs.push(pre.arg_pool[p0])
-                        var swi = 0
-                        while swi < nc {
-                            succs.push(pre.arg_pool[p0 + 2 + swi * 2])
-                            swi += 1
-                        }
-                    }
-                    var sk = 0
-                    while sk < len(succs) {
-                        let su = succs[sk] as Int
-                        if su >= 0 && su < nb {
-                            if (visited[su] as Int) == 0 {
-                                visited[su] = 1i32
-                                changed = true
-                            }
-                            var rr = 0
-                            while rr < nregs {
-                                let cur = entry_phys[su * nregs + rr] as Int
-                                let merged = sym_meet(cur, phys[rr] as Int)
-                                if merged != cur {
-                                    entry_phys[su * nregs + rr] = merged as Int32
-                                    changed = true
-                                }
-                                rr += 1
-                            }
-                            var ss = 0
-                            while ss < nslots {
-                                let cur = entry_slot[su * nslots + ss] as Int
-                                let merged = sym_meet(cur, slot[ss] as Int)
-                                if merged != cur {
-                                    entry_slot[su * nslots + ss] = merged as Int32
-                                    changed = true
-                                }
-                                ss += 1
-                            }
-                        }
-                        sk += 1
-                    }
-                }
-            }
-            b += 1
-        }
-        iter += 1
-    }
-
-    // Phase 2: Final strict verification pass over all reachable blocks using converged invariants!
-    var b = 0
-    while b < nb {
-        if (visited[b] as Int) == 1 {
-            var phys = List.filled(nregs, SYM_UNKNOWN as Int32)
-            var r = 0
-            while r < nregs {
-                phys[r] = entry_phys[b * nregs + r]
-                r += 1
-            }
-            var slot = List.filled(nslots, SYM_UNKNOWN as Int32)
-            var s = 0
-            while s < nslots {
-                slot[s] = entry_slot[b * nslots + s]
-                s += 1
-            }
-            discard simulate_block_symbolic(pre, post, b, p, single_imm, phys, slot, true)?
-        }
-        b += 1
-    }
-    Ok(true)
+    post_ra_verify.check_post_ra_symbolic(pre, post, p)
 }
 
 @arch.ring0_pass
