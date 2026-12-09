@@ -1,0 +1,415 @@
+// backend/emit_rv32.taut — Layer 4: RISC-V 32IM Binary Emitter + Post-Emit Branch Bounds Verifier
+// Consumes Post-RA verified `MirModule` + `riscv32i+m` TargetPack, emits real little-endian
+// RV32IM machine code using L0-verified encoders from `target.riscv32`.
+
+import ir.types
+import target.pack
+import target.riscv32 as rv
+import backend.mir
+import backend.emit_a64 as em_types
+
+const RV_FIX_J    Int = 1
+const RV_FIX_CALL Int = 2
+const RV_FIX_TAIL Int = 3
+
+record RvPatchSite {
+    byte_off Int
+    kind     Int
+    target   Int
+}
+
+pure fn rv_clamp_reg(r Int) rv.RvReg {
+    if r >= 0 && r <= 31 { r } else { 0 }
+}
+
+pure fn rv_align16(v Int) Int {
+    let rem = v % 16
+    if rem == 0 { v } else { v + (16 - rem) }
+}
+
+pure fn rv_emit(inout code Bytes, w UInt32) {
+    code.push_u32_le(w as Int)
+}
+
+// Pick 1 temp reg from {5, 6, 7, 9} guaranteed disjoint from {rd, rn, rm} (Pigeonhole Principle!)
+pure fn rv_pick_tmp1(rd Int, rn Int, rm Int) rv.RvReg {
+    if 5 != rd && 5 != rn && 5 != rm { 5 }
+    else if 6 != rd && 6 != rn && 6 != rm { 6 }
+    else if 7 != rd && 7 != rn && 7 != rm { 7 }
+    else { 9 }
+}
+
+// Pick a second temp reg from {5, 6, 7, 9, 28} disjoint from {rd, rn, rm, t1}
+pure fn rv_pick_tmp2(rd Int, rn Int, rm Int, t1 Int) rv.RvReg {
+    if 5 != rd && 5 != rn && 5 != rm && 5 != t1 { 5 }
+    else if 6 != rd && 6 != rn && 6 != rm && 6 != t1 { 6 }
+    else if 7 != rd && 7 != rn && 7 != rm && 7 != t1 { 7 }
+    else if 9 != rd && 9 != rn && 9 != rm && 9 != t1 { 9 }
+    else { 28 }
+}
+
+pure fn rv_emit_imm32(inout code Bytes, rd rv.RvReg, raw_val Int) {
+    let u32 = raw_val & 4294967295
+    let val = if u32 >= 2147483648 { u32 - 4294967296 } else { u32 }
+    if val >= -2048 && val <= 2047 {
+        rv_emit(code, rv.rv_addi(rd, 0, val))
+        return
+    }
+    let lo12 = ((val + 2048) & 4095) - 2048
+    let hi20 = ((val - lo12) >> 12) & 1048575
+    rv_emit(code, rv.rv_lui(rd, hi20))
+    if lo12 != 0 {
+        rv_emit(code, rv.rv_addi(rd, rd, lo12))
+    }
+}
+
+pure fn rv_emit_sp_adjust(inout code Bytes, frame_size Int, is_sub Bool) {
+    var rem = frame_size
+    while rem > 0 {
+        let step = if rem > 2032 { 2032 } else { rem }
+        if is_sub {
+            rv_emit(code, rv.rv_addi(2, 2, 0 - step))
+        } else {
+            rv_emit(code, rv.rv_addi(2, 2, step))
+        }
+        rem -= step
+    }
+}
+
+pure fn rv_emit_prologue(inout code Bytes, f mir.MirFunc) {
+    rv_emit_sp_adjust(code, f.frame_size, true)
+    // Header [sp+0]=fp(x8), [sp+4]=ra(x1), [sp+8..15]=emitter temp save slots
+    rv_emit(code, rv.rv_sw(8, 2, 0))
+    rv_emit(code, rv.rv_sw(1, 2, 4))
+    rv_emit(code, rv.rv_addi(8, 2, 0))
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let cr = rv_clamp_reg(f.used_callee_regs[c] as Int)
+        let off = 16 + c * 4
+        if off <= 2044 {
+            rv_emit(code, rv.rv_sw(cr, 2, off))
+        }
+        c += 1
+    }
+}
+
+pure fn rv_emit_epilogue(inout code Bytes, f mir.MirFunc) {
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let cr = rv_clamp_reg(f.used_callee_regs[c] as Int)
+        let off = 16 + c * 4
+        if off <= 2044 {
+            rv_emit(code, rv.rv_lw(cr, 2, off))
+        }
+        c += 1
+    }
+    rv_emit(code, rv.rv_lw(8, 2, 0))
+    rv_emit(code, rv.rv_lw(1, 2, 4))
+    rv_emit_sp_adjust(code, f.frame_size, false)
+}
+
+pub pure fn emit_rv32_module(mm mir.MirModule, p pack.TargetPack) Result[em_types.EmittedModule, Text] {
+    if (p.arch_id as Int) != pack.ARCH_RISCV32 {
+        return Err(f"emit_rv32: expected RISC-V 32 TargetPack, got `{p.name}`")
+    }
+    var code = Bytes.new()
+    var fn_names List[Text] = []
+    var fn_offsets List[Int32] = []
+    var inter_fixups List[RvPatchSite] = []
+
+    var fi = 0
+    while fi < len(mm.funcs) {
+        let f = mm.funcs[fi]
+        if !f.is_allocated {
+            return Err(f"emit_rv32: function @{f.name} was not register-allocated")
+        }
+        fn_names.push(f.name)
+        fn_offsets.push(code.len() as Int32)
+
+        let callee_bytes = rv_align16(len(f.used_callee_regs) * 4)
+        let spill_base = 16 + callee_bytes
+        let local_base = spill_base + rv_align16(f.spill_slot_count * 4)
+
+        rv_emit_prologue(code, f)
+
+        var blk_offsets = List.filled(len(f.blocks), 0i32)
+        var intra_fixups List[RvPatchSite] = []
+
+        var b = 0
+        while b < len(f.blocks) {
+            blk_offsets[b] = code.len() as Int32
+            let blk = f.blocks[b]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+
+            var k = 0
+            while k < ic {
+                let inst = f.insts[st + k]
+                let op = inst.op as Int
+                let rd = rv_clamp_reg(inst.dst as Int)
+                let rn = rv_clamp_reg(inst.src0 as Int)
+                let rm = rv_clamp_reg(inst.src1 as Int)
+                let a0 = inst.aux0 as Int
+                let a1 = inst.aux1 as Int
+
+                if op == pack.M_NOP {
+                    rv_emit(code, rv.rv_nop())
+                } else if op == pack.M_MOV_IMM {
+                    rv_emit_imm32(code, rd, f.imms[a0])
+                } else if op == pack.M_COPY {
+                    if rd != rn {
+                        rv_emit(code, rv.rv_addi(rd, rn, 0))
+                    }
+                } else if op == pack.M_SPILL {
+                    let off = spill_base + a0 * 4
+                    if off < 0 || off > 2044 {
+                        return Err(f"emit_rv32 @{f.name}: spill offset {off} out of imm12 range")
+                    }
+                    rv_emit(code, rv.rv_sw(rn, 2, off))
+                } else if op == pack.M_RELOAD {
+                    let off = spill_base + a0 * 4
+                    if off < 0 || off > 2044 {
+                        return Err(f"emit_rv32 @{f.name}: reload offset {off} out of imm12 range")
+                    }
+                    rv_emit(code, rv.rv_lw(rd, 2, off))
+                } else if op == pack.M_SLOT_ADDR {
+                    let off = local_base + a0
+                    if off >= -2048 && off <= 2047 {
+                        rv_emit(code, rv.rv_addi(rd, 2, off))
+                    } else {
+                        rv_emit_imm32(code, 30, off)
+                        rv_emit(code, rv.rv_add(rd, 2, 30))
+                    }
+                } else if op == pack.M_ADD {
+                    rv_emit(code, rv.rv_add(rd, rn, rm))
+                } else if op == pack.M_ADD_OVF {
+                    // Aliasing-safe 32-bit signed overflow check using saved temp at [sp+8]
+                    let t1 = rv_pick_tmp1(rd, rn, rm)
+                    rv_emit(code, rv.rv_sw(t1, 2, 8))
+                    rv_emit(code, rv.rv_add(t1, rn, rm))
+                    rv_emit(code, rv.rv_blt(rm, 0, 12))  // if rm < 0 -> neg_check
+                    rv_emit(code, rv.rv_bge(t1, rn, 16)) // if rm >= 0 && sum >= rn -> ok
+                    rv_emit(code, rv.rv_ebreak())
+                    rv_emit(code, rv.rv_blt(t1, rn, 8))  // if rm < 0 && sum < rn -> ok
+                    rv_emit(code, rv.rv_ebreak())
+                    rv_emit(code, rv.rv_addi(rd, t1, 0))
+                    rv_emit(code, rv.rv_lw(t1, 2, 8))
+                } else if op == pack.M_SUB {
+                    rv_emit(code, rv.rv_sub(rd, rn, rm))
+                } else if op == pack.M_SUB_OVF {
+                    let t1 = rv_pick_tmp1(rd, rn, rm)
+                    rv_emit(code, rv.rv_sw(t1, 2, 8))
+                    rv_emit(code, rv.rv_sub(t1, rn, rm))
+                    rv_emit(code, rv.rv_blt(rm, 0, 12))  // if rm < 0 -> neg_check
+                    rv_emit(code, rv.rv_bge(rn, t1, 16)) // if rm >= 0 && rn >= diff -> ok
+                    rv_emit(code, rv.rv_ebreak())
+                    rv_emit(code, rv.rv_blt(rn, t1, 8))  // if rm < 0 && rn < diff -> ok
+                    rv_emit(code, rv.rv_ebreak())
+                    rv_emit(code, rv.rv_addi(rd, t1, 0))
+                    rv_emit(code, rv.rv_lw(t1, 2, 8))
+                } else if op == pack.M_MUL {
+                    rv_emit(code, rv.rv_mul(rd, rn, rm))
+                } else if op == pack.M_MUL_OVF {
+                    let t1 = rv_pick_tmp1(rd, rn, rm)
+                    let t2 = rv_pick_tmp2(rd, rn, rm, t1)
+                    rv_emit(code, rv.rv_sw(t1, 2, 8))
+                    rv_emit(code, rv.rv_sw(t2, 2, 12))
+                    rv_emit(code, rv.rv_mul(t1, rn, rm))
+                    rv_emit(code, rv.rv_mulh(t2, rn, rm))
+                    rv_emit(code, rv.rv_addi(rd, t1, 0))
+                    rv_emit(code, rv.rv_srai(t1, t1, 31))
+                    rv_emit(code, rv.rv_beq(t1, t2, 8))
+                    rv_emit(code, rv.rv_ebreak())
+                    rv_emit(code, rv.rv_lw(t2, 2, 12))
+                    rv_emit(code, rv.rv_lw(t1, 2, 8))
+                } else if op == pack.M_SDIV {
+                    rv_emit(code, rv.rv_bne(rm, 0, 8))
+                    rv_emit(code, rv.rv_ebreak())
+                    rv_emit(code, rv.rv_div(rd, rn, rm))
+                } else if op == pack.M_UDIV {
+                    rv_emit(code, rv.rv_bne(rm, 0, 8))
+                    rv_emit(code, rv.rv_ebreak())
+                    rv_emit(code, rv.rv_divu(rd, rn, rm))
+                } else if op == pack.M_NEG {
+                    rv_emit(code, rv.rv_sub(rd, 0, rn))
+                } else if op == pack.M_NEG_OVF {
+                    let t1 = rv_pick_tmp1(rd, rn, 0)
+                    rv_emit(code, rv.rv_sw(t1, 2, 8))
+                    rv_emit(code, rv.rv_sub(t1, 0, rn))
+                    rv_emit(code, rv.rv_blt(rn, 0, 12))
+                    rv_emit(code, rv.rv_bge(0, t1, 16))
+                    rv_emit(code, rv.rv_ebreak())
+                    rv_emit(code, rv.rv_blt(0, t1, 8))
+                    rv_emit(code, rv.rv_ebreak())
+                    rv_emit(code, rv.rv_addi(rd, t1, 0))
+                    rv_emit(code, rv.rv_lw(t1, 2, 8))
+                } else if op == pack.M_AND {
+                    rv_emit(code, rv.rv_and(rd, rn, rm))
+                } else if op == pack.M_OR {
+                    rv_emit(code, rv.rv_or(rd, rn, rm))
+                } else if op == pack.M_XOR {
+                    rv_emit(code, rv.rv_xor(rd, rn, rm))
+                } else if op == pack.M_SHL {
+                    rv_emit(code, rv.rv_sll(rd, rn, rm))
+                } else if op == pack.M_LSHR {
+                    rv_emit(code, rv.rv_srl(rd, rn, rm))
+                } else if op == pack.M_ASHR {
+                    rv_emit(code, rv.rv_sra(rd, rn, rm))
+                } else if op == pack.M_ICMP_SET {
+                    if a0 == types.ICMP_EQ {
+                        rv_emit(code, rv.rv_xor(rd, rn, rm))
+                        rv_emit(code, rv.rv_sltiu(rd, rd, 1))
+                    } else if a0 == types.ICMP_NE {
+                        rv_emit(code, rv.rv_xor(rd, rn, rm))
+                        rv_emit(code, rv.rv_sltu(rd, 0, rd))
+                    } else if a0 == types.ICMP_SLT {
+                        rv_emit(code, rv.rv_slt(rd, rn, rm))
+                    } else if a0 == types.ICMP_SGT {
+                        rv_emit(code, rv.rv_slt(rd, rm, rn))
+                    } else if a0 == types.ICMP_SLE {
+                        rv_emit(code, rv.rv_slt(rd, rm, rn))
+                        rv_emit(code, rv.rv_xori(rd, rd, 1))
+                    } else if a0 == types.ICMP_SGE {
+                        rv_emit(code, rv.rv_slt(rd, rn, rm))
+                        rv_emit(code, rv.rv_xori(rd, rd, 1))
+                    } else if a0 == types.ICMP_ULT {
+                        rv_emit(code, rv.rv_sltu(rd, rn, rm))
+                    } else if a0 == types.ICMP_UGT {
+                        rv_emit(code, rv.rv_sltu(rd, rm, rn))
+                    } else if a0 == types.ICMP_ULE {
+                        rv_emit(code, rv.rv_sltu(rd, rm, rn))
+                        rv_emit(code, rv.rv_xori(rd, rd, 1))
+                    } else {
+                        rv_emit(code, rv.rv_sltu(rd, rn, rm))
+                        rv_emit(code, rv.rv_xori(rd, rd, 1))
+                    }
+                } else if op == pack.M_SELECT {
+                    let rc = rv_clamp_reg(a0)
+                    rv_emit(code, rv.rv_bne(rc, 0, 12))
+                    rv_emit(code, rv.rv_addi(rd, rm, 0))
+                    rv_emit(code, rv.rv_jal(0, 8))
+                    rv_emit(code, rv.rv_addi(rd, rn, 0))
+                } else if op == pack.M_ZEXT {
+                    if a0 == 1 {
+                        rv_emit(code, rv.rv_andi(rd, rn, 1))
+                    } else if a0 == 8 {
+                        rv_emit(code, rv.rv_andi(rd, rn, 255))
+                    } else if a0 == 16 {
+                        rv_emit(code, rv.rv_slli(rd, rn, 16))
+                        rv_emit(code, rv.rv_srli(rd, rd, 16))
+                    } else if rd != rn {
+                        rv_emit(code, rv.rv_addi(rd, rn, 0))
+                    }
+                } else if op == pack.M_SEXT {
+                    if a0 == 1 {
+                        rv_emit(code, rv.rv_slli(rd, rn, 31))
+                        rv_emit(code, rv.rv_srai(rd, rd, 31))
+                    } else if a0 == 8 {
+                        rv_emit(code, rv.rv_slli(rd, rn, 24))
+                        rv_emit(code, rv.rv_srai(rd, rd, 24))
+                    } else if a0 == 16 {
+                        rv_emit(code, rv.rv_slli(rd, rn, 16))
+                        rv_emit(code, rv.rv_srai(rd, rd, 16))
+                    } else if rd != rn {
+                        rv_emit(code, rv.rv_addi(rd, rn, 0))
+                    }
+                } else if op == pack.M_TRUNC {
+                    if a1 == 1 {
+                        rv_emit(code, rv.rv_andi(rd, rn, 1))
+                    } else if a1 == 8 {
+                        rv_emit(code, rv.rv_andi(rd, rn, 255))
+                    } else if a1 == 16 {
+                        rv_emit(code, rv.rv_slli(rd, rn, 16))
+                        rv_emit(code, rv.rv_srli(rd, rd, 16))
+                    } else if rd != rn {
+                        rv_emit(code, rv.rv_addi(rd, rn, 0))
+                    }
+                } else if op == pack.M_LOAD {
+                    if a0 == 1 { rv_emit(code, rv.rv_lb(rd, rn, 0)) }
+                    else if a0 == 2 { rv_emit(code, rv.rv_lh(rd, rn, 0)) }
+                    else { rv_emit(code, rv.rv_lw(rd, rn, 0)) }
+                } else if op == pack.M_STORE {
+                    if a0 == 1 { rv_emit(code, rv.rv_sb(rm, rn, 0)) }
+                    else if a0 == 2 { rv_emit(code, rv.rv_sh(rm, rn, 0)) }
+                    else { rv_emit(code, rv.rv_sw(rm, rn, 0)) }
+                } else if op == pack.M_BARRIER {
+                    rv_emit(code, rv.rv_fence())
+                } else if op == pack.M_CALL {
+                    inter_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_CALL, target = a0 })
+                    rv_emit(code, rv.rv_nop())
+                } else if op == pack.M_TAILCALL {
+                    rv_emit_epilogue(code, f)
+                    inter_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_TAIL, target = a0 })
+                    rv_emit(code, rv.rv_nop())
+                } else if op == pack.M_JMP {
+                    if a0 != b + 1 {
+                        intra_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_J, target = a0 })
+                        rv_emit(code, rv.rv_nop())
+                    }
+                } else if op == pack.M_BR_NZ {
+                    // Fixed 8-byte long-range branch: `beq rn, x0, +8; jal x0, target_then`
+                    rv_emit(code, rv.rv_beq(rn, 0, 8))
+                    intra_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_J, target = a0 })
+                    rv_emit(code, rv.rv_nop())
+                    if a1 != b + 1 {
+                        intra_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_J, target = a1 })
+                        rv_emit(code, rv.rv_nop())
+                    }
+                } else if op == pack.M_RET {
+                    rv_emit_epilogue(code, f)
+                    rv_emit(code, rv.rv_jalr(0, 1, 0))
+                } else if op == pack.M_TRAP {
+                    rv_emit(code, rv.rv_ebreak())
+                } else {
+                    return Err(f"emit_rv32 @{f.name}: unsupported MIR op {op}")
+                }
+
+                k += 1
+            }
+            b += 1
+        }
+
+        // Post-Emit Intra-Function JAL Patcher + Bounds Verifier!
+        var pi = 0
+        while pi < len(intra_fixups) {
+            let fx = intra_fixups[pi]
+            if fx.target < 0 || fx.target >= len(blk_offsets) {
+                return Err(f"emit_rv32 @{f.name}: branch target bb{fx.target} out of range")
+            }
+            let target_off = blk_offsets[fx.target] as Int
+            let rel_bytes = target_off - fx.byte_off
+            if (rel_bytes % 2) != 0 || rel_bytes < -1048576 || rel_bytes > 1048574 {
+                return Err(f"emit_rv32 @{f.name}: JAL offset {rel_bytes} out of imm20 range")
+            }
+            let word = rv.rv_jal(0, rel_bytes)
+            code.write_u32_le(fx.byte_off, word as Int)
+            pi += 1
+        }
+
+        fi += 1
+    }
+
+    // Post-Emit Inter-Function Call / Tailcall Patcher + Bounds Verifier!
+    var ci = 0
+    while ci < len(inter_fixups) {
+        let fx = inter_fixups[ci]
+        if fx.target < 0 || fx.target >= len(fn_offsets) {
+            return Err(f"emit_rv32: inter-function callee {fx.target} out of range")
+        }
+        let target_off = fn_offsets[fx.target] as Int
+        let rel_bytes = target_off - fx.byte_off
+        if (rel_bytes % 2) != 0 || rel_bytes < -1048576 || rel_bytes > 1048574 {
+            return Err(f"emit_rv32: call/tailcall offset {rel_bytes} out of imm20 range")
+        }
+        let link_reg = if fx.kind == RV_FIX_CALL { 1 } else { 0 }
+        let word = rv.rv_jal(link_reg, rel_bytes)
+        code.write_u32_le(fx.byte_off, word as Int)
+        ci += 1
+    }
+
+    Ok(em_types.EmittedModule {
+        code = code,
+        fn_names = fn_names,
+        fn_offsets = fn_offsets,
+    })
+}

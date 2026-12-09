@@ -1,0 +1,590 @@
+// backend/emit_xtensa.taut — Layer 4: ESP32 / Xtensa LX6/LX7 Binary Emitter
+// Directly exercises Kova's three hardware-neutral embedded compiler passes:
+//   1. Backward PC-Relative `L32R` Literal Pool Pass (emits 4B-aligned pools immediately before `ENTRY`)
+//   2. 16-Bit Code Density Compression Pass (`ADD.N`, `MOV.N`, `L32I.N`, `S32I.N`, `RETW.N` when `min_inst_bytes == 2`)
+//   3. Windowed Register File ABI (`ENTRY a1, frame` + `CALL8` + `RETW.N`, plus O(1)-window `M_TAILCALL`!)
+
+import ir.types
+import target.pack
+import target.xtensa as xt
+import backend.mir
+import backend.emit_a64 as em_types
+
+pub record XtensaEmitResult {
+    em                 em_types.EmittedModule
+    fn_body_offsets    List[Int32] // post-ENTRY offsets (used by O(1)-window tailcalls)
+    litpool_entries    Int
+    litpool_uses       Int
+    density_compressed Int
+    windowed_calls     Int
+}
+
+const XT_FIX_J     Int = 1
+const XT_FIX_CALL8 Int = 2
+const XT_FIX_TAIL  Int = 3
+
+record XtPatchSite {
+    byte_off Int
+    kind     Int
+    target   Int
+}
+
+pure fn xt_clamp_reg(r Int) xt.XtReg {
+    if r >= 0 && r <= 15 { r } else { 0 }
+}
+
+pure fn xt_align16(v Int) Int {
+    let rem = v % 16
+    if rem == 0 { v } else { v + (16 - rem) }
+}
+
+pure fn xt_pad4(inout code Bytes) {
+    while (code.len() % 4) != 0 {
+        code.push(0u8)
+    }
+}
+
+pure fn xt_patch24(inout code Bytes, off Int, word24 Int) {
+    code[off] = (word24 & 255) as UInt8
+    code[off + 1] = ((word24 >> 8) & 255) as UInt8
+    code[off + 2] = ((word24 >> 16) & 255) as UInt8
+}
+
+// Pick 1 temp reg from {9, 10, 11, 12} disjoint from {rd, rn, rm} (Pigeonhole Principle!)
+pure fn xt_pick_tmp1(rd Int, rn Int, rm Int) xt.XtReg {
+    if 9 != rd && 9 != rn && 9 != rm { 9 }
+    else if 10 != rd && 10 != rn && 10 != rm { 10 }
+    else if 11 != rd && 11 != rn && 11 != rm { 11 }
+    else { 12 }
+}
+
+pure fn xt_pick_tmp2(rd Int, rn Int, rm Int, t1 Int) xt.XtReg {
+    if 9 != rd && 9 != rn && 9 != rm && 9 != t1 { 9 }
+    else if 10 != rd && 10 != rn && 10 != rm && 10 != t1 { 10 }
+    else if 11 != rd && 11 != rn && 11 != rm && 11 != t1 { 11 }
+    else if 12 != rd && 12 != rn && 12 != rm && 12 != t1 { 12 }
+    else { 13 }
+}
+
+pure fn xt_emit_mov_reg(inout code Bytes, dst xt.XtReg, src xt.XtReg, use_density Bool, inout density_cnt Int) {
+    if dst == src { return }
+    if use_density {
+        xt.push_xt16(code, xt.xt_mov_n(dst, src))
+        density_cnt += 1
+    } else {
+        xt.push_xt24(code, xt.xt_or(dst, src, src))
+    }
+}
+
+pure fn xt_emit_load32(inout code Bytes, t xt.XtReg, base xt.XtReg, word_off Int, use_density Bool, inout density_cnt Int) Result[Bool, Text] {
+    if word_off < 0 || word_off > 255 {
+        return Err(f"emit_xtensa: L32I word offset {word_off} out of range")
+    }
+    if use_density && word_off <= 15 {
+        xt.push_xt16(code, xt.xt_l32i_n(t, base, word_off))
+        density_cnt += 1
+    } else {
+        xt.push_xt24(code, xt.xt_l32i(t, base, word_off))
+    }
+    Ok(true)
+}
+
+pure fn xt_emit_store32(inout code Bytes, t xt.XtReg, base xt.XtReg, word_off Int, use_density Bool, inout density_cnt Int) Result[Bool, Text] {
+    if word_off < 0 || word_off > 255 {
+        return Err(f"emit_xtensa: S32I word offset {word_off} out of range")
+    }
+    if use_density && word_off <= 15 {
+        xt.push_xt16(code, xt.xt_s32i_n(t, base, word_off))
+        density_cnt += 1
+    } else {
+        xt.push_xt24(code, xt.xt_s32i(t, base, word_off))
+    }
+    Ok(true)
+}
+
+pure fn xt_emit_sp_delta(inout code Bytes, delta Int) {
+    var rem = delta
+    while rem > 0 {
+        let step = if rem > 112 { 112 } else { rem }
+        xt.push_xt24(code, xt.xt_addi(1, 1, step))
+        rem -= step
+    }
+    while rem < 0 {
+        let step = if rem < -112 { -112 } else { rem }
+        xt.push_xt24(code, xt.xt_addi(1, 1, step))
+        rem -= step
+    }
+}
+
+pure fn xt_emit_l32r(inout code Bytes, rd xt.XtReg, lit_addr Int) Result[Bool, Text] {
+    let pc = code.len()
+    let aligned_pc = (pc + 3) & (~3)
+    let diff = lit_addr - aligned_pc
+    if (diff % 4) != 0 {
+        return Err(f"emit_xtensa: L32R literal address {lit_addr} not 4-byte aligned")
+    }
+    let neg_words = diff / 4
+    if neg_words < -65536 || neg_words > -1 {
+        return Err(f"emit_xtensa: L32R backward offset {neg_words} words out of [-65536..-1]")
+    }
+    xt.push_xt24(code, xt.xt_l32r(rd, neg_words))
+    Ok(true)
+}
+
+pub pure fn emit_xtensa_module(mm mir.MirModule, p pack.TargetPack) Result[XtensaEmitResult, Text] {
+    if (p.arch_id as Int) != pack.ARCH_XTENSA {
+        return Err(f"emit_xtensa: expected Xtensa TargetPack, got `{p.name}`")
+    }
+    let use_density = (p.caps.min_inst_bytes as Int) == 2
+    let is_windowed = (p.caps.window_stride as Int) == 8
+
+    var code = Bytes.new()
+    var fn_names List[Text] = []
+    var fn_offsets List[Int32] = []
+    var fn_body_offsets List[Int32] = []
+    var inter_fixups List[XtPatchSite] = []
+
+    var litpool_entries = 0
+    var litpool_uses = 0
+    var density_compressed = 0
+    var windowed_calls = 0
+
+    var fi = 0
+    while fi < len(mm.funcs) {
+        let f = mm.funcs[fi]
+        if !f.is_allocated {
+            return Err(f"emit_xtensa: function @{f.name} was not register-allocated")
+        }
+
+        // 1. Backward `L32R` Literal Pool Pass: place 4B-aligned 32-bit constants BEFORE `ENTRY`!
+        xt_pad4(code)
+        var imm_lit_addrs = List.filled(len(f.imms), -1i32)
+        var ii = 0
+        while ii < len(f.imms) {
+            let u32 = f.imms[ii] & 4294967295
+            let s32 = if u32 >= 2147483648 { u32 - 4294967296 } else { u32 }
+            if s32 < -2048 || s32 > 2047 {
+                imm_lit_addrs[ii] = code.len() as Int32
+                code.push_u32_le(u32)
+                litpool_entries += 1
+            }
+            ii += 1
+        }
+        xt_pad4(code)
+
+        // 2. Function Entry Point (4-byte aligned for `CALL8`!)
+        fn_names.push(f.name)
+        fn_offsets.push(code.len() as Int32)
+
+        let callee_bytes = xt_align16(len(f.used_callee_regs) * 4)
+        let spill_base = 16 + callee_bytes
+        let local_base = spill_base + xt_align16(f.spill_slot_count * 4)
+
+        if is_windowed {
+            // Windowed ABI Prologue: `ENTRY a1, frame_size` (hardware rotates WB += 2 & allocates frame!)
+            let fdiv8 = f.frame_size / 8
+            if fdiv8 < 0 || fdiv8 > 4095 {
+                return Err(f"emit_xtensa @{f.name}: frame_size {f.frame_size} overflows ENTRY imm12*8")
+            }
+            xt.push_xt24(code, xt.xt_entry(1, fdiv8))
+        } else {
+            // Call0 fallback prologue
+            xt_emit_sp_delta(code, 0 - f.frame_size)
+            discard xt_emit_store32(code, 0, 1, 0, use_density, density_compressed)?
+        }
+
+        // Post-ENTRY offset (used by O(1)-window `M_TAILCALL`!)
+        fn_body_offsets.push(code.len() as Int32)
+
+        var blk_offsets = List.filled(len(f.blocks), 0i32)
+        var intra_fixups List[XtPatchSite] = []
+
+        var b = 0
+        while b < len(f.blocks) {
+            blk_offsets[b] = code.len() as Int32
+            let blk = f.blocks[b]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+
+            var k = 0
+            while k < ic {
+                let inst = f.insts[st + k]
+                let op = inst.op as Int
+                let rd = xt_clamp_reg(inst.dst as Int)
+                let rn = xt_clamp_reg(inst.src0 as Int)
+                let rm = xt_clamp_reg(inst.src1 as Int)
+                let a0 = inst.aux0 as Int
+                let a1 = inst.aux1 as Int
+
+                if op == pack.M_NOP {
+                    xt_emit_mov_reg(code, 14, 14, use_density, density_compressed)
+                } else if op == pack.M_MOV_IMM {
+                    let u32 = f.imms[a0] & 4294967295
+                    let s32 = if u32 >= 2147483648 { u32 - 4294967296 } else { u32 }
+                    if s32 >= -2048 && s32 <= 2047 {
+                        xt.push_xt24(code, xt.xt_movi(rd, s32))
+                    } else {
+                        let laddr = imm_lit_addrs[a0] as Int
+                        discard xt_emit_l32r(code, rd, laddr)?
+                        litpool_uses += 1
+                    }
+                } else if op == pack.M_COPY {
+                    xt_emit_mov_reg(code, rd, rn, use_density, density_compressed)
+                } else if op == pack.M_SPILL {
+                    let word_off = (spill_base + a0 * 4) / 4
+                    discard xt_emit_store32(code, rn, 1, word_off, use_density, density_compressed)?
+                } else if op == pack.M_RELOAD {
+                    let word_off = (spill_base + a0 * 4) / 4
+                    discard xt_emit_load32(code, rd, 1, word_off, use_density, density_compressed)?
+                } else if op == pack.M_SLOT_ADDR {
+                    let off = local_base + a0
+                    if off >= -128 && off <= 127 {
+                        xt.push_xt24(code, xt.xt_addi(rd, 1, off))
+                    } else if off >= -2048 && off <= 2047 {
+                        xt.push_xt24(code, xt.xt_movi(14, off))
+                        if use_density {
+                            xt.push_xt16(code, xt.xt_add_n(rd, 1, 14))
+                            density_compressed += 1
+                        } else {
+                            xt.push_xt24(code, xt.xt_add(rd, 1, 14))
+                        }
+                    } else {
+                        return Err(f"emit_xtensa @{f.name}: local slot offset {off} exceeds 2047")
+                    }
+                } else if op == pack.M_ADD {
+                    if use_density {
+                        xt.push_xt16(code, xt.xt_add_n(rd, rn, rm))
+                        density_compressed += 1
+                    } else {
+                        xt.push_xt24(code, xt.xt_add(rd, rn, rm))
+                    }
+                } else if op == pack.M_ADD_OVF {
+                    // Aliasing-safe 32-bit signed overflow check using saved temp [a1+8] and `a1` frame header
+                    let t1 = xt_pick_tmp1(rd, rn, rm)
+                    let t2 = xt_pick_tmp2(rd, rn, rm, t1)
+                    discard xt_emit_store32(code, t1, 1, 2, use_density, density_compressed)?
+                    discard xt_emit_store32(code, t2, 1, 3, use_density, density_compressed)?
+                    xt.push_xt24(code, xt.xt_add(t1, rn, rm))
+                    xt.push_xt24(code, xt.xt_movi(t2, 0))
+                    // If rm < 0 -> jump +8 (past 3B bge + 3B break -> target = pc+4+8 = pc+12, wait: exact offsets!)
+                    // At pc+0: BLT rm, t2, +5 -> target = pc+9 (instr 3: BLT t1, rn)
+                    // At pc+3: BGE t1, rn, +8 -> target = pc+15 (ok!)
+                    // At pc+6: BREAK (3B)
+                    // At pc+9: BLT t1, rn, +2 -> target = pc+15 (ok!)
+                    // At pc+12: BREAK (3B)
+                    // At pc+15: ok!
+                    xt.push_xt24(code, xt.xt_branch(2, rm, t2, 5))   // BLT rm, 0, +5 -> pc+9
+                    xt.push_xt24(code, xt.xt_branch(10, t1, rn, 8))  // BGE t1, rn, +8 -> pc+15
+                    xt.push_xt24(code, xt.xt_break())
+                    xt.push_xt24(code, xt.xt_branch(2, t1, rn, 2))   // BLT t1, rn, +2 -> pc+15
+                    xt.push_xt24(code, xt.xt_break())
+                    xt_emit_mov_reg(code, rd, t1, use_density, density_compressed)
+                    discard xt_emit_load32(code, t2, 1, 3, use_density, density_compressed)?
+                    discard xt_emit_load32(code, t1, 1, 2, use_density, density_compressed)?
+                } else if op == pack.M_SUB {
+                    xt.push_xt24(code, xt.xt_sub(rd, rn, rm))
+                } else if op == pack.M_SUB_OVF {
+                    let t1 = xt_pick_tmp1(rd, rn, rm)
+                    let t2 = xt_pick_tmp2(rd, rn, rm, t1)
+                    discard xt_emit_store32(code, t1, 1, 2, use_density, density_compressed)?
+                    discard xt_emit_store32(code, t2, 1, 3, use_density, density_compressed)?
+                    xt.push_xt24(code, xt.xt_sub(t1, rn, rm))
+                    xt.push_xt24(code, xt.xt_movi(t2, 0))
+                    xt.push_xt24(code, xt.xt_branch(2, rm, t2, 5))   // BLT rm, 0 -> pc+9
+                    xt.push_xt24(code, xt.xt_branch(10, rn, t1, 8))  // BGE rn, t1 -> pc+15
+                    xt.push_xt24(code, xt.xt_break())
+                    xt.push_xt24(code, xt.xt_branch(2, rn, t1, 2))   // BLT rn, t1 -> pc+15
+                    xt.push_xt24(code, xt.xt_break())
+                    xt_emit_mov_reg(code, rd, t1, use_density, density_compressed)
+                    discard xt_emit_load32(code, t2, 1, 3, use_density, density_compressed)?
+                    discard xt_emit_load32(code, t1, 1, 2, use_density, density_compressed)?
+                } else if op == pack.M_MUL {
+                    xt.push_xt24(code, xt.xt_mull(rd, rn, rm))
+                } else if op == pack.M_MUL_OVF {
+                    let t1 = xt_pick_tmp1(rd, rn, rm)
+                    let t2 = xt_pick_tmp2(rd, rn, rm, t1)
+                    discard xt_emit_store32(code, t1, 1, 2, use_density, density_compressed)?
+                    discard xt_emit_store32(code, t2, 1, 3, use_density, density_compressed)?
+                    xt.push_xt24(code, xt.xt_mull(t1, rn, rm))
+                    xt.push_xt24(code, xt.xt_mulsh(t2, rn, rm))
+                    xt_emit_mov_reg(code, rd, t1, use_density, density_compressed)
+                    xt.push_xt24(code, xt.xt_srai(t1, t1, 31))
+                    xt.push_xt24(code, xt.xt_branch(1, t1, t2, 2)) // BEQ t1, t2 -> skip 3B BREAK (pc+4+2 = pc+6)
+                    xt.push_xt24(code, xt.xt_break())
+                    discard xt_emit_load32(code, t2, 1, 3, use_density, density_compressed)?
+                    discard xt_emit_load32(code, t1, 1, 2, use_density, density_compressed)?
+                } else if op == pack.M_SDIV {
+                    xt.push_xt24(code, xt.xt_bnez(rm, 2)) // if rm != 0 -> skip 3B BREAK (pc+4+2 = pc+6)
+                    xt.push_xt24(code, xt.xt_break())
+                    xt.push_xt24(code, xt.xt_quos(rd, rn, rm))
+                } else if op == pack.M_UDIV {
+                    xt.push_xt24(code, xt.xt_bnez(rm, 2))
+                    xt.push_xt24(code, xt.xt_break())
+                    xt.push_xt24(code, xt.xt_quou(rd, rn, rm))
+                } else if op == pack.M_NEG {
+                    xt.push_xt24(code, xt.xt_neg(rd, rn))
+                } else if op == pack.M_NEG_OVF {
+                    let t1 = xt_pick_tmp1(rd, rn, 0)
+                    let t2 = xt_pick_tmp2(rd, rn, 0, t1)
+                    discard xt_emit_store32(code, t1, 1, 2, use_density, density_compressed)?
+                    discard xt_emit_store32(code, t2, 1, 3, use_density, density_compressed)?
+                    xt.push_xt24(code, xt.xt_neg(t1, rn))
+                    xt.push_xt24(code, xt.xt_movi(t2, 0))
+                    xt.push_xt24(code, xt.xt_branch(2, rn, t2, 5))   // BLT rn, 0 -> pc+9
+                    xt.push_xt24(code, xt.xt_branch(10, t2, t1, 8))  // BGE 0, t1 -> pc+15
+                    xt.push_xt24(code, xt.xt_break())
+                    xt.push_xt24(code, xt.xt_branch(2, t2, t1, 2))   // BLT 0, t1 -> pc+15
+                    xt.push_xt24(code, xt.xt_break())
+                    xt_emit_mov_reg(code, rd, t1, use_density, density_compressed)
+                    discard xt_emit_load32(code, t2, 1, 3, use_density, density_compressed)?
+                    discard xt_emit_load32(code, t1, 1, 2, use_density, density_compressed)?
+                } else if op == pack.M_AND {
+                    xt.push_xt24(code, xt.xt_and(rd, rn, rm))
+                } else if op == pack.M_OR {
+                    xt.push_xt24(code, xt.xt_or(rd, rn, rm))
+                } else if op == pack.M_XOR {
+                    xt.push_xt24(code, xt.xt_xor(rd, rn, rm))
+                } else if op == pack.M_SHL {
+                    xt.push_xt24(code, xt.xt_ssl(rm))
+                    xt.push_xt24(code, xt.xt_sll(rd, rn))
+                } else if op == pack.M_LSHR {
+                    xt.push_xt24(code, xt.xt_ssr(rm))
+                    xt.push_xt24(code, xt.xt_srl(rd, rn))
+                } else if op == pack.M_ASHR {
+                    xt.push_xt24(code, xt.xt_ssr(rm))
+                    xt.push_xt24(code, xt.xt_sra(rd, rn))
+                } else if op == pack.M_ICMP_SET {
+                    // Aliasing-safe 12-byte compare sequence: B<cond> s,t,+5; MOVI rd,0; J +2; MOVI rd,1
+                    var cond_r = 1 // BEQ
+                    var lhs = rn
+                    var rhs = rm
+                    if a0 == types.ICMP_EQ { cond_r = 1 }
+                    else if a0 == types.ICMP_NE { cond_r = 9 }
+                    else if a0 == types.ICMP_SLT { cond_r = 2 }
+                    else if a0 == types.ICMP_SGE { cond_r = 10 }
+                    else if a0 == types.ICMP_SLE { cond_r = 10; lhs = rm; rhs = rn } // rhs >= lhs
+                    else if a0 == types.ICMP_SGT { cond_r = 2;  lhs = rm; rhs = rn } // rhs < lhs
+                    else if a0 == types.ICMP_ULT { cond_r = 3 }
+                    else if a0 == types.ICMP_UGE { cond_r = 11 }
+                    else if a0 == types.ICMP_ULE { cond_r = 11; lhs = rm; rhs = rn }
+                    else { cond_r = 3; lhs = rm; rhs = rn } // UGT
+
+                    xt.push_xt24(code, xt.xt_branch(cond_r, lhs, rhs, 5)) // pc+0 -> pc+9
+                    xt.push_xt24(code, xt.xt_movi(rd, 0))                  // pc+3
+                    xt.push_xt24(code, xt.xt_j(2))                         // pc+6 -> pc+12
+                    xt.push_xt24(code, xt.xt_movi(rd, 1))                  // pc+9
+                } else if op == pack.M_SELECT {
+                    // Fixed 24-bit ops inside branch so offsets are exact:
+                    //   pc+0: BNEZ rc, +5 -> pc+9
+                    //   pc+3: OR rd, rm, rm (3B)
+                    //   pc+6: J +2 -> pc+12
+                    //   pc+9: OR rd, rn, rn (3B)
+                    let rc = xt_clamp_reg(a0)
+                    xt.push_xt24(code, xt.xt_bnez(rc, 5))
+                    xt.push_xt24(code, xt.xt_or(rd, rm, rm))
+                    xt.push_xt24(code, xt.xt_j(2))
+                    xt.push_xt24(code, xt.xt_or(rd, rn, rn))
+                } else if op == pack.M_ZEXT {
+                    if a0 == 1 {
+                        xt.push_xt24(code, xt.xt_slli(rd, rn, 31))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 15))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 15))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 1))
+                    } else if a0 == 8 {
+                        xt.push_xt24(code, xt.xt_slli(rd, rn, 24))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 12))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 12))
+                    } else if a0 == 16 {
+                        xt.push_xt24(code, xt.xt_slli(rd, rn, 16))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 8))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 8))
+                    } else {
+                        xt_emit_mov_reg(code, rd, rn, use_density, density_compressed)
+                    }
+                } else if op == pack.M_SEXT {
+                    if a0 == 1 {
+                        xt.push_xt24(code, xt.xt_slli(rd, rn, 31))
+                        xt.push_xt24(code, xt.xt_srai(rd, rd, 31))
+                    } else if a0 == 8 {
+                        xt.push_xt24(code, xt.xt_slli(rd, rn, 24))
+                        xt.push_xt24(code, xt.xt_srai(rd, rd, 24))
+                    } else if a0 == 16 {
+                        xt.push_xt24(code, xt.xt_slli(rd, rn, 16))
+                        xt.push_xt24(code, xt.xt_srai(rd, rd, 16))
+                    } else {
+                        xt_emit_mov_reg(code, rd, rn, use_density, density_compressed)
+                    }
+                } else if op == pack.M_TRUNC {
+                    if a1 == 1 {
+                        xt.push_xt24(code, xt.xt_slli(rd, rn, 31))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 15))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 15))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 1))
+                    } else if a1 == 8 {
+                        xt.push_xt24(code, xt.xt_slli(rd, rn, 24))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 12))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 12))
+                    } else if a1 == 16 {
+                        xt.push_xt24(code, xt.xt_slli(rd, rn, 16))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 8))
+                        xt.push_xt24(code, xt.xt_srli(rd, rd, 8))
+                    } else {
+                        xt_emit_mov_reg(code, rd, rn, use_density, density_compressed)
+                    }
+                } else if op == pack.M_LOAD {
+                    if a0 == 1 {
+                        xt.push_xt24(code, xt.xt_l8ui(rd, rn, 0))
+                    } else if a0 == 2 {
+                        xt.push_xt24(code, xt.xt_l16ui(rd, rn, 0))
+                    } else {
+                        discard xt_emit_load32(code, rd, rn, 0, use_density, density_compressed)?
+                    }
+                } else if op == pack.M_STORE {
+                    if a0 == 1 {
+                        xt.push_xt24(code, xt.xt_s8i(rm, rn, 0))
+                    } else if a0 == 2 {
+                        xt.push_xt24(code, xt.xt_s16i(rm, rn, 0))
+                    } else {
+                        discard xt_emit_store32(code, rm, rn, 0, use_density, density_compressed)?
+                    }
+                } else if op == pack.M_BARRIER {
+                    xt.push_xt24(code, xt.xt_memw())
+                } else if op == pack.M_CALL {
+                    // Windowed CALL8 rotates caller a8..a15 -> callee a0..a7!
+                    // Mirror args a2..a(2+n-1) -> a10..a(10+n-1), CALL8, mirror rets a10.. -> a2..
+                    let arg_cnt = inst.src0 as Int
+                    let ret_cnt = inst.src1 as Int
+                    if is_windowed {
+                        var ai = 0
+                        while ai < arg_cnt {
+                            let s_r = xt_clamp_reg(2 + ai)
+                            let d_r = xt_clamp_reg(10 + ai)
+                            xt_emit_mov_reg(code, d_r, s_r, use_density, density_compressed)
+                            ai += 1
+                        }
+                        inter_fixups.push(XtPatchSite { byte_off = code.len(), kind = XT_FIX_CALL8, target = a0 })
+                        xt.push_xt24(code, 0)
+                        windowed_calls += 1
+                        var ri = 0
+                        while ri < ret_cnt {
+                            let s_r = xt_clamp_reg(10 + ri)
+                            let d_r = xt_clamp_reg(2 + ri)
+                            xt_emit_mov_reg(code, d_r, s_r, use_density, density_compressed)
+                            ri += 1
+                        }
+                    } else {
+                        return Err(f"emit_xtensa @{f.name}: Call0 M_CALL requires windowed overlay")
+                    }
+                } else if op == pack.M_TAILCALL {
+                    // O(1)-stack, O(1)-window-depth tailcall: adjust a1 to callee's frame & J to post-ENTRY!
+                    let callee_f = mm.funcs[a0]
+                    let sp_delta = f.frame_size - callee_f.frame_size
+                    if sp_delta != 0 {
+                        xt_emit_sp_delta(code, sp_delta)
+                    }
+                    inter_fixups.push(XtPatchSite { byte_off = code.len(), kind = XT_FIX_TAIL, target = a0 })
+                    xt.push_xt24(code, 0)
+                } else if op == pack.M_JMP {
+                    if a0 != b + 1 {
+                        intra_fixups.push(XtPatchSite { byte_off = code.len(), kind = XT_FIX_J, target = a0 })
+                        xt.push_xt24(code, 0)
+                    }
+                } else if op == pack.M_BR_NZ {
+                    // BEQZ rn, +2 (skips 3-byte J at pc+3..pc+6); J target_then
+                    xt.push_xt24(code, xt.xt_beqz(rn, 2))
+                    intra_fixups.push(XtPatchSite { byte_off = code.len(), kind = XT_FIX_J, target = a0 })
+                    xt.push_xt24(code, 0)
+                    if a1 != b + 1 {
+                        intra_fixups.push(XtPatchSite { byte_off = code.len(), kind = XT_FIX_J, target = a1 })
+                        xt.push_xt24(code, 0)
+                    }
+                } else if op == pack.M_RET {
+                    if is_windowed {
+                        if use_density {
+                            xt.push_xt16(code, xt.xt_retw_n())
+                            density_compressed += 1
+                        } else {
+                            xt.push_xt24(code, xt.xt_retw())
+                        }
+                    } else {
+                        discard xt_emit_load32(code, 0, 1, 0, use_density, density_compressed)?
+                        xt_emit_sp_delta(code, f.frame_size)
+                        if use_density {
+                            xt.push_xt16(code, xt.xt_ret_n())
+                            density_compressed += 1
+                        } else {
+                            xt.push_xt24(code, xt.xt_ret())
+                        }
+                    }
+                } else if op == pack.M_TRAP {
+                    xt.push_xt24(code, xt.xt_break())
+                } else {
+                    return Err(f"emit_xtensa @{f.name}: unsupported MIR op {op}")
+                }
+
+                k += 1
+            }
+            b += 1
+        }
+
+        // Post-Emit Intra-Function `J` Patcher + Bounds Verifier!
+        var pi = 0
+        while pi < len(intra_fixups) {
+            let fx = intra_fixups[pi]
+            if fx.target < 0 || fx.target >= len(blk_offsets) {
+                return Err(f"emit_xtensa @{f.name}: branch target bb{fx.target} out of range")
+            }
+            let target_off = blk_offsets[fx.target] as Int
+            let rel_bytes = target_off - (fx.byte_off + 4)
+            if rel_bytes < -131072 || rel_bytes > 131071 {
+                return Err(f"emit_xtensa @{f.name}: J offset {rel_bytes} overflows offset18")
+            }
+            xt_patch24(code, fx.byte_off, xt.xt_j(rel_bytes))
+            pi += 1
+        }
+
+        fi += 1
+    }
+
+    // Post-Emit Inter-Function `CALL8` / `J` (tailcall) Patcher + Bounds Verifier!
+    var ci = 0
+    while ci < len(inter_fixups) {
+        let fx = inter_fixups[ci]
+        if fx.target < 0 || fx.target >= len(fn_offsets) {
+            return Err(f"emit_xtensa: callee index {fx.target} out of range")
+        }
+        if fx.kind == XT_FIX_CALL8 {
+            let target_off = fn_offsets[fx.target] as Int
+            if (target_off % 4) != 0 {
+                return Err(f"emit_xtensa: CALL8 target {target_off} not 4-byte aligned")
+            }
+            let rel_words = (target_off >> 2) - (fx.byte_off >> 2) - 1
+            if rel_words < -131072 || rel_words > 131071 {
+                return Err(f"emit_xtensa: CALL8 offset {rel_words} overflows offset18")
+            }
+            xt_patch24(code, fx.byte_off, xt.xt_call8(rel_words))
+        } else {
+            // Tailcall jumps directly to callee's post-ENTRY body offset!
+            let target_off = fn_body_offsets[fx.target] as Int
+            let rel_bytes = target_off - (fx.byte_off + 4)
+            if rel_bytes < -131072 || rel_bytes > 131071 {
+                return Err(f"emit_xtensa: tailcall J offset {rel_bytes} overflows offset18")
+            }
+            xt_patch24(code, fx.byte_off, xt.xt_j(rel_bytes))
+        }
+        ci += 1
+    }
+
+    Ok(XtensaEmitResult {
+        em = em_types.EmittedModule {
+            code = code,
+            fn_names = fn_names,
+            fn_offsets = fn_offsets,
+        },
+        fn_body_offsets = fn_body_offsets,
+        litpool_entries = litpool_entries,
+        litpool_uses = litpool_uses,
+        density_compressed = density_compressed,
+        windowed_calls = windowed_calls,
+    })
+}
