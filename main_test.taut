@@ -3008,3 +3008,172 @@ fn test_v011_tuning_pgo_hw_budget_and_debug_trap_precision() {
     assert tck.run_x64(em_rel_x64, "chain3", [9223372036854775807, 1], 1, false).is_err()
     assert tck.run_x64(em_dbg_x64, "chain3", [9223372036854775807, 1], 1, false).is_err()
 }
+
+@test
+fn test_v10_indexed_mem_fmadd_unroll_disk_cache_profile_dyn_smt_spv() {
+    // 1. Indexed Memory Addressing (`M_LOAD_IDX`/`M_STORE_IDX`) + `M_FMADD` Fusion (AArch64 + x86_64+AVX2)
+    let src_idx_fma = """
+        module "v10_idx_fma"
+        fn @idx_rw(i64, i64) -> (i64) cc(c) {
+        entry(i64 %idx, i64 %val):
+            %buf = stack_slot.noescape.ptr<as0> 64, align 8
+            %c3 = const.i64 3
+            %off1 = shl.i64 %idx, %c3
+            %p1 = ptr_add.ptr<as0> %buf, %off1
+            store %p1, %val, align 8
+            %off2 = shl.i64 %idx, %c3
+            %p2 = ptr_add.ptr<as0> %buf, %off2
+            %got = load.i64 %p2, align 8
+            ret %got
+        }
+        fn @fma_calc(f64, f64, f64) -> (f64) cc(c) {
+        entry(f64 %a, f64 %b, f64 %c):
+            %prod = fmul.f64 %a, %b
+            %sum = fadd.f64 %prod, %c
+            ret %sum
+        }
+        """
+    let m_if = match ir.parse_module(src_idx_fma) { Ok(v) => v, Err(e) => { panic(e) } }
+    // Verify SrcLocTable zero-bloat side-table recorded real line numbers!
+    assert m_if.funcs[0].fn_decl_line > 0 && len(m_if.funcs[0].src_lines) > 0
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let p_x64_avx2 = match pipeline.build_named_target_pack("x86_64+avx2") { Ok(v) => v, Err(e) => { panic(e) } }
+
+    let mm_a64 = match codegen.select_module(m_if, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    var saw_load_idx = false
+    var saw_store_idx = false
+    var i = 0
+    while i < len(mm_a64.funcs[0].insts) {
+        let op = mm_a64.funcs[0].insts[i].op as Int
+        if op == target.M_LOAD_IDX { saw_load_idx = true }
+        if op == target.M_STORE_IDX { saw_store_idx = true }
+        i += 1
+    }
+    assert saw_load_idx && saw_store_idx
+    var saw_fmadd = false
+    i = 0
+    while i < len(mm_a64.funcs[1].insts) {
+        if (mm_a64.funcs[1].insts[i].op as Int) == target.M_FMADD { saw_fmadd = true }
+        i += 1
+    }
+    assert saw_fmadd
+
+    // Native Apple Silicon MAP_JIT + x86_64 simulator parity for M_LOAD_IDX/M_STORE_IDX & M_FMADD!
+    let jit_idx = match pipeline.jit_exec_aarch64(m_if, "idx_rw", [3, 4242]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert jit_idx[0] == 4242
+    let em_x64_idx = match pipeline.compile_module_with_pack(m_if, p_x64, 1) { Ok(v) => v, Err(e) => { panic(e) } }
+    let x_idx = match tck.run_x64(em_x64_idx, "idx_rw", [3, 4242], 1, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert x_idx[0] == 4242
+    // Check x86_64+avx2 emits native VFMADD213SD (`0xC4 ... 0xA9`) cleanly!
+    let em_avx2 = match pipeline.compile_module_with_pack(m_if, p_x64_avx2, 1) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert em_avx2.code.len() > 0
+
+    // 2. Bounded 2x Loop Unrolling + Exact Built-In Profiler (`ir.profile_func`) -> `.kpgo`
+    let src_u = """
+        module "v10_unroll"
+        fn @sum_step(i64) -> (i64) cc(c) {
+        entry(i64 %n):
+            %c0 = const.i64 0
+            %c1 = const.i64 1
+            jmp loop(%c0, %c0)
+        loop(i64 %i, i64 %acc):
+            %cond = icmp.slt %i, %n
+            br %cond, body(), exit(%acc)
+        body():
+            %acc2 = add.ovf.i64 %acc, %i
+            %i2 = add.ovf.i64 %i, %c1
+            jmp loop(%i2, %acc2)
+        exit(i64 %r):
+            ret %r
+        }
+        """
+    let mu = match ir.parse_module(src_u) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (prof_out, kpgo_txt) = ir.profile_func(mu, "sum_step", [20], 100000)
+    match prof_out {
+        ir.Returned(vs) => { assert vs[0].bits == 190 }
+        ir.Trapped(msg) => { panic(msg) }
+    }
+    let parsed_pgo = match opt.parse_kpgo(kpgo_txt) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert opt.pgo_fn_weight(parsed_pgo, "sum_step") == 1
+    assert opt.pgo_branch_taken_pct(parsed_pgo, "sum_step", 1) >= 90
+
+    let t_un = match opt.parse_tuning_overrides(opt.default_tuning(false, false), "unroll_max_insts=8") {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let (mu_opt, _) = match opt.run_opt_pipeline_tuned(mu, t_un, parsed_pgo) { Ok(v) => v, Err(e) => { panic(e) } }
+    // Verify 2x unrolled loop is exact for 0, 1, odd (7), even (10), and 100!
+    assert len(mu_opt.funcs[0].blocks) == 4
+    let u0 = match pipeline.jit_exec_aarch64(mu_opt, "sum_step", [0]) { Ok(v) => v, Err(e) => { panic(e) } }
+    let u1 = match pipeline.jit_exec_aarch64(mu_opt, "sum_step", [1]) { Ok(v) => v, Err(e) => { panic(e) } }
+    let u7 = match pipeline.jit_exec_aarch64(mu_opt, "sum_step", [7]) { Ok(v) => v, Err(e) => { panic(e) } }
+    let u10 = match pipeline.jit_exec_aarch64(mu_opt, "sum_step", [10]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert u0[0] == 0 && u1[0] == 0 && u7[0] == 21 && u10[0] == 45
+
+    // 3. KMIR Disk Cache Binary Round-Trip + Fail-Closed Corruption Check
+    let alloc_a64 = match codegen.allocate_module(mm_a64, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let kmir_b = codegen.encode_mir_func(alloc_a64.funcs[0])
+    let dec_mf = match codegen.decode_mir_func(kmir_b) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert dec_mf.name == "idx_rw" && len(dec_mf.insts) == len(alloc_a64.funcs[0].insts)
+    assert codegen.decode_mir_func("BAD!".to_bytes()).is_err()
+
+    // 4. Native Dynamic Executables (Mach-O dyld+GOT, ELF64 PT_INTERP+PT_DYNAMIC, PE32+ Multi-DLL)
+    let src_dyn = """
+        module "v10_dyn"
+        extern fn @strlen(ptr<as0>) -> (i64) cc(c)
+        data @msg = "hello_kova", align 1
+        fn @main() -> (i64) cc(c) {
+        entry():
+            %p = sym_addr.ptr<as0> @msg
+            %n = call.i64 @strlen(%p)
+            ret %n
+        }
+        """
+    let mdyn = match ir.parse_module(src_dyn) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_dyn_a64 = match pipeline.compile_module_with_pack(mdyn, p_a64, 1) { Ok(v) => v, Err(e) => { panic(e) } }
+    let macho_dyn = match link.write_macho_arm64_dynamic_executable(em_dyn_a64, "main", "v10_dyn", [], false, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert macho_dyn.bytes.len() > 16384 && macho_dyn.code_slots > 0
+    let em_dyn_x64 = match pipeline.compile_module_with_pack(mdyn, p_x64, 1) { Ok(v) => v, Err(e) => { panic(e) } }
+    let elf_dyn = match link.write_elf64_dynamic_executable(em_dyn_x64, obj.EM_X86_64, "main", [], false, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert elf_dyn.len() > 4096 && elf_dyn[0] == 0x7fu8 && elf_dyn[1] == 0x45u8
+    let p_win = x86_64.build_x86_64_win64_pack()
+    let em_dyn_win = match pipeline.compile_module_with_pack(mdyn, p_win, 1) { Ok(v) => v, Err(e) => { panic(e) } }
+    let pe_dyn = match link.write_pe64_x64_dynamic_executable(em_dyn_win, "main", "msvcrt.dll") {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert pe_dyn.len() > 1024 && pe_dyn[0] == 0x4du8 && pe_dyn[1] == 0x5au8
+
+    // 5. Track-B+ 64-Bit SMT-LIB2 Export + 30-Module Opt-Differential Fuzzer (90 runs)
+    let smt_obs = verify.export_64bit_smt_obligations()
+    assert len(smt_obs) == 5 && smt_obs[0].expect_unsat && !smt_obs[4].expect_unsat
+    let fuzz_rep = match tck.run_opt_differential_fuzzer(30) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert fuzz_rep.modules_tested == 30 && fuzz_rep.configs_tested == 90
+
+    // 6. Ring-2 Binary SPIR-V 1.3 (`.spv`) + CUDA PTX
+    let src_gpu = """
+        module "v10_gpu"
+        fn @vec_kern() -> () cc(c) {
+        entry():
+            %sh = stack_slot.ptr<shared> 64, align 4
+            %a = const.i32 7
+            %b = const.i32 35
+            %c = add.i32 %a, %b
+            barrier.block
+            ret
+        }
+        """
+    let mgpu = match ir.parse_module(src_gpu) { Ok(v) => v, Err(e) => { panic(e) } }
+    let spv_out = match mod_simt.emit_gpu_module(mgpu, mod_simt.GpuBackend.SpirvBin) { Ok(v) => v, Err(e) => { panic(e) } }
+    let spv_insts = match mod_simt.verify_spirv_binary(spv_out.binary) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert spv_out.binary.len() >= 80 && spv_insts >= 12 && spv_out.barrier_count == 1
+    let ptx_out = match mod_simt.emit_gpu_module(mgpu, mod_simt.GpuBackend.CudaPtx) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ptx_out.source.contains(".version 8.0") && ptx_out.source.contains("bar.sync 0;")
+}

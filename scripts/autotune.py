@@ -168,6 +168,7 @@ def main() -> int:
         # Round 1: Curated strategy presets
         r1_cands: list[tuple[str, list[str]]] = [
             ("o2 + pre-ra sched", ["-O2", "--tune", "enable_sched=true"]),
+            ("o2 + 2x unroll(8)", ["-O2", "--tune", "unroll_max_insts=8"]),
             ("o2 - cold traps", ["-O2", "--tune", "cold_trap_outlining=false"]),
             ("o2 tight inline(16)", ["-O2", "--tune", "inline_budget=16"]),
             ("o2 wide inline(128)", ["-O2", "--tune", "inline_budget=128"]),

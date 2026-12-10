@@ -1,0 +1,978 @@
+// backend/link/exe_dyn.taut — Layer 4.5: Native Zero-ld Dynamic Executables (macOS / Linux / Windows)
+// Emits OS-native dynamically-linked executables directly from `EmittedModule` with ZERO cc/ld:
+//   1. macOS ARM64 `MH_EXECUTE`  : `LC_LOAD_DYLINKER`, `LC_LOAD_DYLIB` (`libSystem.B.dylib` + user),
+//                                  `__TEXT,__stubs` + `__DATA,__got` + `LC_DYLD_INFO_ONLY` bind opcodes + SHA-256 signature
+//   2. Linux ELF64 `ET_EXEC`     : `PT_PHDR`, `PT_INTERP`, `PT_DYNAMIC` (`DT_NEEDED "libc.so.6"` + user),
+//                                  `.dynsym`/`.dynstr`/`.hash`/`.rela.dyn` eager `GLOB_DAT` GOT + stubs (x86_64 & AArch64)
+//   3. Windows PE32+ `.exe`      : Multi-DLL `.idata` (`kernel32.dll` + `msvcrt.dll`/custom DLL) dynamic IAT & thunks
+
+import std.crypto
+import target.aarch64
+import backend.mir
+
+pure fn emit_u32_le(inout b Bytes, w UInt32) {
+    b.push_u32_le(w as Int)
+}
+
+pure fn dyn_is_builtin_rt(name Text) Bool {
+    match name {
+        "kova_rt_println_i64"
+            | "kova_rt_println_bool"
+            | "kova_rt_print_i64"
+            | "kova_rt_print_bool"
+            | "kova_rt_println_str"
+            | "kova_rt_print_str"
+            | "kova_rt_println_f64" => true
+        _ => false
+    }
+}
+
+pure fn dyn_find_str(xs List[Text], s Text) Int {
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == s { return i }
+        i += 1
+    }
+    -1
+}
+
+pure fn dyn_push_uleb128(inout b Bytes, v Int) {
+    var cur = v
+    var more = true
+    while more {
+        let lo = cur & 127
+        cur = cur >> 7
+        if cur == 0 {
+            b.push(lo as UInt8)
+            more = false
+        } else {
+            b.push((lo | 128) as UInt8)
+        }
+    }
+}
+
+// =========================================================================
+// 1. macOS ARM64 Dynamic `MH_EXECUTE` (libSystem.B.dylib + optional `--dylib`)
+// =========================================================================
+pub pure fn emit_macho_arm64_dynamic_executable(
+    em mir.EmittedModule,
+    entry_fn Text,
+    ident Text,
+    extra_dylibs List[Text],
+    print_main_ret Bool,
+    entry_returns_unit Bool
+) Result[SignedMachoExe, Text] {
+    let user_entry_rel = find_fn_offset(em, entry_fn)
+    if user_entry_rel < 0 {
+        return Err(f"exe_dyn(macho): entry function `@{entry_fn}` not found")
+    }
+
+    // Collect unique external dynamic symbols (excluding built-in `kova_rt_*` syscall stubs)
+    var dyn_syms List[Text] = []
+    var ri = 0
+    while ri < len(em.relocs) {
+        let sname = em.extern_syms[em.relocs[ri].sym_idx as Int]
+        if !dyn_is_builtin_rt(sname) && dyn_find_str(dyn_syms, sname) < 0 {
+            dyn_syms.push(sname)
+        }
+        ri += 1
+    }
+    if len(dyn_syms) == 0 && len(extra_dylibs) == 0 {
+        return emit_macho_arm64_executable(em, entry_fn, ident, print_main_ret, entry_returns_unit)
+    }
+
+    // Compute exact load command bytes so `text_fileoff` is always safely past headers
+    var extra_dylib_cmd_sz = 0
+    var di = 0
+    while di < len(extra_dylibs) {
+        let sl = extra_dylibs[di].to_bytes().len() + 1
+        let csz = align_up_16(24 + sl)
+        extra_dylib_cmd_sz += csz
+        di += 1
+    }
+    let ncmds = 13 + len(extra_dylibs)
+    // Header(32) + PAGEZERO(72) + TEXT(152) + DATA(152) + LINKEDIT(72) + DYLD_INFO(48)
+    // + SYMTAB(24) + DYSYMTAB(80) + LOAD_DYLINKER(32) + UUID(24) + BUILD_VER(24)
+    // + MAIN(24) + libSystem(56) + CODE_SIG(16) + extra_dylibs
+    let sizeofcmds = 72 + 152 + 152 + 72 + 48 + 24 + 80 + 32 + 24 + 24 + 24 + 56 + 16 + extra_dylib_cmd_sz
+    let text_fileoff = align_up_16(32 + sizeofcmds + 64)
+
+    // Build minimal AArch64 `_start` trampoline + user code + `__stubs` (12B per dyn sym) + `.rodata`
+    var text = Bytes.new(0)
+    let entry_off = text.len()
+    // `_start`: stp x29, x30, [sp, #-16]!; bl entry_fn; mov x16, #1 (SYS_exit); svc #0x80
+    emit_u32_le(text, aarch64.enc_stp_pre_x(29, 30, 31, -2))
+    let call_pos = text.len()
+    emit_u32_le(text, aarch64.enc_nop())
+    if entry_returns_unit {
+        emit_u32_le(text, aarch64.enc_movz_x(0, 0, 0))
+    }
+    emit_u32_le(text, aarch64.enc_movz_x(16, 1, 0))
+    emit_u32_le(text, aarch64.enc_svc(0x80))
+    while (text.len() % 16) != 0 {
+        emit_u32_le(text, aarch64.enc_nop())
+    }
+
+    let user_base = text.len()
+    text.append(em.code)
+    let entry_rel_insts = ((user_base + user_entry_rel) - call_pos) / 4
+    if entry_rel_insts < -33554432 || entry_rel_insts > 33554431 {
+        return Err("exe_dyn(macho): entry BL offset overflow")
+    }
+    text.write_u32_le(call_pos, aarch64.enc_bl(entry_rel_insts))
+
+    // Emit 12-byte AArch64 GOT-indirect call stubs: `ADRP x16, got_page; LDR x16, [x16, #off]; BR x16`
+    while (text.len() % 16) != 0 {
+        emit_u32_le(text, aarch64.enc_nop())
+    }
+    let stubs_base = text.len()
+    var si = 0
+    while si < len(dyn_syms) {
+        emit_u32_le(text, aarch64.enc_nop())
+        emit_u32_le(text, aarch64.enc_nop())
+        emit_u32_le(text, aarch64.enc_br(16))
+        si += 1
+    }
+
+    // Append `.rodata` inside `__TEXT` and patch `RELOC_DATA_PC`
+    let rodata_base = align_up_16(text.len())
+    if em.rodata.len() > 0 {
+        push_zeros(text, rodata_base - text.len())
+        text.append(em.rodata)
+    }
+    var dri = 0
+    while dri < len(em.data_relocs) {
+        let dr = em.data_relocs[dri]
+        let dk = dr.kind as Int
+        if dk == mir.RELOC_DATA_PC || dk == mir.RELOC_DATA_PAGE21 || dk == mir.RELOC_DATA_PAGEOFF12 {
+            let bidx = dr.sym_idx as Int
+            let patch_pos = user_base + (dr.byte_off as Int)
+            let pc_va = text_fileoff + patch_pos
+            let target_va = text_fileoff + rodata_base + (em.rodata_offsets[bidx] as Int)
+            let rel_pages = (target_va >> 12) - (pc_va >> 12)
+            let page_off = target_va & 4095
+            if dk == mir.RELOC_DATA_PC {
+                let rd = (text.read_u32_le(patch_pos) as Int) & 31
+                text.write_u32_le(patch_pos, aarch64.enc_adrp(rd, rel_pages))
+                discard patch_a64_pageoff12(text, patch_pos + 4, page_off)?
+            } else if dk == mir.RELOC_DATA_PAGE21 {
+                let rd = (text.read_u32_le(patch_pos) as Int) & 31
+                text.write_u32_le(patch_pos, aarch64.enc_adrp(rd, rel_pages))
+            } else {
+                discard patch_a64_pageoff12(text, patch_pos, page_off)?
+            }
+        }
+        dri += 1
+    }
+
+    // Patch all dynamic external call sites -> stub `BL` / `B`
+    ri = 0
+    while ri < len(em.relocs) {
+        let rel = em.relocs[ri]
+        let sname = em.extern_syms[rel.sym_idx as Int]
+        let didx = dyn_find_str(dyn_syms, sname)
+        if didx < 0 {
+            return Err(f"exe_dyn(macho): built-in runtime stub `@{sname}` not available in pure dynamic mode")
+        }
+        let patch_pos = user_base + (rel.byte_off as Int)
+        let stub_off = stubs_base + didx * 12
+        let rel_insts = (stub_off - patch_pos) / 4
+        if rel_insts < -33554432 || rel_insts > 33554431 {
+            return Err("exe_dyn(macho): stub branch offset overflow")
+        }
+        let w = if (rel.kind as Int) == mir.RELOC_TAIL_PC {
+            aarch64.enc_b(rel_insts)
+        } else {
+            aarch64.enc_bl(rel_insts)
+        }
+        text.write_u32_le(patch_pos, w)
+        ri += 1
+    }
+
+    let code_size = text.len()
+    let raw_text_end = text_fileoff + code_size
+    if raw_text_end < 0 || raw_text_end > 536870912 {
+        return Err("exe_dyn(macho): __TEXT segment exceeds limit")
+    }
+    let text_seg_size = align_up_16k(raw_text_end)
+
+    // `__DATA` layout: `[rwdata + bss (16B aligned) | __got (8B * n_dyn_syms)]`
+    let rw_raw = em.rwdata.len() + em.bss_size
+    let got_off_in_data = align_up_16(rw_raw)
+    let got_bytes = len(dyn_syms) * 8
+    let total_data_raw = got_off_in_data + got_bytes
+    if total_data_raw < 0 || total_data_raw > 536870912 {
+        return Err("exe_dyn(macho): __DATA segment exceeds limit")
+    }
+    let data_seg_size = align_up_16k(total_data_raw)
+
+    // Patch `__stubs` ADRP + LDR to point at `__DATA,__got[si]`
+    si = 0
+    while si < len(dyn_syms) {
+        let stub_pos = stubs_base + si * 12
+        let stub_va = text_fileoff + stub_pos
+        let got_va = text_seg_size + got_off_in_data + si * 8
+        let rel_pages = (got_va >> 12) - (stub_va >> 12)
+        let page_off = got_va & 4095
+        text.write_u32_le(stub_pos, aarch64.enc_adrp(16, rel_pages))
+        text.write_u32_le(stub_pos + 4, aarch64.enc_ldr_x(16, 16, page_off / 8))
+        si += 1
+    }
+
+    // Patch any `__DATA` rwdata relocations
+    dri = 0
+    while dri < len(em.data_relocs) {
+        let dr = em.data_relocs[dri]
+        let dk = dr.kind as Int
+        if dk == mir.RELOC_RWDATA_PC || dk == mir.RELOC_RWDATA_PAGE21 || dk == mir.RELOC_RWDATA_PAGEOFF12 {
+            let bidx = dr.sym_idx as Int
+            let patch_pos = user_base + (dr.byte_off as Int)
+            let pc_va = text_fileoff + patch_pos
+            let target_va = text_seg_size + (em.rwdata_offsets[bidx] as Int)
+            let rel_pages = (target_va >> 12) - (pc_va >> 12)
+            let page_off = target_va & 4095
+            if dk == mir.RELOC_RWDATA_PC {
+                let rd = (text.read_u32_le(patch_pos) as Int) & 31
+                text.write_u32_le(patch_pos, aarch64.enc_adrp(rd, rel_pages))
+                discard patch_a64_pageoff12(text, patch_pos + 4, page_off)?
+            } else if dk == mir.RELOC_RWDATA_PAGE21 {
+                let rd = (text.read_u32_le(patch_pos) as Int) & 31
+                text.write_u32_le(patch_pos, aarch64.enc_adrp(rd, rel_pages))
+            } else {
+                discard patch_a64_pageoff12(text, patch_pos, page_off)?
+            }
+        }
+        dri += 1
+    }
+
+    // Build standard Mach-O non-lazy bind opcodes for `__LINKEDIT`
+    // Using BIND_SPECIAL_DYLIB_FLAT_LOOKUP (-2 -> 0xFE via SET_DYLIB_SPECIAL_IMM = 0x3E) when extra
+    // dylibs are supplied, or dylib ordinal 1 (`libSystem.B.dylib`, 0x11) for pure system imports!
+    var bind_ops = Bytes.new(0)
+    let use_flat = len(extra_dylibs) > 0
+    if use_flat {
+        bind_ops.push(0x3eu8) // BIND_OPCODE_SET_DYLIB_SPECIAL_IMM (-2 = flat lookup across loaded dylibs)
+    } else {
+        bind_ops.push(0x11u8) // BIND_OPCODE_SET_DYLIB_ORDINAL_IMM (ordinal 1 = libSystem.B.dylib)
+    }
+    bind_ops.push(0x51u8) // BIND_OPCODE_SET_TYPE_IMM (BIND_TYPE_POINTER = 1)
+    si = 0
+    while si < len(dyn_syms) {
+        bind_ops.push(0x40u8) // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM (flags=0)
+        bind_ops.push(95u8)   // '_' Mach-O C symbol prefix
+        bind_ops.append(dyn_syms[si].to_bytes())
+        bind_ops.push(0u8)
+        bind_ops.push(0x72u8) // BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB (seg_idx=2 = __DATA)
+        dyn_push_uleb128(bind_ops, got_off_in_data + si * 8)
+        bind_ops.push(0x90u8) // BIND_OPCODE_DO_BIND
+        si += 1
+    }
+    bind_ops.push(0x00u8) // BIND_OPCODE_DONE
+
+    let linkedit_fileoff = text_seg_size + data_seg_size
+    let bind_raw_len = bind_ops.len()
+    let bind_padded = align_up_4k(bind_raw_len)
+    let sig_fileoff = linkedit_fileoff + bind_padded
+    let n_slots = sig_fileoff / 4096
+    let ident_len = ident.to_bytes().len() + 1
+    let raw_sig_size = 20 + 88 + ident_len + n_slots * 32
+    if raw_sig_size < 0 || raw_sig_size > 536870912 {
+        return Err("exe_dyn(macho): signature size overflow")
+    }
+    let sig_size = align_up_16(raw_sig_size)
+    let linkedit_filesize = bind_padded + sig_size
+    let linkedit_vmsize = align_up_16k(linkedit_filesize)
+    let code_sha = crypto.crypto_sha256_bytes(text)
+
+    // Mach-O 64 Header: MH_DYLDLINK | MH_PIE (omit MH_TWOLEVEL when flat lookup is used)
+    let mh_flags = if use_flat { 0x00200005 } else { 0x00200085 }
+    var out = Bytes.new(0)
+    out.push_u32_le(0xfeedfacf)
+    out.push_u32_le(0x0100000c)
+    out.push_u32_le(0)
+    out.push_u32_le(2)
+    out.push_u32_le(ncmds)
+    out.push_u32_le(sizeofcmds)
+    out.push_u32_le(mh_flags)
+    out.push_u32_le(0)
+
+    // seg 0: __PAGEZERO
+    out.push_u32_le(0x19); out.push_u32_le(72)
+    push_fixed_str16(out, "__PAGEZERO")
+    out.push_u64_le(0); out.push_u64_le(4294967296)
+    out.push_u64_le(0); out.push_u64_le(0)
+    out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0)
+
+    // seg 1: __TEXT
+    out.push_u32_le(0x19); out.push_u32_le(152)
+    push_fixed_str16(out, "__TEXT")
+    out.push_u64_le(4294967296); out.push_u64_le(text_seg_size)
+    out.push_u64_le(0); out.push_u64_le(text_seg_size)
+    out.push_u32_le(5); out.push_u32_le(5)
+    out.push_u32_le(1); out.push_u32_le(0)
+    push_fixed_str16(out, "__text")
+    push_fixed_str16(out, "__TEXT")
+    out.push_u64_le(4294967296 + text_fileoff)
+    out.push_u64_le(code_size)
+    out.push_u32_le(text_fileoff)
+    out.push_u32_le(2)
+    out.push_u32_le(0); out.push_u32_le(0)
+    out.push_u32_le(0x80000400)
+    out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0)
+
+    // seg 2: __DATA (__data + __got)
+    out.push_u32_le(0x19); out.push_u32_le(152)
+    push_fixed_str16(out, "__DATA")
+    out.push_u64_le(4294967296 + text_seg_size)
+    out.push_u64_le(data_seg_size)
+    out.push_u64_le(text_seg_size)
+    out.push_u64_le(data_seg_size)
+    out.push_u32_le(3); out.push_u32_le(3)
+    out.push_u32_le(1); out.push_u32_le(0)
+    push_fixed_str16(out, "__data")
+    push_fixed_str16(out, "__DATA")
+    out.push_u64_le(4294967296 + text_seg_size)
+    out.push_u64_le(total_data_raw)
+    out.push_u32_le(text_seg_size)
+    out.push_u32_le(3)
+    out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0)
+    out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0)
+
+    // seg 3: __LINKEDIT
+    out.push_u32_le(0x19); out.push_u32_le(72)
+    push_fixed_str16(out, "__LINKEDIT")
+    out.push_u64_le(4294967296 + linkedit_fileoff)
+    out.push_u64_le(linkedit_vmsize)
+    out.push_u64_le(linkedit_fileoff)
+    out.push_u64_le(linkedit_filesize)
+    out.push_u32_le(1); out.push_u32_le(1)
+    out.push_u32_le(0); out.push_u32_le(0)
+
+    // LC_DYLD_INFO_ONLY (48B): rebase=0, bind=(linkedit_fileoff, bind_raw_len), weak/lazy/export=0
+    out.push_u32_le(0x80000022); out.push_u32_le(48)
+    out.push_u32_le(0); out.push_u32_le(0)
+    out.push_u32_le(linkedit_fileoff); out.push_u32_le(bind_raw_len)
+    push_zeros(out, 24)
+
+    // LC_SYMTAB (24B) & LC_DYSYMTAB (80B)
+    out.push_u32_le(0x02); out.push_u32_le(24)
+    out.push_u32_le(linkedit_fileoff); out.push_u32_le(0)
+    out.push_u32_le(linkedit_fileoff); out.push_u32_le(0)
+    out.push_u32_le(0x0b); out.push_u32_le(80)
+    push_zeros(out, 72)
+
+    // LC_LOAD_DYLINKER (32B)
+    out.push_u32_le(0x0e); out.push_u32_le(32); out.push_u32_le(12)
+    let dyld_s = "/usr/lib/dyld".to_bytes()
+    out.append(dyld_s)
+    push_zeros(out, 20 - dyld_s.len())
+
+    // LC_UUID (24B)
+    out.push_u32_le(0x1b); out.push_u32_le(24)
+    var ui = 0
+    while ui < 16 {
+        out.push(code_sha[ui])
+        ui += 1
+    }
+
+    // LC_BUILD_VERSION (24B): macOS 14.0
+    out.push_u32_le(0x32); out.push_u32_le(24)
+    out.push_u32_le(1)
+    out.push_u32_le(0x000e0000)
+    out.push_u32_le(0x000e0000)
+    out.push_u32_le(0)
+
+    // LC_MAIN (24B)
+    out.push_u32_le(0x80000028); out.push_u32_le(24)
+    out.push_u64_le(text_fileoff + entry_off)
+    out.push_u64_le(0)
+
+    // LC_LOAD_DYLIB #1: /usr/lib/libSystem.B.dylib (56B)
+    out.push_u32_le(0x0c); out.push_u32_le(56)
+    out.push_u32_le(24)
+    out.push_u32_le(2)
+    out.push_u32_le(0x054f0000)
+    out.push_u32_le(0x00010000)
+    let libsys = "/usr/lib/libSystem.B.dylib".to_bytes()
+    out.append(libsys)
+    push_zeros(out, 32 - libsys.len())
+
+    // Extra user `--dylib` LC_LOAD_DYLIB entries
+    di = 0
+    while di < len(extra_dylibs) {
+        let db = extra_dylibs[di].to_bytes()
+        let csz = align_up_16(24 + db.len() + 1)
+        out.push_u32_le(0x0c); out.push_u32_le(csz)
+        out.push_u32_le(24); out.push_u32_le(2)
+        out.push_u32_le(0x00010000); out.push_u32_le(0x00010000)
+        out.append(db)
+        push_zeros(out, csz - 24 - db.len())
+        di += 1
+    }
+
+    // LC_CODE_SIGNATURE (16B)
+    out.push_u32_le(0x1d); out.push_u32_le(16)
+    out.push_u32_le(sig_fileoff)
+    out.push_u32_le(sig_size)
+
+    // Segment payloads: __TEXT, __DATA, __LINKEDIT[bind_ops]
+    push_zeros(out, text_fileoff - out.len())
+    out.append(text)
+    push_zeros(out, text_seg_size - out.len())
+    out.append(em.rwdata)
+    push_zeros(out, linkedit_fileoff - out.len())
+    out.append(bind_ops)
+    push_zeros(out, sig_fileoff - out.len())
+
+    let unsigned = UnsignedMachoExe {
+        payload = out,
+        text_seg_size = text_seg_size,
+        sig_fileoff = sig_fileoff,
+        sig_size = sig_size,
+        ident = ident,
+    }
+    Ok(unsigned.seal_with_adhoc_sha256())
+}
+
+// =========================================================================
+// 2. Linux ELF64 Dynamic `ET_EXEC` (x86_64 & AArch64, `DT_NEEDED libc.so.6`, eager GLOB_DAT)
+// =========================================================================
+pub pure fn emit_elf64_dynamic_executable(
+    em mir.EmittedModule,
+    e_machine Int,
+    entry_fn Text,
+    extra_libs List[Text],
+    print_main_ret Bool,
+    entry_returns_unit Bool
+) Result[Bytes, Text] {
+    let user_entry_rel = find_fn_offset(em, entry_fn)
+    if user_entry_rel < 0 {
+        return Err(f"exe_dyn(elf64): entry function `@{entry_fn}` not found")
+    }
+    let is_a64 = e_machine == 183
+    if !is_a64 && e_machine != 62 {
+        return Err(f"exe_dyn(elf64): dynamic linking supports x86_64 and aarch64, got e_machine={e_machine}")
+    }
+
+    var dyn_syms List[Text] = []
+    var ri = 0
+    while ri < len(em.relocs) {
+        let sname = em.extern_syms[em.relocs[ri].sym_idx as Int]
+        if dyn_find_str(dyn_syms, sname) < 0 {
+            dyn_syms.push(sname)
+        }
+        ri += 1
+    }
+
+    // Build `.dynstr` (needed libs + imported symbols)
+    var dynstr = Bytes.new(0)
+    dynstr.push(0u8)
+    var needed_offs List[Int32] = []
+    let libc_off = dynstr.len()
+    dynstr.append("libc.so.6".to_bytes()); dynstr.push(0u8)
+    needed_offs.push(libc_off as Int32)
+    var li = 0
+    while li < len(extra_libs) {
+        let lo = dynstr.len()
+        dynstr.append(extra_libs[li].to_bytes()); dynstr.push(0u8)
+        needed_offs.push(lo as Int32)
+        li += 1
+    }
+    var sym_str_offs List[Int32] = []
+    var si = 0
+    while si < len(dyn_syms) {
+        let so = dynstr.len()
+        dynstr.append(dyn_syms[si].to_bytes()); dynstr.push(0u8)
+        sym_str_offs.push(so as Int32)
+        si += 1
+    }
+
+    let interp_str = if is_a64 { "/lib/ld-linux-aarch64.so.1" } else { "/lib64/ld-linux-x86-64.so.2" }
+    let interp_bytes = interp_str.to_bytes()
+    let load_addr = 0x400000
+    // 5 Phdrs: PT_PHDR, PT_INTERP, PT_LOAD(RX), PT_LOAD(RW), PT_DYNAMIC
+    let phdr_off = 64
+    let phdr_size = 5 * 56
+    let interp_off = phdr_off + phdr_size
+    let interp_len = interp_bytes.len() + 1
+
+    let hash_off = align_up_16(interp_off + interp_len)
+    let n_syms = 1 + len(dyn_syms)
+    // Minimal SysV ELF hash table: nbucket=1, nchain=n_syms, bucket[0]=0, chain[0..n_syms]=0
+    let hash_len = (2 + 1 + n_syms) * 4
+
+    let dynsym_off = align_up_16(hash_off + hash_len)
+    let dynsym_len = n_syms * 24
+
+    let dynstr_off = align_up_16(dynsym_off + dynsym_len)
+    let dynstr_len = dynstr.len()
+
+    let rela_off = align_up_16(dynstr_off + dynstr_len)
+    let rela_len = len(dyn_syms) * 24
+
+    let text_off = align_up_16(rela_off + rela_len)
+
+    // Emit `_start` + user code + GOT-indirect call stubs + `.rodata`
+    var text = Bytes.new(0)
+    let entry_rel = 0
+    var call_pos = 0
+    if is_a64 {
+        emit_u32_le(text, aarch64.enc_stp_pre_x(29, 30, 31, -2))
+        call_pos = text.len()
+        emit_u32_le(text, aarch64.enc_nop())
+        if entry_returns_unit {
+            emit_u32_le(text, aarch64.enc_movz_x(0, 0, 0))
+        }
+        emit_u32_le(text, aarch64.enc_movz_x(8, 93, 0)) // Linux AArch64 __NR_exit
+        emit_u32_le(text, aarch64.enc_svc(0))
+    } else {
+        // SysV x86_64 `_start`: `and rsp, -16; call main; mov rdi, rax; mov eax, 60; syscall`
+        text.push(0x48u8); text.push(0x83u8); text.push(0xe4u8); text.push(0xf0u8)
+        text.push(0xe8u8)
+        call_pos = text.len()
+        text.push_u32_le(0)
+        if entry_returns_unit {
+            text.push(0x31u8); text.push(0xffu8)
+        } else {
+            text.push(0x48u8); text.push(0x89u8); text.push(0xc7u8)
+        }
+        text.push(0xb8u8); text.push_u32_le(60)
+        text.push(0x0fu8); text.push(0x05u8)
+    }
+    while (text.len() % 16) != 0 {
+        text.push(if is_a64 { 0u8 } else { 0x90u8 })
+    }
+    let user_base = text.len()
+    text.append(em.code)
+    if is_a64 {
+        let rel_i = ((user_base + user_entry_rel) - call_pos) / 4
+        text.write_u32_le(call_pos, aarch64.enc_bl(rel_i))
+    } else {
+        let disp = (user_base + user_entry_rel) - (call_pos + 4)
+        text.write_u32_le(call_pos, (disp & 4294967295) as UInt32)
+    }
+
+    while (text.len() % 16) != 0 {
+        text.push(if is_a64 { 0u8 } else { 0x90u8 })
+    }
+    let stubs_base = text.len()
+    let stub_stride = if is_a64 { 12 } else { 6 }
+    si = 0
+    while si < len(dyn_syms) {
+        if is_a64 {
+            emit_u32_le(text, aarch64.enc_nop())
+            emit_u32_le(text, aarch64.enc_nop())
+            emit_u32_le(text, aarch64.enc_br(16))
+        } else {
+            text.push(0xffu8); text.push(0x25u8); text.push_u32_le(0)
+        }
+        si += 1
+    }
+
+    let rodata_base = align_up_16(text.len())
+    if em.rodata.len() > 0 {
+        push_zeros(text, rodata_base - text.len())
+        text.append(em.rodata)
+    }
+
+    // Patch `.rodata` relocs
+    var dri = 0
+    while dri < len(em.data_relocs) {
+        let dr = em.data_relocs[dri]
+        if (dr.kind as Int) == mir.RELOC_DATA_PC {
+            let bidx = dr.sym_idx as Int
+            let patch_pos = user_base + (dr.byte_off as Int)
+            if is_a64 {
+                let pc_va = text_off + patch_pos
+                let target_va = text_off + rodata_base + (em.rodata_offsets[bidx] as Int)
+                let rel_pages = (target_va >> 12) - (pc_va >> 12)
+                let rd = (text.read_u32_le(patch_pos) as Int) & 31
+                text.write_u32_le(patch_pos, aarch64.enc_adrp(rd, rel_pages))
+                discard patch_a64_pageoff12(text, patch_pos + 4, target_va & 4095)?
+            } else {
+                let target_off = rodata_base + (em.rodata_offsets[bidx] as Int)
+                text.write_u32_le(patch_pos, ((target_off - (patch_pos + 4)) & 4294967295) as UInt32)
+            }
+        }
+        dri += 1
+    }
+
+    // Patch call sites -> stubs
+    ri = 0
+    while ri < len(em.relocs) {
+        let rel = em.relocs[ri]
+        let sname = em.extern_syms[rel.sym_idx as Int]
+        let didx = dyn_find_str(dyn_syms, sname)
+        let patch_pos = user_base + (rel.byte_off as Int)
+        let stub_off = stubs_base + didx * stub_stride
+        if is_a64 {
+            let rel_i = (stub_off - patch_pos) / 4
+            let w = if (rel.kind as Int) == mir.RELOC_TAIL_PC {
+                aarch64.enc_b(rel_i)
+            } else {
+                aarch64.enc_bl(rel_i)
+            }
+            text.write_u32_le(patch_pos, w)
+        } else {
+            text.write_u32_le(patch_pos, ((stub_off - (patch_pos + 4)) & 4294967295) as UInt32)
+        }
+        ri += 1
+    }
+
+    let rx_end = text_off + text.len()
+    if rx_end < 0 || rx_end > 536870912 {
+        return Err("exe_dyn(elf64): RX segment exceeds limit")
+    }
+    let rw_fileoff = align_up_4k(rx_end)
+    let rw_va = load_addr + rw_fileoff
+
+    // RW segment: `.dynamic` + `.got` + `rwdata` + `bss`
+    let n_dyn_entries = len(needed_offs) + 11
+    let dynamic_len = n_dyn_entries * 16
+    let got_rel_in_rw = align_up_16(dynamic_len)
+    let got_va = rw_va + got_rel_in_rw
+    let rwdata_rel_in_rw = align_up_16(got_rel_in_rw + len(dyn_syms) * 8)
+    let rw_filesz = rwdata_rel_in_rw + em.rwdata.len()
+    let rw_memsz = rw_filesz + em.bss_size
+
+    // Patch stubs to load from `got_va + si * 8`
+    si = 0
+    while si < len(dyn_syms) {
+        let stub_pos = stubs_base + si * stub_stride
+        let stub_va = load_addr + text_off + stub_pos
+        let slot_va = got_va + si * 8
+        if is_a64 {
+            let rel_pages = (slot_va >> 12) - (stub_va >> 12)
+            text.write_u32_le(stub_pos, aarch64.enc_adrp(16, rel_pages))
+            text.write_u32_le(stub_pos + 4, aarch64.enc_ldr_x(16, 16, (slot_va & 4095) / 8))
+        } else {
+            let disp = slot_va - (stub_va + 6)
+            text.write_u32_le(stub_pos + 2, (disp & 4294967295) as UInt32)
+        }
+        si += 1
+    }
+
+    // Assemble ELF64 dynamic executable
+    var out = Bytes.new(0)
+    // ELF64 Header (64B)
+    out.push(0x7fu8); out.push(0x45u8); out.push(0x4cu8); out.push(0x46u8)
+    out.push(2u8); out.push(1u8); out.push(1u8); out.push(0u8)
+    push_zeros(out, 8)
+    push_u16_le(out, 2)         // ET_EXEC
+    push_u16_le(out, e_machine)
+    out.push_u32_le(1)
+    out.push_u64_le(load_addr + text_off + entry_rel)
+    out.push_u64_le(phdr_off)
+    out.push_u64_le(0)
+    out.push_u32_le(0)
+    push_u16_le(out, 64)
+    push_u16_le(out, 56)
+    push_u16_le(out, 5)
+    push_u16_le(out, 64)
+    push_u16_le(out, 0)
+    push_u16_le(out, 0)
+
+    // Phdr 0: PT_PHDR (6)
+    out.push_u32_le(6); out.push_u32_le(4)
+    out.push_u64_le(phdr_off); out.push_u64_le(load_addr + phdr_off); out.push_u64_le(load_addr + phdr_off)
+    out.push_u64_le(phdr_size); out.push_u64_le(phdr_size); out.push_u64_le(8)
+    // Phdr 1: PT_INTERP (3)
+    out.push_u32_le(3); out.push_u32_le(4)
+    out.push_u64_le(interp_off); out.push_u64_le(load_addr + interp_off); out.push_u64_le(load_addr + interp_off)
+    out.push_u64_le(interp_len); out.push_u64_le(interp_len); out.push_u64_le(1)
+    // Phdr 2: PT_LOAD RX (1)
+    out.push_u32_le(1); out.push_u32_le(5)
+    out.push_u64_le(0); out.push_u64_le(load_addr); out.push_u64_le(load_addr)
+    out.push_u64_le(rx_end); out.push_u64_le(rx_end); out.push_u64_le(4096)
+    // Phdr 3: PT_LOAD RW (1)
+    out.push_u32_le(1); out.push_u32_le(6)
+    out.push_u64_le(rw_fileoff); out.push_u64_le(rw_va); out.push_u64_le(rw_va)
+    out.push_u64_le(rw_filesz); out.push_u64_le(rw_memsz); out.push_u64_le(4096)
+    // Phdr 4: PT_DYNAMIC (2)
+    out.push_u32_le(2); out.push_u32_le(6)
+    out.push_u64_le(rw_fileoff); out.push_u64_le(rw_va); out.push_u64_le(rw_va)
+    out.push_u64_le(dynamic_len); out.push_u64_le(dynamic_len); out.push_u64_le(8)
+
+    // .interp
+    out.append(interp_bytes); out.push(0u8)
+    // .hash
+    push_zeros(out, hash_off - out.len())
+    out.push_u32_le(1); out.push_u32_le(n_syms)
+    push_zeros(out, (1 + n_syms) * 4)
+    // .dynsym (entry 0 = STN_UNDEF, entries 1.. = imported STB_GLOBAL STT_FUNC)
+    push_zeros(out, dynsym_off - out.len())
+    push_zeros(out, 24)
+    si = 0
+    while si < len(dyn_syms) {
+        out.push_u32_le(sym_str_offs[si] as Int)
+        out.push(0x12u8) // STB_GLOBAL(1)<<4 | STT_FUNC(2)
+        out.push(0u8)
+        push_u16_le(out, 0) // SHN_UNDEF
+        out.push_u64_le(0)
+        out.push_u64_le(0)
+        si += 1
+    }
+    // .dynstr
+    push_zeros(out, dynstr_off - out.len())
+    out.append(dynstr)
+    // .rela.dyn (`R_X86_64_GLOB_DAT = 6`, `R_AARCH64_GLOB_DAT = 1025`)
+    push_zeros(out, rela_off - out.len())
+    let r_type = if is_a64 { 1025 } else { 6 }
+    si = 0
+    while si < len(dyn_syms) {
+        out.push_u64_le(got_va + si * 8)
+        out.push_u64_le(((si + 1) << 32) | r_type)
+        out.push_u64_le(0)
+        si += 1
+    }
+    // .text + stubs + .rodata
+    push_zeros(out, text_off - out.len())
+    out.append(text)
+
+    // RW segment: .dynamic + .got + rwdata
+    push_zeros(out, rw_fileoff - out.len())
+    li = 0
+    while li < len(needed_offs) {
+        out.push_u64_le(1); out.push_u64_le(needed_offs[li] as Int) // DT_NEEDED
+        li += 1
+    }
+    out.push_u64_le(4); out.push_u64_le(load_addr + hash_off)     // DT_HASH
+    out.push_u64_le(5); out.push_u64_le(load_addr + dynstr_off)   // DT_STRTAB
+    out.push_u64_le(6); out.push_u64_le(load_addr + dynsym_off)   // DT_SYMTAB
+    out.push_u64_le(10); out.push_u64_le(dynstr_len)              // DT_STRSZ
+    out.push_u64_le(11); out.push_u64_le(24)                      // DT_SYMENT
+    out.push_u64_le(7); out.push_u64_le(load_addr + rela_off)     // DT_RELA
+    out.push_u64_le(8); out.push_u64_le(rela_len)                 // DT_RELASZ
+    out.push_u64_le(9); out.push_u64_le(24)                       // DT_RELAENT
+    out.push_u64_le(30); out.push_u64_le(8)                       // DT_FLAGS = DF_BIND_NOW
+    out.push_u64_le(0); out.push_u64_le(0)                        // DT_NULL
+    push_zeros(out, (rw_fileoff + rwdata_rel_in_rw) - out.len())
+    out.append(em.rwdata)
+    Ok(out)
+}
+
+// =========================================================================
+// 3. Windows PE32+ Multi-DLL `.exe` (`kernel32.dll` + extra DLL e.g. `msvcrt.dll`)
+// =========================================================================
+pub pure fn emit_pe64_x64_dynamic_executable(
+    em mir.EmittedModule,
+    entry_fn Text,
+    extra_dll Text
+) Result[Bytes, Text] {
+    var extra_syms List[Text] = []
+    var ri = 0
+    while ri < len(em.relocs) {
+        let sname = em.extern_syms[em.relocs[ri].sym_idx as Int]
+        if sname != "ExitProcess" && sname != "GetStdHandle" && sname != "WriteFile"
+            && dyn_find_str(extra_syms, sname) < 0
+        {
+            extra_syms.push(sname)
+        }
+        ri += 1
+    }
+    if len(extra_syms) == 0 {
+        return emit_pe64_x64_executable(em, entry_fn)
+    }
+
+    let user_entry_rel = find_fn_offset(em, entry_fn)
+    if user_entry_rel < 0 {
+        return Err(f"exe_dyn(pe64): entry function `@{entry_fn}` not found")
+    }
+    let dll_name = if extra_dll != "" { extra_dll } else { "msvcrt.dll" }
+    let n_extra = len(extra_syms)
+    let thunks_off = 32
+    let total_thunks = 3 + n_extra
+    let user_code_base = align_up_16(thunks_off + total_thunks * 6)
+
+    var text = Bytes.new(0)
+    // `_start`: sub rsp, 40; call entry_fn; mov ecx, eax; call [ExitProcess]; int3
+    text.push(0x48u8); text.push(0x83u8); text.push(0xecu8); text.push(0x28u8)
+    let call_disp = (user_code_base + user_entry_rel) - 9
+    text.push(0xe8u8); text.push_u32_le(call_disp)
+    text.push(0x89u8); text.push(0xc1u8)
+    let exit_call_patch_pos = text.len() + 2
+    text.push(0xffu8); text.push(0x15u8); text.push_u32_le(0)
+    text.push(0xccu8)
+    push_zeros(text, thunks_off - text.len())
+    var ti = 0
+    while ti < total_thunks {
+        text.push(0xffu8); text.push(0x25u8); text.push_u32_le(0)
+        ti += 1
+    }
+    push_zeros(text, user_code_base - text.len())
+    text.append(em.code)
+    let rodata_rel_base = align_up_16(text.len())
+    if em.rodata.len() > 0 {
+        push_zeros(text, rodata_rel_base - text.len())
+        text.append(em.rodata)
+    }
+
+    let raw_text_sz = text.len()
+    let file_text_sz = align_up_512(raw_text_sz)
+    let virt_text_sz = align_up_4k(raw_text_sz)
+    let text_rva = 4096
+    let idata_rva = text_rva + virt_text_sz
+    let idata_fileoff = 512 + file_text_sz
+
+    // Layout `.idata`:
+    //   0..60: 3 IMAGE_IMPORT_DESCRIPTORs (kernel32, extra_dll, null terminator)
+    //   64.. : INT0(4*8), IAT0(4*8), INT1((n_extra+1)*8), IAT1((n_extra+1)*8), strings & Hint/Name entries
+    let int0_off = 64
+    let iat0_off = int0_off + 32
+    let int1_off = iat0_off + 32
+    let iat1_off = int1_off + (n_extra + 1) * 8
+    let strs_off = iat1_off + (n_extra + 1) * 8
+
+    var strs = Bytes.new(0)
+    let k32_name_rva = idata_rva + strs_off + strs.len()
+    strs.append("kernel32.dll".to_bytes()); strs.push(0u8)
+    if (strs.len() % 2) != 0 { strs.push(0u8) }
+    let ex_name_rva = idata_rva + strs_off + strs.len()
+    strs.append(dll_name.to_bytes()); strs.push(0u8)
+    if (strs.len() % 2) != 0 { strs.push(0u8) }
+
+    var k32_hns List[Int] = []
+    let k32_syms = ["ExitProcess", "GetStdHandle", "WriteFile"]
+    var ki = 0
+    while ki < 3 {
+        k32_hns.push(idata_rva + strs_off + strs.len())
+        push_u16_le(strs, 0)
+        strs.append(k32_syms[ki].to_bytes()); strs.push(0u8)
+        if (strs.len() % 2) != 0 { strs.push(0u8) }
+        ki += 1
+    }
+    var ex_hns List[Int] = []
+    var ei = 0
+    while ei < n_extra {
+        ex_hns.push(idata_rva + strs_off + strs.len())
+        push_u16_le(strs, 0)
+        strs.append(extra_syms[ei].to_bytes()); strs.push(0u8)
+        if (strs.len() % 2) != 0 { strs.push(0u8) }
+        ei += 1
+    }
+
+    var idata = Bytes.new(0)
+    // Descriptor 0: kernel32.dll
+    idata.push_u32_le(idata_rva + int0_off); idata.push_u32_le(0); idata.push_u32_le(0)
+    idata.push_u32_le(k32_name_rva); idata.push_u32_le(idata_rva + iat0_off)
+    // Descriptor 1: extra_dll
+    idata.push_u32_le(idata_rva + int1_off); idata.push_u32_le(0); idata.push_u32_le(0)
+    idata.push_u32_le(ex_name_rva); idata.push_u32_le(idata_rva + iat1_off)
+    // Null terminator descriptor
+    push_zeros(idata, 20)
+    push_zeros(idata, int0_off - idata.len())
+    // INT0 & IAT0
+    idata.push_u64_le(k32_hns[0]); idata.push_u64_le(k32_hns[1]); idata.push_u64_le(k32_hns[2]); idata.push_u64_le(0)
+    idata.push_u64_le(k32_hns[0]); idata.push_u64_le(k32_hns[1]); idata.push_u64_le(k32_hns[2]); idata.push_u64_le(0)
+    // INT1 & IAT1
+    ei = 0
+    while ei < n_extra {
+        idata.push_u64_le(ex_hns[ei])
+        ei += 1
+    }
+    idata.push_u64_le(0)
+    ei = 0
+    while ei < n_extra {
+        idata.push_u64_le(ex_hns[ei])
+        ei += 1
+    }
+    idata.push_u64_le(0)
+    idata.append(strs)
+
+    let idata_raw_sz = idata.len()
+    let file_idata_sz = align_up_512(idata_raw_sz)
+    let virt_idata_sz = align_up_4k(idata_raw_sz)
+
+    // Patch ExitProcess call + all thunks
+    text.write_u32_le(
+        exit_call_patch_pos,
+        (((idata_rva + iat0_off) - (text_rva + exit_call_patch_pos + 4)) & 4294967295) as UInt32
+    )
+    ki = 0
+    while ki < 3 {
+        let toff = thunks_off + ki * 6
+        let slot_rva = idata_rva + iat0_off + ki * 8
+        text.write_u32_le(toff + 2, ((slot_rva - (text_rva + toff + 6)) & 4294967295) as UInt32)
+        ki += 1
+    }
+    ei = 0
+    while ei < n_extra {
+        let toff = thunks_off + (3 + ei) * 6
+        let slot_rva = idata_rva + iat1_off + ei * 8
+        text.write_u32_le(toff + 2, ((slot_rva - (text_rva + toff + 6)) & 4294967295) as UInt32)
+        ei += 1
+    }
+    ri = 0
+    while ri < len(em.relocs) {
+        let rel = em.relocs[ri]
+        let sname = em.extern_syms[rel.sym_idx as Int]
+        let target_off = if sname == "ExitProcess" {
+            thunks_off
+        } else if sname == "GetStdHandle" {
+            thunks_off + 6
+        } else if sname == "WriteFile" {
+            thunks_off + 12
+        } else {
+            thunks_off + (3 + dyn_find_str(extra_syms, sname)) * 6
+        }
+        let patch_pos = user_code_base + (rel.byte_off as Int)
+        text.write_u32_le(patch_pos, ((target_off - (patch_pos + 4)) & 4294967295) as UInt32)
+        ri += 1
+    }
+    // Patch `.rodata` relocs
+    var dri = 0
+    while dri < len(em.data_relocs) {
+        let dr = em.data_relocs[dri]
+        if (dr.kind as Int) == mir.RELOC_DATA_PC {
+            let bidx = dr.sym_idx as Int
+            let patch_pos = user_code_base + (dr.byte_off as Int)
+            let target_rva = text_rva + rodata_rel_base + (em.rodata_offsets[bidx] as Int)
+            text.write_u32_le(patch_pos, ((target_rva - (text_rva + patch_pos + 4)) & 4294967295) as UInt32)
+        }
+        dri += 1
+    }
+
+    let size_of_image = idata_rva + virt_idata_sz
+    var out = Bytes.new(0)
+    out.push(0x4du8); out.push(0x5au8)
+    push_zeros(out, 58); out.push_u32_le(64)
+    out.push(0x50u8); out.push(0x45u8); out.push(0u8); out.push(0u8)
+    push_u16_le(out, 0x8664); push_u16_le(out, 2)
+    out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0)
+    push_u16_le(out, 240); push_u16_le(out, 0x0022)
+    push_u16_le(out, 0x020b); out.push(14u8); out.push(0u8)
+    out.push_u32_le(file_text_sz); out.push_u32_le(file_idata_sz); out.push_u32_le(0)
+    out.push_u32_le(text_rva); out.push_u32_le(text_rva)
+    out.push_u64_le(5368709120); out.push_u32_le(4096); out.push_u32_le(512)
+    push_u16_le(out, 6); push_u16_le(out, 0); push_u16_le(out, 0); push_u16_le(out, 0)
+    push_u16_le(out, 6); push_u16_le(out, 0); out.push_u32_le(0)
+    out.push_u32_le(size_of_image); out.push_u32_le(512); out.push_u32_le(0)
+    push_u16_le(out, 3); push_u16_le(out, 0x8160)
+    out.push_u64_le(1048576); out.push_u64_le(4096)
+    out.push_u64_le(1048576); out.push_u64_le(4096)
+    out.push_u32_le(0); out.push_u32_le(16)
+    out.push_u32_le(0); out.push_u32_le(0)
+    out.push_u32_le(idata_rva); out.push_u32_le(60)
+    push_zeros(out, 80)
+    out.push_u32_le(idata_rva + iat0_off); out.push_u32_le(32)
+    push_zeros(out, 24)
+
+    let s1 = ".text".to_bytes()
+    out.append(s1); push_zeros(out, 8 - s1.len())
+    out.push_u32_le(raw_text_sz); out.push_u32_le(text_rva)
+    out.push_u32_le(file_text_sz); out.push_u32_le(512)
+    out.push_u32_le(0); out.push_u32_le(0); push_u16_le(out, 0); push_u16_le(out, 0)
+    out.push_u32_le(0x60000020)
+
+    let s2 = ".idata".to_bytes()
+    out.append(s2); push_zeros(out, 8 - s2.len())
+    out.push_u32_le(idata_raw_sz); out.push_u32_le(idata_rva)
+    out.push_u32_le(file_idata_sz); out.push_u32_le(idata_fileoff)
+    out.push_u32_le(0); out.push_u32_le(0); push_u16_le(out, 0); push_u16_le(out, 0)
+    out.push_u32_le(0xc0000040)
+
+    push_zeros(out, 512 - out.len())
+    out.append(text); push_zeros(out, file_text_sz - raw_text_sz)
+    out.append(idata); push_zeros(out, file_idata_sz - idata_raw_sz)
+    Ok(out)
+}

@@ -10,8 +10,9 @@ import ir
 import guard
 
 pub record LoopOptStats {
-    loops_rotated Int
-    iv_muls_lsr   Int
+    loops_rotated  Int
+    iv_muls_lsr    Int
+    loops_unrolled Int
 }
 
 pure fn lopt_const_i64(f ir.KirFunc, v Int) (Bool, Int) {
@@ -738,10 +739,184 @@ pure fn lsr_one_iv_mul(f ir.KirFunc, max_loop_params Int) (Bool, ir.KirFunc) {
     (true, out)
 }
 
+// Bounded 2x Loop Unrolling for rotated single-block bottom-tested loops:
+// Transforms `L(p): body(p); br cond, L(next(p)), E(ex(p))` into:
+//   `L(p): body1(p); br cond1, L_step2(), E(ex1(p))`
+//   `L_step2(): body2(next1); br cond2, L(next2), E(ex2)`
+// 100% overflow/trap/odd-trip-count exact, halving backward taken branches and exposing 2x ILP!
+pure fn unroll_one_loop_2x(f ir.KirFunc, max_body_insts Int) (Bool, ir.KirFunc) {
+    if max_body_insts <= 0 {
+        return (false, f)
+    }
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    var pick_b = -1
+    var pick_self_is_then = false
+    var b = 1
+    while b < nb && pick_b < 0 {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        let body_cnt = ic - pc - 1
+        if pc > 0 && body_cnt >= 1 && body_cnt <= max_body_insts {
+            let term = f.insts[st + ic - 1]
+            if ir.inst_op(term) == ir.OP_BR {
+                let bp = term.arg1 as Int
+                let t_bb = f.arg_pool[bp] as Int
+                let t_cn = f.arg_pool[bp + 2] as Int
+                let f_bb = f.arg_pool[bp + 3] as Int
+                let f_cn = f.arg_pool[bp + 5] as Int
+                let self_then = t_bb == b && f_bb != b && t_cn == pc
+                let self_else = f_bb == b && t_bb != b && f_cn == pc
+                if self_then || self_else {
+                    var ok_body = true
+                    var k = pc
+                    while k < ic - 1 && ok_body {
+                        let op = ir.inst_op(f.insts[st + k])
+                        if op == ir.OP_CALL
+                            || op == ir.OP_CALL_INDIRECT
+                            || op == ir.OP_STACK_SLOT
+                            || op == ir.OP_BARRIER
+                            || (op >= ir.OP_ATOMIC_LOAD && op <= ir.OP_ATOMIC_CAS)
+                        {
+                            ok_body = false
+                        }
+                        k += 1
+                    }
+                    // Ensure no block outside `b` directly reads body SSA values defined inside `b`
+                    var ob = 0
+                    while ob < nb && ok_body {
+                        if ob != b {
+                            let oblk = f.blocks[ob]
+                            let ost = oblk.inst_start as Int
+                            let oic = oblk.inst_count as Int
+                            var ok_k = oblk.param_count as Int
+                            while ok_k < oic && ok_body {
+                                if lopt_inst_uses_range(f, ost + ok_k, st, st + ic) {
+                                    ok_body = false
+                                }
+                                ok_k += 1
+                            }
+                        }
+                        ob += 1
+                    }
+                    if ok_body {
+                        pick_b = b
+                        pick_self_is_then = self_then
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    if pick_b < 0 {
+        return (false, f)
+    }
+
+    // New block layout: keep 0..nb in exact indices and append `step2_bb = nb`!
+    let step2_bb = nb
+    var out = ir.KirFunc.new(f.name, f.cc, f.param_tys, f.ret_tys)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+
+    // Pre-create `b`..`nb-1` in original order, substituting `pick_b`'s self-edge with `step2_bb`
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        var ptys List[Int32] = []
+        var pi = 0
+        while pi < pc {
+            ptys.push(ir.inst_ty(f.insts[st + pi]) as Int32)
+            pi += 1
+        }
+        discard out.add_block(ptys)
+        let nst = out.blocks[b].inst_start as Int
+        pi = 0
+        while pi < pc {
+            remap[st + pi] = (nst + pi) as Int32
+            pi += 1
+        }
+        if b == pick_b {
+            var k = pc
+            while k < ic - 1 {
+                remap[st + k] = emit_remapped_inst(out, f, st + k, remap, 0, []) as Int32
+                k += 1
+            }
+            let tidx = st + ic - 1
+            let bterm = f.insts[tidx]
+            let rc = cfg_remap(remap, bterm.arg0 as Int)
+            let bp = bterm.arg1 as Int
+            let t_bb = f.arg_pool[bp] as Int
+            let t_st = f.arg_pool[bp + 1] as Int
+            let t_cn = f.arg_pool[bp + 2] as Int
+            let f_bb = f.arg_pool[bp + 3] as Int
+            let f_st = f.arg_pool[bp + 4] as Int
+            let f_cn = f.arg_pool[bp + 5] as Int
+            var ta List[Int32] = []
+            var fa List[Int32] = []
+            let new_tbb = if pick_self_is_then { step2_bb } else { t_bb }
+            let new_fbb = if pick_self_is_then { f_bb } else { step2_bb }
+            if !pick_self_is_then {
+                var ti = 0
+                while ti < t_cn {
+                    ta.push(cfg_remap(remap, f.arg_pool[t_st + ti] as Int) as Int32)
+                    ti += 1
+                }
+            } else {
+                var fi = 0
+                while fi < f_cn {
+                    fa.push(cfg_remap(remap, f.arg_pool[f_st + fi] as Int) as Int32)
+                    fi += 1
+                }
+            }
+            let nt_st = out.push_args(ta)
+            let nf_st = out.push_args(fa)
+            let nbp = out.push_args([
+                    new_tbb as Int32, nt_st as Int32, len(ta) as Int32,
+                    new_fbb as Int32, nf_st as Int32, len(fa) as Int32,
+            ])
+            remap[tidx] = out.emit(ir.make_inst(ir.OP_BR, ir.inst_flags(bterm), ir.TY_VOID, 0, rc, nbp)) as Int32
+        } else {
+            var k = pc
+            while k < ic {
+                remap[st + k] = emit_remapped_inst(out, f, st + k, remap, 0, []) as Int32
+                k += 1
+            }
+        }
+        b += 1
+    }
+
+    // Append `step2_bb`: binds `pick_b` params to iter-1 back-edge values directly (zero block params!)
+    discard out.add_block([])
+    let pblk = f.blocks[pick_b]
+    let pst = pblk.inst_start as Int
+    let pic = pblk.inst_count as Int
+    let ppc = pblk.param_count as Int
+    let pterm = f.insts[pst + pic - 1]
+    let pbp = pterm.arg1 as Int
+    let self_st = if pick_self_is_then { f.arg_pool[pbp + 1] as Int } else { f.arg_pool[pbp + 4] as Int }
+    var map2 = remap
+    var pi = 0
+    while pi < ppc {
+        map2[pst + pi] = cfg_remap(remap, f.arg_pool[self_st + pi] as Int) as Int32
+        pi += 1
+    }
+    var k = ppc
+    while k < pic {
+        map2[pst + k] = emit_remapped_inst(out, f, pst + k, map2, 0, []) as Int32
+        k += 1
+    }
+    (true, out)
+}
+
 @guard.ring0_pass
 @guard.opt_pass
 pub pure fn loop_opt_func_tuned(f ir.KirFunc, t OptTuning, pgo PgoProfile) (ir.KirFunc, LoopOptStats) {
-    var stats = LoopOptStats { loops_rotated = 0, iv_muls_lsr = 0 }
+    var stats = LoopOptStats { loops_rotated = 0, iv_muls_lsr = 0, loops_unrolled = 0 }
     if f.is_extern || len(f.blocks) < 2 {
         return (f, stats)
     }
@@ -763,6 +938,13 @@ pub pure fn loop_opt_func_tuned(f ir.KirFunc, t OptTuning, pgo PgoProfile) (ir.K
         cur = nf
         stats.iv_muls_lsr += 1
         l_iters += 1
+    }
+    if t.unroll_max_insts > 0 {
+        let (ok_u, nf_u) = unroll_one_loop_2x(cur, t.unroll_max_insts)
+        if ok_u {
+            cur = nf_u
+            stats.loops_unrolled += 1
+        }
     }
     (cur, stats)
 }

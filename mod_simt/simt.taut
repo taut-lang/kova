@@ -14,14 +14,18 @@ pub enum GpuBackend {
     Wgsl = 0
     Msl = 1
     SpirvAsm = 2
+    SpirvBin = 3
+    CudaPtx = 4
 }
 
 pub pure fn parse_gpu_backend(s Text) Result[GpuBackend, Text] {
     match s {
         "wgsl" | "webgpu" => Ok(GpuBackend.Wgsl)
         "msl" | "metal" => Ok(GpuBackend.Msl)
-        "spirv" | "spv" | "spirv-asm" => Ok(GpuBackend.SpirvAsm)
-        _ => Err(f"mod_simt: unknown GPU backend `{s}` (expected wgsl, msl, or spirv)")
+        "spirv" | "spirv-asm" => Ok(GpuBackend.SpirvAsm)
+        "spv" | "spirv-bin" | "spv-bin" => Ok(GpuBackend.SpirvBin)
+        "cuda" | "ptx" => Ok(GpuBackend.CudaPtx)
+        _ => Err(f"mod_simt: unknown GPU backend `{s}` (expected wgsl, msl, cuda, spirv, or spv)")
     }
 }
 
@@ -31,6 +35,7 @@ pub record GpuEmitOutput {
     barrier_count Int
     shared_slots  Int
     source        Text
+    binary        Bytes
 } where kernel_count > 0
 
 pure fn wgsl_ty(ty Int) Text {
@@ -458,6 +463,292 @@ pure fn emit_spirv_asm_func(
     Ok(true)
 }
 
+pure fn emit_cuda_ptx_func(
+    f ir.KirFunc,
+    tb text.TextBuilder,
+    inout barriers Int,
+    inout shared_slots Int
+) Result[Bool, Text] {
+    tb.push(f".visible .entry {f.name}() {{\n")
+    tb.push("    .reg .s32 %r<64>;\n")
+    tb.push("    .reg .f32 %f<64>;\n")
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        let op = ir.inst_op(ins)
+        let ty = ir.inst_ty(ins)
+        let a0 = ins.arg0 as Int
+        let a1 = ins.arg1 as Int
+        let d = i % 64
+        let s0 = a0 % 64
+        let s1 = a1 % 64
+        match op {
+            ir.OP_TAILCALL => {
+                return Err(f"mod_simt(cuda): recursion/tailcall forbidden in GPU kernel @{f.name}")
+            }
+            ir.OP_STACK_SLOT => {
+                if ty == ir.TY_PTR_SHARED {
+                    shared_slots += 1
+                    tb.push(f"    .shared .align 4 .b32 sh_{i}[64];\n")
+                }
+            }
+            ir.OP_CONST_INT => tb.push(f"    mov.s32 %r{d}, {f.consts[a0]};\n")
+            ir.OP_ADD => tb.push(f"    add.s32 %r{d}, %r{s0}, %r{s1};\n")
+            ir.OP_SUB => tb.push(f"    sub.s32 %r{d}, %r{s0}, %r{s1};\n")
+            ir.OP_MUL => tb.push(f"    mul.lo.s32 %r{d}, %r{s0}, %r{s1};\n")
+            ir.OP_FADD => tb.push(f"    add.f32 %f{d}, %f{s0}, %f{s1};\n")
+            ir.OP_FSUB => tb.push(f"    sub.f32 %f{d}, %f{s0}, %f{s1};\n")
+            ir.OP_FMUL => tb.push(f"    mul.f32 %f{d}, %f{s0}, %f{s1};\n")
+            ir.OP_BARRIER => {
+                barriers += 1
+                tb.push("    bar.sync 0;\n")
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    tb.push("    ret;\n}\n")
+    Ok(true)
+}
+
+pure fn spv_word(word_count Int where 1 <= self && self <= 65535, opcode Int where 0 <= self && self <= 65535) UInt32 {
+    pack_bits[UInt32](31..16: word_count, 15..0: opcode)
+}
+
+pure fn spv_push_str(inout words List[Int], s Text) {
+    let raw = s.to_bytes()
+    let n = raw.len()
+    var i = 0
+    while i <= n {
+        let b0 = if i < n { raw[i] as Int } else { 0 }
+        let b1 = if i + 1 < n { raw[i + 1] as Int } else { 0 }
+        let b2 = if i + 2 < n { raw[i + 2] as Int } else { 0 }
+        let b3 = if i + 3 < n { raw[i + 3] as Int } else { 0 }
+        words.push((b0 & 255) | ((b1 & 255) << 8) | ((b2 & 255) << 16) | ((b3 & 255) << 24))
+        i += 4
+    }
+}
+
+pure fn spv_str_word_len(s Text) Int {
+    (s.to_bytes().len() / 4) + 1
+}
+
+// Emit spec-compliant SPIR-V 1.3 binary `.spv` (`0x07230203` magic, exact word counts & SSA IDs!)
+pure fn emit_spirv_binary_module(
+    m ir.KirModule,
+    inout kernels Int,
+    inout barriers Int,
+    inout shared_slots Int
+) Result[Bytes, Text] {
+    // Fixed prelude IDs:
+    //   1=%void, 2=%fn_void, 3=%i32, 4=%u32, 5=%f32, 6=%ptr_wg_u32, 7=%u32_2(Workgroup), 8=%u32_264(AcqRel|Workgroup)
+    var next_id = 9
+    var entry_words List[Int] = []
+    var exec_words List[Int] = []
+    var global_words List[Int] = []
+    var func_words List[Int] = []
+
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        if f.is_extern {
+            fi += 1
+            continue
+        }
+        kernels += 1
+        let fn_id = next_id
+        next_id += 1
+        let lbl_id = next_id
+        next_id += 1
+
+        // OpEntryPoint (15): ExecutionModel=GLCompute(5), fn_id, name_lit
+        let ep_wc = 3 + spv_str_word_len(f.name)
+        if ep_wc > 65535 { return Err("mod_simt(spv): kernel name too long") }
+        entry_words.push(spv_word(ep_wc, 15) as Int)
+        entry_words.push(5)
+        entry_words.push(fn_id)
+        spv_push_str(entry_words, f.name)
+
+        // OpExecutionMode (16): fn_id, LocalSize(17), 64, 1, 1
+        exec_words.push(spv_word(6, 16) as Int)
+        exec_words.push(fn_id)
+        exec_words.push(17)
+        exec_words.push(64)
+        exec_words.push(1)
+        exec_words.push(1)
+
+        // Pre-assign SSA IDs for function instructions
+        let ni = len(f.insts)
+        var val_ids = List.filled(ni, 0i32)
+        var i = 0
+        while i < ni {
+            let ins = f.insts[i]
+            let op = ir.inst_op(ins)
+            if op == ir.OP_TAILCALL {
+                return Err(f"mod_simt(spv): recursion/tailcall forbidden in GPU kernel @{f.name}")
+            }
+            val_ids[i] = next_id as Int32
+            next_id += 1
+            if op == ir.OP_STACK_SLOT && ir.inst_ty(ins) == ir.TY_PTR_SHARED {
+                shared_slots += 1
+                // OpVariable (59): %ptr_wg_u32, id, Workgroup(4)
+                global_words.push(spv_word(4, 59) as Int)
+                global_words.push(6)
+                global_words.push(val_ids[i] as Int)
+                global_words.push(4)
+            } else if op == ir.OP_CONST_INT {
+                // OpConstant (43): %i32, id, lit32
+                global_words.push(spv_word(4, 43) as Int)
+                global_words.push(3)
+                global_words.push(val_ids[i] as Int)
+                global_words.push(f.consts[ins.arg0 as Int] & 0xffffffff)
+            } else if op == ir.OP_CONST_FLOAT {
+                global_words.push(spv_word(4, 43) as Int)
+                global_words.push(5)
+                global_words.push(val_ids[i] as Int)
+                global_words.push(f.consts[ins.arg0 as Int] & 0xffffffff)
+            }
+            i += 1
+        }
+
+        // OpFunction (54): %void, fn_id, None(0), %fn_void
+        func_words.push(spv_word(5, 54) as Int)
+        func_words.push(1)
+        func_words.push(fn_id)
+        func_words.push(0)
+        func_words.push(2)
+        // OpLabel (248): lbl_id
+        func_words.push(spv_word(2, 248) as Int)
+        func_words.push(lbl_id)
+
+        i = 0
+        while i < ni {
+            let ins = f.insts[i]
+            let op = ir.inst_op(ins)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+            let id = val_ids[i] as Int
+            match op {
+                ir.OP_ADD | ir.OP_SUB | ir.OP_MUL => {
+                    if a0 >= 0 && a0 < ni && a1 >= 0 && a1 < ni {
+                        let spv_op = match op {
+                            ir.OP_ADD => 128 // OpIAdd
+                            ir.OP_SUB => 130 // OpISub
+                            _ => 132         // OpIMul
+                        }
+                        func_words.push(spv_word(5, spv_op) as Int)
+                        func_words.push(3)
+                        func_words.push(id)
+                        func_words.push(val_ids[a0] as Int)
+                        func_words.push(val_ids[a1] as Int)
+                    }
+                }
+                ir.OP_FADD | ir.OP_FSUB | ir.OP_FMUL | ir.OP_FDIV => {
+                    if a0 >= 0 && a0 < ni && a1 >= 0 && a1 < ni {
+                        let spv_op = match op {
+                            ir.OP_FADD => 129 // OpFAdd
+                            ir.OP_FSUB => 131 // OpFSub
+                            ir.OP_FMUL => 133 // OpFMul
+                            _ => 136          // OpFDiv
+                        }
+                        func_words.push(spv_word(5, spv_op) as Int)
+                        func_words.push(5)
+                        func_words.push(id)
+                        func_words.push(val_ids[a0] as Int)
+                        func_words.push(val_ids[a1] as Int)
+                    }
+                }
+                ir.OP_BARRIER => {
+                    barriers += 1
+                    // OpControlBarrier (224): Workgroup(%7), Workgroup(%7), AcqRel|Workgroup(%8)
+                    func_words.push(spv_word(4, 224) as Int)
+                    func_words.push(7)
+                    func_words.push(7)
+                    func_words.push(8)
+                }
+                _ => {}
+            }
+            i += 1
+        }
+        // OpReturn (253) & OpFunctionEnd (56)
+        func_words.push(spv_word(1, 253) as Int)
+        func_words.push(spv_word(1, 56) as Int)
+        fi += 1
+    }
+
+    var bin = Bytes.new(0)
+    // 5-word SPIR-V Header: Magic, Version 1.3, Generator, Bound, Schema(0)
+    bin.push_u32_le(0x07230203)
+    bin.push_u32_le(0x00010300)
+    bin.push_u32_le(0x4b4f5641) // "KOVA"
+    bin.push_u32_le(next_id)
+    bin.push_u32_le(0)
+
+    // OpCapability Shader(1)
+    bin.push_u32_le(spv_word(2, 17) as Int); bin.push_u32_le(1)
+    // OpMemoryModel Logical(0) GLSL450(1)
+    bin.push_u32_le(spv_word(3, 14) as Int); bin.push_u32_le(0); bin.push_u32_le(1)
+
+    var wi = 0
+    while wi < len(entry_words) {
+        bin.push_u32_le(entry_words[wi])
+        wi += 1
+    }
+    wi = 0
+    while wi < len(exec_words) {
+        bin.push_u32_le(exec_words[wi])
+        wi += 1
+    }
+
+    // Type & constant prelude (%1..%8)
+    bin.push_u32_le(spv_word(2, 19) as Int); bin.push_u32_le(1)                                       // OpTypeVoid %1
+    bin.push_u32_le(spv_word(3, 33) as Int); bin.push_u32_le(2); bin.push_u32_le(1)                  // OpTypeFunction %2 %1
+    bin.push_u32_le(spv_word(4, 21) as Int); bin.push_u32_le(3); bin.push_u32_le(32); bin.push_u32_le(1) // %i32
+    bin.push_u32_le(spv_word(4, 21) as Int); bin.push_u32_le(4); bin.push_u32_le(32); bin.push_u32_le(0) // %u32
+    bin.push_u32_le(spv_word(3, 22) as Int); bin.push_u32_le(5); bin.push_u32_le(32)                 // %f32
+    bin.push_u32_le(spv_word(4, 32) as Int); bin.push_u32_le(6); bin.push_u32_le(4); bin.push_u32_le(4) // %ptr_wg_u32
+    bin.push_u32_le(spv_word(4, 43) as Int); bin.push_u32_le(4); bin.push_u32_le(7); bin.push_u32_le(2) // %u32_2
+    bin.push_u32_le(spv_word(4, 43) as Int); bin.push_u32_le(4); bin.push_u32_le(8); bin.push_u32_le(264) // %u32_264
+
+    wi = 0
+    while wi < len(global_words) {
+        bin.push_u32_le(global_words[wi])
+        wi += 1
+    }
+    wi = 0
+    while wi < len(func_words) {
+        bin.push_u32_le(func_words[wi])
+        wi += 1
+    }
+    Ok(bin)
+}
+
+// Independent Structural SPIR-V Binary Verifier (checks magic, word alignment, instruction framing, ID bound!)
+pub pure fn verify_spirv_binary(bin Bytes) Result[Int, Text] {
+    if bin.len() < 20 || (bin.len() % 4) != 0 {
+        return Err("spv-verify: invalid binary length")
+    }
+    if (bin.read_u32_le(0) as Int) != 0x07230203 {
+        return Err("spv-verify: bad SPIR-V magic")
+    }
+    let bound = bin.read_u32_le(12) as Int
+    if bound <= 1 {
+        return Err("spv-verify: invalid ID bound")
+    }
+    var pos = 20
+    var n_insts = 0
+    while pos < bin.len() {
+        let hdr = bin.read_u32_le(pos) as Int
+        let wc = (hdr >> 16) & 65535
+        if wc <= 0 || pos + wc * 4 > bin.len() {
+            return Err(f"spv-verify: malformed instruction word count {wc} at byte {pos}")
+        }
+        pos += wc * 4
+        n_insts += 1
+    }
+    Ok(n_insts)
+}
+
 @guard.ring2_optin
 pub pure fn emit_gpu_module(m ir.KirModule, backend GpuBackend) Result[GpuEmitOutput, Text] {
     match ir.verify_module(m) {
@@ -466,6 +757,26 @@ pub pure fn emit_gpu_module(m ir.KirModule, backend GpuBackend) Result[GpuEmitOu
             let msg = ve.message
             return Err(f"mod_simt: input KIR verification failed: {msg}")
         }
+    }
+
+    var kernels = 0
+    var barriers = 0
+    var shared_slots = 0
+
+    if backend == GpuBackend.SpirvBin {
+        let bin = emit_spirv_binary_module(m, kernels, barriers, shared_slots)?
+        if kernels <= 0 {
+            return Err("mod_simt: module contains no kernel functions")
+        }
+        discard verify_spirv_binary(bin)?
+        return Ok(GpuEmitOutput {
+                backend = backend,
+                kernel_count = kernels,
+                barrier_count = barriers,
+                shared_slots = shared_slots,
+                source = "",
+                binary = bin,
+        })
     }
 
     let tb = text.TextBuilder.new()
@@ -477,7 +788,11 @@ pub pure fn emit_gpu_module(m ir.KirModule, backend GpuBackend) Result[GpuEmitOu
             tb.push(f"// Kova Ring 2 SIMT (Apple Metal MSL) — module `{m.name}`\n")
             tb.push("#include <metal_stdlib>\nusing namespace metal;\n\n")
         }
-        GpuBackend.SpirvAsm => {
+        GpuBackend.CudaPtx => {
+            tb.push(f"// Kova Ring 2 SIMT (CUDA PTX) — module `{m.name}`\n")
+            tb.push(".version 8.0\n.target sm_80\n.address_size 64\n\n")
+        }
+        GpuBackend.SpirvAsm | GpuBackend.SpirvBin => {
             tb.push(f"; Kova Ring 2 SIMT (SPIR-V Assembly) — module `{m.name}`\n")
             tb.push("OpCapability Shader\nOpMemoryModel Logical GLSL450\n")
             tb.push("%void = OpTypeVoid\n%fn_void = OpTypeFunction %void\n")
@@ -487,9 +802,6 @@ pub pure fn emit_gpu_module(m ir.KirModule, backend GpuBackend) Result[GpuEmitOu
         }
     }
 
-    var kernels = 0
-    var barriers = 0
-    var shared_slots = 0
     var fi = 0
     while fi < len(m.funcs) {
         let f = m.funcs[fi]
@@ -498,7 +810,10 @@ pub pure fn emit_gpu_module(m ir.KirModule, backend GpuBackend) Result[GpuEmitOu
             match backend {
                 GpuBackend.Wgsl => { discard emit_wgsl_func(f, tb, barriers, shared_slots)? }
                 GpuBackend.Msl => { discard emit_msl_func(f, tb, barriers, shared_slots)? }
-                GpuBackend.SpirvAsm => { discard emit_spirv_asm_func(f, tb, barriers, shared_slots)? }
+                GpuBackend.CudaPtx => { discard emit_cuda_ptx_func(f, tb, barriers, shared_slots)? }
+                GpuBackend.SpirvAsm | GpuBackend.SpirvBin => {
+                    discard emit_spirv_asm_func(f, tb, barriers, shared_slots)?
+                }
             }
         }
         fi += 1
@@ -513,5 +828,6 @@ pub pure fn emit_gpu_module(m ir.KirModule, backend GpuBackend) Result[GpuEmitOu
             barrier_count = barriers,
             shared_slots = shared_slots,
             source = tb.finish(),
+            binary = Bytes.new(0),
     })
 }

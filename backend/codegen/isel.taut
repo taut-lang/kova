@@ -192,6 +192,8 @@ record FusionPlan {
     skip_inst   List[Bool]  // true iff instruction was 100% folded into its consumer(s)
     mem_base    List[Int32] // >= 0: fused base ValId for OP_LOAD / OP_STORE
     mem_disp    List[Int32] // fused byte offset for OP_LOAD / OP_STORE
+    mem_idx     List[Int32] // >= 0: fused index ValId for M_LOAD_IDX / M_STORE_IDX
+    mem_scale   List[Int32] // shift scale (0..=3) for M_LOAD_IDX / M_STORE_IDX
     alu_imm_op  List[Int32] // > 0: M_ADD_IMM / M_SUB_IMM / M_ADD_OVF_IMM / M_SUB_OVF_IMM
     alu_imm_v   List[Int32] // other operand ValId for fused immediate ALU
     alu_imm_k   List[Int32] // immediate constant value (0..=2047)
@@ -256,6 +258,8 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
     var skip_inst = List.filled(ni, false)
     var mem_base = List.filled(ni, -1i32)
     var mem_disp = List.filled(ni, 0i32)
+    var mem_idx = List.filled(ni, -1i32)
+    var mem_scale = List.filled(ni, 0i32)
     var alu_imm_op = List.filled(ni, 0i32)
     var alu_imm_v = List.filled(ni, -1i32)
     var alu_imm_k = List.filled(ni, 0i32)
@@ -319,17 +323,18 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
         i += 1
     }
 
-    // Pass 2: Addressing-mode fusion for `OP_LOAD` / `OP_STORE` of `OP_PTR_ADD(base, const_disp)`
+    // Pass 2: Addressing-mode fusion for `OP_LOAD` / `OP_STORE`:
+    //   2a) `OP_PTR_ADD(base, const_disp)` -> `[base + #disp]`
+    //   2b) `OP_PTR_ADD(base, shl(idx, k))` or `OP_PTR_ADD(base, idx)` -> `M_LOAD_IDX` / `M_STORE_IDX`
+    //       (`LDR/STR [Xn, Xm, LSL #2/#3]` on AArch64; SIB `[base + idx*scale]` on x86_64!)
+    let supports_idx_mem = arch == target.ARCH_AARCH64 || arch == target.ARCH_X86_64
     i = 0
     while i < ni {
         let ins = f.insts[i]
         let op = ir.inst_op(ins)
         if op == ir.OP_LOAD || op == ir.OP_STORE {
-            let nbytes = if op == ir.OP_LOAD {
-                ir.type_byte_size(ir.inst_ty(ins))
-            } else {
-                ir.type_byte_size(ir.inst_ty(f.insts[ins.arg1 as Int]))
-            }
+            let val_ty = if op == ir.OP_LOAD { ir.inst_ty(ins) } else { ir.inst_ty(f.insts[ins.arg1 as Int]) }
+            let nbytes = ir.type_byte_size(val_ty)
             let ptr_v = ins.arg0 as Int
             if ptr_v >= 0 && ptr_v < ni && ir.inst_op(f.insts[ptr_v]) == ir.OP_PTR_ADD {
                 let pa = f.insts[ptr_v]
@@ -339,6 +344,28 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                     mem_base[i] = pa.arg0
                     mem_disp[i] = disp as Int32
                     inc_use(fused_uses, ptr_v)
+                } else if supports_idx_mem
+                    && (nbytes == 4 || nbytes == 8)
+                    && (ir.inst_flags(ins) & ir.FLAG_VOLATILE) == 0
+                    && val_ty != ir.TY_V128
+                    && (total_uses[ptr_v] as Int) == 1
+                {
+                    let (ok_sh, sh) = match_single_use_shl(f, off_v, skip_inst, total_uses, 3)
+                    let a64_ok = arch != target.ARCH_AARCH64
+                        || (sh == 0 || (nbytes == 4 && sh == 2) || (nbytes == 8 && sh == 3))
+                    if ok_sh && a64_ok {
+                        mem_base[i] = pa.arg0
+                        mem_idx[i] = f.insts[off_v].arg0
+                        mem_scale[i] = sh as Int32
+                        skip_inst[off_v] = true
+                        inc_use(fused_uses, ptr_v)
+                        inc_use(fused_uses, f.insts[off_v].arg1 as Int)
+                    } else if off_v >= 0 && off_v < ni && ir.inst_ty(f.insts[off_v]) == ir.TY_I64 {
+                        mem_base[i] = pa.arg0
+                        mem_idx[i] = off_v as Int32
+                        mem_scale[i] = 0i32
+                        inc_use(fused_uses, ptr_v)
+                    }
                 }
             }
         }
@@ -354,7 +381,11 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
             && (fused_uses[i] as Int) == (total_uses[i] as Int)
         {
             skip_inst[i] = true
-            inc_use(fused_uses, ins.arg1 as Int)
+            let off_v = ins.arg1 as Int
+            let (ok_c, _) = small_const_val(f, off_v)
+            if ok_c {
+                inc_use(fused_uses, off_v)
+            }
         }
         i += 1
     }
@@ -504,6 +535,8 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
         skip_inst = skip_inst,
         mem_base = mem_base,
         mem_disp = mem_disp,
+        mem_idx = mem_idx,
+        mem_scale = mem_scale,
         alu_imm_op = alu_imm_op,
         alu_imm_v = alu_imm_v,
         alu_imm_k = alu_imm_k,
@@ -778,15 +811,38 @@ pub pure fn select_func_with_opts(
                 }
                 ir.OP_LOAD => {
                     let nbytes = ir.type_byte_size(ty)
-                    let base_v = if (fplan.mem_base[idx] as Int) >= 0 { fplan.mem_base[idx] as Int } else { a0 }
-                    let disp = fplan.mem_disp[idx] as Int
-                    mf.emit(mir.make_mir(target.M_LOAD, idx, base_v, -1, nbytes, disp))
+                    if (fplan.mem_idx[idx] as Int) >= 0 {
+                        mf.emit(mir.make_mir(
+                                target.M_LOAD_IDX,
+                                idx,
+                                fplan.mem_base[idx] as Int,
+                                fplan.mem_idx[idx] as Int,
+                                nbytes,
+                                fplan.mem_scale[idx] as Int
+                        ))
+                    } else {
+                        let base_v = if (fplan.mem_base[idx] as Int) >= 0 { fplan.mem_base[idx] as Int } else { a0 }
+                        let disp = fplan.mem_disp[idx] as Int
+                        mf.emit(mir.make_mir(target.M_LOAD, idx, base_v, -1, nbytes, disp))
+                    }
                 }
                 ir.OP_STORE => {
                     let nbytes = ir.type_byte_size(ir.inst_ty(f.insts[a1]))
-                    let base_v = if (fplan.mem_base[idx] as Int) >= 0 { fplan.mem_base[idx] as Int } else { a0 }
-                    let disp = fplan.mem_disp[idx] as Int
-                    mf.emit(mir.make_mir(target.M_STORE, -1, base_v, a1, nbytes, disp))
+                    if (fplan.mem_idx[idx] as Int) >= 0 {
+                        let pack_sz_sc = ((nbytes & 15) << 4) | ((fplan.mem_scale[idx] as Int) & 15)
+                        mf.emit(mir.make_mir(
+                                target.M_STORE_IDX,
+                                -1,
+                                fplan.mem_base[idx] as Int,
+                                fplan.mem_idx[idx] as Int,
+                                a1,
+                                pack_sz_sc
+                        ))
+                    } else {
+                        let base_v = if (fplan.mem_base[idx] as Int) >= 0 { fplan.mem_base[idx] as Int } else { a0 }
+                        let disp = fplan.mem_disp[idx] as Int
+                        mf.emit(mir.make_mir(target.M_STORE, -1, base_v, a1, nbytes, disp))
+                    }
                 }
                 ir.OP_BARRIER => {
                     mf.emit(mir.make_mir(target.M_BARRIER, -1, -1, -1, extra, 0))
