@@ -1,0 +1,638 @@
+// cli_compile.taut — `kova` CLI Compilation, Direct Executable Linking & C Header Commands
+// Shares helpers (`load_and_verify`, `kova_os_chmod_exec`) with sibling `main.taut` (D-26 root package).
+
+import std.os.io
+import std.os.fs
+import std.ffi
+import std.time
+import ir
+import opt
+import abi
+import target
+import target.aarch64
+import target.riscv32
+import target.xtensa
+import backend.mir
+import backend.pipeline
+import backend.obj
+import backend.link
+
+fn cmd_emit_obj(in_path Text, out_path Text) Int {
+    let t0 = time.monotonic_ns()
+    let m = match load_and_verify(in_path) {
+        Ok(mod_v) => mod_v
+        Err(msg) => {
+            io.eprintln(f"ERR {in_path}: {msg}")
+            return 1
+        }
+    }
+    let em = match pipeline.compile_module_aarch64(m) {
+        Ok(e) => e
+        Err(msg) => {
+            io.eprintln(f"COMPILE ERR {in_path}: {msg}")
+            return 1
+        }
+    }
+    let obj_bytes = obj.write_macho_arm64_object(em)
+    match fs.write_bytes(out_path, obj_bytes) {
+        Ok(n) => {
+            let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+            let code_b = em.code.len()
+            let nf = len(em.fn_names)
+            io.println(f"EMIT-OBJ {in_path} -> {out_path} ({n} bytes Mach-O arm64, __text={code_b}B, syms={nf}, {dt_ms:.3f}ms)")
+            0
+        }
+        Err(e) => {
+            let emsg = e.message()
+            io.eprintln(f"ERR write `{out_path}`: {emsg}")
+            1
+        }
+    }
+}
+
+pure fn build_dwarf_for_module(
+    in_path Text,
+    work_m ir.KirModule,
+    em mir.EmittedModule,
+    is_aarch64 Bool
+) Result[obj.VerifiedDwarfBundle, Text] {
+    let cb = em.code.len()
+    var dwu = obj.UnsealedDwarfUnit.new(in_path, is_aarch64)
+    var di = 0
+    while di < len(em.fn_names) {
+        let fname = em.fn_names[di]
+        let s_pc = em.fn_offsets[di] as Int
+        let e_pc = if di + 1 < len(em.fn_offsets) { em.fn_offsets[di + 1] as Int } else { cb }
+        if e_pc > s_pc {
+            var pnames List[Text] = []
+            let fidx = work_m.find_func(fname)
+            if fidx >= 0 {
+                var pi = 0
+                while pi < len(work_m.funcs[fidx].param_tys) {
+                    pnames.push(f"arg{pi}")
+                    pi += 1
+                }
+            }
+            dwu.add_func_with_params(fname, s_pc, e_pc - s_pc, 1 + di * 8, pnames)
+        }
+        di += 1
+    }
+    dwu.seal(cb)
+}
+
+fn cmd_compile(in_path Text, target_name Text, out_path Text, extra_flags List[Text]) Int {
+    let t0 = time.monotonic_ns()
+    let m = match load_and_verify(in_path) {
+        Ok(v) => v
+        Err(msg) => {
+            io.eprintln(f"ERR {in_path}: {msg}")
+            return 1
+        }
+    }
+    var do_opt = false
+    var opt_size = false
+    var with_debug = false
+    var target_pack_path = ""
+    var jobs = 0 // 0 = auto (up to 8 parallel worker threads for modules with >= 16 functions)
+    var fi = 0
+    while fi < len(extra_flags) {
+        match extra_flags[fi] {
+            "-O2" => { do_opt = true }
+            "-Oz" => {
+                do_opt = true
+                opt_size = true
+            }
+            "--debug" | "-g" => { with_debug = true }
+            "-j1" | "--jobs=1" => { jobs = 1 }
+            "-j2" | "--jobs=2" => { jobs = 2 }
+            "-j4" | "--jobs=4" => { jobs = 4 }
+            "-j8" | "--jobs=8" => { jobs = 8 }
+            "--target-pack" => {
+                if fi + 1 < len(extra_flags) {
+                    target_pack_path = extra_flags[fi + 1]
+                    fi += 1
+                }
+            }
+            _ => {}
+        }
+        fi += 1
+    }
+    let work_m = if do_opt {
+        match opt.optimize_module(m, opt_size) {
+            Ok((om, _)) => om
+            Err(e) => {
+                io.eprintln(f"OPT ERR: {e}")
+                return 1
+            }
+        }
+    } else {
+        m
+    }
+
+    var out_bytes = Bytes.new(0)
+    var summary = ""
+
+    if target_pack_path != "" {
+        let raw_tp = match fs.read_bytes(target_pack_path) {
+            Ok(b) => b
+            Err(e) => {
+                let emsg = e.message()
+                io.eprintln(f"TARGET-PACK READ ERR `{target_pack_path}`: {emsg}")
+                return 1
+            }
+        }
+        let tp = match target.decode_target_pack(raw_tp) {
+            Ok(p) => p
+            Err(e) => {
+                io.eprintln(f"TARGET-PACK DECODE ERR `{target_pack_path}`: {e}")
+                return 1
+            }
+        }
+        let em = match pipeline.compile_module_with_pack(work_m, tp, jobs) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (pack={tp.name}): {e}")
+                return 1
+            }
+        }
+        let cb = em.code.len()
+        match tp.arch_id as Int {
+            target.ARCH_AARCH64 => {
+                out_bytes = if target_name == "aarch64-linux" {
+                    obj.write_elf64_object(em, obj.EM_AARCH64)
+                } else {
+                    obj.write_macho_arm64_object(em)
+                }
+            }
+            target.ARCH_X86_64 => {
+                out_bytes = if tp.name == "x86_64-win64" || target_name == "x86_64-windows" {
+                    obj.write_coff_object(em, obj.IMAGE_FILE_MACHINE_AMD64)
+                } else {
+                    obj.write_elf64_object(em, obj.EM_X86_64)
+                }
+            }
+            target.ARCH_RISCV32 => {
+                out_bytes = obj.write_elf32_object(em, obj.EM_RISCV, 0)
+            }
+            target.ARCH_RISCV64 => {
+                out_bytes = obj.write_elf64_object(em, obj.EM_RISCV)
+            }
+            target.ARCH_XTENSA => {
+                out_bytes = obj.write_elf32_object(em, obj.EM_XTENSA, 0x300)
+            }
+            _ => {
+                io.eprintln(f"TARGET-PACK ERR: unsupported arch_id {tp.arch_id}")
+                return 1
+            }
+        }
+        summary = f"Dynamic .ktpk `{tp.name}` (feat=0x{tp.caps.feat_bits}, .text={cb}B)"
+    } else if target_name == "aarch64" || target_name == "aarch64-macos" {
+        let em = match pipeline.compile_module_aarch64_par(work_m, jobs) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (aarch64): {e}")
+                return 1
+            }
+        }
+        let cb = em.code.len()
+        if with_debug && len(em.fn_names) > 0 && cb > 0 {
+            match build_dwarf_for_module(in_path, work_m, em, true) {
+                Ok(vdw) => {
+                    out_bytes = obj.write_macho_arm64_object_with_dwarf(em, vdw)
+                    summary = f"Mach-O arm64 + DWARF v4 (__text={cb}B, funcs={vdw.func_count})"
+                }
+                Err(de) => {
+                    io.eprintln(f"DWARF ERR: {de}")
+                    return 1
+                }
+            }
+        } else {
+            out_bytes = obj.write_macho_arm64_object(em)
+            summary = f"Mach-O arm64 (__text={cb}B)"
+        }
+    } else if target_name == "aarch64-linux" {
+        let em = match pipeline.compile_module_aarch64_par(work_m, jobs) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (aarch64-linux): {e}")
+                return 1
+            }
+        }
+        let cb = em.code.len()
+        if with_debug && len(em.fn_names) > 0 && cb > 0 {
+            match build_dwarf_for_module(in_path, work_m, em, true) {
+                Ok(vdw) => {
+                    out_bytes = obj.write_elf64_object_with_dwarf(em, obj.EM_AARCH64, vdw)
+                    summary = f"ELF64 AArch64 + DWARF v4 (.text={cb}B, funcs={vdw.func_count})"
+                }
+                Err(de) => {
+                    io.eprintln(f"DWARF ERR: {de}")
+                    return 1
+                }
+            }
+        } else {
+            out_bytes = obj.write_elf64_object(em, obj.EM_AARCH64)
+            summary = f"ELF64 AArch64 (.text={cb}B)"
+        }
+    } else if target_name == "x86_64" || target_name == "x86_64-linux" {
+        let em = match pipeline.compile_module_x64_par(work_m, false, jobs) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (x86_64-linux): {e}")
+                return 1
+            }
+        }
+        let cb = em.code.len()
+        if with_debug && len(em.fn_names) > 0 && cb > 0 {
+            match build_dwarf_for_module(in_path, work_m, em, false) {
+                Ok(vdw) => {
+                    out_bytes = obj.write_elf64_object_with_dwarf(em, obj.EM_X86_64, vdw)
+                    summary = f"ELF64 x86_64 SysV + DWARF v4 (.text={cb}B, funcs={vdw.func_count})"
+                }
+                Err(de) => {
+                    io.eprintln(f"DWARF ERR: {de}")
+                    return 1
+                }
+            }
+        } else {
+            out_bytes = obj.write_elf64_object(em, obj.EM_X86_64)
+            summary = f"ELF64 x86_64 SysV (.text={cb}B)"
+        }
+    } else if target_name == "x86_64-windows" || target_name == "win64" {
+        let em = match pipeline.compile_module_x64_par(work_m, true, jobs) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (x86_64-windows): {e}")
+                return 1
+            }
+        }
+        let cb = em.code.len()
+        if with_debug {
+            out_bytes = obj.write_coff_object_with_seh(em, obj.IMAGE_FILE_MACHINE_AMD64)
+            summary = f"PE-COFF AMD64 .obj + SEH .pdata/.xdata (.text={cb}B)"
+        } else {
+            out_bytes = obj.write_coff_object(em, obj.IMAGE_FILE_MACHINE_AMD64)
+            summary = f"PE-COFF AMD64 .obj (.text={cb}B)"
+        }
+    } else if target_name == "riscv32" || target_name == "riscv32im" {
+        let em = match pipeline.compile_module_rv32(work_m, false, false) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (riscv32): {e}")
+                return 1
+            }
+        }
+        out_bytes = obj.write_elf32_object(em, obj.EM_RISCV, 0)
+        let cb = em.code.len()
+        summary = f"ELF32 RISC-V 32IM (.text={cb}B)"
+    } else if target_name == "riscv64" || target_name == "riscv64gc" || target_name == "riscv64-linux" {
+        let em = match pipeline.compile_module_rv64_par(work_m, jobs) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (riscv64): {e}")
+                return 1
+            }
+        }
+        out_bytes = obj.write_elf64_object(em, obj.EM_RISCV)
+        let cb = em.code.len()
+        summary = f"ELF64 RISC-V 64GC (.text={cb}B)"
+    } else if target_name == "xtensa" || target_name == "xtensa-esp32" || target_name == "esp32s3" {
+        let xr = match pipeline.compile_module_xtensa(work_m, false, false) {
+            Ok(r) => r
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (xtensa): {e}")
+                return 1
+            }
+        }
+        out_bytes = obj.write_elf32_object(xr.em, obj.EM_XTENSA, 0)
+        let cb = xr.em.code.len()
+        let lp = xr.litpool_uses
+        let dn = xr.density_compressed
+        let wc = xr.windowed_calls
+        summary = f"ELF32 Xtensa ESP32-S3 (.text={cb}B, L32R={lp}, density16={dn}, CALL8={wc})"
+    } else if target_name == "wasm32" || target_name == "wasm" {
+        out_bytes = match pipeline.compile_module_wasm(work_m, false, false) {
+            Ok(b) => b
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (wasm32): {e}")
+                return 1
+            }
+        }
+        summary = "Ring 2 WebAssembly v1 (.wasm)"
+    } else {
+        io.eprintln(f"ERR unknown target `{target_name}` (expected: aarch64|aarch64-linux|x86_64-linux|x86_64-windows|riscv32|riscv64|xtensa|wasm32)")
+        return 1
+    }
+
+    match fs.write_bytes(out_path, out_bytes) {
+        Ok(n) => {
+            let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+            io.println(f"COMPILE {in_path} -> {out_path} ({n}B {summary}, {dt_ms:.3f}ms)")
+            0
+        }
+        Err(e) => {
+            let emsg = e.message()
+            io.eprintln(f"ERR write `{out_path}`: {emsg}")
+            1
+        }
+    }
+}
+
+fn cmd_exe(in_path Text, target_name Text, out_path Text, extra List[Text]) Int {
+    let t0 = time.monotonic_ns()
+    let m = match load_and_verify(in_path) {
+        Ok(v) => v
+        Err(msg) => {
+            io.eprintln(f"ERR {in_path}: {msg}")
+            return 1
+        }
+    }
+    var do_opt = true
+    var opt_size = false
+    var entry_fn = if m.find_func("taut_main") >= 0 { "taut_main" } else { "main" }
+    var print_ret = false
+    var ext_paths List[Text] = []
+    var i = 0
+    while i < len(extra) {
+        let a = extra[i]
+        if a == "-O0" {
+            do_opt = false
+        } else if a == "-Oz" {
+            do_opt = true
+            opt_size = true
+        } else if a == "-O2" {
+            do_opt = true
+            opt_size = false
+        } else if a == "--print-ret" {
+            print_ret = true
+        } else if a == "--entry" && i + 1 < len(extra) {
+            entry_fn = extra[i + 1]
+            i += 1
+        } else if a == "--ext" && i + 1 < len(extra) {
+            ext_paths.push(extra[i + 1])
+            i += 1
+        }
+        i += 1
+    }
+
+    var ext_objs List[link.ExtractedObject] = []
+    var ei = 0
+    while ei < len(ext_paths) {
+        let ep = ext_paths[ei]
+        let raw = match fs.read_bytes(ep) {
+            Ok(b) => b
+            Err(e) => {
+                let em = e.message()
+                io.eprintln(f"EXE ERR read --ext `{ep}`: {em}")
+                return 1
+            }
+        }
+        let extracted = match link.extract_external_file(ep, raw) {
+            Ok(xs) => xs
+            Err(e) => {
+                io.eprintln(f"EXE ERR parse --ext `{ep}`: {e}")
+                return 1
+            }
+        }
+        var ej = 0
+        while ej < len(extracted) {
+            ext_objs.push(extracted[ej])
+            ej += 1
+        }
+        ei += 1
+    }
+
+    let entry_idx = m.find_func(entry_fn)
+    if entry_idx < 0 {
+        io.eprintln(f"EXE ERR: entry function `@{entry_fn}` not found in `{in_path}`")
+        return 1
+    }
+    let entry_returns_unit = len(m.funcs[entry_idx].ret_tys) == 0
+
+    let work_m = if do_opt {
+        match opt.optimize_module(m, opt_size) {
+            Ok((om, _)) => om
+            Err(e) => {
+                io.eprintln(f"OPT ERR: {e}")
+                return 1
+            }
+        }
+    } else {
+        m
+    }
+
+    var exe_bytes = Bytes.new(0)
+    var summary = ""
+    let ext_note = if len(ext_objs) > 0 { f" + {len(ext_objs)} merged ext obj(s)" } else { "" }
+    if target_name == "aarch64" || target_name == "aarch64-macos" {
+        let em0 = match pipeline.compile_module_aarch64(work_m) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (aarch64): {e}")
+                return 1
+            }
+        }
+        let em = match link.merge_emitted_with_external_objects(em0, ext_objs, true) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"EXT LINK ERR (aarch64): {e}")
+                return 1
+            }
+        }
+        let signed = match link.write_macho_arm64_executable(
+            em,
+            entry_fn,
+            "kova_bin",
+            print_ret,
+            entry_returns_unit
+        ) {
+            Ok(s) => s
+            Err(e) => {
+                io.eprintln(f"EXE LINK ERR (macho): {e}")
+                return 1
+            }
+        }
+        exe_bytes = signed.bytes
+        let cs = signed.code_slots
+        summary = f"Mach-O arm64 MH_EXECUTE (ad-hoc SHA-256 signed, {cs} pages{ext_note}, ZERO cc/ld/codesign)"
+    } else if target_name == "aarch64-linux" {
+        let em0 = match pipeline.compile_module_aarch64(work_m) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (aarch64-linux): {e}")
+                return 1
+            }
+        }
+        let em = match link.merge_emitted_with_external_objects(em0, ext_objs, true) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"EXT LINK ERR (aarch64-linux): {e}")
+                return 1
+            }
+        }
+        exe_bytes = match link.write_elf64_executable(em, obj.EM_AARCH64, entry_fn, print_ret, entry_returns_unit) {
+            Ok(b) => b
+            Err(e) => {
+                io.eprintln(f"EXE LINK ERR (elf64-a64): {e}")
+                return 1
+            }
+        }
+        summary = f"ELF64 AArch64 static ET_EXEC ({ext_note}ZERO cc/ld)"
+    } else if target_name == "x86_64" || target_name == "x86_64-linux" {
+        let em0 = match pipeline.compile_module_x64(work_m, false, false, false) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (x86_64-linux): {e}")
+                return 1
+            }
+        }
+        let em = match link.merge_emitted_with_external_objects(em0, ext_objs, false) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"EXT LINK ERR (x86_64-linux): {e}")
+                return 1
+            }
+        }
+        exe_bytes = match link.write_elf64_executable(em, obj.EM_X86_64, entry_fn, print_ret, entry_returns_unit) {
+            Ok(b) => b
+            Err(e) => {
+                io.eprintln(f"EXE LINK ERR (elf64-x64): {e}")
+                return 1
+            }
+        }
+        summary = f"ELF64 x86_64 static ET_EXEC ({ext_note}ZERO cc/ld)"
+    } else if target_name == "riscv64" || target_name == "riscv64-linux" {
+        let em = match pipeline.compile_module_rv64(work_m, false, false) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (riscv64-linux): {e}")
+                return 1
+            }
+        }
+        exe_bytes = match link.write_elf64_executable(em, obj.EM_RISCV, entry_fn, print_ret, entry_returns_unit) {
+            Ok(b) => b
+            Err(e) => {
+                io.eprintln(f"EXE LINK ERR (elf64-rv64): {e}")
+                return 1
+            }
+        }
+        summary = "ELF64 RV64GC static ET_EXEC (16-bit RVC + LP64D, ZERO cc/ld)"
+    } else if target_name == "x86_64-windows" || target_name == "win64" {
+        let em0 = match pipeline.compile_module_x64(work_m, true, false, false) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"COMPILE ERR (x86_64-windows): {e}")
+                return 1
+            }
+        }
+        let em = match link.merge_emitted_with_external_objects(em0, ext_objs, false) {
+            Ok(e) => e
+            Err(e) => {
+                io.eprintln(f"EXT LINK ERR (x86_64-windows): {e}")
+                return 1
+            }
+        }
+        exe_bytes = match link.write_pe64_x64_executable(em, entry_fn) {
+            Ok(b) => b
+            Err(e) => {
+                io.eprintln(f"EXE LINK ERR (pe64): {e}")
+                return 1
+            }
+        }
+        summary = f"PE32+ AMD64 .exe ({ext_note}ZERO MSVC/lld)"
+    } else {
+        io.eprintln(f"EXE ERR: unsupported direct-executable target `{target_name}`")
+        return 1
+    }
+
+    match fs.write_bytes(out_path, exe_bytes) {
+        Ok(n) => {
+            let _rc = ffi.with_text_cstr(out_path, |cptr, _n| {
+                    unsafe { kova_os_chmod_exec(cptr) }
+            })
+            let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+            io.println(f"EXE {in_path} -> {out_path} ({n}B {summary}, {dt_ms:.3f}ms)")
+            0
+        }
+        Err(e) => {
+            let emsg = e.message()
+            io.eprintln(f"ERR write `{out_path}`: {emsg}")
+            1
+        }
+    }
+}
+
+fn cmd_link(target_name Text, out_path Text, in_paths List[Text]) Int {
+    let t0 = time.monotonic_ns()
+    var mods List[ir.KirModule] = []
+    var i = 0
+    while i < len(in_paths) {
+        let pth = in_paths[i]
+        let m = match load_and_verify(pth) {
+            Ok(v) => v
+            Err(msg) => {
+                io.eprintln(f"ERR {pth}: {msg}")
+                return 1
+            }
+        }
+        mods.push(m)
+        i += 1
+    }
+    let lr = match link.link_modules(mods, target_name, true, true) {
+        Ok(r) => r
+        Err(e) => {
+            io.eprintln(f"LINK ERR: {e}")
+            return 1
+        }
+    }
+    match fs.write_bytes(out_path, lr.object_bytes) {
+        Ok(n) => {
+            let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+            let fmt = lr.format_name
+            let cb = lr.code_bytes
+            let ts = lr.total_symbols
+            let ub = lr.unique_bodies
+            let icf = lr.icf_folded_count
+            io.println(f"LINK -> {out_path} ({n}B {fmt}, .text={cb}B, syms={ts}, unique_bodies={ub}, icf_folded={icf}, {dt_ms:.3f}ms)")
+            var li = 0
+            while li < len(lr.link_map) {
+                let e = lr.link_map[li]
+                let sn = e.symbol_name
+                let cn = e.canonical_name
+                let off = e.byte_offset
+                let hp = e.hash_prefix
+                if e.is_icf_alias {
+                    io.println(f"  [ICF] @{sn} -> @{cn} @ +{off}B (sha256={hp})")
+                } else {
+                    io.println(f"  [SYM] @{sn} @ +{off}B (sha256={hp})")
+                }
+                li += 1
+            }
+            0
+        }
+        Err(e) => {
+            let emsg = e.message()
+            io.eprintln(f"ERR write `{out_path}`: {emsg}")
+            1
+        }
+    }
+}
+
+fn cmd_emit_header(in_path Text, target_name Text) Int {
+    let m = match load_and_verify(in_path) {
+        Ok(v) => v
+        Err(msg) => {
+            io.eprintln(f"ERR {in_path}: {msg}")
+            return 1
+        }
+    }
+    let p = if target_name == "riscv32" {
+        match riscv32.compose_riscv32im_pack() { Ok(v) => v, Err(e) => { io.eprintln(e); return 1 } }
+    } else if target_name == "xtensa" || target_name == "esp32s3" {
+        match xtensa.compose_xtensa_esp32s3_pack() { Ok(v) => v, Err(e) => { io.eprintln(e); return 1 } }
+    } else {
+        aarch64.build_aarch64_pack()
+    }
+    io.print(abi.emit_c_header(m, [], p))
+    0
+}

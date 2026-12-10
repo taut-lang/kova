@@ -1,0 +1,245 @@
+// backend/codegen/sched.taut — Layer 3A.6: Pre-RA Basic-Block List Instruction Scheduler
+// Reorders pure non-trapping MIR windows (`3 <= m <= 32`) within each basic block using
+// exact RAW/WAR/WAW 32-bit dependency masks and critical-path latency priorities to hide
+// multi-cycle ALU/FP latencies (`M_FDIV`/`M_FMUL`/`M_MUL`/`M_MADD`/`M_FADD`).
+// Never reorders across traps (`*_OVF`, `M_SDIV`/`M_UDIV`), memory, atomics, calls, or branches!
+// Runs BEFORE Register Allocation so Track-C Kildall Post-RA verification audits every result!
+
+import target
+import backend.mir
+import guard
+
+pure fn is_schedulable_pure_op(op Int) Bool {
+    match op {
+        target.M_MOV_IMM
+            | target.M_COPY
+            | target.M_ADD
+            | target.M_ADD_IMM
+            | target.M_ADD_SHL
+            | target.M_SUB
+            | target.M_SUB_IMM
+            | target.M_SUB_SHL
+            | target.M_MUL
+            | target.M_MADD
+            | target.M_NEG
+            | target.M_AND
+            | target.M_OR
+            | target.M_XOR
+            | target.M_SHL
+            | target.M_LSHR
+            | target.M_ASHR
+            | target.M_ICMP_SET
+            | target.M_SELECT
+            | target.M_ZEXT..=target.M_TRUNC
+            | target.M_CLZ..=target.M_RBIT
+            | target.M_SLOT_ADDR
+            | target.M_SYM_ADDR
+            | target.M_FADD..=target.M_FTRUNC => true
+        _ => false
+    }
+}
+
+pure fn sched_op_latency(op Int) Int {
+    match op {
+        target.M_FDIV => 10
+        target.M_FMUL | target.M_MUL | target.M_MADD => 4
+        target.M_FADD | target.M_FSUB | target.M_SITOFP..=target.M_FTRUNC => 3
+        target.M_ADD_SHL | target.M_SUB_SHL | target.M_SELECT | target.M_FCMP_SET => 2
+        _ => 1
+    }
+}
+
+pure fn pure_inst_reads(ins mir.MirInst, v Int) Bool {
+    if v < 0 {
+        return false
+    }
+    let op = ins.op as Int
+    if mir.mir_reads_no_vregs(op) {
+        return false
+    }
+    if (ins.src0 as Int) == v || (ins.src1 as Int) == v {
+        return true
+    }
+    if (op == target.M_SELECT || op == target.M_MADD) && (ins.aux0 as Int) == v {
+        return true
+    }
+    false
+}
+
+pure fn schedule_window(insts List[mir.MirInst], win_st Int, m Int) List[mir.MirInst]
+    requires 0 <= win_st && 1 <= m && m <= 32 && win_st + m <= len(insts)
+{
+    var lats = List.filled(m, 1i32)
+    var has_long = false
+    var i = 0
+    while i < m {
+        let lat = sched_op_latency(insts[win_st + i].op as Int)
+        lats[i] = lat as Int32
+        if lat > 1 {
+            has_long = true
+        }
+        i += 1
+    }
+    if !has_long {
+        var unchanged List[mir.MirInst] = []
+        i = 0
+        while i < m {
+            unchanged.push(insts[win_st + i])
+            i += 1
+        }
+        return unchanged
+    }
+
+    // Build exact RAW / WAR / WAW dependency bitmasks (`deps[j]` bit `i` = `i` must precede `j`)
+    var deps = List.filled(m, 0)
+    var raw_deps = List.filled(m, 0)
+    i = 0
+    while i < m {
+        let ii = insts[win_st + i]
+        let di = ii.dst as Int
+        var j = i + 1
+        while j < m {
+            let ij = insts[win_st + j]
+            let dj = ij.dst as Int
+            let is_raw = di >= 0 && pure_inst_reads(ij, di)
+            let is_war = dj >= 0 && pure_inst_reads(ii, dj)
+            let is_waw = di >= 0 && dj >= 0 && di == dj
+            if is_raw || is_war || is_waw {
+                let bit = 1 << i
+                deps[j] = deps[j] | bit
+                if is_raw {
+                    raw_deps[j] = raw_deps[j] | bit
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    // Bottom-up critical path priority: `prio[i] = lat[i] + max_{i -> j} prio[j]`
+    var prio = List.filled(m, 0i32)
+    i = m - 1
+    while i >= 0 {
+        let bit = 1 << i
+        var best_succ = 0
+        var j = i + 1
+        while j < m {
+            if (deps[j] & bit) != 0 && (prio[j] as Int) > best_succ {
+                best_succ = prio[j] as Int
+            }
+            j += 1
+        }
+        prio[i] = ((lats[i] as Int) + best_succ) as Int32
+        i -= 1
+    }
+
+    // Forward list scheduling: prefer ready & non-stalled -> highest critical-path priority -> program order
+    var scheduled = List.filled(m, false)
+    var ready_cyc = List.filled(m, 0i32)
+    var rem_deps = deps
+    var out List[mir.MirInst] = []
+    var cur_cyc = 0
+    var step = 0
+    while step < m {
+        var best = -1
+        var best_stalled = true
+        var best_prio = -1
+        var c = 0
+        while c < m {
+            if !scheduled[c] && rem_deps[c] == 0 {
+                let stalled = (ready_cyc[c] as Int) > cur_cyc
+                let p_val = prio[c] as Int
+                let take = if best < 0 {
+                    true
+                } else if best_stalled && !stalled {
+                    true
+                } else if !best_stalled && stalled {
+                    false
+                } else {
+                    p_val > best_prio
+                }
+                if take {
+                    best = c
+                    best_stalled = stalled
+                    best_prio = p_val
+                }
+            }
+            c += 1
+        }
+        if best < 0 {
+            break
+        }
+        scheduled[best] = true
+        out.push(insts[win_st + best])
+        let clear_mask = ~(1 << best)
+        let b_lat = lats[best] as Int
+        let b_bit = 1 << best
+        var j = best + 1
+        while j < m {
+            if (rem_deps[j] & b_bit) != 0 {
+                rem_deps[j] = rem_deps[j] & clear_mask
+                let dep_cyc = if (raw_deps[j] & b_bit) != 0 { cur_cyc + b_lat } else { cur_cyc + 1 }
+                if dep_cyc > (ready_cyc[j] as Int) {
+                    ready_cyc[j] = dep_cyc as Int32
+                }
+            }
+            j += 1
+        }
+        // Also clear any backward edges (none exist since DAG edges are strictly i < j)
+        cur_cyc += 1
+        step += 1
+    }
+    out
+}
+
+@guard.ring0_pass
+@guard.codegen_pass
+pub pure fn schedule_func(mf mir.MirFunc) mir.MirFunc {
+    if mf.is_extern || len(mf.blocks) == 0 {
+        return mf
+    }
+    var out = mir.MirFunc.new(mf.name, mf.cc, mf.param_count, mf.ret_count)
+    out.vreg_count = mf.vreg_count
+    out.vreg_class = mf.vreg_class
+    out.imms = mf.imms
+    out.arg_pool = mf.arg_pool
+    out.local_stack_bytes = mf.local_stack_bytes
+
+    var b = 0
+    while b < len(mf.blocks) {
+        let blk = mf.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        discard out.add_block()
+
+        var k = 0
+        while k < ic {
+            if is_schedulable_pure_op(mf.insts[st + k].op as Int) {
+                var wlen = 0
+                while k + wlen < ic && wlen < 32 && is_schedulable_pure_op(mf.insts[st + k + wlen].op as Int) {
+                    wlen += 1
+                }
+                if wlen >= 3 && st + k >= 0 && st + k + wlen <= len(mf.insts) {
+                    let reordered = schedule_window(mf.insts, st + k, wlen)
+                    var ri = 0
+                    while ri < len(reordered) {
+                        out.emit(reordered[ri])
+                        ri += 1
+                    }
+                } else {
+                    var ri = 0
+                    while ri < wlen {
+                        out.emit(mf.insts[st + k + ri])
+                        ri += 1
+                    }
+                }
+                k += wlen
+            } else {
+                out.emit(mf.insts[st + k])
+                k += 1
+            }
+        }
+        b += 1
+    }
+    out
+}
