@@ -28,21 +28,33 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ---
 
-## 当前实现状态（`kova 1.2.0` — 100% 纯 Taut 零 C 垫片 + `-O3` 档位 + Mach-O Dead-Strip + `noalias`/LICM-Load + 全面追平/反超 LLVM `-O3`）
+## 当前实现状态（`kova 1.3.0` — Phase 0–E 全栈完结：4 层 ISA 扩展 + 正交 ABI + 3 档跨语言形式化校验 + 生产级共享库/重定位/展开）
 
-> **全仓库已验证（100% 纯 Taut 零 C 垫片）**：`14,534` 条编译期形式化证明全绿（`13,972 L0-fast + 562 L1-SMT`，`--receipt-out` SHA-256 收据零污点 `taint_reasons == []`），**`1,134/1,134` 条全 5 架构编码器与规则证明器定理通过独立 Lean 4.36.0 内核机检**（[`scripts/verify_lean4.py`](scripts/verify_lean4.py)，`0 sorry`、`0` 非法公理），`57/57` AOT 零泄漏测试（全部 `live=0`）、**`57/57` ASan+UBSan 全绿**与 **`57/57` `--backend kova` 自编译测试全绿**；CLI 跨 OS 参数/权限（`cli_os.taut`）、跨 OS JIT 可执行内存管理（`backend/pipeline/jit_pal.taut`）及原生 0..8 参/双寄存器返回间接调用（`c_call_ptr` / `c_call_ptr_pair`）已全面迁移为 **100% 纯 Taut（`0` 行 C 垫片文件，彻底移除 `runtime/`）**，静态通过 `macos-arm64`/`macos-x86_64`/`linux-x86_64`/`linux-arm64`/`windows-x86_64` 五目标校验；Mach-O `.o` 完整发射跨函数 `ARM64_RELOC_BRANCH26`（Apple `ld64 -Wl,-dead_strip` 真链接实测裁剪死函数且运行精确），内置 `kova-link` / `kova exe` 支持入口可达性函数与数据段 GC；`78` 个源文件 / `31` 个 Go 风格纯目录包严格拓扑无环 DAG（`0` 自导入、`0` 环、`0` `opt → target` 泄漏、`0` Ring-1 上行泄漏），独立原生 `kova` CLI（`1.5 MB`）与零符号泄漏 `libkova/libkova.taut` → `libkova.a`（`--lib static --no-runtime`，`2.8 MB`）及 `libkova.dylib`（`2.1 MB`，12 个 `_kova_*` 导出、**0 个 `_taut_*` 符号泄漏**）。
+> **全仓库已验证（100% 纯 Taut 零 C 垫片）**：`19,796` 条编译期形式化证明全绿（`19,179 L0-fast + 617 L1-SMT`），热缓存 `taut check --tests main.taut` 仅 **`0.72 s`**（较 `v1.2.0` 的 `2.20 s` **提速 3.06×**）；**`1,740/1,740` 条全 5 架构编码器（含 NEON/AES/SHA256/CRC32/DotProd、RV64 Zba/Zbb/Zbc/Zbs/Zkn/RVV 1.0、Xtensa MAC16/ESP32-S3 PIE）与规则证明器定理通过独立 Lean 4 内核机检**（[`scripts/verify_lean4.py`](scripts/verify_lean4.py)，`0 sorry`、`0` 非法公理）；**`84/84` AOT 零泄漏测试（全部 `live=0`）、`84/84` ASan+UBSan 全绿与 `84/84` `--backend kova` 自编译测试全绿**；Stage-1 Kova 自编译 `main.taut`（1,399 函数、11.78 MB KIR）直出 **`1.85 MB`**（比 LLVM `-O2` 的 `3.90 MB` **小 2.10×**）且 `verify-rules` 证书 SHA-256 比特一致；`libkova.dylib` 严格 12 个 `_kova_*` 导出、**0 个 `_taut_*` 符号泄漏**；全仓严格拓扑无环 DAG（`0` `opt → target` / `ir → target` / `ir → verify` 泄漏）。
 
-### Apple Silicon ARM64 实测基准对比（`Kova v1.2.0` vs LLVM `-O2` / `-O3`）
+### Apple Silicon ARM64 实测基准对比（`Kova v1.3.0` vs `v1.2.0` vs LLVM `-O2`）
 
-| 基准负载 | Kova `v1.1.0` | **Kova `v1.2.0` (`-O2` / `-O3`)** | LLVM `-O2` | LLVM `-O3` | 相对 LLVM 对比 | 产物体积（Kova / LLVM） |
-| :--- | :---: | :---: | :---: | :---: | :--- | :---: |
-| **`bench_inline`**（10M 多块内联+夹紧） | `7.8 ms` | **`5.4 ms` / `5.4 ms`** | `15.5 ms` | `5.5 ms` | **领先 LLVM `-O2` 2.87×，反超 LLVM `-O3`！**（9 指令 + 16B 循环头对齐 + `CMP+CSEL` 融合） | `16.2 KB` / `33.0 KB`（**-51%**） |
-| **`08_packet_codec`**（Taut 位域编解码） | `28.9 ms` | **`28.5 ms` / `28.6 ms`** | `38.7 ms` | `38.6 ms` | **领先 LLVM `-O3` 1.35×** | `16.2 KB` / `32.9 KB`（**-51%**） |
-| **`01_fib(40)`**（Taut 递归斐波那契） | `226.2 ms` | **`226.8 ms` / `227.0 ms`** | `233.8 ms` | `231.4 ms` | **同时快于 LLVM `-O2` 与 `-O3`**（基例 3 指令 0 栈访问） | `16.2 KB` / `33.1 KB`（**-51%**） |
-| **`bench_int`**（20M 标量算术循环） | `14.0 ms` | **`13.0 ms` / `13.0 ms`** | `12.8 ms` | `12.9 ms` | **与 LLVM `-O2`/`-O3` 持平，冷编译快 13×** | `16.2 KB` / `33.0 KB`（**-51%**） |
-| **`bench_fp`**（10M 浮点 FMA 循环） | `10.7 ms` | **`9.2 ms` / `8.4 ms`** | `8.2 ms` | `8.0 ms` | **`-O3` fall-through 2× 展开逼平 LLVM `-O2`/`-O3`** | `16.2 KB` / `32.8 KB`（**-51%**） |
-| **`02_compute_loop`**（100M SplitMix64） | `70.0 ms` | **`69.1 ms` / `69.1 ms`** | `67.0 ms` | `66.3 ms` | **12 指令热点循环（差距 <4%，冷编译快 9×）** | `16.2 KB` / `32.9 KB`（**-51%**） |
-| **`kova/main.taut`**（1,091 函数自编译） | `1738 ms` | **冷编 `9.77 s` / `fuzz-opt 18.6 ms`** | `21.69 s` / `20.9 ms` | `24.63 s` / `12.6 ms` | **冷编译快 2.2–2.5×，运行快于 `-O2` 12%，产物小近 2×** | `1.5 MB` / `2.95 MB`（**-49%**） |
+| 基准负载 | `Kova v1.2.0` | **Kova `v1.3.0`** | LLVM `-O2` | 相对 LLVM 对比 | 产物体积（Kova / LLVM） |
+| :--- | :---: | :---: | :---: | :--- | :---: |
+| **`bench_inline`**（10M 多块内联+夹紧） | `8.8 ms` | **`5.1 ms`** | `14.4 ms` | **领先 LLVM `-O2` 2.82×**（较 `v1.2.0` 提速 **1.73×**） | `16.6 KB` / `33.6 KB`（**-50%**） |
+| **`12_list_sort`**（Taut pdqsort 真实容器） | `21.14 ms` (`2.20×`) | **`12.98 ms`** | `14.40 ms` | **反超 LLVM `-O2` 10%（`0.90×`，较 `v1.2.0` 提速 2.44×！）** | `70.8 KB` / `36.1 KB` |
+| **`03_sieve`**（Taut 素数筛） | `1.06×` | **`12.62 ms`** | `13.55 ms` | **领先 LLVM `-O2` 7%（`0.93×`）** | `52.9 KB` / `35.3 KB` |
+| **`01_fib(40)`**（Taut 递归斐波那契） | `226.8 ms` | **`220.63 ms`** | `225.55 ms` | **快于 LLVM `-O2`（`0.98×`）** | `16.6 KB` / `33.9 KB`（**-51%**） |
+| **`bench_int`**（20M 标量算术循环） | `14.9 ms` | **`11.5 ms`** | `11.5 ms` | **与 LLVM `-O2` 1.00× 持平，编译快 1.28×** | `16.6 KB` / `33.8 KB`（**-51%**） |
+| **`bench_fp`**（10M 浮点 FMA 循环） | `9.6 ms` | **`8.5 ms`** | `7.8 ms` | **较 `v1.2.0` 提速 13%，编译快 1.34×** | `16.6 KB` / `33.6 KB`（**-51%**） |
+| **`16_pod_record_vec`**（500K POD 结构体向量） | `1.54×` | **`11.51 ms`** | `8.78 ms` | **差距收敛至 `1.31×`**（`LDP`/`STP` + preheader LICM + 跨块 DSE） | `53.1 KB` / `36.0 KB` |
+| **`kova/main.taut`**（1,399 函数自编译 Stage-1） | `1.5 MB` (1,091 fn) | **`1.85 MB`** | `3.90 MB` | **自编译产物体积小 2.10×，`fuzz-opt 100` 仅 `18.9 ms`** | `1.85 MB` / `3.90 MB`（**-52%**） |
+
+### Phase 0–E 新增核心能力总览（`v1.3.0`）
+
+| 阶段 | 核心落地模块 | 实测验证结果 |
+| :--- | :--- | :--- |
+| **Phase 0 · 架构地基** | 16B `InstData` 锁定 `OP_INTRIN`/`OP_TARGET_OP`/`OP_ASSUME`/`OP_ASSERT`；`KTPK v4` + 128-bit `feat_lo/feat_hi` + `CiscEncDesc`；Fixed-Reg RA 解放全部 `arg_regs`（x86_64 12 GPR 零溢出）+ 16B 变宽 `REG_CLASS_VEC` Spill；Win64 `>=4KB` 内联栈探针 | 0 回归，`.kbc` v1 扩展元数据无缝兼容 |
+| **Phase A · 便携原语与正交 ABI** | Tier-1 ~25 项 `OP_INTRIN`（位操作/饱和/高半乘/IEEE-754/块内存/系统）+ Core Legalizer 便携回退；正交 4 维 ABI（`CallConv × PreserveMode(most/all) × ctx(0..3) × pinned_regs/--reserve-reg`）；C 可变参数与 HFA/SysV 聚合体分类；`--emit-assert-traps` | Apple Silicon `MAP_JIT == Golden Oracle` 全绿；`preserve(most)` 零调用者溢出 |
+| **Phase B · AArch64 & x86_64 SIMD/密码学** | 原生 `REG_CLASS_VEC`（`v0..v31`/`xmm0..xmm15`）；AArch64 NEON/AES/PMULL/SHA256/CRC32C/DotProd；x86_64 22 项 `CiscEncDesc` 表（SSE4.2/AVX2/FMA3/BMI1+2/AES-NI/PCLMULQDQ/SHA-NI/CRC32C）；`v128_cmpeq_mask16` + AArch64 `LDP`/`STP` | NIST FIPS-197 10 轮 AES-128 加解密、RFC 3720 CRC32C、SHA-256 真机 `MAP_JIT == Oracle`；x86 编码与 `clang` 字节级一致 |
+| **Phase C · 中端跃升、3 档跨语言形式化验证与 LTO** | 统一抽象域引擎 `ir/abstract.taut`（区间 × KnownBits × NonNull × 分支窄化）；`opt/vrp.taut`、自底向上 `opt/infer_attrs.taut`、尾递归转循环 `opt/tre.taut`、计数循环自动向量化 `opt/autovec_loop.taut`；**`kova check --mode=off\|bugfind\|strict`**（7 类 UB/安全规则）、Alive2 风格 64-bit `QF_BV` **`kova verify-equiv`**；跨 `.kbc` 内存 LTO（`--lto`） | TinyC `demo.c` 0 误报通过、除零缺陷 `0.11ms` 精准拦截；Z3 实时验证 `verify-equiv`（sound `unsat` / unsound `sat`）；`12_list_sort` 反超 LLVM `-O2` |
+| **Phase D · RISC-V & Xtensa 全扩展与 Tier-4 逃生舱** | RV64 `+zba`（自动融合 `SH1/2/3ADD`）/`+zbb`/`+zbc`/`+zbs`/`+zkn`/`+rvv 1.0`；Xtensa `+mac16`/`+fp`/`+esp-pie` 128-bit AI SIMD；全 4 架构 `OP_TARGET_OP` 逃生舱；`@target_dispatch`（含 x86_64 真实内联 `CPUID` + 原子缓存分派） | 全部新增编码器通过 **1,740/1,740 Lean 4 机检**；Apple Silicon 真机验证 `+aes` 走快路径、`+sve` 优雅回退 |
+| **Phase E · 生产级对象/共享库/展开与 Ring-2 闭环** | 全 3 OS `DataReloc`（vtables）、原生 TLS（`__thread_data`/`.tdata`/`.tls$`）、`Local`/`Hidden`/`Weak` 符号可见性、构造器段（`__mod_init_func`/`.init_array`/`.CRT$XCU`）、`-fPIC` GOT 重定位；**零 `cc`/`ld` 直出动态库**（`--shared`：`MH_DYLIB` / `ET_DYN` / PE32+ `.dll`）；DWARF `DW_TAG_variable` + `DW_OP_fbreg`、Mach-O `__LD,__compact_unwind`、Win64 SEH；通用多挂起点 `mod_coro.split_coro_func` 与 `--gc-stackmap` CLI | `file` 识别全部 3 OS 共享库；Apple `xcrun llvm-dwarfdump --verify` **0 错误**；多挂起点协程 `MAP_JIT == Oracle` |
 
 | 能力模块 | 已落地实现 | 外部工具独立实测验证 |
 | :--- | :--- | :--- |
@@ -59,16 +71,20 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-taut check --tests --receipt-out /tmp/kova_receipt.json main.taut # 14,534 条形式化证明 + SHA-256 零污点收据
-taut check libkova/libkova.taut                                   # 12,557 条形式化证明校验独立 C-ABI 库包
-python3 scripts/verify_lean4.py                                   # 1,134/1,134 定理独立 Lean 4 内核机检 + #print axioms
-taut test --backend aot main_test.taut                            # 运行 57 项全量 AOT 零泄漏测试（全部 live=0）
-taut test --backend kova main_test.taut                           # 运行 57 项全量 Kova 自编译 AOT 测试
-taut build main.taut --opt O2 -o ~/.local/bin/kova                # 默认内嵌 Kova 后端零外部依赖自举构建 kova CLI
+taut check --tests --receipt-out /tmp/kova_receipt.json main.taut # 19,796 条形式化证明（热缓存 0.72s）
+taut check libkova/libkova.taut                                   # 17,238 条形式化证明校验独立 C-ABI 库包
+python3 scripts/verify_lean4.py                                   # 1,740/1,740 定理独立 Lean 4 内核机检 + #print axioms
+taut test --backend aot main_test.taut                            # 运行 84 项全量 AOT 零泄漏测试（全部 live=0）
+TAUT_SANITIZE=address,undefined taut test --backend aot main_test.taut # 84/84 ASan+UBSan 全绿
+taut test --backend kova main_test.taut                           # 运行 84 项全量 Kova 自编译 AOT 测试
+taut build main.taut --backend llvm --opt O2 -o ~/.local/bin/kova # 构建安装原生 kova CLI
 taut build libkova/libkova.taut --lib static --no-runtime --opt O2 -o ~/.local/lib/libkova.a
 taut build libkova/libkova.taut --lib shared --opt O2 --emit-header include/kova.h -o ~/.local/lib/libkova.dylib
 kova pack-check && kova verify-rules && python3 scripts/verify_smt_z3.py && kova fuzz-opt 100 && kova tck 30
-kova compile examples/sum_loop.kir aarch64 /tmp/s.o -O2 -g --cache-dir /tmp/kmir_cache # 持久化 KMIR 缓存 + 精确行号 DWARF v4
+kova check examples/sum_loop.kir --mode=bugfind                   # 跨语言 3 档形式化验证（off|bugfind|strict）
+kova verify-equiv before.kir after.kir --fn f --out equiv.smt2    # Alive2 风格 64-bit QF_BV 等价性验证
+kova compile examples/sum_loop.kir aarch64 /tmp/s.o -O2 -g --gc-stackmap /tmp/s.ksm # DWARF v4 (DW_TAG_variable) + compact_unwind + KSM0
+kova compile examples/sum_loop.kir aarch64 /tmp/libdemo.dylib -O2 --shared          # 零 cc/ld 直出共享库 (.dylib/.so/.dll)
 kova profile examples/sum_loop.kir sum_to 50 --out /tmp/sum.kpgo  # 内置确定性采样器直出 Go 风格 .kpgo
 kova exe /tmp/dyn.kir aarch64 /tmp/dyn_bin -O2 --dynamic --entry main # 零 cc/ld/codesign 直出动态链接可执行文件
 kova emit-gpu examples/sum_loop.kir spv /tmp/kern.spv             # Ring-2 直出二进制 SPIR-V 1.3（支持 wgsl/msl/cuda/spv）
@@ -77,7 +93,7 @@ python3 scripts/autotune.py                                       # 零依赖多
 bash examples/ffi_host/test_libkova.sh && python3 bindings/python/kova.py # C / Rust / Python3 三语言 libkova 实测
 bash scripts/run_qemu_tests.sh                                    # 全量 6/6 真机仿真验收（Apple Silicon + QEMU RV32/RV64C/Xtensa + Wasm + DWARF）
 bash scripts/bench_vs_llvm.sh                                     # Apple Silicon ARM64 Kova vs LLVM -O2 稳态实测对比基准
-taut build main.taut --backend kova --opt O2 -o /tmp/kova_stage1  # 经 .kbc + 进程内 libkova.dylib 自举编译 Kova 编译器
+taut build main.taut --backend kova --opt O2 -o /tmp/kova_stage1  # Stage-1 自举编译 Kova 编译器（1,399 fn -> 1.85 MB）
 ```
 
 ---

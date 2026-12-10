@@ -16,12 +16,12 @@ import sys
 import tempfile
 
 MODULES = [
-    ("target/aarch64/aarch64.taut", 385),
+    ("target/aarch64/aarch64.taut", 530),
     ("target/riscv32/riscv32.taut", 27),
-    ("target/riscv64/riscv64.taut", 134),
-    ("target/xtensa/xtensa.taut", 66),
+    ("target/riscv64/riscv64.taut", 294),
+    ("target/xtensa/xtensa.taut", 144),
     ("target/x86_64/x86_64.taut", 25),
-    ("verify/rule_prover.taut", 497),
+    ("verify/rule_prover.taut", 720),
 ]
 
 ALLOWED_AXIOMS = {
