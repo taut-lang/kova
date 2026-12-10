@@ -1,0 +1,971 @@
+// backend/ext_link.taut — Layer 4.5: External `.o` / `.a` Binary Section Extractor & Merger
+// Extracts real `.text`, `.rodata`/`.const`, `.data`, `.bss`, symbols, and relocations from
+// Clang/GCC/Rust Mach-O 64 (arm64) and ELF64 (AArch64/x86_64) object files and Unix `.a` archives,
+// merges them into a Kova `EmittedModule`, and resolves bidirectional cross-object calls in-memory
+// so `kova exe --ext libfoo.a` produces a standalone signed executable with ZERO external `ld`!
+
+import target.aarch64
+import backend.mir
+
+const SEC_NONE   Int = 0
+const SEC_TEXT   Int = 1
+const SEC_RODATA Int = 2
+const SEC_RWDATA Int = 3
+
+pub record ExtractedObject {
+    name           Text
+    format         Text
+    code           Bytes
+    fn_names       List[Text]
+    fn_offsets     List[Int32]
+    rodata         Bytes
+    rodata_names   List[Text]
+    rodata_offsets List[Int32]
+    rwdata         Bytes
+    rwdata_names   List[Text]
+    rwdata_offsets List[Int32]
+    extern_syms    List[Text]
+    relocs         List[mir.CodeReloc]
+    data_relocs    List[mir.CodeReloc]
+}
+
+record ObjSectionMap {
+    kind        Int
+    vaddr       Int
+    size        Int
+    merged_base Int
+}
+
+record ObjSymEntry {
+    name     Text
+    sec_idx  Int // 0 = undef, >= 1 = 1-based section index
+    sec_off  Int // offset within that section
+    is_ext   Bool
+    is_undef Bool
+}
+
+pure fn ext_find_text(xs List[Text], key Text) Int {
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == key { return i }
+        i += 1
+    }
+    -1
+}
+
+pure fn ext_intern_text(inout xs List[Text], key Text) Int {
+    let idx = ext_find_text(xs, key)
+    if idx >= 0 {
+        return idx
+    }
+    let ni = len(xs)
+    xs.push(key)
+    ni
+}
+
+pure fn ext_read_cstr(buf Bytes, off Int) Text {
+    let n = buf.len()
+    if off < 0 || off >= n {
+        return ""
+    }
+    var end = off
+    while end < n && (buf[end] as Int) != 0 {
+        end += 1
+    }
+    buf[off..end].to_text()
+}
+
+pure fn ext_read_fixed16(buf Bytes, off Int) Text {
+    if off < 0 || off + 16 > buf.len() {
+        return ""
+    }
+    var end = off
+    while end < off + 16 && (buf[end] as Int) != 0 {
+        end += 1
+    }
+    buf[off..end].to_text()
+}
+
+pure fn ext_strip_macho_uscore(s Text) Text {
+    if s.len() > 1 && s[0..1] == "_" {
+        s[1..s.len()]
+    } else {
+        s
+    }
+}
+
+pure fn ext_pad_zeros(inout b Bytes, align Int) {
+    while align > 1 && (b.len() % align) != 0 {
+        b.push(0u8)
+    }
+}
+
+pure fn ext_pad_code(inout b Bytes, align Int, is_aarch64 Bool) {
+    if is_aarch64 {
+        while align > 1 && (b.len() % align) != 0 {
+            if (align % 4) == 0 && (b.len() % 4) == 0 {
+                b.push_u32_le(aarch64.enc_nop() as Int)
+            } else {
+                b.push(0u8)
+            }
+        }
+    } else {
+        while align > 1 && (b.len() % align) != 0 {
+            b.push(0x90u8)
+        }
+    }
+}
+
+pure fn ext_sign_ext_24(v Int) Int {
+    let m = v & 0xffffff
+    if (m & 0x800000) != 0 { m - 0x1000000 } else { m }
+}
+
+pure fn ext_patch_a64_branch26(inout code Bytes, byte_off Int, target_off Int, is_tail Bool) Result[Bool, Text] {
+    if byte_off < 0 || byte_off + 4 > code.len() {
+        return Err(f"ext-link(a64): branch patch offset {byte_off} out of bounds")
+    }
+    let rel_insts = (target_off - byte_off) / 4
+    if rel_insts < -33554432 || rel_insts > 33554431 {
+        return Err(f"ext-link(a64): branch delta {rel_insts} overflows imm26")
+    }
+    let w = if is_tail { aarch64.enc_b(rel_insts) } else { aarch64.enc_bl(rel_insts) }
+    code.write_u32_le(byte_off, w)
+    Ok(true)
+}
+
+pure fn ext_add_data_blob(
+    inout names List[Text],
+    inout offs List[Int32],
+    tag Text,
+    off Int
+) Int {
+    let idx = len(offs)
+    names.push(tag)
+    offs.push(off as Int32)
+    idx
+}
+
+// =========================================================================
+// 1. Mach-O 64 (arm64) Binary Section & Relocation Extractor
+// =========================================================================
+pub pure fn extract_macho64_object(name Text, raw Bytes) Result[ExtractedObject, Text] {
+    let n = raw.len()
+    if n < 32 {
+        return Err(f"ext-link(macho): `{name}` shorter than 32B header")
+    }
+    let magic = raw.read_u32_le(0) as Int
+    let cputype = raw.read_u32_le(4) as Int
+    if magic != 0xfeedfacf {
+        return Err(f"ext-link(macho): `{name}` is not Mach-O 64")
+    }
+    if cputype != 0x0100000c {
+        return Err(f"ext-link(macho): `{name}` unsupported cputype 0x{cputype:x} (expected arm64)")
+    }
+    let ncmds = raw.read_u32_le(16) as Int
+
+    var code = Bytes.new(0)
+    var rodata = Bytes.new(0)
+    var rwdata = Bytes.new(0)
+    var sec_maps List[ObjSectionMap] = []
+    var text_reloff = 0
+    var text_nreloc = 0
+    var text_sec_base = 0
+    var symoff = 0
+    var nsyms = 0
+    var stroff = 0
+    var strsize = 0
+
+    var pos = 32
+    var ci = 0
+    while ci < ncmds && pos + 8 <= n {
+        let cmd = raw.read_u32_le(pos) as Int
+        let cmdsize = raw.read_u32_le(pos + 4) as Int
+        if cmdsize < 8 || pos + cmdsize > n {
+            return Err(f"ext-link(macho): `{name}` malformed load command size")
+        }
+        if cmd == 0x19 && cmdsize >= 72 {
+            // LC_SEGMENT_64
+            let nsects = raw.read_u32_le(pos + 64) as Int
+            var si = 0
+            while si < nsects {
+                let sh = pos + 72 + si * 80
+                if sh + 80 > pos + cmdsize {
+                    return Err(f"ext-link(macho): `{name}` section header truncated")
+                }
+                let sectname = ext_read_fixed16(raw, sh)
+                let segname = ext_read_fixed16(raw, sh + 16)
+                let vaddr = raw.read_u64_le(sh + 32) as Int
+                let sz = raw.read_u64_le(sh + 40) as Int
+                let foff = raw.read_u32_le(sh + 48) as Int
+                let align_pow = raw.read_u32_le(sh + 52) as Int
+                let reloff = raw.read_u32_le(sh + 56) as Int
+                let nreloc = raw.read_u32_le(sh + 60) as Int
+                let flags = raw.read_u32_le(sh + 64) as Int
+                let align_b = if align_pow >= 0 && align_pow <= 12 { 1 << align_pow } else { 16 }
+                let is_zerofill = (flags & 0xff) == 1
+
+                if segname == "__TEXT" && sectname == "__text" {
+                    if foff < 0 || sz < 0 || foff + sz > n {
+                        return Err(f"ext-link(macho): `{name}` __text out of bounds")
+                    }
+                    ext_pad_code(code, align_b, true)
+                    let base = code.len()
+                    code.append(raw[foff..(foff + sz)])
+                    text_sec_base = base
+                    text_reloff = reloff
+                    text_nreloc = nreloc
+                    sec_maps.push(ObjSectionMap { kind = SEC_TEXT, vaddr = vaddr, size = sz, merged_base = base })
+                } else if segname == "__TEXT"
+                    && (sectname == "__const"
+                    || sectname == "__cstring"
+                    || sectname == "__literal4"
+                    || sectname == "__literal8"
+                    || sectname == "__literal16")
+                {
+                    if foff < 0 || sz < 0 || foff + sz > n {
+                        return Err(f"ext-link(macho): `{name}` {sectname} out of bounds")
+                    }
+                    ext_pad_zeros(rodata, align_b)
+                    let base = rodata.len()
+                    rodata.append(raw[foff..(foff + sz)])
+                    sec_maps.push(ObjSectionMap { kind = SEC_RODATA, vaddr = vaddr, size = sz, merged_base = base })
+                } else if segname == "__DATA"
+                    && (sectname == "__data" || sectname == "__bss" || sectname == "__common" || is_zerofill) {
+                    ext_pad_zeros(rwdata, align_b)
+                    let base = rwdata.len()
+                    if is_zerofill || sectname == "__bss" || sectname == "__common" {
+                        var zi = 0
+                        while zi < sz {
+                            rwdata.push(0u8)
+                            zi += 1
+                        }
+                    } else {
+                        if foff < 0 || sz < 0 || foff + sz > n {
+                            return Err(f"ext-link(macho): `{name}` __data out of bounds")
+                        }
+                        rwdata.append(raw[foff..(foff + sz)])
+                    }
+                    sec_maps.push(ObjSectionMap { kind = SEC_RWDATA, vaddr = vaddr, size = sz, merged_base = base })
+                } else {
+                    // Metadata/unwind/debug sections (e.g., __LD,__compact_unwind)
+                    sec_maps.push(ObjSectionMap { kind = SEC_NONE, vaddr = vaddr, size = sz, merged_base = 0 })
+                }
+                si += 1
+            }
+        } else if cmd == 0x02 && cmdsize >= 24 {
+            // LC_SYMTAB
+            symoff = raw.read_u32_le(pos + 8) as Int
+            nsyms = raw.read_u32_le(pos + 12) as Int
+            stroff = raw.read_u32_le(pos + 16) as Int
+            strsize = raw.read_u32_le(pos + 20) as Int
+        }
+        pos += cmdsize
+        ci += 1
+    }
+
+    var syms List[ObjSymEntry] = []
+    var fn_names List[Text] = []
+    var fn_offsets List[Int32] = []
+    var ro_names List[Text] = []
+    var ro_offsets List[Int32] = []
+    var rw_names List[Text] = []
+    var rw_offsets List[Int32] = []
+
+    if nsyms > 0 {
+        if symoff < 0 || symoff + nsyms * 16 > n || stroff < 0 || stroff + strsize > n {
+            return Err(f"ext-link(macho): `{name}` symbol table out of bounds")
+        }
+        let strtab = raw[stroff..(stroff + strsize)]
+        var si = 0
+        while si < nsyms {
+            let e = symoff + si * 16
+            let n_strx = raw.read_u32_le(e) as Int
+            let n_type = raw[e + 4] as Int
+            let n_sect = raw[e + 5] as Int
+            let n_val = raw.read_u64_le(e + 8) as Int
+            let is_ext = (n_type & 0x01) != 0
+            let is_stab = (n_type & 0xe0) != 0
+            let sym_kind = n_type & 0x0e
+            let raw_nm = if n_strx > 0 && n_strx < strtab.len() { ext_read_cstr(strtab, n_strx) } else { "" }
+            let clean_nm = ext_strip_macho_uscore(raw_nm)
+
+            if !is_stab && sym_kind == 0x0e && n_sect >= 1 && n_sect <= len(sec_maps) {
+                let sm = sec_maps[n_sect - 1]
+                let in_sec = n_val - sm.vaddr
+                let merged_off = sm.merged_base + in_sec
+                syms.push(ObjSymEntry {
+                        name = clean_nm,
+                        sec_idx = n_sect,
+                        sec_off = merged_off,
+                        is_ext = is_ext,
+                        is_undef = false,
+                })
+                if is_ext && sm.kind == SEC_TEXT && clean_nm.len() > 0 {
+                    fn_names.push(clean_nm)
+                    fn_offsets.push(merged_off as Int32)
+                }
+            } else if !is_stab && sym_kind == 0x00 && is_ext {
+                syms.push(ObjSymEntry {
+                        name = clean_nm,
+                        sec_idx = 0,
+                        sec_off = 0,
+                        is_ext = true,
+                        is_undef = true,
+                })
+            } else {
+                syms.push(ObjSymEntry { name = clean_nm, sec_idx = 0, sec_off = 0, is_ext = false, is_undef = false })
+            }
+            si += 1
+        }
+    }
+
+    var extern_syms List[Text] = []
+    var relocs List[mir.CodeReloc] = []
+    var data_relocs List[mir.CodeReloc] = []
+
+    if text_nreloc > 0 {
+        if text_reloff < 0 || text_reloff + text_nreloc * 8 > n {
+            return Err(f"ext-link(macho): `{name}` __text relocations out of bounds")
+        }
+        var pending_addend = 0
+        var pending_addr = -1
+        var ri = 0
+        while ri < text_nreloc {
+            let rpos = text_reloff + ri * 8
+            let r_addr = raw.read_u32_le(rpos) as Int
+            let r_word = raw.read_u32_le(rpos + 4) as Int
+            let r_symnum = r_word & 0x00ffffff
+            let r_extern = (r_word >> 27) & 1
+            let r_type = (r_word >> 28) & 15
+
+            if r_type == 10 {
+                // ARM64_RELOC_ADDEND: signed 24-bit addend applies to the immediately following reloc at same r_addr
+                pending_addend = ext_sign_ext_24(r_symnum)
+                pending_addr = r_addr
+                ri += 1
+                continue
+            }
+            let addend = if pending_addr == r_addr { pending_addend } else { 0 }
+            pending_addend = 0
+            pending_addr = -1
+
+            let code_off = text_sec_base + r_addr
+            if code_off < 0 || code_off + 4 > code.len() {
+                return Err(f"ext-link(macho): `{name}` reloc addr {r_addr} outside __text")
+            }
+
+            if r_type == 2 {
+                // ARM64_RELOC_BRANCH26 (BL if bit 31 == 1, else B)
+                let insn = code.read_u32_le(code_off) as Int
+                let is_tail = ((insn >> 31) & 1) == 0
+                if r_extern == 1 {
+                    if r_symnum < 0 || r_symnum >= len(syms) {
+                        return Err(f"ext-link(macho): `{name}` branch reloc sym index {r_symnum} out of bounds")
+                    }
+                    let se = syms[r_symnum]
+                    if !se.is_undef && se.sec_idx >= 1 && se.sec_idx <= len(sec_maps)
+                        && sec_maps[se.sec_idx - 1].kind == SEC_TEXT {
+                        discard ext_patch_a64_branch26(code, code_off, se.sec_off + addend, is_tail)?
+                    } else {
+                        let sidx = ext_intern_text(extern_syms, se.name)
+                        let rkind = if is_tail { mir.RELOC_TAIL_PC } else { mir.RELOC_CALL_PC }
+                        relocs.push(mir.CodeReloc {
+                                byte_off = code_off as Int32,
+                                sym_idx = sidx as Int32,
+                                kind = rkind as Int32,
+                        })
+                    }
+                } else {
+                    return Err(f"ext-link(macho): `{name}` unsupported non-extern BRANCH26 reloc")
+                }
+            } else if r_type == 3 || r_type == 4 {
+                // ARM64_RELOC_PAGE21 (3) or ARM64_RELOC_PAGEOFF12 (4)
+                var tgt_kind = SEC_NONE
+                var tgt_off = 0
+                var tgt_tag = f"{name}$d_{ri}"
+                if r_extern == 1 {
+                    if r_symnum < 0 || r_symnum >= len(syms) {
+                        return Err(f"ext-link(macho): `{name}` data reloc sym {r_symnum} out of bounds")
+                    }
+                    let se = syms[r_symnum]
+                    if se.is_undef || se.sec_idx < 1 || se.sec_idx > len(sec_maps) {
+                        return Err(f"ext-link(macho): `{name}` data reloc to undefined extern `{se.name}` unsupported")
+                    }
+                    tgt_kind = sec_maps[se.sec_idx - 1].kind
+                    tgt_off = se.sec_off + addend
+                    tgt_tag = f"{name}${se.name}+{addend}"
+                } else {
+                    if r_symnum < 1 || r_symnum > len(sec_maps) {
+                        return Err(f"ext-link(macho): `{name}` section reloc ordinal {r_symnum} out of bounds")
+                    }
+                    let sm = sec_maps[r_symnum - 1]
+                    tgt_kind = sm.kind
+                    tgt_off = sm.merged_base + addend
+                    tgt_tag = f"{name}$sec{r_symnum}+{addend}"
+                }
+
+                if tgt_kind == SEC_RODATA {
+                    let bidx = ext_add_data_blob(ro_names, ro_offsets, tgt_tag, tgt_off)
+                    let rk = if r_type == 3 { mir.RELOC_DATA_PAGE21 } else { mir.RELOC_DATA_PAGEOFF12 }
+                    data_relocs.push(mir.CodeReloc {
+                            byte_off = code_off as Int32,
+                            sym_idx = bidx as Int32,
+                            kind = rk as Int32,
+                    })
+                } else if tgt_kind == SEC_RWDATA {
+                    let bidx = ext_add_data_blob(rw_names, rw_offsets, tgt_tag, tgt_off)
+                    let rk = if r_type == 3 { mir.RELOC_RWDATA_PAGE21 } else { mir.RELOC_RWDATA_PAGEOFF12 }
+                    data_relocs.push(mir.CodeReloc {
+                            byte_off = code_off as Int32,
+                            sym_idx = bidx as Int32,
+                            kind = rk as Int32,
+                    })
+                } else {
+                    return Err(f"ext-link(macho): `{name}` PAGE21/PAGEOFF12 targets unsupported section kind {tgt_kind}")
+                }
+            } else {
+                return Err(f"ext-link(macho): `{name}` unsupported ARM64 reloc type {r_type} at +{r_addr}")
+            }
+            ri += 1
+        }
+    }
+
+    Ok(ExtractedObject {
+            name = name,
+            format = "Mach-O 64",
+            code = code,
+            fn_names = fn_names,
+            fn_offsets = fn_offsets,
+            rodata = rodata,
+            rodata_names = ro_names,
+            rodata_offsets = ro_offsets,
+            rwdata = rwdata,
+            rwdata_names = rw_names,
+            rwdata_offsets = rw_offsets,
+            extern_syms = extern_syms,
+            relocs = relocs,
+            data_relocs = data_relocs,
+    })
+}
+
+// =========================================================================
+// 2. ELF64 (AArch64 & x86_64) Binary Section & Relocation Extractor
+// =========================================================================
+pub pure fn extract_elf64_object(name Text, raw Bytes) Result[ExtractedObject, Text] {
+    let n = raw.len()
+    if n < 64 {
+        return Err(f"ext-link(elf64): `{name}` shorter than 64B ELF header")
+    }
+    let magic = raw.read_u32_le(0) as Int
+    if magic != 0x464c457f || (raw[4] as Int) != 2 {
+        return Err(f"ext-link(elf64): `{name}` is not ELF64")
+    }
+    let e_machine = raw.read_u16_le(18) as Int
+    let is_a64 = e_machine == 183
+    if !is_a64 && e_machine != 62 {
+        return Err(f"ext-link(elf64): `{name}` unsupported e_machine {e_machine}")
+    }
+    let shoff = raw.read_u64_le(40) as Int
+    let shentsize = raw.read_u16_le(58) as Int
+    let shnum = raw.read_u16_le(60) as Int
+    if shoff <= 0 || shentsize < 64 || shoff + shnum * shentsize > n {
+        return Err(f"ext-link(elf64): `{name}` section table out of bounds")
+    }
+
+    var code = Bytes.new(0)
+    var rodata = Bytes.new(0)
+    var rwdata = Bytes.new(0)
+    var sec_maps List[ObjSectionMap] = []
+    var text_shndx = -1
+    var sym_shndx = -1
+    var rela_text_shndx = -1
+
+    var si = 0
+    while si < shnum {
+        let sh = shoff + si * shentsize
+        let sh_type = raw.read_u32_le(sh + 4) as Int
+        let sh_flags = raw.read_u64_le(sh + 8) as Int
+        let sh_offset = raw.read_u64_le(sh + 24) as Int
+        let sh_size = raw.read_u64_le(sh + 32) as Int
+        let sh_info = raw.read_u32_le(sh + 44) as Int
+        let sh_align = raw.read_u64_le(sh + 48) as Int
+        let align_b = if sh_align >= 1 && sh_align <= 4096 { sh_align } else { 16 }
+
+        if sh_type == 1 && (sh_flags & 4) != 0 && text_shndx < 0 {
+            // SHT_PROGBITS + SHF_EXECINSTR (.text)
+            if sh_offset < 0 || sh_size < 0 || sh_offset + sh_size > n {
+                return Err(f"ext-link(elf64): `{name}` .text out of bounds")
+            }
+            ext_pad_code(code, align_b, is_a64)
+            let base = code.len()
+            code.append(raw[sh_offset..(sh_offset + sh_size)])
+            text_shndx = si
+            sec_maps.push(ObjSectionMap { kind = SEC_TEXT, vaddr = 0, size = sh_size, merged_base = base })
+        } else if sh_type == 1 && (sh_flags & 2) != 0 && (sh_flags & 1) == 0 && (sh_flags & 4) == 0 {
+            // SHT_PROGBITS + SHF_ALLOC (readonly .rodata*)
+            if sh_offset < 0 || sh_size < 0 || sh_offset + sh_size > n {
+                return Err(f"ext-link(elf64): `{name}` .rodata out of bounds")
+            }
+            ext_pad_zeros(rodata, align_b)
+            let base = rodata.len()
+            rodata.append(raw[sh_offset..(sh_offset + sh_size)])
+            sec_maps.push(ObjSectionMap { kind = SEC_RODATA, vaddr = 0, size = sh_size, merged_base = base })
+        } else if sh_type == 1 && (sh_flags & 3) == 3 {
+            // SHT_PROGBITS + SHF_WRITE | SHF_ALLOC (.data)
+            if sh_offset < 0 || sh_size < 0 || sh_offset + sh_size > n {
+                return Err(f"ext-link(elf64): `{name}` .data out of bounds")
+            }
+            ext_pad_zeros(rwdata, align_b)
+            let base = rwdata.len()
+            rwdata.append(raw[sh_offset..(sh_offset + sh_size)])
+            sec_maps.push(ObjSectionMap { kind = SEC_RWDATA, vaddr = 0, size = sh_size, merged_base = base })
+        } else if sh_type == 8 && (sh_flags & 3) == 3 {
+            // SHT_NOBITS + SHF_WRITE | SHF_ALLOC (.bss)
+            ext_pad_zeros(rwdata, align_b)
+            let base = rwdata.len()
+            var zi = 0
+            while zi < sh_size {
+                rwdata.push(0u8)
+                zi += 1
+            }
+            sec_maps.push(ObjSectionMap { kind = SEC_RWDATA, vaddr = 0, size = sh_size, merged_base = base })
+        } else {
+            if sh_type == 2 {
+                sym_shndx = si
+            } else if sh_type == 4 && sh_info == text_shndx && text_shndx >= 0 {
+                rela_text_shndx = si
+            }
+            sec_maps.push(ObjSectionMap { kind = SEC_NONE, vaddr = 0, size = sh_size, merged_base = 0 })
+        }
+        si += 1
+    }
+    // Second pass to find `.rela.text` in case `.rela.text` appeared before `.text`
+    if rela_text_shndx < 0 && text_shndx >= 0 {
+        var rscan = 0
+        while rscan < shnum {
+            let sh = shoff + rscan * shentsize
+            let st = raw.read_u32_le(sh + 4) as Int
+            let sinfo = raw.read_u32_le(sh + 44) as Int
+            if st == 4 && sinfo == text_shndx {
+                rela_text_shndx = rscan
+                rscan = shnum
+            } else {
+                rscan += 1
+            }
+        }
+    }
+
+    var syms List[ObjSymEntry] = []
+    var fn_names List[Text] = []
+    var fn_offsets List[Int32] = []
+    var ro_names List[Text] = []
+    var ro_offsets List[Int32] = []
+    var rw_names List[Text] = []
+    var rw_offsets List[Int32] = []
+
+    if sym_shndx >= 0 {
+        let sym_sh = shoff + sym_shndx * shentsize
+        let sym_off = raw.read_u64_le(sym_sh + 24) as Int
+        let sym_sz = raw.read_u64_le(sym_sh + 32) as Int
+        let str_shndx = raw.read_u32_le(sym_sh + 40) as Int
+        let entsz = raw.read_u64_le(sym_sh + 56) as Int
+        if entsz >= 24 && str_shndx >= 0 && str_shndx < shnum && sym_off >= 0 && sym_off + sym_sz <= n {
+            let str_sh = shoff + str_shndx * shentsize
+            let str_off = raw.read_u64_le(str_sh + 24) as Int
+            let str_sz = raw.read_u64_le(str_sh + 32) as Int
+            if str_off < 0 || str_off + str_sz > n {
+                return Err(f"ext-link(elf64): `{name}` .strtab out of bounds")
+            }
+            let strtab = raw[str_off..(str_off + str_sz)]
+            let count = sym_sz / entsz
+            var k = 0
+            while k < count {
+                let e = sym_off + k * entsz
+                let st_name = raw.read_u32_le(e) as Int
+                let st_info = raw[e + 4] as Int
+                let st_shndx = raw.read_u16_le(e + 6) as Int
+                let st_val = raw.read_u64_le(e + 8) as Int
+                let bind = (st_info >> 4) & 15
+                let is_ext = bind == 1 || bind == 2
+                let sname = if st_name > 0 && st_name < strtab.len() { ext_read_cstr(strtab, st_name) } else { "" }
+                if st_shndx == 0 {
+                    syms.push(ObjSymEntry { name = sname, sec_idx = 0, sec_off = 0, is_ext = is_ext, is_undef = true })
+                } else if st_shndx < len(sec_maps) {
+                    let sm = sec_maps[st_shndx]
+                    let merged_off = sm.merged_base + st_val
+                    syms.push(ObjSymEntry {
+                            name = sname,
+                            sec_idx = st_shndx + 1, // 1-based to match ObjSymEntry convention
+                            sec_off = merged_off,
+                            is_ext = is_ext,
+                            is_undef = false,
+                    })
+                    if is_ext && sm.kind == SEC_TEXT && sname.len() > 0 {
+                        fn_names.push(sname)
+                        fn_offsets.push(merged_off as Int32)
+                    }
+                } else {
+                    syms.push(ObjSymEntry { name = sname, sec_idx = 0, sec_off = 0, is_ext = is_ext, is_undef = false })
+                }
+                k += 1
+            }
+        }
+    }
+
+    var extern_syms List[Text] = []
+    var relocs List[mir.CodeReloc] = []
+    var data_relocs List[mir.CodeReloc] = []
+
+    if rela_text_shndx >= 0 && text_shndx >= 0 {
+        let rsh = shoff + rela_text_shndx * shentsize
+        let roff = raw.read_u64_le(rsh + 24) as Int
+        let rsz = raw.read_u64_le(rsh + 32) as Int
+        let rent = raw.read_u64_le(rsh + 56) as Int
+        let text_base = sec_maps[text_shndx].merged_base
+        if rent >= 24 && roff >= 0 && roff + rsz <= n {
+            let rcount = rsz / rent
+            var ri = 0
+            while ri < rcount {
+                let re = roff + ri * rent
+                let r_offset = raw.read_u64_le(re) as Int
+                let r_info = raw.read_u64_le(re + 8) as Int
+                let r_addend = raw.read_u64_le(re + 16) as Int
+                let r_sym = (r_info >> 32) & 0xffffffff
+                let r_type = r_info & 0xffffffff
+                let code_off = text_base + r_offset
+
+                if r_sym < 0 || r_sym >= len(syms) {
+                    return Err(f"ext-link(elf64): `{name}` rela sym {r_sym} out of bounds")
+                }
+                let se = syms[r_sym]
+                if is_a64 {
+                    if r_type == 283 || r_type == 282 {
+                        // R_AARCH64_CALL26 (283) / R_AARCH64_JUMP26 (282)
+                        let is_tail = r_type == 282
+                        if !se.is_undef && se.sec_idx >= 1 && sec_maps[se.sec_idx - 1].kind == SEC_TEXT {
+                            discard ext_patch_a64_branch26(code, code_off, se.sec_off + r_addend, is_tail)?
+                        } else {
+                            let sidx = ext_intern_text(extern_syms, se.name)
+                            let rk = if is_tail { mir.RELOC_TAIL_PC } else { mir.RELOC_CALL_PC }
+                            relocs.push(mir.CodeReloc {
+                                    byte_off = code_off as Int32,
+                                    sym_idx = sidx as Int32,
+                                    kind = rk as Int32,
+                            })
+                        }
+                    } else if r_type == 275 || r_type == 277 || r_type == 278 || r_type == 284 || r_type == 285
+                        || r_type == 286 {
+                        if se.is_undef || se.sec_idx < 1 || se.sec_idx > len(sec_maps) {
+                            return Err(f"ext-link(elf64): `{name}` data reloc to undefined `{se.name}`")
+                        }
+                        let sk = sec_maps[se.sec_idx - 1].kind
+                        let tgt_off = se.sec_off + r_addend
+                        let tag = f"{name}${se.name}+{r_addend}"
+                        if sk == SEC_RODATA {
+                            let bidx = ext_add_data_blob(ro_names, ro_offsets, tag, tgt_off)
+                            let rk = if r_type == 275 { mir.RELOC_DATA_PAGE21 } else { mir.RELOC_DATA_PAGEOFF12 }
+                            data_relocs.push(mir.CodeReloc {
+                                    byte_off = code_off as Int32,
+                                    sym_idx = bidx as Int32,
+                                    kind = rk as Int32,
+                            })
+                        } else if sk == SEC_RWDATA {
+                            let bidx = ext_add_data_blob(rw_names, rw_offsets, tag, tgt_off)
+                            let rk = if r_type == 275 { mir.RELOC_RWDATA_PAGE21 } else { mir.RELOC_RWDATA_PAGEOFF12 }
+                            data_relocs.push(mir.CodeReloc {
+                                    byte_off = code_off as Int32,
+                                    sym_idx = bidx as Int32,
+                                    kind = rk as Int32,
+                            })
+                        } else {
+                            return Err(f"ext-link(elf64): `{name}` data reloc targets unsupported section kind {sk}")
+                        }
+                    } else {
+                        return Err(f"ext-link(elf64): `{name}` unsupported AArch64 rela type {r_type}")
+                    }
+                } else {
+                    // x86_64: R_X86_64_PLT32 (4) / R_X86_64_PC32 (2)
+                    if r_type == 4 || r_type == 2 {
+                        if !se.is_undef && se.sec_idx >= 1 && sec_maps[se.sec_idx - 1].kind == SEC_TEXT {
+                            let disp = (se.sec_off + r_addend) - code_off
+                            code.write_u32_le(code_off, ((disp) & 4294967295) as UInt32)
+                        } else if !se.is_undef && se.sec_idx >= 1 && sec_maps[se.sec_idx - 1].kind == SEC_RODATA {
+                            let tgt_off = se.sec_off + r_addend + 4
+                            let bidx = ext_add_data_blob(ro_names, ro_offsets, f"{name}${se.name}", tgt_off)
+                            data_relocs.push(mir.CodeReloc {
+                                    byte_off = code_off as Int32,
+                                    sym_idx = bidx as Int32,
+                                    kind = mir.RELOC_DATA_PC as Int32,
+                            })
+                        } else if !se.is_undef && se.sec_idx >= 1 && sec_maps[se.sec_idx - 1].kind == SEC_RWDATA {
+                            let tgt_off = se.sec_off + r_addend + 4
+                            let bidx = ext_add_data_blob(rw_names, rw_offsets, f"{name}${se.name}", tgt_off)
+                            data_relocs.push(mir.CodeReloc {
+                                    byte_off = code_off as Int32,
+                                    sym_idx = bidx as Int32,
+                                    kind = mir.RELOC_RWDATA_PC as Int32,
+                            })
+                        } else {
+                            let sidx = ext_intern_text(extern_syms, se.name)
+                            relocs.push(mir.CodeReloc {
+                                    byte_off = code_off as Int32,
+                                    sym_idx = sidx as Int32,
+                                    kind = mir.RELOC_CALL_PC as Int32,
+                            })
+                        }
+                    } else {
+                        return Err(f"ext-link(elf64): `{name}` unsupported x86_64 rela type {r_type}")
+                    }
+                }
+                ri += 1
+            }
+        }
+    }
+
+    Ok(ExtractedObject {
+            name = name,
+            format = "ELF64",
+            code = code,
+            fn_names = fn_names,
+            fn_offsets = fn_offsets,
+            rodata = rodata,
+            rodata_names = ro_names,
+            rodata_offsets = ro_offsets,
+            rwdata = rwdata,
+            rwdata_names = rw_names,
+            rwdata_offsets = rw_offsets,
+            extern_syms = extern_syms,
+            relocs = relocs,
+            data_relocs = data_relocs,
+    })
+}
+
+pub pure fn extract_external_file(name Text, raw Bytes) Result[List[ExtractedObject], Text] {
+    if raw.len() >= 8 && raw[0..8].to_text() == "!<arch>\n" {
+        let members = parse_ar_archive(raw)?
+        var out List[ExtractedObject] = []
+        var i = 0
+        while i < len(members) {
+            let m = members[i]
+            let sub = extract_external_file(m.name, m.payload)?
+            var j = 0
+            while j < len(sub) {
+                out.push(sub[j])
+                j += 1
+            }
+            i += 1
+        }
+        return Ok(out)
+    }
+    if raw.len() < 8 {
+        return Err(f"ext-link: `{name}` too short")
+    }
+    let m0 = raw.read_u32_le(0) as Int
+    if m0 == 0xfeedfacf {
+        let obj = extract_macho64_object(name, raw)?
+        return Ok([obj])
+    }
+    if m0 == 0x464c457f && (raw[4] as Int) == 2 {
+        let obj = extract_elf64_object(name, raw)?
+        return Ok([obj])
+    }
+    Err(f"ext-link: unrecognized external object format in `{name}` (expected .a, Mach-O 64, or ELF64)")
+}
+
+// =========================================================================
+// 3. Binary Section Merger & Bidirectional Cross-Object Relocation Resolver
+// =========================================================================
+record PendingCallReloc {
+    byte_off Int
+    sym_name Text
+    kind     Int
+}
+
+pub pure fn merge_emitted_with_external_objects(
+    base mir.EmittedModule,
+    exts List[ExtractedObject],
+    is_aarch64 Bool
+) Result[mir.EmittedModule, Text] {
+    if len(exts) == 0 {
+        return Ok(base)
+    }
+    var code = base.code
+    var fn_names = base.fn_names
+    var fn_offsets = base.fn_offsets
+    var rodata = base.rodata
+    var ro_names = base.rodata_names
+    var ro_offsets = base.rodata_offsets
+    var rwdata = base.rwdata
+    var rw_names = base.rwdata_names
+    var rw_offsets = base.rwdata_offsets
+    var data_relocs = base.data_relocs
+
+    // Materialize `base.bss_size` as trailing zero bytes in `rwdata` so all existing
+    // `base.rwdata_offsets` stay exact when external objects append their `.data`/`.bss`!
+    var bz = 0
+    while bz < base.bss_size {
+        rwdata.push(0u8)
+        bz += 1
+    }
+
+    var pending List[PendingCallReloc] = []
+    var bri = 0
+    while bri < len(base.relocs) {
+        let r = base.relocs[bri]
+        let sidx = r.sym_idx as Int
+        if sidx < 0 || sidx >= len(base.extern_syms) {
+            return Err(f"ext-link: base relocation sym index {sidx} out of range")
+        }
+        pending.push(PendingCallReloc {
+                byte_off = r.byte_off as Int,
+                sym_name = base.extern_syms[sidx],
+                kind = r.kind as Int,
+        })
+        bri += 1
+    }
+
+    var oi = 0
+    while oi < len(exts) {
+        let ext = exts[oi]
+        ext_pad_code(code, 16, is_aarch64)
+        let code_base = code.len()
+        code.append(ext.code)
+
+        var fi = 0
+        while fi < len(ext.fn_names) {
+            let fnm = ext.fn_names[fi]
+            if ext_find_text(fn_names, fnm) >= 0 {
+                return Err(f"ext-link: duplicate global symbol `@{fnm}` from `{ext.name}`")
+            }
+            fn_names.push(fnm)
+            fn_offsets.push((code_base + (ext.fn_offsets[fi] as Int)) as Int32)
+            fi += 1
+        }
+
+        var ro_map List[Int32] = []
+        if ext.rodata.len() > 0 || len(ext.rodata_offsets) > 0 {
+            ext_pad_zeros(rodata, 16)
+            let ro_base = rodata.len()
+            rodata.append(ext.rodata)
+            var ri = 0
+            while ri < len(ext.rodata_offsets) {
+                let ni = len(ro_offsets)
+                ro_names.push(ext.rodata_names[ri])
+                ro_offsets.push((ro_base + (ext.rodata_offsets[ri] as Int)) as Int32)
+                ro_map.push(ni as Int32)
+                ri += 1
+            }
+        }
+
+        var rw_map List[Int32] = []
+        if ext.rwdata.len() > 0 || len(ext.rwdata_offsets) > 0 {
+            ext_pad_zeros(rwdata, 16)
+            let rw_base = rwdata.len()
+            rwdata.append(ext.rwdata)
+            var wi = 0
+            while wi < len(ext.rwdata_offsets) {
+                let ni = len(rw_offsets)
+                rw_names.push(ext.rwdata_names[wi])
+                rw_offsets.push((rw_base + (ext.rwdata_offsets[wi] as Int)) as Int32)
+                rw_map.push(ni as Int32)
+                wi += 1
+            }
+        }
+
+        var dri = 0
+        while dri < len(ext.data_relocs) {
+            let dr = ext.data_relocs[dri]
+            let dk = dr.kind as Int
+            let old_idx = dr.sym_idx as Int
+            let is_ro = dk == mir.RELOC_DATA_PC
+                || dk == mir.RELOC_DATA_PAGE21
+                || dk == mir.RELOC_DATA_PAGEOFF12
+            if is_ro {
+                if old_idx < 0 || old_idx >= len(ro_map) {
+                    return Err(f"ext-link: `{ext.name}` rodata reloc idx {old_idx} out of range")
+                }
+                data_relocs.push(mir.CodeReloc {
+                        byte_off = (code_base + (dr.byte_off as Int)) as Int32,
+                        sym_idx = ro_map[old_idx],
+                        kind = dr.kind,
+                })
+            } else {
+                if old_idx < 0 || old_idx >= len(rw_map) {
+                    return Err(f"ext-link: `{ext.name}` rwdata reloc idx {old_idx} out of range")
+                }
+                data_relocs.push(mir.CodeReloc {
+                        byte_off = (code_base + (dr.byte_off as Int)) as Int32,
+                        sym_idx = rw_map[old_idx],
+                        kind = dr.kind,
+                })
+            }
+            dri += 1
+        }
+
+        var cri = 0
+        while cri < len(ext.relocs) {
+            let r = ext.relocs[cri]
+            let sidx = r.sym_idx as Int
+            if sidx < 0 || sidx >= len(ext.extern_syms) {
+                return Err(f"ext-link: `{ext.name}` call reloc sym idx {sidx} out of range")
+            }
+            pending.push(PendingCallReloc {
+                    byte_off = code_base + (r.byte_off as Int),
+                    sym_name = ext.extern_syms[sidx],
+                    kind = r.kind as Int,
+            })
+            cri += 1
+        }
+        oi += 1
+    }
+
+    // Resolve all bidirectional cross-object calls directly into `code`;
+    // keep any still-external symbols (e.g., `kova_rt_println_i64`) in `out_relocs`!
+    var out_extern_syms List[Text] = []
+    var out_relocs List[mir.CodeReloc] = []
+    var pi = 0
+    while pi < len(pending) {
+        let p = pending[pi]
+        let def_idx = ext_find_text(fn_names, p.sym_name)
+        if def_idx >= 0 {
+            let target_off = fn_offsets[def_idx] as Int
+            if is_aarch64 {
+                let is_tail = p.kind == mir.RELOC_TAIL_PC
+                discard ext_patch_a64_branch26(code, p.byte_off, target_off, is_tail)?
+            } else {
+                if p.byte_off < 0 || p.byte_off + 4 > code.len() {
+                    return Err(f"ext-link(x64): call patch offset {p.byte_off} out of bounds")
+                }
+                code.write_u32_le(p.byte_off, ((target_off - (p.byte_off + 4)) & 4294967295) as UInt32)
+            }
+        } else {
+            let sidx = ext_intern_text(out_extern_syms, p.sym_name)
+            out_relocs.push(mir.CodeReloc {
+                    byte_off = p.byte_off as Int32,
+                    sym_idx = sidx as Int32,
+                    kind = p.kind as Int32,
+            })
+        }
+        pi += 1
+    }
+
+    let merged = mir.EmittedModule {
+        code = code,
+        fn_names = fn_names,
+        fn_offsets = fn_offsets,
+        extern_syms = out_extern_syms,
+        relocs = out_relocs,
+        rodata = rodata,
+        rodata_names = ro_names,
+        rodata_offsets = ro_offsets,
+        data_relocs = data_relocs,
+        rwdata = rwdata,
+        rwdata_names = rw_names,
+        rwdata_offsets = rw_offsets,
+        bss_size = 0,
+    }
+    let min_align = if is_aarch64 { 4 } else { 1 }
+    discard verify_post_link(merged, min_align, [])?
+    Ok(merged)
+}

@@ -1,0 +1,1023 @@
+// backend/emit_a64.taut — Layer 4: AArch64 Binary Emitter + Post-Emit Branch/Reloc Bounds Verifier
+// Consumes Post-RA verified `MirModule` + `TargetPack`, emits raw AArch64 machine code into `Bytes`
+// using L0-verified encoders from `target.aarch64`, and patches all block/call/tailcall branches.
+
+import ir
+import target
+import target.aarch64
+import backend.mir
+
+const FIX_B      Int = 1
+const FIX_CBNZ   Int = 2
+const FIX_BL     Int = 3
+const FIX_TAIL   Int = 4
+const FIX_B_COND Int = 5
+const FIX_JTABLE Int = 6
+const FIX_ADR_FN Int = 7
+
+record PatchSite {
+    byte_off Int
+    kind     Int
+    target   Int // block_id (intra-fn) or fn_idx (inter-fn)
+    reg      Int // rt for CBNZ
+}
+
+pure fn clamp_reg5(r Int) aarch64.Reg5 {
+    if r >= 0 && r <= 31 { r } else { 0 }
+}
+
+pure fn align16(v Int) Int {
+    let rem = v % 16
+    if rem == 0 { v } else { v + (16 - rem) }
+}
+
+pure fn emit_u32(inout code Bytes, w UInt32) {
+    code.push_u32_le(w as Int)
+}
+
+pure fn emit_mov_imm64(inout code Bytes, rd aarch64.Reg5, val Int) {
+    if val >= 0 && val <= 65535 {
+        emit_u32(code, aarch64.enc_movz_x(rd, val, 0))
+        return
+    }
+    if val < 0 && val >= -65536 {
+        let inv = (~val) & 65535
+        emit_u32(code, aarch64.enc_movn_x(rd, inv, 0))
+        return
+    }
+    let c0 = val & 65535
+    let c1 = (val >> 16) & 65535
+    let c2 = (val >> 32) & 65535
+    let c3 = (val >> 48) & 65535
+    emit_u32(code, aarch64.enc_movz_x(rd, c0, 0))
+    if c1 != 0 { emit_u32(code, aarch64.enc_movk_x(rd, c1, 1)) }
+    if c2 != 0 { emit_u32(code, aarch64.enc_movk_x(rd, c2, 2)) }
+    if c3 != 0 { emit_u32(code, aarch64.enc_movk_x(rd, c3, 3)) }
+}
+
+pure fn emit_sp_adjust(inout code Bytes, frame_size Int, is_sub Bool) {
+    if frame_size <= 0 { return }
+    if frame_size <= 4095 {
+        if is_sub {
+            emit_u32(code, aarch64.enc_sub_imm_x(31, 31, frame_size))
+        } else {
+            emit_u32(code, aarch64.enc_add_imm_x(31, 31, frame_size))
+        }
+    } else {
+        // Materialize large frame_size in x16 and adjust SP in chunks of 4080
+        var rem = frame_size
+        while rem > 0 {
+            let step = if rem > 4080 { 4080 } else { rem }
+            if is_sub {
+                emit_u32(code, aarch64.enc_sub_imm_x(31, 31, step))
+            } else {
+                emit_u32(code, aarch64.enc_add_imm_x(31, 31, step))
+            }
+            rem -= step
+        }
+    }
+}
+
+pure fn emit_sp_load_x(inout code Bytes, rt aarch64.Reg5, byte_off Int) {
+    let slot = byte_off / 8
+    if byte_off >= 0 && (byte_off % 8) == 0 && slot <= 4095 {
+        emit_u32(code, aarch64.enc_ldr_x(rt, 31, slot))
+    } else {
+        // Zero-scratch-clobber large SP load: compute sp + byte_off directly in rt!
+        emit_mov_imm64(code, rt, byte_off)
+        emit_u32(code, aarch64.enc_add_sp_uxtx(rt, rt))
+        emit_u32(code, aarch64.enc_ldr_x(rt, rt, 0))
+    }
+}
+
+pure fn emit_sp_store_x(inout code Bytes, rt aarch64.Reg5, byte_off Int) {
+    let slot = byte_off / 8
+    if byte_off >= 0 && (byte_off % 8) == 0 && slot <= 4095 {
+        emit_u32(code, aarch64.enc_str_x(rt, 31, slot))
+    } else {
+        // Zero-scratch-clobber large SP store: temporarily preserve addr_r on stack.
+        let addr_r = if rt == 16 { 17 } else { 16 }
+        emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+        emit_u32(code, aarch64.enc_str_x(addr_r, 31, 0))
+        emit_mov_imm64(code, addr_r, byte_off + 16)
+        emit_u32(code, aarch64.enc_add_sp_uxtx(addr_r, addr_r))
+        emit_u32(code, aarch64.enc_str_x(rt, addr_r, 0))
+        emit_u32(code, aarch64.enc_ldr_x(addr_r, 31, 0))
+        emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+    }
+}
+
+pure fn emit_sp_load_d(inout code Bytes, dt aarch64.Reg5, byte_off Int) {
+    let slot = byte_off / 8
+    if byte_off >= 0 && (byte_off % 8) == 0 && slot <= 4095 {
+        emit_u32(code, aarch64.enc_ldr_d(dt, 31, slot))
+    } else {
+        emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+        emit_u32(code, aarch64.enc_str_x(16, 31, 0))
+        emit_mov_imm64(code, 16, byte_off + 16)
+        emit_u32(code, aarch64.enc_add_sp_uxtx(16, 16))
+        emit_u32(code, aarch64.enc_ldr_d(dt, 16, 0))
+        emit_u32(code, aarch64.enc_ldr_x(16, 31, 0))
+        emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+    }
+}
+
+pure fn emit_sp_store_d(inout code Bytes, dt aarch64.Reg5, byte_off Int) {
+    let slot = byte_off / 8
+    if byte_off >= 0 && (byte_off % 8) == 0 && slot <= 4095 {
+        emit_u32(code, aarch64.enc_str_d(dt, 31, slot))
+    } else {
+        emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+        emit_u32(code, aarch64.enc_str_x(16, 31, 0))
+        emit_mov_imm64(code, 16, byte_off + 16)
+        emit_u32(code, aarch64.enc_add_sp_uxtx(16, 16))
+        emit_u32(code, aarch64.enc_str_d(dt, 16, 0))
+        emit_u32(code, aarch64.enc_ldr_x(16, 31, 0))
+        emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+    }
+}
+
+pure fn emit_sp_addr(inout code Bytes, rd aarch64.Reg5, byte_off Int) {
+    if byte_off >= 0 && byte_off <= 4095 {
+        emit_u32(code, aarch64.enc_add_imm_x(rd, 31, byte_off))
+    } else {
+        emit_mov_imm64(code, rd, byte_off)
+        emit_u32(code, aarch64.enc_add_sp_uxtx(rd, rd))
+    }
+}
+
+pure fn emit_prologue(inout code Bytes, f mir.MirFunc) {
+    let fsz = f.frame_size
+    let base = f.out_arg_bytes
+    emit_sp_adjust(code, fsz, true)
+    // Save fp (x29) at [sp + base] and lr (x30) at [sp + base + 8]
+    emit_sp_store_x(code, 29, base)
+    emit_sp_store_x(code, 30, base + 8)
+    emit_sp_addr(code, 29, base)
+    // Save used callee-saved regs (GPR x19..x28 or FPR d8..d15) at [sp + base + 16 + c*8]
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let raw = f.used_callee_regs[c] as Int
+        if raw >= target.FPR_REG_BASE {
+            emit_sp_store_d(code, clamp_reg5(raw - target.FPR_REG_BASE), base + 16 + c * 8)
+        } else {
+            emit_sp_store_x(code, clamp_reg5(raw), base + 16 + c * 8)
+        }
+        c += 1
+    }
+}
+
+pure fn emit_epilogue(inout code Bytes, f mir.MirFunc) {
+    let base = f.out_arg_bytes
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let raw = f.used_callee_regs[c] as Int
+        if raw >= target.FPR_REG_BASE {
+            emit_sp_load_d(code, clamp_reg5(raw - target.FPR_REG_BASE), base + 16 + c * 8)
+        } else {
+            emit_sp_load_x(code, clamp_reg5(raw), base + 16 + c * 8)
+        }
+        c += 1
+    }
+    emit_sp_load_x(code, 29, base)
+    emit_sp_load_x(code, 30, base + 8)
+    emit_sp_adjust(code, f.frame_size, false)
+}
+
+// Native AArch64 Direct FP Register Emitter — ZERO GPR FMOV shuttles!
+pure fn emit_a64_fp_op(
+    inout code Bytes,
+    op Int,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rm aarch64.Reg5,
+    a0 Int,
+    a1 Int
+) {
+    match op {
+        target.M_FADD | target.M_FSUB | target.M_FMUL | target.M_FDIV => {
+            let is64 = a0 == 64
+            let fop = match op {
+                target.M_FADD => aarch64.enc_fadd_fp(rd, rn, rm, is64)
+                target.M_FSUB => aarch64.enc_fsub_fp(rd, rn, rm, is64)
+                target.M_FMUL => aarch64.enc_fmul_fp(rd, rn, rm, is64)
+                _ => aarch64.enc_fdiv_fp(rd, rn, rm, is64)
+            }
+            emit_u32(code, fop)
+        }
+        target.M_FNEG => {
+            emit_u32(code, aarch64.enc_fneg_fp(rd, rn, a0 == 64))
+        }
+        target.M_FCMP_SET => {
+            emit_u32(code, aarch64.enc_fcmp_fp(rn, rm, a1 == 64))
+            emit_u32(code, aarch64.enc_cset_x(rd, aarch64.fcmp_to_arm_cond(a0)))
+        }
+        target.M_SITOFP => {
+            let is64 = a1 == 64
+            if a0 <= 32 {
+                emit_u32(code, aarch64.enc_sxtw_x(16, rn))
+                emit_u32(code, aarch64.enc_scvtf_x_fp(rd, 16, is64))
+            } else {
+                emit_u32(code, aarch64.enc_scvtf_x_fp(rd, rn, is64))
+            }
+        }
+        target.M_FPTOSI => {
+            emit_u32(code, aarch64.enc_fcvtzs_x_fp(rd, rn, a0 == 64))
+        }
+        target.M_FEXT => {
+            emit_u32(code, aarch64.enc_fcvt_s_to_d(rd, rn))
+        }
+        target.M_FTRUNC => {
+            emit_u32(code, aarch64.enc_fcvt_d_to_s(rd, rn))
+        }
+        _ => {}
+    }
+}
+
+pure fn emit_a64_v128_op(
+    inout code Bytes,
+    op Int,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rm aarch64.Reg5,
+    a0 Int,
+    local_base Int
+) {
+    match op {
+        target.M_V128_SPLAT_I32 => {
+            emit_u32(code, aarch64.enc_dup_4s_w(0, rn))
+            emit_sp_addr(code, rd, local_base + a0)
+            emit_u32(code, aarch64.enc_str_q(0, rd, 0))
+        }
+        target.M_V128_ADD_I32 | target.M_V128_MUL_I32 | target.M_V128_ADD_F32 => {
+            emit_u32(code, aarch64.enc_ldr_q(0, rn, 0))
+            emit_u32(code, aarch64.enc_ldr_q(1, rm, 0))
+            let vop = match op {
+                target.M_V128_ADD_I32 => aarch64.enc_add_4s(0, 0, 1)
+                target.M_V128_MUL_I32 => aarch64.enc_mul_4s(0, 0, 1)
+                _ => aarch64.enc_fadd_4s(0, 0, 1)
+            }
+            emit_u32(code, vop)
+            emit_sp_addr(code, rd, local_base + a0)
+            emit_u32(code, aarch64.enc_str_q(0, rd, 0))
+        }
+        target.M_V128_EXTRACT_I32 => {
+            let lane = if a0 >= 0 && a0 <= 3 { a0 } else { 0 }
+            emit_u32(code, aarch64.enc_ldr_q(0, rn, 0))
+            emit_u32(code, aarch64.enc_umov_w_s(rd, 0, lane))
+        }
+        _ => {}
+    }
+}
+
+pub pure fn emit_aarch64_module(mm mir.MirModule, p target.TargetPack) Result[mir.EmittedModule, Text] {
+    if (p.arch_id as Int) != target.ARCH_AARCH64 {
+        return Err(f"emit_a64: expected AArch64 TargetPack, got `{p.name}`")
+    }
+    let ds = mir.build_data_sections(mm.data_blobs)
+    let rodata = ds.rodata
+    let rodata_names = ds.rodata_names
+    let rodata_offsets = ds.rodata_offsets
+    var code = Bytes.new(0)
+    var fn_names List[Text] = []
+    var fn_offsets List[Int32] = []
+    var extern_syms List[Text] = []
+    var relocs List[mir.CodeReloc] = []
+    var data_relocs List[mir.CodeReloc] = []
+    var mm_fn_offsets = List.filled(len(mm.funcs), -1i32)
+    var mm_ext_idx = List.filled(len(mm.funcs), -1i32)
+    var inter_fixups List[PatchSite] = []
+
+    var fi = 0
+    while fi < len(mm.funcs) {
+        let f = mm.funcs[fi]
+        if f.is_extern {
+            mm_ext_idx[fi] = len(extern_syms) as Int32
+            extern_syms.push(f.name)
+            fi += 1
+            continue
+        }
+        if !f.is_allocated {
+            return Err(f"emit_a64: function @{f.name} was not register-allocated")
+        }
+        let f_off = code.len()
+        mm_fn_offsets[fi] = f_off as Int32
+        fn_names.push(f.name)
+        fn_offsets.push(f_off as Int32)
+
+        let callee_bytes = align16(len(f.used_callee_regs) * 8)
+        let spill_base = f.out_arg_bytes + 16 + callee_bytes
+        let local_base = spill_base + align16(f.spill_slot_count * 8)
+
+        emit_prologue(code, f)
+
+        var blk_offsets = List.filled(len(f.blocks), 0i32)
+        var intra_fixups List[PatchSite] = []
+
+        var b = 0
+        while b < len(f.blocks) {
+            blk_offsets[b] = code.len() as Int32
+            let blk = f.blocks[b]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+
+            var k = 0
+            while k < ic {
+                let inst = f.insts[st + k]
+                let op = inst.op as Int
+                let raw_rd = inst.dst as Int
+                let raw_rn = inst.src0 as Int
+                let raw_rm = inst.src1 as Int
+                let rd_fp = raw_rd >= target.FPR_REG_BASE
+                let rn_fp = raw_rn >= target.FPR_REG_BASE
+                let rm_fp = raw_rm >= target.FPR_REG_BASE
+                let rd = clamp_reg5(if rd_fp { raw_rd - target.FPR_REG_BASE } else { raw_rd })
+                let rn = clamp_reg5(if rn_fp { raw_rn - target.FPR_REG_BASE } else { raw_rn })
+                let rm = clamp_reg5(if rm_fp { raw_rm - target.FPR_REG_BASE } else { raw_rm })
+                let a0 = inst.aux0 as Int
+                let a1 = inst.aux1 as Int
+
+                match op {
+                    target.M_NOP => emit_u32(code, aarch64.enc_nop())
+                    target.M_MOV_IMM => {
+                        if rd_fp {
+                            emit_mov_imm64(code, 16, f.imms[a0])
+                            if a1 == 32 {
+                                emit_u32(code, aarch64.enc_fmov_s_w(rd, 16))
+                            } else {
+                                emit_u32(code, aarch64.enc_fmov_d_x(rd, 16))
+                            }
+                        } else {
+                            emit_mov_imm64(code, rd, f.imms[a0])
+                        }
+                    }
+                    target.M_COPY => {
+                        if rd_fp && rn_fp {
+                            if rd != rn {
+                                emit_u32(code, aarch64.enc_fmov_d_d(rd, rn))
+                            }
+                        } else if rd_fp && !rn_fp {
+                            emit_u32(code, aarch64.enc_fmov_d_x(rd, rn))
+                        } else if !rd_fp && rn_fp {
+                            emit_u32(code, aarch64.enc_fmov_x_d(rd, rn))
+                        } else if rd != rn {
+                            emit_u32(code, aarch64.enc_mov_x(rd, rn))
+                        }
+                    }
+                    target.M_SPILL => {
+                        let byte_off = spill_base + a0 * 8
+                        if byte_off < 0 {
+                            return Err(f"emit_a64 @{f.name}: spill offset out of range")
+                        }
+                        if rn_fp {
+                            emit_sp_store_d(code, rn, byte_off)
+                        } else {
+                            emit_sp_store_x(code, rn, byte_off)
+                        }
+                    }
+                    target.M_RELOAD => {
+                        let byte_off = spill_base + a0 * 8
+                        if byte_off < 0 {
+                            return Err(f"emit_a64 @{f.name}: reload offset out of range")
+                        }
+                        if rd_fp {
+                            emit_sp_load_d(code, rd, byte_off)
+                        } else {
+                            emit_sp_load_x(code, rd, byte_off)
+                        }
+                    }
+                    target.M_SLOT_ADDR => {
+                        emit_sp_addr(code, rd, local_base + a0)
+                    }
+                    target.M_ADD => {
+                        let w = if a0 == 32 { aarch64.enc_add_w(rd, rn, rm) } else { aarch64.enc_add_x(rd, rn, rm) }
+                        emit_u32(code, w)
+                    }
+                    target.M_ADD_IMM => {
+                        let imm = if a0 >= 0 && a0 <= 4095 { a0 } else { 0 }
+                        let w = if a1 == 32 { aarch64.enc_add_imm_w(rd, rn, imm) } else { aarch64.enc_add_imm_x(rd, rn, imm) }
+                        emit_u32(code, w)
+                    }
+                    target.M_SUB_IMM => {
+                        let imm = if a0 >= 0 && a0 <= 4095 { a0 } else { 0 }
+                        let w = if a1 == 32 { aarch64.enc_sub_imm_w(rd, rn, imm) } else { aarch64.enc_sub_imm_x(rd, rn, imm) }
+                        emit_u32(code, w)
+                    }
+                    target.M_ADD_OVF => {
+                        match a0 {
+                            32 => {
+                                emit_u32(code, aarch64.enc_adds_w(rd, rn, rm))
+                                emit_u32(code, aarch64.enc_b_cond(7, 2))
+                                emit_u32(code, aarch64.enc_brk(1))
+                            }
+                            8 => {
+                                emit_u32(code, aarch64.enc_sxtb_x(16, rn))
+                                emit_u32(code, aarch64.enc_sxtb_x(17, rm))
+                                emit_u32(code, aarch64.enc_add_x(16, 16, 17))
+                                emit_u32(code, aarch64.enc_sxtb_x(17, 16))
+                                emit_u32(code, aarch64.enc_cmp_x(16, 17))
+                                emit_u32(code, aarch64.enc_b_cond(0, 2))
+                                emit_u32(code, aarch64.enc_brk(1))
+                                emit_u32(code, aarch64.enc_uxtb_x(rd, 16))
+                            }
+                            16 => {
+                                emit_u32(code, aarch64.enc_sxth_x(16, rn))
+                                emit_u32(code, aarch64.enc_sxth_x(17, rm))
+                                emit_u32(code, aarch64.enc_add_x(16, 16, 17))
+                                emit_u32(code, aarch64.enc_sxth_x(17, 16))
+                                emit_u32(code, aarch64.enc_cmp_x(16, 17))
+                                emit_u32(code, aarch64.enc_b_cond(0, 2))
+                                emit_u32(code, aarch64.enc_brk(1))
+                                emit_u32(code, aarch64.enc_uxth_x(rd, 16))
+                            }
+                            _ => {
+                                emit_u32(code, aarch64.enc_adds_x(rd, rn, rm))
+                                emit_u32(code, aarch64.enc_b_cond(7, 2))
+                                emit_u32(code, aarch64.enc_brk(1))
+                            }
+                        }
+                    }
+                    target.M_SUB => {
+                        let w = if a0 == 32 { aarch64.enc_sub_w(rd, rn, rm) } else { aarch64.enc_sub_x(rd, rn, rm) }
+                        emit_u32(code, w)
+                    }
+                    target.M_SUB_OVF => {
+                        let w = if a0 == 32 { aarch64.enc_subs_w(rd, rn, rm) } else { aarch64.enc_subs_x(rd, rn, rm) }
+                        emit_u32(code, w)
+                        emit_u32(code, aarch64.enc_b_cond(7, 2))
+                        emit_u32(code, aarch64.enc_brk(1))
+                    }
+                    target.M_MUL => {
+                        let w = if a0 == 32 { aarch64.enc_mul_w(rd, rn, rm) } else { aarch64.enc_mul_x(rd, rn, rm) }
+                        emit_u32(code, w)
+                    }
+                    target.M_MUL_OVF => {
+                        if a0 == 32 {
+                            if rn == 17 && rm == 16 {
+                                emit_u32(code, aarch64.enc_sxtw_x(16, 16))
+                                emit_u32(code, aarch64.enc_sxtw_x(17, 17))
+                            } else if rm == 16 {
+                                emit_u32(code, aarch64.enc_sxtw_x(17, 16))
+                                emit_u32(code, aarch64.enc_sxtw_x(16, rn))
+                            } else {
+                                emit_u32(code, aarch64.enc_sxtw_x(16, rn))
+                                emit_u32(code, aarch64.enc_sxtw_x(17, rm))
+                            }
+                            emit_u32(code, aarch64.enc_mul_x(16, 16, 17))
+                            emit_u32(code, aarch64.enc_sxtw_x(17, 16))
+                            emit_u32(code, aarch64.enc_cmp_x(16, 17))
+                            emit_u32(code, aarch64.enc_b_cond(0, 2))
+                            emit_u32(code, aarch64.enc_brk(1))
+                            emit_u32(code, aarch64.enc_uxtw_x(rd, 16))
+                        } else if rn != 16 && rm != 16 && rn != 17 && rm != 17 {
+                            // Fast path: neither input aliases scratch x16/x17; safe even when `rd` IS x16/x17!
+                            emit_u32(code, aarch64.enc_mul_x(16, rn, rm))
+                            emit_u32(code, aarch64.enc_smulh_x(17, rn, rm))
+                            emit_u32(code, aarch64.enc_cmp_x_asr63(17, 16))
+                            emit_u32(code, aarch64.enc_b_cond(0, 2))
+                            emit_u32(code, aarch64.enc_brk(1))
+                            if rd != 16 {
+                                emit_u32(code, aarch64.enc_mov_x(rd, 16))
+                            }
+                        } else {
+                            // Spilled-operand path (`rn` or `rm` in {x16, x17}): borrow one non-aliased temp on stack!
+                            let t = if rd != 9 && rn != 9 && rm != 9 {
+                                9
+                            } else if rd != 10 && rn != 10 && rm != 10 {
+                                10
+                            } else if rd != 11 && rn != 11 && rm != 11 {
+                                11
+                            } else {
+                                12
+                            }
+                            emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+                            emit_u32(code, aarch64.enc_str_x(t, 31, 0))
+                            emit_u32(code, aarch64.enc_mul_x(t, rn, rm))
+                            emit_u32(code, aarch64.enc_smulh_x(17, rn, rm))
+                            emit_u32(code, aarch64.enc_cmp_x_asr63(17, t))
+                            emit_u32(code, aarch64.enc_b_cond(0, 2))
+                            emit_u32(code, aarch64.enc_brk(1))
+                            emit_u32(code, aarch64.enc_mov_x(16, t))
+                            emit_u32(code, aarch64.enc_ldr_x(t, 31, 0))
+                            emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+                            if rd != 16 {
+                                emit_u32(code, aarch64.enc_mov_x(rd, 16))
+                            }
+                        }
+                    }
+                    target.M_SDIV => {
+                        if a0 == 32 {
+                            emit_u32(code, aarch64.enc_cbnz_w(rm, 2))
+                            emit_u32(code, aarch64.enc_brk(2))
+                            emit_u32(code, aarch64.enc_sdiv_w(rd, rn, rm))
+                        } else {
+                            emit_u32(code, aarch64.enc_cbnz_x(rm, 2))
+                            emit_u32(code, aarch64.enc_brk(2))
+                            emit_u32(code, aarch64.enc_sdiv_x(rd, rn, rm))
+                        }
+                    }
+                    target.M_UDIV => {
+                        if a0 == 32 {
+                            emit_u32(code, aarch64.enc_cbnz_w(rm, 2))
+                            emit_u32(code, aarch64.enc_brk(2))
+                            emit_u32(code, aarch64.enc_udiv_w(rd, rn, rm))
+                        } else {
+                            emit_u32(code, aarch64.enc_cbnz_x(rm, 2))
+                            emit_u32(code, aarch64.enc_brk(2))
+                            emit_u32(code, aarch64.enc_udiv_x(rd, rn, rm))
+                        }
+                    }
+                    target.M_NEG => {
+                        let w = if a0 == 32 { aarch64.enc_sub_w(rd, 31, rn) } else { aarch64.enc_sub_x(rd, 31, rn) }
+                        emit_u32(code, w)
+                    }
+                    target.M_NEG_OVF => {
+                        let w = if a0 == 32 { aarch64.enc_subs_w(rd, 31, rn) } else { aarch64.enc_subs_x(rd, 31, rn) }
+                        emit_u32(code, w)
+                        emit_u32(code, aarch64.enc_b_cond(7, 2))
+                        emit_u32(code, aarch64.enc_brk(1))
+                    }
+                    target.M_AND => {
+                        let w = if a0 == 32 { aarch64.enc_and_w(rd, rn, rm) } else { aarch64.enc_and_x(rd, rn, rm) }
+                        emit_u32(code, w)
+                    }
+                    target.M_OR => {
+                        let w = if a0 == 32 { aarch64.enc_orr_w(rd, rn, rm) } else { aarch64.enc_orr_x(rd, rn, rm) }
+                        emit_u32(code, w)
+                    }
+                    target.M_XOR => {
+                        let w = if a0 == 32 { aarch64.enc_eor_w(rd, rn, rm) } else { aarch64.enc_eor_x(rd, rn, rm) }
+                        emit_u32(code, w)
+                    }
+                    target.M_SHL => {
+                        let w = if a0 == 32 { aarch64.enc_lslv_w(rd, rn, rm) } else { aarch64.enc_lslv_x(rd, rn, rm) }
+                        emit_u32(code, w)
+                    }
+                    target.M_LSHR => {
+                        let w = if a0 == 32 { aarch64.enc_lsrv_w(rd, rn, rm) } else { aarch64.enc_lsrv_x(rd, rn, rm) }
+                        emit_u32(code, w)
+                    }
+                    target.M_ASHR => {
+                        let w = if a0 == 32 { aarch64.enc_asrv_w(rd, rn, rm) } else { aarch64.enc_asrv_x(rd, rn, rm) }
+                        emit_u32(code, w)
+                    }
+                    target.M_ICMP_SET => {
+                        let cond = aarch64.icmp_to_arm_cond(a0)
+                        let cmp = if a1 == 32 { aarch64.enc_cmp_w(rn, rm) } else { aarch64.enc_cmp_x(rn, rm) }
+                        emit_u32(code, cmp)
+                        emit_u32(code, aarch64.enc_cset_x(rd, cond))
+                    }
+                    target.M_SELECT => {
+                        let rc = clamp_reg5(a0)
+                        emit_u32(code, aarch64.enc_cmp_imm_x(rc, 0))
+                        if rd_fp {
+                            emit_u32(code, aarch64.enc_fcsel_fp(rd, rn, rm, 1, true))
+                        } else {
+                            emit_u32(code, aarch64.enc_csel_x(rd, rn, rm, 1))
+                        }
+                    }
+                    target.M_ZEXT => {
+                        match a0 {
+                            8 => emit_u32(code, aarch64.enc_uxtb_x(rd, rn))
+                            16 => emit_u32(code, aarch64.enc_uxth_x(rd, rn))
+                            32 => emit_u32(code, aarch64.enc_uxtw_x(rd, rn))
+                            _ => {
+                                if rd != rn {
+                                    emit_u32(code, aarch64.enc_mov_x(rd, rn))
+                                }
+                            }
+                        }
+                    }
+                    target.M_SEXT => {
+                        match a0 {
+                            8 => emit_u32(code, aarch64.enc_sxtb_x(rd, rn))
+                            16 => emit_u32(code, aarch64.enc_sxth_x(rd, rn))
+                            32 => emit_u32(code, aarch64.enc_sxtw_x(rd, rn))
+                            _ => {
+                                if rd != rn {
+                                    emit_u32(code, aarch64.enc_mov_x(rd, rn))
+                                }
+                            }
+                        }
+                    }
+                    target.M_TRUNC => {
+                        match a1 {
+                            8 => emit_u32(code, aarch64.enc_uxtb_x(rd, rn))
+                            16 => emit_u32(code, aarch64.enc_uxth_x(rd, rn))
+                            32 => emit_u32(code, aarch64.enc_uxtw_x(rd, rn))
+                            _ => {
+                                if rd != rn {
+                                    emit_u32(code, aarch64.enc_mov_x(rd, rn))
+                                }
+                            }
+                        }
+                    }
+                    target.M_LOAD => {
+                        let w = if rd_fp {
+                            if a0 == 4 {
+                                let sc = if a1 >= 0 && (a1 / 4) <= 4095 { a1 / 4 } else { 0 }
+                                aarch64.enc_ldr_s(rd, rn, sc)
+                            } else {
+                                let sc = if a1 >= 0 && (a1 / 8) <= 4095 { a1 / 8 } else { 0 }
+                                aarch64.enc_ldr_d(rd, rn, sc)
+                            }
+                        } else {
+                            match a0 {
+                                1 => {
+                                    let sc = if a1 >= 0 && a1 <= 4095 { a1 } else { 0 }
+                                    aarch64.enc_ldrb_w(rd, rn, sc)
+                                }
+                                2 => {
+                                    let sc = if a1 >= 0 && (a1 / 2) <= 4095 { a1 / 2 } else { 0 }
+                                    aarch64.enc_ldrh_w(rd, rn, sc)
+                                }
+                                4 => {
+                                    let sc = if a1 >= 0 && (a1 / 4) <= 4095 { a1 / 4 } else { 0 }
+                                    aarch64.enc_ldr_w(rd, rn, sc)
+                                }
+                                _ => {
+                                    let sc = if a1 >= 0 && (a1 / 8) <= 4095 { a1 / 8 } else { 0 }
+                                    aarch64.enc_ldr_x(rd, rn, sc)
+                                }
+                            }
+                        }
+                        emit_u32(code, w)
+                    }
+                    target.M_STORE => {
+                        let w = if rm_fp {
+                            if a0 == 4 {
+                                let sc = if a1 >= 0 && (a1 / 4) <= 4095 { a1 / 4 } else { 0 }
+                                aarch64.enc_str_s(rm, rn, sc)
+                            } else {
+                                let sc = if a1 >= 0 && (a1 / 8) <= 4095 { a1 / 8 } else { 0 }
+                                aarch64.enc_str_d(rm, rn, sc)
+                            }
+                        } else {
+                            match a0 {
+                                1 => {
+                                    let sc = if a1 >= 0 && a1 <= 4095 { a1 } else { 0 }
+                                    aarch64.enc_strb_w(rm, rn, sc)
+                                }
+                                2 => {
+                                    let sc = if a1 >= 0 && (a1 / 2) <= 4095 { a1 / 2 } else { 0 }
+                                    aarch64.enc_strh_w(rm, rn, sc)
+                                }
+                                4 => {
+                                    let sc = if a1 >= 0 && (a1 / 4) <= 4095 { a1 / 4 } else { 0 }
+                                    aarch64.enc_str_w(rm, rn, sc)
+                                }
+                                _ => {
+                                    let sc = if a1 >= 0 && (a1 / 8) <= 4095 { a1 / 8 } else { 0 }
+                                    aarch64.enc_str_x(rm, rn, sc)
+                                }
+                            }
+                        }
+                        emit_u32(code, w)
+                    }
+                    target.M_BARRIER => emit_u32(code, aarch64.enc_dmb_ish())
+                    target.M_SYM_ADDR => {
+                        if a1 == 1 {
+                            // 3-word PIC PC-relative function pointer (+/-16 MiB range, 0 alignment assumptions)
+                            inter_fixups.push(PatchSite {
+                                    byte_off = code.len(),
+                                    kind = FIX_ADR_FN,
+                                    target = a0,
+                                    reg = rd,
+                            })
+                            emit_u32(code, aarch64.enc_nop())
+                            emit_u32(code, aarch64.enc_nop())
+                            emit_u32(code, aarch64.enc_nop())
+                        } else if a0 >= 0 && a0 < len(ds.blob_is_rw) {
+                            let rkind = if ds.blob_is_rw[a0] {
+                                mir.RELOC_RWDATA_PC
+                            } else {
+                                mir.RELOC_DATA_PC
+                            }
+                            data_relocs.push(mir.CodeReloc {
+                                    byte_off = code.len() as Int32,
+                                    sym_idx = ds.blob_sec_idx[a0],
+                                    kind = rkind as Int32,
+                            })
+                            emit_u32(code, aarch64.enc_adrp(rd, 0))
+                            emit_u32(code, aarch64.enc_add_imm_x(rd, rd, 0))
+                        } else {
+                            return Err(f"emit_a64 @{f.name}: sym_addr index {a0} out of range")
+                        }
+                    }
+                    target.M_ATOMIC_LOAD => {
+                        let w = if a0 == 4 { aarch64.enc_ldar_w(rd, rn) } else { aarch64.enc_ldar_x(rd, rn) }
+                        emit_u32(code, w)
+                    }
+                    target.M_ATOMIC_STORE => {
+                        let w = if a0 == 4 { aarch64.enc_stlr_w(rm, rn) } else { aarch64.enc_stlr_x(rm, rn) }
+                        emit_u32(code, w)
+                    }
+                    target.M_ATOMIC_ADD => {
+                        // Alias-proof ARMv8 LL/SC fetch_add: save x12..x15 on stack, compute, return old in rd!
+                        let is32 = (a0 == 4)
+                        emit_u32(code, aarch64.enc_stp_pre_x(12, 13, 31, -2))
+                        emit_u32(code, aarch64.enc_stp_pre_x(14, 15, 31, -2))
+                        emit_u32(code, aarch64.enc_mov_x(12, rn))
+                        emit_u32(code, aarch64.enc_mov_x(13, rm))
+                        emit_u32(code, if is32 { aarch64.enc_ldaxr_w(14, 12) } else { aarch64.enc_ldaxr_x(14, 12) })
+                        emit_u32(code, if is32 { aarch64.enc_add_w(15, 14, 13) } else { aarch64.enc_add_x(15, 14, 13) })
+                        emit_u32(code, if is32 { aarch64.enc_stlxr_w(15, 12, 16) } else { aarch64.enc_stlxr_x(15, 12, 16) })
+                        emit_u32(code, aarch64.enc_cbnz_w(16, -3))
+                        emit_u32(code, aarch64.enc_mov_x(17, 14))
+                        emit_u32(code, aarch64.enc_ldp_post_x(14, 15, 31, 2))
+                        emit_u32(code, aarch64.enc_ldp_post_x(12, 13, 31, 2))
+                        emit_u32(code, aarch64.enc_mov_x(rd, 17))
+                    }
+                    target.M_ATOMIC_CAS => {
+                        // Alias-proof ARMv8 LL/SC CAS: src0=ptr(rn), src1=exp(rm), aux0=des(rdes), aux1=ord<<8|nb!
+                        let is32 = ((a1 & 255) == 4)
+                        let rdes = clamp_reg5(a0)
+                        emit_u32(code, aarch64.enc_stp_pre_x(11, 12, 31, -2))
+                        emit_u32(code, aarch64.enc_stp_pre_x(13, 14, 31, -2))
+                        emit_u32(code, aarch64.enc_mov_x(11, rn))
+                        emit_u32(code, aarch64.enc_mov_x(12, rm))
+                        emit_u32(code, aarch64.enc_mov_x(13, rdes))
+                        emit_u32(code, if is32 { aarch64.enc_ldaxr_w(14, 11) } else { aarch64.enc_ldaxr_x(14, 11) })
+                        emit_u32(code, if is32 { aarch64.enc_cmp_w(14, 12) } else { aarch64.enc_cmp_x(14, 12) })
+                        emit_u32(code, aarch64.enc_b_cond(1, 4)) // B.NE -> clrex
+                        emit_u32(code, if is32 { aarch64.enc_stlxr_w(13, 11, 16) } else { aarch64.enc_stlxr_x(13, 11, 16) })
+                        emit_u32(code, aarch64.enc_cbnz_w(16, -4))
+                        emit_u32(code, aarch64.enc_b(2)) // B -> done
+                        emit_u32(code, aarch64.enc_clrex())
+                        emit_u32(code, aarch64.enc_mov_x(17, 14))
+                        emit_u32(code, aarch64.enc_ldp_post_x(13, 14, 31, 2))
+                        emit_u32(code, aarch64.enc_ldp_post_x(11, 12, 31, 2))
+                        emit_u32(code, aarch64.enc_mov_x(rd, 17))
+                    }
+                    mir.M_STACK_ARG_IN => {
+                        if rd_fp {
+                            emit_sp_load_d(code, rd, f.frame_size + a0 * 8)
+                        } else {
+                            emit_sp_load_x(code, rd, f.frame_size + a0 * 8)
+                        }
+                    }
+                    mir.M_STACK_ARG_OUT => {
+                        if rn_fp {
+                            emit_sp_store_d(code, rn, a0 * 8)
+                        } else {
+                            emit_sp_store_x(code, rn, a0 * 8)
+                        }
+                    }
+                    target.M_FADD..=target.M_FTRUNC => emit_a64_fp_op(code, op, rd, rn, rm, a0, a1)
+                    target.M_V128_SPLAT_I32..=target.M_V128_EXTRACT_I32 => {
+                        emit_a64_v128_op(code, op, rd, rn, rm, a0, local_base)
+                    }
+                    target.M_CALL => {
+                        inter_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_BL, target = a0, reg = 0 })
+                        emit_u32(code, aarch64.enc_nop())
+                    }
+                    target.M_CALL_INDIRECT => {
+                        emit_u32(code, aarch64.enc_blr(rm))
+                    }
+                    target.M_SWITCH => {
+                        let def_bb = f.arg_pool[a0] as Int
+                        let nc = a1
+                        var use_jtable = false
+                        var min_v = 0
+                        var max_v = 0
+                        if nc >= 3 {
+                            min_v = f.arg_pool[a0 + 1] as Int
+                            max_v = min_v
+                            var si = 1
+                            while si < nc {
+                                let cv = f.arg_pool[a0 + 1 + si * 2] as Int
+                                if cv < min_v { min_v = cv }
+                                if cv > max_v { max_v = cv }
+                                si += 1
+                            }
+                            let span = max_v - min_v + 1
+                            if span > 0 && span <= 256 && span <= nc * 4 {
+                                use_jtable = true
+                            }
+                        }
+                        if use_jtable {
+                            // Native O(1) AArch64 PC-relative 32-bit jump table!
+                            let span = max_v - min_v + 1
+                            if min_v == 0 {
+                                emit_u32(code, aarch64.enc_mov_x(16, rn))
+                            } else {
+                                emit_mov_imm64(code, 17, min_v)
+                                emit_u32(code, aarch64.enc_sub_x(16, rn, 17))
+                            }
+                            emit_mov_imm64(code, 17, span)
+                            emit_u32(code, aarch64.enc_cmp_x(16, 17))
+                            intra_fixups.push(PatchSite {
+                                    byte_off = code.len(),
+                                    kind = FIX_B_COND,
+                                    target = def_bb,
+                                    reg = 2, // CS/HS (unsigned >= span)
+                            })
+                            emit_u32(code, aarch64.enc_nop())
+                            emit_u32(code, aarch64.enc_adr(17, 16)) // table starts 4 insts (16B) ahead!
+                            emit_u32(code, aarch64.enc_ldrsw_reg(16, 17, 16))
+                            emit_u32(code, aarch64.enc_add_x(16, 17, 16))
+                            emit_u32(code, aarch64.enc_br(16))
+                            let tbl_base = code.len()
+                            var slot_targets = List.filled(span, def_bb as Int32)
+                            var si = 0
+                            while si < nc {
+                                let cv = (f.arg_pool[a0 + 1 + si * 2] as Int) - min_v
+                                if cv >= 0 && cv < span {
+                                    slot_targets[cv] = f.arg_pool[a0 + 2 + si * 2]
+                                }
+                                si += 1
+                            }
+                            var ti = 0
+                            while ti < span {
+                                intra_fixups.push(PatchSite {
+                                        byte_off = code.len(),
+                                        kind = FIX_JTABLE,
+                                        target = slot_targets[ti] as Int,
+                                        reg = tbl_base,
+                                })
+                                code.push_u32_le(0)
+                                ti += 1
+                            }
+                        } else {
+                            // Sparse switch: compact CMP + B.EQ dispatch chain
+                            var si = 0
+                            while si < nc {
+                                let cv = f.arg_pool[a0 + 1 + si * 2] as Int
+                                let cbb = f.arg_pool[a0 + 2 + si * 2] as Int
+                                emit_mov_imm64(code, 17, cv)
+                                emit_u32(code, aarch64.enc_cmp_x(rn, 17))
+                                intra_fixups.push(PatchSite {
+                                        byte_off = code.len(),
+                                        kind = FIX_B_COND,
+                                        target = cbb,
+                                        reg = 0, // EQ
+                                })
+                                emit_u32(code, aarch64.enc_nop())
+                                si += 1
+                            }
+                            if def_bb != b + 1 {
+                                intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_B, target = def_bb, reg = 0 })
+                                emit_u32(code, aarch64.enc_nop())
+                            }
+                        }
+                    }
+                    target.M_TAILCALL => {
+                        emit_epilogue(code, f)
+                        inter_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_TAIL, target = a0, reg = 0 })
+                        emit_u32(code, aarch64.enc_nop())
+                    }
+                    target.M_JMP => {
+                        if a0 != b + 1 {
+                            intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_B, target = a0, reg = 0 })
+                            emit_u32(code, aarch64.enc_nop())
+                        }
+                    }
+                    target.M_BR_NZ => {
+                        intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_CBNZ, target = a0, reg = rn })
+                        emit_u32(code, aarch64.enc_nop())
+                        if a1 != b + 1 {
+                            intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_B, target = a1, reg = 0 })
+                            emit_u32(code, aarch64.enc_nop())
+                        }
+                    }
+                    target.M_RET => {
+                        emit_epilogue(code, f)
+                        emit_u32(code, aarch64.enc_ret())
+                    }
+                    target.M_TRAP => {
+                        let imm = if a0 >= 0 && a0 <= 65535 { a0 } else { 0 }
+                        emit_u32(code, aarch64.enc_brk(imm))
+                    }
+                    _ => {
+                        return Err(f"emit_a64 @{f.name}: unsupported MIR op {op}")
+                    }
+                }
+
+                k += 1
+            }
+            b += 1
+        }
+
+        // Post-Emit Intra-Function Branch Patcher + Bounds Verifier!
+        var pi = 0
+        while pi < len(intra_fixups) {
+            let fx = intra_fixups[pi]
+            if fx.target < 0 || fx.target >= len(blk_offsets) {
+                return Err(f"emit_a64 @{f.name}: branch target bb{fx.target} out of range")
+            }
+            let target_off = blk_offsets[fx.target] as Int
+            if fx.kind == FIX_JTABLE {
+                let rel_jt = target_off - fx.reg
+                code.write_u32_le(fx.byte_off, ((rel_jt & 4294967295) & 4294967295) as UInt32)
+                pi += 1
+                continue
+            }
+            let rel_bytes = target_off - fx.byte_off
+            if (rel_bytes % 4) != 0 {
+                return Err(f"emit_a64 @{f.name}: unaligned branch target offset {rel_bytes}")
+            }
+            let rel_insts = rel_bytes / 4
+            if fx.kind == FIX_B {
+                if rel_insts < -33554432 || rel_insts > 33554431 {
+                    return Err(f"emit_a64 @{f.name}: B offset {rel_insts} overflows imm26")
+                }
+                let word = aarch64.enc_b(rel_insts)
+                code.write_u32_le(fx.byte_off, word)
+            } else if fx.kind == FIX_B_COND {
+                if rel_insts < -262144 || rel_insts > 262143 {
+                    return Err(f"emit_a64 @{f.name}: B.cond offset {rel_insts} overflows imm19")
+                }
+                let cond_v = if fx.reg >= 0 && fx.reg <= 15 { fx.reg } else { 0 }
+                let word = aarch64.enc_b_cond(cond_v, rel_insts)
+                code.write_u32_le(fx.byte_off, word)
+            } else {
+                if rel_insts < -262144 || rel_insts > 262143 {
+                    return Err(f"emit_a64 @{f.name}: CBNZ offset {rel_insts} overflows imm19")
+                }
+                let word = aarch64.enc_cbnz_x(clamp_reg5(fx.reg), rel_insts)
+                code.write_u32_le(fx.byte_off, word)
+            }
+            pi += 1
+        }
+
+        fi += 1
+    }
+
+    // Post-Emit Inter-Function Call / Tailcall Patcher + External Relocation Emitter!
+    var ci = 0
+    while ci < len(inter_fixups) {
+        let fx = inter_fixups[ci]
+        if fx.target < 0 || fx.target >= len(mm_fn_offsets) {
+            return Err(f"emit_a64: inter-function callee index {fx.target} out of range")
+        }
+        let ext_i = mm_ext_idx[fx.target] as Int
+        if ext_i >= 0 {
+            if fx.kind == FIX_ADR_FN {
+                return Err("emit_a64: taking address of external undefined function not yet supported")
+            }
+            let word = if fx.kind == FIX_BL { aarch64.enc_bl(0) } else { aarch64.enc_b(0) }
+            code.write_u32_le(fx.byte_off, word)
+            let rkind = if fx.kind == FIX_BL { mir.RELOC_CALL_PC } else { mir.RELOC_TAIL_PC }
+            relocs.push(mir.CodeReloc {
+                    byte_off = fx.byte_off as Int32,
+                    sym_idx = ext_i as Int32,
+                    kind = rkind as Int32,
+            })
+        } else {
+            let target_off = mm_fn_offsets[fx.target] as Int
+            let rel_bytes = target_off - fx.byte_off
+            if fx.kind == FIX_ADR_FN {
+                if rel_bytes < -16777215 || rel_bytes > 16777215 {
+                    return Err(f"emit_a64: PIC fn ptr offset {rel_bytes} overflows +/-16MB")
+                }
+                let r = clamp_reg5(fx.reg)
+                let w0 = aarch64.enc_adr(r, 0)
+                code.write_u32_le(fx.byte_off, w0)
+                if rel_bytes >= 0 {
+                    let hi = (rel_bytes >> 12) & 4095
+                    let lo = rel_bytes & 4095
+                    let w1 = aarch64.enc_add_imm_lsl12_x(r, r, hi)
+                    let w2 = aarch64.enc_add_imm_x(r, r, lo)
+                    code.write_u32_le(fx.byte_off + 4, w1)
+                    code.write_u32_le(fx.byte_off + 8, w2)
+                } else {
+                    let mag = 0 - rel_bytes
+                    let hi = (mag >> 12) & 4095
+                    let lo = mag & 4095
+                    let w1 = aarch64.enc_sub_imm_lsl12_x(r, r, hi)
+                    let w2 = aarch64.enc_sub_imm_x(r, r, lo)
+                    code.write_u32_le(fx.byte_off + 4, w1)
+                    code.write_u32_le(fx.byte_off + 8, w2)
+                }
+                ci += 1
+                continue
+            }
+            if (rel_bytes % 4) != 0 {
+                return Err(f"emit_a64: unaligned call offset {rel_bytes}")
+            }
+            let rel_insts = rel_bytes / 4
+            if rel_insts < -33554432 || rel_insts > 33554431 {
+                return Err(f"emit_a64: call/tailcall offset {rel_insts} overflows imm26")
+            }
+            let word = if fx.kind == FIX_BL { aarch64.enc_bl(rel_insts) } else { aarch64.enc_b(rel_insts) }
+            code.write_u32_le(fx.byte_off, word)
+        }
+        ci += 1
+    }
+
+    Ok(mir.EmittedModule {
+            code = code,
+            fn_names = fn_names,
+            fn_offsets = fn_offsets,
+            extern_syms = extern_syms,
+            relocs = relocs,
+            rodata = rodata,
+            rodata_names = rodata_names,
+            rodata_offsets = rodata_offsets,
+            data_relocs = data_relocs,
+            rwdata = ds.rwdata,
+            rwdata_names = ds.rwdata_names,
+            rwdata_offsets = ds.rwdata_offsets,
+            bss_size = ds.bss_size,
+    })
+}

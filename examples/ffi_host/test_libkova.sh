@@ -9,7 +9,7 @@ trap 'rm -rf "$TMP"' EXIT
 echo "=== Building production libkova.dylib + include/kova.h + libkova.a (--no-runtime) ==="
 mkdir -p "$ROOT/include" "$ROOT/bindings"
 
-taut build "$ROOT/libkova.taut" \
+taut build "$ROOT/libkova/libkova.taut" \
     --lib shared --opt O2 \
     --emit-header "$ROOT/include/kova.h" \
     -o "$TMP/libkova.dylib"
@@ -29,7 +29,7 @@ fi
 echo "libkova.dylib symbol isolation PASS: $EXPORTED_KOVA _kova_* exports, 0 leaked _taut_* symbols ($(wc -c < "$TMP/libkova.dylib" | tr -d ' ') bytes)"
 
 # Verify --lib static --no-runtime omits taut_rt_*.o!
-taut build "$ROOT/libkova.taut" \
+taut build "$ROOT/libkova/libkova.taut" \
     --lib static --no-runtime --opt O2 \
     -o "$TMP/libkova_nort.a"
 LEAKED_NORT=$(nm -gU "$TMP/libkova_nort.a" | grep -c " _taut_rc_" || true)

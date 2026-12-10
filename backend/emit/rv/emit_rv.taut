@@ -1,0 +1,925 @@
+// backend/emit_rv.taut — Layer 4: Unified XLEN-Parameterized RISC-V 32IMAF / 64GC Binary Emitter
+// Single parameterized emitter driven by `is64 = (p.arch_id == ARCH_RISCV64)`:
+//   - RV32IMAF (`is64 = false`, 4B words, soft-FPR GPR shuttle via RV32F)
+//   - RV64GC   (`is64 = true`,  8B words, native LP64D `f0..f31` FPR bank, 64-bit immediates & atomics)
+// Uses 100% L0Fast bitfield-verified encoders from `target.riscv32` and `target.riscv64`.
+
+import ir
+import target
+import target.riscv32
+import target.riscv64
+import backend.mir
+
+const RV_FIX_J      Int = 1
+const RV_FIX_CALL   Int = 2
+const RV_FIX_TAIL   Int = 3
+const RV_FIX_AUIPC  Int = 4
+
+record RvPatchSite {
+    byte_off Int
+    kind     Int
+    target   Int
+}
+
+pure fn rv_clamp_reg(r Int) riscv32.RvReg {
+    if r >= 0 && r <= 31 { r } else { 0 }
+}
+
+pure fn rv_clamp64(r Int) riscv64.Rv64Reg {
+    if r >= 0 && r <= 31 { r } else { 0 }
+}
+
+pure fn rv_align16(v Int) Int {
+    let rem = v % 16
+    if rem == 0 { v } else { v + (16 - rem) }
+}
+
+pure fn rv_emit(inout code Bytes, w UInt32) {
+    code.push_u32_le(w as Int)
+}
+
+// Pick 1 temp reg from {5, 6, 7, 9} guaranteed disjoint from {rd, rn, rm} (Pigeonhole Principle!)
+pure fn rv_pick_tmp1(rd Int, rn Int, rm Int) riscv32.RvReg {
+    if 5 != rd && 5 != rn && 5 != rm { 5 }
+    else if 6 != rd && 6 != rn && 6 != rm { 6 }
+    else if 7 != rd && 7 != rn && 7 != rm { 7 }
+    else { 9 }
+}
+
+pure fn rv_pick_tmp2(rd Int, rn Int, rm Int, t1 Int) riscv32.RvReg {
+    if 5 != rd && 5 != rn && 5 != rm && 5 != t1 { 5 }
+    else if 6 != rd && 6 != rn && 6 != rm && 6 != t1 { 6 }
+    else if 7 != rd && 7 != rn && 7 != rm && 7 != t1 { 7 }
+    else if 9 != rd && 9 != rn && 9 != rm && 9 != t1 { 9 }
+    else { 28 }
+}
+
+pure fn rv_emit_imm32(inout code Bytes, rd riscv32.RvReg, raw_val Int) {
+    let u32 = raw_val & 4294967295
+    let val = if u32 >= 2147483648 { u32 - 4294967296 } else { u32 }
+    if val >= -2048 && val <= 2047 {
+        rv_emit(code, riscv32.rv_addi(rd, 0, val))
+        return
+    }
+    let lo12 = ((val + 2048) & 4095) - 2048
+    let hi20 = ((val - lo12) >> 12) & 1048575
+    rv_emit(code, riscv32.rv_lui(rd, hi20))
+    if lo12 != 0 {
+        rv_emit(code, riscv32.rv_addi(rd, rd, lo12))
+    }
+}
+
+pure fn rv_emit_imm(inout code Bytes, rd riscv32.RvReg, raw_val Int, is64 Bool) {
+    if !is64 || (raw_val >= -2147483648 && raw_val <= 2147483647) {
+        rv_emit_imm32(code, rd, raw_val)
+        return
+    }
+    let rd64 = rv_clamp64(rd)
+    let hi32 = raw_val >> 32
+    let lo32 = raw_val & 4294967295
+    rv_emit_imm32(code, rd, hi32)
+    if lo32 == 0 {
+        rv_emit(code, riscv64.rv64_slli(rd64, rd64, 32))
+        return
+    }
+    let c2 = (lo32 >> 21) & 2047
+    let c1 = (lo32 >> 10) & 2047
+    let c0 = lo32 & 1023
+    rv_emit(code, riscv64.rv64_slli(rd64, rd64, 11))
+    if c2 != 0 { rv_emit(code, riscv32.rv_addi(rd, rd, c2)) }
+    rv_emit(code, riscv64.rv64_slli(rd64, rd64, 11))
+    if c1 != 0 { rv_emit(code, riscv32.rv_addi(rd, rd, c1)) }
+    rv_emit(code, riscv64.rv64_slli(rd64, rd64, 10))
+    if c0 != 0 { rv_emit(code, riscv32.rv_addi(rd, rd, c0)) }
+}
+
+pure fn rv_emit_sp_adjust(inout code Bytes, frame_size Int, is_sub Bool) {
+    var rem = frame_size
+    while rem > 0 {
+        let step = if rem > 2032 { 2032 } else { rem }
+        if is_sub {
+            rv_emit(code, riscv32.rv_addi(2, 2, 0 - step))
+        } else {
+            rv_emit(code, riscv32.rv_addi(2, 2, step))
+        }
+        rem -= step
+    }
+}
+
+pure fn rv_emit_word_load(inout code Bytes, rd riscv32.RvReg, base riscv32.RvReg, off Int, is64 Bool) {
+    if off >= -2048 && off <= 2047 {
+        if is64 {
+            rv_emit(code, riscv64.rv64_ld(rv_clamp64(rd), rv_clamp64(base), off))
+        } else {
+            rv_emit(code, riscv32.rv_lw(rd, base, off))
+        }
+    } else {
+        // Compute base + off directly in `rd` (zero scratch clobber!)
+        rv_emit_imm(code, rd, off, is64)
+        rv_emit(code, riscv32.rv_add(rd, base, rd))
+        if is64 {
+            rv_emit(code, riscv64.rv64_ld(rv_clamp64(rd), rv_clamp64(rd), 0))
+        } else {
+            rv_emit(code, riscv32.rv_lw(rd, rd, 0))
+        }
+    }
+}
+
+pure fn rv_emit_word_store(inout code Bytes, rs2 riscv32.RvReg, base riscv32.RvReg, off Int, is64 Bool) {
+    if off >= -2048 && off <= 2047 {
+        if is64 {
+            rv_emit(code, riscv64.rv64_sd(rv_clamp64(rs2), rv_clamp64(base), off))
+        } else {
+            rv_emit(code, riscv32.rv_sw(rs2, base, off))
+        }
+    } else {
+        let addr_r = if rs2 == 31 { 30 } else { 31 }
+        rv_emit_imm(code, addr_r, off, is64)
+        rv_emit(code, riscv32.rv_add(addr_r, base, addr_r))
+        if is64 {
+            rv_emit(code, riscv64.rv64_sd(rv_clamp64(rs2), rv_clamp64(addr_r), 0))
+        } else {
+            rv_emit(code, riscv32.rv_sw(rs2, addr_r, 0))
+        }
+    }
+}
+
+pure fn rv_emit_fp64_load(inout code Bytes, fd riscv32.RvReg, base riscv32.RvReg, off Int) {
+    if off >= -2048 && off <= 2047 {
+        rv_emit(code, riscv64.rv64_fld(rv_clamp64(fd), rv_clamp64(base), off))
+    } else {
+        rv_emit_imm(code, 31, off, true)
+        rv_emit(code, riscv32.rv_add(31, base, 31))
+        rv_emit(code, riscv64.rv64_fld(rv_clamp64(fd), 31, 0))
+    }
+}
+
+pure fn rv_emit_fp64_store(inout code Bytes, fs2 riscv32.RvReg, base riscv32.RvReg, off Int) {
+    if off >= -2048 && off <= 2047 {
+        rv_emit(code, riscv64.rv64_fsd(rv_clamp64(fs2), rv_clamp64(base), off))
+    } else {
+        rv_emit_imm(code, 31, off, true)
+        rv_emit(code, riscv32.rv_add(31, base, 31))
+        rv_emit(code, riscv64.rv64_fsd(rv_clamp64(fs2), 31, 0))
+    }
+}
+
+pure fn rv_emit_prologue(inout code Bytes, f mir.MirFunc, is64 Bool) {
+    let ws = if is64 { 8 } else { 4 }
+    let base = f.out_arg_bytes
+    rv_emit_sp_adjust(code, f.frame_size, true)
+    rv_emit_word_store(code, 8, 2, base, is64)
+    rv_emit_word_store(code, 1, 2, base + ws, is64)
+    if base >= -2048 && base <= 2047 {
+        rv_emit(code, riscv32.rv_addi(8, 2, base))
+    } else {
+        rv_emit_imm(code, 8, base, is64)
+        rv_emit(code, riscv32.rv_add(8, 2, 8))
+    }
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let raw = f.used_callee_regs[c] as Int
+        let off = base + 16 + c * ws
+        if is64 && raw >= target.FPR_REG_BASE {
+            rv_emit_fp64_store(code, rv_clamp_reg(raw - target.FPR_REG_BASE), 2, off)
+        } else {
+            rv_emit_word_store(code, rv_clamp_reg(raw), 2, off, is64)
+        }
+        c += 1
+    }
+}
+
+pure fn rv_emit_epilogue(inout code Bytes, f mir.MirFunc, is64 Bool) {
+    let ws = if is64 { 8 } else { 4 }
+    let base = f.out_arg_bytes
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let raw = f.used_callee_regs[c] as Int
+        let off = base + 16 + c * ws
+        if is64 && raw >= target.FPR_REG_BASE {
+            rv_emit_fp64_load(code, rv_clamp_reg(raw - target.FPR_REG_BASE), 2, off)
+        } else {
+            rv_emit_word_load(code, rv_clamp_reg(raw), 2, off, is64)
+        }
+        c += 1
+    }
+    rv_emit_word_load(code, 8, 2, base, is64)
+    rv_emit_word_load(code, 1, 2, base + ws, is64)
+    rv_emit_sp_adjust(code, f.frame_size, false)
+}
+
+pure fn rv_emit_fp_op(
+    inout code Bytes,
+    op Int,
+    rd riscv32.RvReg,
+    rn riscv32.RvReg,
+    rm riscv32.RvReg,
+    a0 Int,
+    is64 Bool
+) {
+    if is64 {
+        let fd = rv_clamp64(rd)
+        let fn_r = rv_clamp64(rn)
+        let fm = rv_clamp64(rm)
+        match op {
+            target.M_FADD => rv_emit(code, riscv64.rv64_fadd_d(fd, fn_r, fm))
+            target.M_FSUB => rv_emit(code, riscv64.rv64_fsub_d(fd, fn_r, fm))
+            target.M_FMUL => rv_emit(code, riscv64.rv64_fmul_d(fd, fn_r, fm))
+            target.M_FDIV => rv_emit(code, riscv64.rv64_fdiv_d(fd, fn_r, fm))
+            target.M_FNEG => rv_emit(code, riscv64.rv64_fneg_d(fd, fn_r))
+            target.M_FCMP_SET => {
+                match a0 {
+                    ir.FCMP_OEQ => rv_emit(code, riscv64.rv64_feq_d(fd, fn_r, fm))
+                    ir.FCMP_ONE => {
+                        rv_emit(code, riscv64.rv64_feq_d(fd, fn_r, fm))
+                        rv_emit(code, riscv32.rv_xori(rd, rd, 1))
+                    }
+                    ir.FCMP_OLT => rv_emit(code, riscv64.rv64_flt_d(fd, fn_r, fm))
+                    ir.FCMP_OLE => rv_emit(code, riscv64.rv64_fle_d(fd, fn_r, fm))
+                    ir.FCMP_OGT => rv_emit(code, riscv64.rv64_flt_d(fd, fm, fn_r))
+                    _ => rv_emit(code, riscv64.rv64_fle_d(fd, fm, fn_r))
+                }
+            }
+            target.M_SITOFP => rv_emit(code, riscv64.rv64_fcvt_d_l(fd, fn_r))
+            target.M_FPTOSI => rv_emit(code, riscv64.rv64_fcvt_l_d(fd, fn_r))
+            _ => {}
+        }
+    } else {
+        match op {
+            target.M_FADD | target.M_FSUB | target.M_FMUL | target.M_FDIV => {
+                rv_emit(code, riscv32.rv_fmv_w_x(0, rn))
+                rv_emit(code, riscv32.rv_fmv_w_x(1, rm))
+                let fw = match op {
+                    target.M_FADD => riscv32.rv_fadd_s(0, 0, 1)
+                    target.M_FSUB => riscv32.rv_fsub_s(0, 0, 1)
+                    target.M_FMUL => riscv32.rv_fmul_s(0, 0, 1)
+                    _ => riscv32.rv_fdiv_s(0, 0, 1)
+                }
+                rv_emit(code, fw)
+                rv_emit(code, riscv32.rv_fmv_x_w(rd, 0))
+            }
+            target.M_FNEG => {
+                rv_emit(code, riscv32.rv_fmv_w_x(0, rn))
+                rv_emit(code, riscv32.rv_fsgnjn_s(0, 0, 0))
+                rv_emit(code, riscv32.rv_fmv_x_w(rd, 0))
+            }
+            target.M_FCMP_SET => {
+                rv_emit(code, riscv32.rv_fmv_w_x(0, rn))
+                rv_emit(code, riscv32.rv_fmv_w_x(1, rm))
+                match a0 {
+                    ir.FCMP_OEQ => rv_emit(code, riscv32.rv_feq_s(rd, 0, 1))
+                    ir.FCMP_ONE => {
+                        rv_emit(code, riscv32.rv_feq_s(rd, 0, 1))
+                        rv_emit(code, riscv32.rv_xori(rd, rd, 1))
+                    }
+                    ir.FCMP_OLT => rv_emit(code, riscv32.rv_flt_s(rd, 0, 1))
+                    ir.FCMP_OLE => rv_emit(code, riscv32.rv_fle_s(rd, 0, 1))
+                    ir.FCMP_OGT => rv_emit(code, riscv32.rv_flt_s(rd, 1, 0))
+                    _ => rv_emit(code, riscv32.rv_fle_s(rd, 1, 0))
+                }
+            }
+            target.M_SITOFP => {
+                rv_emit(code, riscv32.rv_fcvt_s_w(0, rn))
+                rv_emit(code, riscv32.rv_fmv_x_w(rd, 0))
+            }
+            target.M_FPTOSI => {
+                rv_emit(code, riscv32.rv_fmv_w_x(0, rn))
+                rv_emit(code, riscv32.rv_fcvt_w_s(rd, 0))
+            }
+            _ => {}
+        }
+    }
+}
+
+pure fn emit_rv_module_core(
+    mm mir.MirModule,
+    p target.TargetPack,
+    is64 Bool
+) Result[mir.EmittedModule, Text] {
+    let want_arch = if is64 { target.ARCH_RISCV64 } else { target.ARCH_RISCV32 }
+    let tag = if is64 { "emit_rv64" } else { "emit_rv32" }
+    if (p.arch_id as Int) != want_arch {
+        return Err(f"{tag}: mismatched TargetPack `{p.name}`")
+    }
+    let ws = if is64 { 8 } else { 4 }
+    let ds = mir.build_data_sections(mm.data_blobs)
+    var code = Bytes.new(0)
+    var fn_names List[Text] = []
+    var fn_offsets List[Int32] = []
+    var extern_syms List[Text] = []
+    var relocs List[mir.CodeReloc] = []
+    var data_relocs List[mir.CodeReloc] = []
+    var mm_fn_offsets = List.filled(len(mm.funcs), -1i32)
+    var mm_ext_idx = List.filled(len(mm.funcs), -1i32)
+    var inter_fixups List[RvPatchSite] = []
+
+    var fi = 0
+    while fi < len(mm.funcs) {
+        let f = mm.funcs[fi]
+        if f.is_extern {
+            mm_ext_idx[fi] = len(extern_syms) as Int32
+            extern_syms.push(f.name)
+            fi += 1
+            continue
+        }
+        if !f.is_allocated {
+            return Err(f"{tag}: function @{f.name} was not register-allocated")
+        }
+        let f_off = code.len()
+        mm_fn_offsets[fi] = f_off as Int32
+        fn_names.push(f.name)
+        fn_offsets.push(f_off as Int32)
+
+        let callee_bytes = rv_align16(len(f.used_callee_regs) * ws)
+        let spill_base = f.out_arg_bytes + 16 + callee_bytes
+        let local_base = spill_base + rv_align16(f.spill_slot_count * ws)
+
+        rv_emit_prologue(code, f, is64)
+
+        var blk_offsets = List.filled(len(f.blocks), 0i32)
+        var intra_fixups List[RvPatchSite] = []
+
+        var b = 0
+        while b < len(f.blocks) {
+            blk_offsets[b] = code.len() as Int32
+            let blk = f.blocks[b]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+
+            var k = 0
+            while k < ic {
+                let inst = f.insts[st + k]
+                let op = inst.op as Int
+                let raw_rd = inst.dst as Int
+                let raw_rn = inst.src0 as Int
+                let raw_rm = inst.src1 as Int
+                let rd_fp = is64 && raw_rd >= target.FPR_REG_BASE
+                let rn_fp = is64 && raw_rn >= target.FPR_REG_BASE
+                let rm_fp = is64 && raw_rm >= target.FPR_REG_BASE
+                let rd = rv_clamp_reg(if rd_fp { raw_rd - target.FPR_REG_BASE } else { raw_rd })
+                let rn = rv_clamp_reg(if rn_fp { raw_rn - target.FPR_REG_BASE } else { raw_rn })
+                let rm = rv_clamp_reg(if rm_fp { raw_rm - target.FPR_REG_BASE } else { raw_rm })
+                let a0 = inst.aux0 as Int
+                let a1 = inst.aux1 as Int
+
+                match op {
+                    target.M_NOP => rv_emit(code, riscv32.rv_nop())
+                    target.M_MOV_IMM => {
+                        if rd_fp {
+                            rv_emit_imm(code, 30, f.imms[a0], true)
+                            rv_emit(code, riscv64.rv64_fmv_d_x(rv_clamp64(rd), 30))
+                        } else {
+                            rv_emit_imm(code, rd, f.imms[a0], is64)
+                        }
+                    }
+                    target.M_COPY => {
+                        if rd_fp && rn_fp {
+                            if rd != rn {
+                                rv_emit(code, riscv64.rv64_fmv_d(rv_clamp64(rd), rv_clamp64(rn)))
+                            }
+                        } else if rd_fp && !rn_fp {
+                            rv_emit(code, riscv64.rv64_fmv_d_x(rv_clamp64(rd), rv_clamp64(rn)))
+                        } else if !rd_fp && rn_fp {
+                            rv_emit(code, riscv64.rv64_fmv_x_d(rv_clamp64(rd), rv_clamp64(rn)))
+                        } else if rd != rn {
+                            rv_emit(code, riscv32.rv_addi(rd, rn, 0))
+                        }
+                    }
+                    target.M_SPILL => {
+                        let off = spill_base + a0 * ws
+                        if off < 0 {
+                            return Err(f"{tag} @{f.name}: spill offset {off} out of range")
+                        }
+                        if rn_fp {
+                            rv_emit_fp64_store(code, rn, 2, off)
+                        } else {
+                            rv_emit_word_store(code, rn, 2, off, is64)
+                        }
+                    }
+                    target.M_RELOAD => {
+                        let off = spill_base + a0 * ws
+                        if off < 0 {
+                            return Err(f"{tag} @{f.name}: reload offset {off} out of range")
+                        }
+                        if rd_fp {
+                            rv_emit_fp64_load(code, rd, 2, off)
+                        } else {
+                            rv_emit_word_load(code, rd, 2, off, is64)
+                        }
+                    }
+                    mir.M_STACK_ARG_IN => {
+                        let off = f.frame_size + a0 * ws
+                        if rd_fp {
+                            rv_emit_fp64_load(code, rd, 2, off)
+                        } else {
+                            rv_emit_word_load(code, rd, 2, off, is64)
+                        }
+                    }
+                    mir.M_STACK_ARG_OUT => {
+                        let off = a0 * ws
+                        if rn_fp {
+                            rv_emit_fp64_store(code, rn, 2, off)
+                        } else {
+                            rv_emit_word_store(code, rn, 2, off, is64)
+                        }
+                    }
+                    target.M_SLOT_ADDR => {
+                        let off = local_base + a0
+                        if off >= -2048 && off <= 2047 {
+                            rv_emit(code, riscv32.rv_addi(rd, 2, off))
+                        } else {
+                            rv_emit_imm(code, rd, off, is64)
+                            rv_emit(code, riscv32.rv_add(rd, 2, rd))
+                        }
+                    }
+                    target.M_ADD => rv_emit(code, riscv32.rv_add(rd, rn, rm))
+                    target.M_ADD_IMM => {
+                        let imm = if a0 >= -2048 && a0 <= 2047 { a0 } else { 0 }
+                        rv_emit(code, riscv32.rv_addi(rd, rn, imm))
+                    }
+                    target.M_SUB_IMM => {
+                        let neg = 0 - a0
+                        let imm = if neg >= -2048 && neg <= 2047 { neg } else { 0 }
+                        rv_emit(code, riscv32.rv_addi(rd, rn, imm))
+                    }
+                    target.M_ADD_OVF => {
+                        let t1 = rv_pick_tmp1(rd, rn, rm)
+                        rv_emit(code, riscv32.rv_addi(2, 2, -16))
+                        rv_emit_word_store(code, t1, 2, 0, is64)
+                        rv_emit(code, riscv32.rv_add(t1, rn, rm))
+                        rv_emit(code, riscv32.rv_blt(rm, 0, 12))
+                        rv_emit(code, riscv32.rv_bge(t1, rn, 16))
+                        rv_emit(code, riscv32.rv_ebreak())
+                        rv_emit(code, riscv32.rv_blt(t1, rn, 8))
+                        rv_emit(code, riscv32.rv_ebreak())
+                        rv_emit(code, riscv32.rv_addi(rd, t1, 0))
+                        rv_emit_word_load(code, t1, 2, 0, is64)
+                        rv_emit(code, riscv32.rv_addi(2, 2, 16))
+                    }
+                    target.M_SUB => rv_emit(code, riscv32.rv_sub(rd, rn, rm))
+                    target.M_SUB_OVF => {
+                        let t1 = rv_pick_tmp1(rd, rn, rm)
+                        rv_emit(code, riscv32.rv_addi(2, 2, -16))
+                        rv_emit_word_store(code, t1, 2, 0, is64)
+                        rv_emit(code, riscv32.rv_sub(t1, rn, rm))
+                        rv_emit(code, riscv32.rv_blt(rm, 0, 12))
+                        rv_emit(code, riscv32.rv_bge(rn, t1, 16))
+                        rv_emit(code, riscv32.rv_ebreak())
+                        rv_emit(code, riscv32.rv_blt(rn, t1, 8))
+                        rv_emit(code, riscv32.rv_ebreak())
+                        rv_emit(code, riscv32.rv_addi(rd, t1, 0))
+                        rv_emit_word_load(code, t1, 2, 0, is64)
+                        rv_emit(code, riscv32.rv_addi(2, 2, 16))
+                    }
+                    target.M_MUL => rv_emit(code, riscv32.rv_mul(rd, rn, rm))
+                    target.M_MUL_OVF => {
+                        let t1 = rv_pick_tmp1(rd, rn, rm)
+                        let t2 = rv_pick_tmp2(rd, rn, rm, t1)
+                        rv_emit(code, riscv32.rv_addi(2, 2, -16))
+                        rv_emit_word_store(code, t1, 2, 0, is64)
+                        rv_emit_word_store(code, t2, 2, ws, is64)
+                        rv_emit(code, riscv32.rv_mul(t1, rn, rm))
+                        rv_emit(code, riscv32.rv_mulh(t2, rn, rm))
+                        rv_emit(code, riscv32.rv_addi(rd, t1, 0))
+                        if is64 {
+                            rv_emit(code, riscv64.rv64_srai(rv_clamp64(t1), rv_clamp64(t1), 63))
+                        } else {
+                            rv_emit(code, riscv32.rv_srai(t1, t1, 31))
+                        }
+                        rv_emit(code, riscv32.rv_beq(t1, t2, 8))
+                        rv_emit(code, riscv32.rv_ebreak())
+                        rv_emit_word_load(code, t2, 2, ws, is64)
+                        rv_emit_word_load(code, t1, 2, 0, is64)
+                        rv_emit(code, riscv32.rv_addi(2, 2, 16))
+                    }
+                    target.M_SDIV => {
+                        rv_emit(code, riscv32.rv_bne(rm, 0, 8))
+                        rv_emit(code, riscv32.rv_ebreak())
+                        rv_emit(code, riscv32.rv_div(rd, rn, rm))
+                    }
+                    target.M_UDIV => {
+                        rv_emit(code, riscv32.rv_bne(rm, 0, 8))
+                        rv_emit(code, riscv32.rv_ebreak())
+                        rv_emit(code, riscv32.rv_divu(rd, rn, rm))
+                    }
+                    target.M_NEG => rv_emit(code, riscv32.rv_sub(rd, 0, rn))
+                    target.M_NEG_OVF => {
+                        let t1 = rv_pick_tmp1(rd, rn, 0)
+                        rv_emit(code, riscv32.rv_addi(2, 2, -16))
+                        rv_emit_word_store(code, t1, 2, 0, is64)
+                        rv_emit(code, riscv32.rv_sub(t1, 0, rn))
+                        rv_emit(code, riscv32.rv_blt(rn, 0, 12))
+                        rv_emit(code, riscv32.rv_bge(0, t1, 16))
+                        rv_emit(code, riscv32.rv_ebreak())
+                        rv_emit(code, riscv32.rv_blt(0, t1, 8))
+                        rv_emit(code, riscv32.rv_ebreak())
+                        rv_emit(code, riscv32.rv_addi(rd, t1, 0))
+                        rv_emit_word_load(code, t1, 2, 0, is64)
+                        rv_emit(code, riscv32.rv_addi(2, 2, 16))
+                    }
+                    target.M_AND => rv_emit(code, riscv32.rv_and(rd, rn, rm))
+                    target.M_OR => rv_emit(code, riscv32.rv_or(rd, rn, rm))
+                    target.M_XOR => rv_emit(code, riscv32.rv_xor(rd, rn, rm))
+                    target.M_SHL => rv_emit(code, riscv32.rv_sll(rd, rn, rm))
+                    target.M_LSHR => rv_emit(code, riscv32.rv_srl(rd, rn, rm))
+                    target.M_ASHR => rv_emit(code, riscv32.rv_sra(rd, rn, rm))
+                    target.M_ICMP_SET => {
+                        match a0 {
+                            ir.ICMP_EQ => {
+                                rv_emit(code, riscv32.rv_xor(rd, rn, rm))
+                                rv_emit(code, riscv32.rv_sltiu(rd, rd, 1))
+                            }
+                            ir.ICMP_NE => {
+                                rv_emit(code, riscv32.rv_xor(rd, rn, rm))
+                                rv_emit(code, riscv32.rv_sltu(rd, 0, rd))
+                            }
+                            ir.ICMP_SLT => rv_emit(code, riscv32.rv_slt(rd, rn, rm))
+                            ir.ICMP_SGT => rv_emit(code, riscv32.rv_slt(rd, rm, rn))
+                            ir.ICMP_SLE => {
+                                rv_emit(code, riscv32.rv_slt(rd, rm, rn))
+                                rv_emit(code, riscv32.rv_xori(rd, rd, 1))
+                            }
+                            ir.ICMP_SGE => {
+                                rv_emit(code, riscv32.rv_slt(rd, rn, rm))
+                                rv_emit(code, riscv32.rv_xori(rd, rd, 1))
+                            }
+                            ir.ICMP_ULT => rv_emit(code, riscv32.rv_sltu(rd, rn, rm))
+                            ir.ICMP_UGT => rv_emit(code, riscv32.rv_sltu(rd, rm, rn))
+                            ir.ICMP_ULE => {
+                                rv_emit(code, riscv32.rv_sltu(rd, rm, rn))
+                                rv_emit(code, riscv32.rv_xori(rd, rd, 1))
+                            }
+                            _ => {
+                                rv_emit(code, riscv32.rv_sltu(rd, rn, rm))
+                                rv_emit(code, riscv32.rv_xori(rd, rd, 1))
+                            }
+                        }
+                    }
+                    target.M_SELECT => {
+                        let rc = rv_clamp_reg(a0)
+                        rv_emit(code, riscv32.rv_bne(rc, 0, 12))
+                        if rd_fp {
+                            rv_emit(code, riscv64.rv64_fmv_d(rv_clamp64(rd), rv_clamp64(rm)))
+                        } else {
+                            rv_emit(code, riscv32.rv_addi(rd, rm, 0))
+                        }
+                        rv_emit(code, riscv32.rv_jal(0, 8))
+                        if rd_fp {
+                            rv_emit(code, riscv64.rv64_fmv_d(rv_clamp64(rd), rv_clamp64(rn)))
+                        } else {
+                            rv_emit(code, riscv32.rv_addi(rd, rn, 0))
+                        }
+                    }
+                    target.M_ZEXT => {
+                        match a0 {
+                            1 => rv_emit(code, riscv32.rv_andi(rd, rn, 1))
+                            8 => rv_emit(code, riscv32.rv_andi(rd, rn, 255))
+                            16 => {
+                                if is64 {
+                                    rv_emit(code, riscv64.rv64_slli(rv_clamp64(rd), rv_clamp64(rn), 48))
+                                    rv_emit(code, riscv64.rv64_srli(rv_clamp64(rd), rv_clamp64(rd), 48))
+                                } else {
+                                    rv_emit(code, riscv32.rv_slli(rd, rn, 16))
+                                    rv_emit(code, riscv32.rv_srli(rd, rd, 16))
+                                }
+                            }
+                            32 => {
+                                if is64 {
+                                    rv_emit(code, riscv64.rv64_slli(rv_clamp64(rd), rv_clamp64(rn), 32))
+                                    rv_emit(code, riscv64.rv64_srli(rv_clamp64(rd), rv_clamp64(rd), 32))
+                                } else if rd != rn {
+                                    rv_emit(code, riscv32.rv_addi(rd, rn, 0))
+                                }
+                            }
+                            _ => {
+                                if rd != rn {
+                                    rv_emit(code, riscv32.rv_addi(rd, rn, 0))
+                                }
+                            }
+                        }
+                    }
+                    target.M_SEXT => {
+                        match a0 {
+                            1 => {
+                                if is64 {
+                                    rv_emit(code, riscv64.rv64_slli(rv_clamp64(rd), rv_clamp64(rn), 63))
+                                    rv_emit(code, riscv64.rv64_srai(rv_clamp64(rd), rv_clamp64(rd), 63))
+                                } else {
+                                    rv_emit(code, riscv32.rv_slli(rd, rn, 31))
+                                    rv_emit(code, riscv32.rv_srai(rd, rd, 31))
+                                }
+                            }
+                            8 => {
+                                if is64 {
+                                    rv_emit(code, riscv64.rv64_slli(rv_clamp64(rd), rv_clamp64(rn), 56))
+                                    rv_emit(code, riscv64.rv64_srai(rv_clamp64(rd), rv_clamp64(rd), 56))
+                                } else {
+                                    rv_emit(code, riscv32.rv_slli(rd, rn, 24))
+                                    rv_emit(code, riscv32.rv_srai(rd, rd, 24))
+                                }
+                            }
+                            16 => {
+                                if is64 {
+                                    rv_emit(code, riscv64.rv64_slli(rv_clamp64(rd), rv_clamp64(rn), 48))
+                                    rv_emit(code, riscv64.rv64_srai(rv_clamp64(rd), rv_clamp64(rd), 48))
+                                } else {
+                                    rv_emit(code, riscv32.rv_slli(rd, rn, 16))
+                                    rv_emit(code, riscv32.rv_srai(rd, rd, 16))
+                                }
+                            }
+                            32 => {
+                                if is64 {
+                                    rv_emit(code, riscv64.rv64_addw(rv_clamp64(rd), rv_clamp64(rn), 0))
+                                } else if rd != rn {
+                                    rv_emit(code, riscv32.rv_addi(rd, rn, 0))
+                                }
+                            }
+                            _ => {
+                                if rd != rn {
+                                    rv_emit(code, riscv32.rv_addi(rd, rn, 0))
+                                }
+                            }
+                        }
+                    }
+                    target.M_TRUNC => {
+                        match a1 {
+                            1 => rv_emit(code, riscv32.rv_andi(rd, rn, 1))
+                            8 => rv_emit(code, riscv32.rv_andi(rd, rn, 255))
+                            16 => {
+                                if is64 {
+                                    rv_emit(code, riscv64.rv64_slli(rv_clamp64(rd), rv_clamp64(rn), 48))
+                                    rv_emit(code, riscv64.rv64_srli(rv_clamp64(rd), rv_clamp64(rd), 48))
+                                } else {
+                                    rv_emit(code, riscv32.rv_slli(rd, rn, 16))
+                                    rv_emit(code, riscv32.rv_srli(rd, rd, 16))
+                                }
+                            }
+                            32 => {
+                                if is64 {
+                                    rv_emit(code, riscv64.rv64_slli(rv_clamp64(rd), rv_clamp64(rn), 32))
+                                    rv_emit(code, riscv64.rv64_srli(rv_clamp64(rd), rv_clamp64(rd), 32))
+                                } else if rd != rn {
+                                    rv_emit(code, riscv32.rv_addi(rd, rn, 0))
+                                }
+                            }
+                            _ => {
+                                if rd != rn {
+                                    rv_emit(code, riscv32.rv_addi(rd, rn, 0))
+                                }
+                            }
+                        }
+                    }
+                    target.M_LOAD => {
+                        let disp = if a1 >= -2048 && a1 <= 2047 { a1 } else { 0 }
+                        if rd_fp {
+                            rv_emit(code, riscv64.rv64_fld(rv_clamp64(rd), rv_clamp64(rn), disp))
+                        } else {
+                            let w = match a0 {
+                                1 => riscv32.rv_lb(rd, rn, disp)
+                                2 => riscv32.rv_lh(rd, rn, disp)
+                                8 => {
+                                    if is64 {
+                                        riscv64.rv64_ld(rv_clamp64(rd), rv_clamp64(rn), disp)
+                                    } else {
+                                        riscv32.rv_lw(rd, rn, disp)
+                                    }
+                                }
+                                _ => riscv32.rv_lw(rd, rn, disp)
+                            }
+                            rv_emit(code, w)
+                        }
+                    }
+                    target.M_STORE => {
+                        let disp = if a1 >= -2048 && a1 <= 2047 { a1 } else { 0 }
+                        if rm_fp {
+                            rv_emit(code, riscv64.rv64_fsd(rv_clamp64(rm), rv_clamp64(rn), disp))
+                        } else {
+                            let w = match a0 {
+                                1 => riscv32.rv_sb(rm, rn, disp)
+                                2 => riscv32.rv_sh(rm, rn, disp)
+                                8 => {
+                                    if is64 {
+                                        riscv64.rv64_sd(rv_clamp64(rm), rv_clamp64(rn), disp)
+                                    } else {
+                                        riscv32.rv_sw(rm, rn, disp)
+                                    }
+                                }
+                                _ => riscv32.rv_sw(rm, rn, disp)
+                            }
+                            rv_emit(code, w)
+                        }
+                    }
+                    target.M_BARRIER => rv_emit(code, riscv32.rv_fence())
+                    target.M_SYM_ADDR => {
+                        if a1 == 1 {
+                            inter_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_AUIPC, target = a0 })
+                            rv_emit(code, riscv32.rv_auipc(rd, 0))
+                            rv_emit(code, riscv32.rv_addi(rd, rd, 0))
+                        } else if a0 >= 0 && a0 < len(ds.blob_is_rw) {
+                            let rkind = if ds.blob_is_rw[a0] {
+                                mir.RELOC_RWDATA_PC
+                            } else {
+                                mir.RELOC_DATA_PC
+                            }
+                            data_relocs.push(mir.CodeReloc {
+                                    byte_off = code.len() as Int32,
+                                    sym_idx = ds.blob_sec_idx[a0],
+                                    kind = rkind as Int32,
+                            })
+                            rv_emit(code, riscv32.rv_auipc(rd, 0))
+                            rv_emit(code, riscv32.rv_addi(rd, rd, 0))
+                        } else {
+                            rv_emit(code, riscv32.rv_auipc(rd, 0))
+                            rv_emit(code, riscv32.rv_addi(rd, rd, 0))
+                        }
+                    }
+                    target.M_ATOMIC_LOAD => {
+                        if is64 && a0 == 8 {
+                            rv_emit(code, riscv64.rv64_ld(rv_clamp64(rd), rv_clamp64(rn), 0))
+                        } else {
+                            rv_emit(code, riscv32.rv_lw(rd, rn, 0))
+                        }
+                        rv_emit(code, riscv32.rv_fence())
+                    }
+                    target.M_ATOMIC_STORE => {
+                        rv_emit(code, riscv32.rv_fence())
+                        if is64 && a0 == 8 {
+                            rv_emit(code, riscv64.rv64_sd(rv_clamp64(rm), rv_clamp64(rn), 0))
+                        } else {
+                            rv_emit(code, riscv32.rv_sw(rm, rn, 0))
+                        }
+                        rv_emit(code, riscv32.rv_fence())
+                    }
+                    target.M_ATOMIC_ADD => {
+                        if is64 && a0 == 8 {
+                            rv_emit(code, riscv64.rv64_amoadd_d(rv_clamp64(rd), rv_clamp64(rn), rv_clamp64(rm)))
+                        } else {
+                            rv_emit(code, riscv32.rv_amoadd_w(rd, rn, rm))
+                        }
+                    }
+                    target.M_ATOMIC_CAS => {
+                        let sc0 = rv_clamp_reg(p.abi.scratch0_reg as Int)
+                        let sc1 = rv_clamp_reg(p.abi.scratch1_reg as Int)
+                        let rdes = rv_clamp_reg(a0)
+                        let is8 = is64 && ((a1 & 255) == 8)
+                        if is8 {
+                            rv_emit(code, riscv64.rv64_lr_d(rv_clamp64(sc0), rv_clamp64(rn)))
+                        } else {
+                            rv_emit(code, riscv32.rv_lr_w(sc0, rn))
+                        }
+                        rv_emit(code, riscv32.rv_bne(sc0, rm, 12))
+                        if is8 {
+                            rv_emit(code, riscv64.rv64_sc_d(rv_clamp64(sc1), rv_clamp64(rn), rv_clamp64(rdes)))
+                        } else {
+                            rv_emit(code, riscv32.rv_sc_w(sc1, rn, rdes))
+                        }
+                        rv_emit(code, riscv32.rv_bne(sc1, 0, -12))
+                        rv_emit(code, riscv32.rv_addi(rd, sc0, 0))
+                    }
+                    target.M_FADD..=target.M_FPTOSI => rv_emit_fp_op(code, op, rd, rn, rm, a0, is64)
+                    target.M_CALL => {
+                        inter_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_CALL, target = a0 })
+                        rv_emit(code, riscv32.rv_nop())
+                    }
+                    target.M_CALL_INDIRECT => {
+                        rv_emit(code, riscv32.rv_jalr(1, rm, 0))
+                    }
+                    target.M_SWITCH => {
+                        let def_bb = f.arg_pool[a0] as Int
+                        let nc = a1
+                        let sc1 = rv_clamp_reg(p.abi.scratch1_reg as Int)
+                        var si = 0
+                        while si < nc {
+                            let cv = f.arg_pool[a0 + 1 + si * 2] as Int
+                            let cbb = f.arg_pool[a0 + 2 + si * 2] as Int
+                            rv_emit_imm(code, sc1, cv, is64)
+                            rv_emit(code, riscv32.rv_bne(rn, sc1, 8))
+                            intra_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_J, target = cbb })
+                            rv_emit(code, riscv32.rv_nop())
+                            si += 1
+                        }
+                        if def_bb != b + 1 {
+                            intra_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_J, target = def_bb })
+                            rv_emit(code, riscv32.rv_nop())
+                        }
+                    }
+                    target.M_TAILCALL => {
+                        rv_emit_epilogue(code, f, is64)
+                        inter_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_TAIL, target = a0 })
+                        rv_emit(code, riscv32.rv_nop())
+                    }
+                    target.M_JMP => {
+                        if a0 != b + 1 {
+                            intra_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_J, target = a0 })
+                            rv_emit(code, riscv32.rv_nop())
+                        }
+                    }
+                    target.M_BR_NZ => {
+                        rv_emit(code, riscv32.rv_beq(rn, 0, 8))
+                        intra_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_J, target = a0 })
+                        rv_emit(code, riscv32.rv_nop())
+                        if a1 != b + 1 {
+                            intra_fixups.push(RvPatchSite { byte_off = code.len(), kind = RV_FIX_J, target = a1 })
+                            rv_emit(code, riscv32.rv_nop())
+                        }
+                    }
+                    target.M_RET => {
+                        rv_emit_epilogue(code, f, is64)
+                        rv_emit(code, riscv32.rv_jalr(0, 1, 0))
+                    }
+                    target.M_TRAP => rv_emit(code, riscv32.rv_ebreak())
+                    _ => {
+                        return Err(f"{tag} @{f.name}: unsupported MIR op {op}")
+                    }
+                }
+
+                k += 1
+            }
+            b += 1
+        }
+
+        // Post-Emit Intra-Function JAL Patcher + Bounds Verifier!
+        var pi = 0
+        while pi < len(intra_fixups) {
+            let fx = intra_fixups[pi]
+            if fx.target < 0 || fx.target >= len(blk_offsets) {
+                return Err(f"{tag} @{f.name}: branch target bb{fx.target} out of range")
+            }
+            let target_off = blk_offsets[fx.target] as Int
+            let rel_bytes = target_off - fx.byte_off
+            if (rel_bytes % 2) != 0 || rel_bytes < -1048576 || rel_bytes > 1048574 {
+                return Err(f"{tag} @{f.name}: JAL offset {rel_bytes} out of imm20 range")
+            }
+            let word = riscv32.rv_jal(0, rel_bytes)
+            code.write_u32_le(fx.byte_off, word)
+            pi += 1
+        }
+
+        fi += 1
+    }
+
+    // Post-Emit Inter-Function Call / Tailcall / AUIPC Patcher + Bounds Verifier!
+    var ci = 0
+    while ci < len(inter_fixups) {
+        let fx = inter_fixups[ci]
+        if fx.target < 0 || fx.target >= len(mm_fn_offsets) {
+            return Err(f"{tag}: inter-function callee {fx.target} out of range")
+        }
+        let ext_i = mm_ext_idx[fx.target] as Int
+        if ext_i >= 0 {
+            let link_reg = if fx.kind == RV_FIX_CALL { 1 } else { 0 }
+            let word = riscv32.rv_jal(link_reg, 0)
+            code.write_u32_le(fx.byte_off, word)
+            let rkind = if fx.kind == RV_FIX_CALL { mir.RELOC_CALL_PC } else { mir.RELOC_TAIL_PC }
+            relocs.push(mir.CodeReloc {
+                    byte_off = fx.byte_off as Int32,
+                    sym_idx = ext_i as Int32,
+                    kind = rkind as Int32,
+            })
+        } else if fx.kind == RV_FIX_AUIPC {
+            let target_off = mm_fn_offsets[fx.target] as Int
+            let rel = target_off - fx.byte_off
+            let hi20 = ((rel + 2048) >> 12) & 1048575
+            let lo12 = rel - (((rel + 2048) >> 12) << 12)
+            let orig_auipc = code.read_u32_le(fx.byte_off) as Int
+            let rd_f = rv_clamp_reg((orig_auipc >> 7) & 31)
+            let lo_c = if lo12 >= -2048 && lo12 <= 2047 { lo12 } else { 0 }
+            code.write_u32_le(fx.byte_off, riscv32.rv_auipc(rd_f, hi20))
+            code.write_u32_le(fx.byte_off + 4, riscv32.rv_addi(rd_f, rd_f, lo_c))
+        } else {
+            let target_off = mm_fn_offsets[fx.target] as Int
+            let rel_bytes = target_off - fx.byte_off
+            if (rel_bytes % 2) != 0 || rel_bytes < -1048576 || rel_bytes > 1048574 {
+                return Err(f"{tag}: call/tailcall offset {rel_bytes} out of imm20 range")
+            }
+            let link_reg = if fx.kind == RV_FIX_CALL { 1 } else { 0 }
+            let word = riscv32.rv_jal(link_reg, rel_bytes)
+            code.write_u32_le(fx.byte_off, word)
+        }
+        ci += 1
+    }
+
+    Ok(mir.EmittedModule {
+            code = code,
+            fn_names = fn_names,
+            fn_offsets = fn_offsets,
+            extern_syms = extern_syms,
+            relocs = relocs,
+            rodata = ds.rodata,
+            rodata_names = ds.rodata_names,
+            rodata_offsets = ds.rodata_offsets,
+            data_relocs = data_relocs,
+            rwdata = ds.rwdata,
+            rwdata_names = ds.rwdata_names,
+            rwdata_offsets = ds.rwdata_offsets,
+            bss_size = ds.bss_size,
+    })
+}
+
+pub pure fn emit_rv32_module(mm mir.MirModule, p target.TargetPack) Result[mir.EmittedModule, Text] {
+    emit_rv_module_core(mm, p, false)
+}
+
+pub pure fn emit_rv64_module(mm mir.MirModule, p target.TargetPack) Result[mir.EmittedModule, Text] {
+    emit_rv_module_core(mm, p, true)
+}
