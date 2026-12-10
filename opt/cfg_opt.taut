@@ -1,0 +1,661 @@
+// opt/cfg_opt.taut — Stage 1: CFG Canonicalization & Diamond If-Conversion (Ring-0 Verified Pass)
+// Cleanly eliminates control-flow boilerplate and converts pure diamond branches into branchless
+// `OP_SELECT` BEFORE Stage-2 Loop Analysis runs:
+//   1. Empty Jump-Trampoline Threading (`br c, T(), F()` where `T` is single-pred `jmp M(args)`)
+//   2. Same-Target Diamond If-Conversion (`br c, M(a), M(b)` -> `OP_SELECT(c, a, b)` + `jmp M`)
+//   3. Reachability Pruning & Single-Predecessor Unconditional Block Merging (`p -> jmp m` -> merged `p`)
+
+import ir
+import guard
+
+pub record CfgOptStats {
+    jumps_threaded     Int
+    diamonds_converted Int
+    blocks_merged      Int
+    blocks_pruned      Int
+}
+
+pure fn is_select_scalar_ty(ty Int) Bool {
+    ir.is_int_type(ty) || ir.is_ptr_type(ty) || ir.is_float_type(ty)
+}
+
+pure fn clamp_u16(v Int) ir.U16Field {
+    if v >= 0 && v <= 65535 { v } else { 0 }
+}
+
+pure fn cfg_remap(remap List[Int32], v Int) Int {
+    if v >= 0 && v < len(remap) && (remap[v] as Int) >= 0 {
+        remap[v] as Int
+    } else {
+        v
+    }
+}
+
+// Sub-pass A + B: Thread single-pred empty jump trampolines & convert same-target `OP_BR` to `OP_SELECT`!
+pure fn thread_and_if_convert(f ir.KirFunc, inout stats CfgOptStats) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb <= 1 {
+        return f
+    }
+
+    // Count predecessors per block
+    var pred_cnt = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count as Int
+        if ic > 0 {
+            let term = f.insts[(blk.inst_start as Int) + ic - 1]
+            let op = ir.inst_op(term)
+            match op {
+                ir.OP_JMP => {
+                    let t = ir.inst_extra(term)
+                    if t >= 0 && t < nb { pred_cnt[t] = ((pred_cnt[t] as Int) + 1) as Int32 }
+                }
+                ir.OP_BR => {
+                    let bp = term.arg1 as Int
+                    let tb = f.arg_pool[bp] as Int
+                    let fb = f.arg_pool[bp + 3] as Int
+                    if tb >= 0 && tb < nb { pred_cnt[tb] = ((pred_cnt[tb] as Int) + 1) as Int32 }
+                    if fb >= 0 && fb < nb { pred_cnt[fb] = ((pred_cnt[fb] as Int) + 1) as Int32 }
+                }
+                ir.OP_SWITCH => {
+                    let sp = term.arg1 as Int
+                    let nc = ir.inst_extra(term)
+                    let df = f.arg_pool[sp] as Int
+                    if df >= 0 && df < nb { pred_cnt[df] = ((pred_cnt[df] as Int) + 1) as Int32 }
+                    var si = 0
+                    while si < nc {
+                        let cb = f.arg_pool[sp + 2 + si * 2] as Int
+                        if cb >= 0 && cb < nb { pred_cnt[cb] = ((pred_cnt[cb] as Int) + 1) as Int32 }
+                        si += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+        b += 1
+    }
+
+    // Detect single-pred empty jump trampolines: `b > 0`, `pred_cnt[b] == 1`, `pc == 0`, `ic == 1`, `OP_JMP dst != b`
+    var fwd_dst = List.filled(nb, -1i32)
+    var fwd_ast = List.filled(nb, 0i32)
+    var fwd_acn = List.filled(nb, 0i32)
+    var any_cand = false
+    b = 1
+    while b < nb {
+        let blk = f.blocks[b]
+        if (pred_cnt[b] as Int) == 1 && (blk.param_count as Int) == 0 && (blk.inst_count as Int) == 1 {
+            let term = f.insts[blk.inst_start as Int]
+            if ir.inst_op(term) == ir.OP_JMP {
+                let dst = ir.inst_extra(term)
+                if dst >= 0 && dst < nb && dst != b {
+                    fwd_dst[b] = dst as Int32
+                    fwd_ast[b] = term.arg0
+                    fwd_acn[b] = term.arg1
+                    any_cand = true
+                }
+            }
+        }
+        b += 1
+    }
+    // Also check if any `OP_BR` already targets the same block on both arms
+    if !any_cand {
+        b = 0
+        while b < nb {
+            let blk = f.blocks[b]
+            let ic = blk.inst_count as Int
+            if ic > 0 {
+                let term = f.insts[(blk.inst_start as Int) + ic - 1]
+                if ir.inst_op(term) == ir.OP_BR {
+                    let bp = term.arg1 as Int
+                    if (f.arg_pool[bp] as Int) == (f.arg_pool[bp + 3] as Int) {
+                        any_cand = true
+                        b = nb
+                    } else {
+                        b += 1
+                    }
+                } else {
+                    b += 1
+                }
+            } else {
+                b += 1
+            }
+        }
+    }
+    if !any_cand {
+        return f
+    }
+
+    var out = ir.KirFunc.new(f.name, f.cc, f.param_tys, f.ret_tys)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        var ptys List[Int32] = []
+        var pi = 0
+        while pi < pc {
+            ptys.push(ir.inst_ty(f.insts[st + pi]) as Int32)
+            pi += 1
+        }
+        discard out.add_block(ptys)
+        let nst = out.blocks[b].inst_start as Int
+        pi = 0
+        while pi < pc {
+            remap[st + pi] = (nst + pi) as Int32
+            pi += 1
+        }
+
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            let op = ir.inst_op(ins)
+            let flags = ir.inst_flags(ins)
+            let ty = ir.inst_ty(ins)
+            let extra = ir.inst_extra(ins)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+
+            if op == ir.OP_JMP {
+                var dst = extra
+                var ast = a0
+                var acn = a1
+                if acn == 0 && dst >= 0 && dst < nb && (fwd_dst[dst] as Int) >= 0 {
+                    let ndst = fwd_dst[dst] as Int
+                    ast = fwd_ast[dst] as Int
+                    acn = fwd_acn[dst] as Int
+                    dst = ndst
+                    stats.jumps_threaded += 1
+                }
+                var na List[Int32] = []
+                var ai = 0
+                while ai < acn {
+                    na.push(cfg_remap(remap, f.arg_pool[ast + ai] as Int) as Int32)
+                    ai += 1
+                }
+                let np = out.push_args(na)
+                remap[idx] = out.emit(ir.make_inst(ir.OP_JMP, flags, ty, clamp_u16(dst), np, acn)) as Int32
+            } else if op == ir.OP_BR {
+                let rc = cfg_remap(remap, a0)
+                var t_bb = f.arg_pool[a1] as Int
+                var t_st = f.arg_pool[a1 + 1] as Int
+                var t_cn = f.arg_pool[a1 + 2] as Int
+                var f_bb = f.arg_pool[a1 + 3] as Int
+                var f_st = f.arg_pool[a1 + 4] as Int
+                var f_cn = f.arg_pool[a1 + 5] as Int
+
+                if t_cn == 0 && t_bb >= 0 && t_bb < nb && (fwd_dst[t_bb] as Int) >= 0 {
+                    let nt = fwd_dst[t_bb] as Int
+                    t_st = fwd_ast[t_bb] as Int
+                    t_cn = fwd_acn[t_bb] as Int
+                    t_bb = nt
+                    stats.jumps_threaded += 1
+                }
+                if f_cn == 0 && f_bb >= 0 && f_bb < nb && (fwd_dst[f_bb] as Int) >= 0 {
+                    let nf = fwd_dst[f_bb] as Int
+                    f_st = fwd_ast[f_bb] as Int
+                    f_cn = fwd_acn[f_bb] as Int
+                    f_bb = nf
+                    stats.jumps_threaded += 1
+                }
+
+                // Diamond If-Conversion: `br cond, M(t_args), M(f_args)` -> `OP_SELECT` + `jmp M(sel_args)`!
+                var converted = false
+                if t_bb == f_bb && t_cn == f_cn && t_cn <= 4 {
+                    var can_sel = true
+                    var sj = 0
+                    while sj < t_cn && can_sel {
+                        let tv = f.arg_pool[t_st + sj] as Int
+                        let fv = f.arg_pool[f_st + sj] as Int
+                        if tv != fv {
+                            let tty = ir.inst_ty(f.insts[tv])
+                            let fty = ir.inst_ty(f.insts[fv])
+                            if tty != fty || !is_select_scalar_ty(tty) {
+                                can_sel = false
+                            }
+                        }
+                        sj += 1
+                    }
+                    if can_sel {
+                        var sel_args List[Int32] = []
+                        sj = 0
+                        while sj < t_cn {
+                            let tv = f.arg_pool[t_st + sj] as Int
+                            let fv = f.arg_pool[f_st + sj] as Int
+                            let rtv = cfg_remap(remap, tv)
+                            let rfv = cfg_remap(remap, fv)
+                            if rtv == rfv {
+                                sel_args.push(rtv as Int32)
+                            } else {
+                                let sty = ir.inst_ty(f.insts[tv])
+                                let sp = out.push_args([rc as Int32, rtv as Int32, rfv as Int32])
+                                let sv = out.emit(ir.make_inst(ir.OP_SELECT, ir.FLAG_NONE, sty, 0, sp, 3))
+                                sel_args.push(sv as Int32)
+                            }
+                            sj += 1
+                        }
+                        let np = out.push_args(sel_args)
+                        remap[idx] = out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, clamp_u16(t_bb), np, t_cn)) as Int32
+                        stats.diamonds_converted += 1
+                        converted = true
+                    }
+                }
+
+                if !converted {
+                    var ta List[Int32] = []
+                    var ti = 0
+                    while ti < t_cn {
+                        ta.push(cfg_remap(remap, f.arg_pool[t_st + ti] as Int) as Int32)
+                        ti += 1
+                    }
+                    let nt_st = out.push_args(ta)
+                    var fa List[Int32] = []
+                    var fi = 0
+                    while fi < f_cn {
+                        fa.push(cfg_remap(remap, f.arg_pool[f_st + fi] as Int) as Int32)
+                        fi += 1
+                    }
+                    let nf_st = out.push_args(fa)
+                    let bp = out.push_args([
+                            t_bb as Int32, nt_st as Int32, t_cn as Int32,
+                            f_bb as Int32, nf_st as Int32, f_cn as Int32,
+                    ])
+                    remap[idx] = out.emit(ir.make_inst(ir.OP_BR, flags, ty, extra, rc, bp)) as Int32
+                }
+            } else {
+                remap[idx] = emit_remapped_inst(out, f, idx, remap, -1, []) as Int32
+            }
+            k += 1
+        }
+        b += 1
+    }
+    out
+}
+
+// Shared clean instruction emitter with ValId remapping and optional block-ID remapping (`bb_map`).
+pure fn emit_remapped_inst(
+    inout out ir.KirFunc,
+    f ir.KirFunc,
+    idx Int,
+    remap List[Int32],
+    bb_map_len Int,
+    bb_map List[Int32]
+) Int {
+    let ins = f.insts[idx]
+    let op = ir.inst_op(ins)
+    let flags = ir.inst_flags(ins)
+    let ty = ir.inst_ty(ins)
+    let extra = ir.inst_extra(ins)
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+
+    if ir.is_binary_val_op(op) {
+        return out.emit(ir.make_inst(op, flags, ty, extra, cfg_remap(remap, a0), cfg_remap(remap, a1)))
+    }
+    if ir.is_unary_val_op(op) {
+        return out.emit(ir.make_inst(op, flags, ty, extra, cfg_remap(remap, a0), a1))
+    }
+    if op == ir.OP_SELECT || op == ir.OP_CALL || op == ir.OP_TAILCALL || op == ir.OP_RET {
+        var na List[Int32] = []
+        var ai = 0
+        while ai < a1 {
+            na.push(cfg_remap(remap, f.arg_pool[a0 + ai] as Int) as Int32)
+            ai += 1
+        }
+        let np = out.push_args(na)
+        return out.emit(ir.make_inst(op, flags, ty, extra, np, a1))
+    }
+    if op == ir.OP_JMP {
+        let dst = if bb_map_len > 0 && extra >= 0 && extra < bb_map_len { bb_map[extra] as Int } else { extra }
+        var na List[Int32] = []
+        var ai = 0
+        while ai < a1 {
+            na.push(cfg_remap(remap, f.arg_pool[a0 + ai] as Int) as Int32)
+            ai += 1
+        }
+        let np = out.push_args(na)
+        return out.emit(ir.make_inst(op, flags, ty, clamp_u16(dst), np, a1))
+    }
+    if op == ir.OP_CALL_INDIRECT {
+        let rfp = cfg_remap(remap, a0)
+        var na List[Int32] = []
+        var ai = 0
+        while ai < extra {
+            na.push(cfg_remap(remap, f.arg_pool[a1 + ai] as Int) as Int32)
+            ai += 1
+        }
+        let np = out.push_args(na)
+        return out.emit(ir.make_inst(op, flags, ty, extra, rfp, np))
+    }
+    if op == ir.OP_ATOMIC_CAS {
+        let rptr = cfg_remap(remap, a0)
+        let rexp = cfg_remap(remap, f.arg_pool[a1] as Int)
+        let rdes = cfg_remap(remap, f.arg_pool[a1 + 1] as Int)
+        let np = out.push_args([rexp as Int32, rdes as Int32])
+        return out.emit(ir.make_inst(op, flags, ty, extra, rptr, np))
+    }
+    if op == ir.OP_SWITCH {
+        let rval = cfg_remap(remap, a0)
+        let df_old = f.arg_pool[a1] as Int
+        let df_new = if bb_map_len > 0 && df_old >= 0 && df_old < bb_map_len { bb_map[df_old] } else { df_old as Int32 }
+        var na List[Int32] = [df_new]
+        var si = 0
+        while si < extra {
+            na.push(f.arg_pool[a1 + 1 + si * 2])
+            let cb_old = f.arg_pool[a1 + 2 + si * 2] as Int
+            let cb_new = if bb_map_len > 0 && cb_old >= 0 && cb_old < bb_map_len {
+                bb_map[cb_old]
+            } else {
+                cb_old as Int32
+            }
+            na.push(cb_new)
+            si += 1
+        }
+        let np = out.push_args(na)
+        return out.emit(ir.make_inst(op, flags, ty, extra, rval, np))
+    }
+    if op == ir.OP_BR {
+        let rc = cfg_remap(remap, a0)
+        let t_old = f.arg_pool[a1] as Int
+        let t_st = f.arg_pool[a1 + 1] as Int
+        let t_cn = f.arg_pool[a1 + 2] as Int
+        let f_old = f.arg_pool[a1 + 3] as Int
+        let f_st = f.arg_pool[a1 + 4] as Int
+        let f_cn = f.arg_pool[a1 + 5] as Int
+        let t_new = if bb_map_len > 0 && t_old >= 0 && t_old < bb_map_len { bb_map[t_old] as Int } else { t_old }
+        let f_new = if bb_map_len > 0 && f_old >= 0 && f_old < bb_map_len { bb_map[f_old] as Int } else { f_old }
+        var ta List[Int32] = []
+        var ti = 0
+        while ti < t_cn {
+            ta.push(cfg_remap(remap, f.arg_pool[t_st + ti] as Int) as Int32)
+            ti += 1
+        }
+        let nt_st = out.push_args(ta)
+        var fa List[Int32] = []
+        var fi = 0
+        while fi < f_cn {
+            fa.push(cfg_remap(remap, f.arg_pool[f_st + fi] as Int) as Int32)
+            fi += 1
+        }
+        let nf_st = out.push_args(fa)
+        let bp = out.push_args([
+                t_new as Int32, nt_st as Int32, t_cn as Int32,
+                f_new as Int32, nf_st as Int32, f_cn as Int32,
+        ])
+        return out.emit(ir.make_inst(op, flags, ty, extra, rc, bp))
+    }
+    out.emit(ins)
+}
+
+// Sub-pass C: Prune unreachable blocks & merge single-predecessor unconditional `OP_JMP` chains!
+pure fn prune_and_merge_blocks(f ir.KirFunc, inout stats CfgOptStats) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb <= 1 {
+        return f
+    }
+
+    // BFS reachability + predecessor counts from bb0
+    var reach = List.filled(nb, false)
+    var q List[Int32] = [0i32]
+    reach[0] = true
+    var qh = 0
+    while qh < len(q) {
+        let u = q[qh] as Int
+        qh += 1
+        let blk = f.blocks[u]
+        let ic = blk.inst_count as Int
+        if ic > 0 {
+            let term = f.insts[(blk.inst_start as Int) + ic - 1]
+            let op = ir.inst_op(term)
+            match op {
+                ir.OP_JMP => {
+                    let t = ir.inst_extra(term)
+                    if t >= 0 && t < nb && !reach[t] {
+                        reach[t] = true
+                        q.push(t as Int32)
+                    }
+                }
+                ir.OP_BR => {
+                    let bp = term.arg1 as Int
+                    let tb = f.arg_pool[bp] as Int
+                    let fb = f.arg_pool[bp + 3] as Int
+                    if tb >= 0 && tb < nb && !reach[tb] {
+                        reach[tb] = true
+                        q.push(tb as Int32)
+                    }
+                    if fb >= 0 && fb < nb && !reach[fb] {
+                        reach[fb] = true
+                        q.push(fb as Int32)
+                    }
+                }
+                ir.OP_SWITCH => {
+                    let sp = term.arg1 as Int
+                    let nc = ir.inst_extra(term)
+                    let df = f.arg_pool[sp] as Int
+                    if df >= 0 && df < nb && !reach[df] {
+                        reach[df] = true
+                        q.push(df as Int32)
+                    }
+                    var si = 0
+                    while si < nc {
+                        let cb = f.arg_pool[sp + 2 + si * 2] as Int
+                        if cb >= 0 && cb < nb && !reach[cb] {
+                            reach[cb] = true
+                            q.push(cb as Int32)
+                        }
+                        si += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    var pred_cnt = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        if reach[b] {
+            let blk = f.blocks[b]
+            let ic = blk.inst_count as Int
+            if ic > 0 {
+                let term = f.insts[(blk.inst_start as Int) + ic - 1]
+                let op = ir.inst_op(term)
+                match op {
+                    ir.OP_JMP => {
+                        let t = ir.inst_extra(term)
+                        if t >= 0 && t < nb { pred_cnt[t] = ((pred_cnt[t] as Int) + 1) as Int32 }
+                    }
+                    ir.OP_BR => {
+                        let bp = term.arg1 as Int
+                        let tb = f.arg_pool[bp] as Int
+                        let fb = f.arg_pool[bp + 3] as Int
+                        if tb >= 0 && tb < nb { pred_cnt[tb] = ((pred_cnt[tb] as Int) + 1) as Int32 }
+                        if fb >= 0 && fb < nb { pred_cnt[fb] = ((pred_cnt[fb] as Int) + 1) as Int32 }
+                    }
+                    ir.OP_SWITCH => {
+                        let sp = term.arg1 as Int
+                        let nc = ir.inst_extra(term)
+                        let df = f.arg_pool[sp] as Int
+                        if df >= 0 && df < nb { pred_cnt[df] = ((pred_cnt[df] as Int) + 1) as Int32 }
+                        var si = 0
+                        while si < nc {
+                            let cb = f.arg_pool[sp + 2 + si * 2] as Int
+                            if cb >= 0 && cb < nb { pred_cnt[cb] = ((pred_cnt[cb] as Int) + 1) as Int32 }
+                            si += 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        b += 1
+    }
+
+    // Mark blocks `m > 0` that merge into their sole unconditional-JMP predecessor `p`
+    // (require `p < m` so linear def-before-use ordering across blocks is trivially preserved!)
+    var merged_into_pred = List.filled(nb, false)
+    var any_work = false
+    b = 0
+    while b < nb {
+        if !reach[b] {
+            any_work = true
+        } else {
+            let blk = f.blocks[b]
+            let ic = blk.inst_count as Int
+            if ic > 0 {
+                let term = f.insts[(blk.inst_start as Int) + ic - 1]
+                if ir.inst_op(term) == ir.OP_JMP {
+                    let m = ir.inst_extra(term)
+                    if m > b && m < nb && reach[m] && (pred_cnt[m] as Int) == 1 {
+                        merged_into_pred[m] = true
+                        any_work = true
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    if !any_work {
+        return f
+    }
+
+    // Assign compact new block IDs to surviving (reachable & not merged) blocks
+    var old_to_new = List.filled(nb, -1i32)
+    var new_nb = 0
+    b = 0
+    while b < nb {
+        if !reach[b] {
+            stats.blocks_pruned += 1
+        } else if merged_into_pred[b] {
+            stats.blocks_merged += 1
+        } else {
+            old_to_new[b] = new_nb as Int32
+            new_nb += 1
+        }
+        b += 1
+    }
+
+    var out = ir.KirFunc.new(f.name, f.cc, f.param_tys, f.ret_tys)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+
+    b = 0
+    while b < nb {
+        if (old_to_new[b] as Int) >= 0 {
+            let head_blk = f.blocks[b]
+            let hst = head_blk.inst_start as Int
+            let hpc = head_blk.param_count as Int
+            var ptys List[Int32] = []
+            var pi = 0
+            while pi < hpc {
+                ptys.push(ir.inst_ty(f.insts[hst + pi]) as Int32)
+                pi += 1
+            }
+            discard out.add_block(ptys)
+            let cur_new_b = old_to_new[b] as Int
+            let nst = out.blocks[cur_new_b].inst_start as Int
+            pi = 0
+            while pi < hpc {
+                remap[hst + pi] = (nst + pi) as Int32
+                pi += 1
+            }
+
+            // Emit `b` and inline any single-pred merged chain `b -> m1 -> m2 ...`
+            var cur_b = b
+            var chain_steps = 0
+            while cur_b >= 0 && chain_steps <= nb {
+                chain_steps += 1
+                let cblk = f.blocks[cur_b]
+                let cst = cblk.inst_start as Int
+                let cic = cblk.inst_count as Int
+                let cpc = cblk.param_count as Int
+
+                // Emit all non-terminator instructions of `cur_b`
+                var k = cpc
+                while k < cic - 1 {
+                    let idx = cst + k
+                    remap[idx] = emit_remapped_inst(out, f, idx, remap, nb, old_to_new) as Int32
+                    k += 1
+                }
+                // Handle terminator: if `OP_JMP m` where `merged_into_pred[m]`, bind `m`'s params & continue!
+                let tidx = cst + cic - 1
+                let term = f.insts[tidx]
+                if ir.inst_op(term) == ir.OP_JMP {
+                    let dst = ir.inst_extra(term)
+                    if dst > cur_b && dst < nb && merged_into_pred[dst] {
+                        let mblk = f.blocks[dst]
+                        let mst = mblk.inst_start as Int
+                        let mpc = mblk.param_count as Int
+                        let j_st = term.arg0 as Int
+                        var mp = 0
+                        while mp < mpc {
+                            remap[mst + mp] = cfg_remap(remap, f.arg_pool[j_st + mp] as Int) as Int32
+                            mp += 1
+                        }
+                        cur_b = dst
+                    } else {
+                        remap[tidx] = emit_remapped_inst(out, f, tidx, remap, nb, old_to_new) as Int32
+                        cur_b = -1
+                    }
+                } else {
+                    remap[tidx] = emit_remapped_inst(out, f, tidx, remap, nb, old_to_new) as Int32
+                    cur_b = -1
+                }
+            }
+        }
+        b += 1
+    }
+    out
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn cfg_opt_func(f ir.KirFunc) (ir.KirFunc, CfgOptStats) {
+    var stats = CfgOptStats {
+        jumps_threaded = 0,
+        diamonds_converted = 0,
+        blocks_merged = 0,
+        blocks_pruned = 0,
+    }
+    if f.is_extern || len(f.blocks) <= 1 {
+        return (f, stats)
+    }
+    let f1 = thread_and_if_convert(f, stats)
+    let f2 = prune_and_merge_blocks(f1, stats)
+    (f2, stats)
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn cfg_opt_module(m ir.KirModule) Result[(ir.KirModule, CfgOptStats), Text] {
+    var out = ir.KirModule.new(m.name)
+    out.data_blobs = m.data_blobs
+    var total = CfgOptStats {
+        jumps_threaded = 0,
+        diamonds_converted = 0,
+        blocks_merged = 0,
+        blocks_pruned = 0,
+    }
+    var i = 0
+    while i < len(m.funcs) {
+        let (nf, st) = cfg_opt_func(m.funcs[i])
+        total.jumps_threaded += st.jumps_threaded
+        total.diamonds_converted += st.diamonds_converted
+        total.blocks_merged += st.blocks_merged
+        total.blocks_pruned += st.blocks_pruned
+        discard out.add_func(nf)
+        i += 1
+    }
+    match ir.verify_module(out) {
+        Ok(_) => Ok((out, total))
+        Err(ve) => Err(f"cfg_opt post-verify error in @{ve.fn_name}: {ve.message}")
+    }
+}

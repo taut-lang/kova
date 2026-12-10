@@ -1,0 +1,766 @@
+// opt/loop_opt.taut — Stage 2.2: Loop Rotation & Exact Overflow-Sound IV Strength Reduction
+// Runs strictly AFTER Stage 2.1 LICM (while loop preheaders are clean) and BEFORE Stage 3 AEGraph:
+//   1. Loop Rotation: transforms classic top-tested `while` loops (`pre -> H -> B -> H`) into
+//      preheader guard + bottom-tested single-branch latch (`pre -> B -> B`), halving loop branches!
+//   2. Exact IV Loop Strength Reduction (IV-LSR): transforms affine `mul(.ovf)(iv, C)` (`1 <= C <= 2047`)
+//      inside rotated single-block loops into `p_ivc = init(c0*C - C); cur = add(.ovf)(p_ivc, C)`,
+//      preserving 100% identical signed-overflow trap behavior for every 64-bit trip count!
+
+import ir
+import guard
+
+pub record LoopOptStats {
+    loops_rotated Int
+    iv_muls_lsr   Int
+}
+
+pure fn lopt_const_i64(f ir.KirFunc, v Int) (Bool, Int) {
+    if v < 0 || v >= len(f.insts) {
+        return (false, 0)
+    }
+    let ins = f.insts[v]
+    if ir.inst_op(ins) == ir.OP_CONST_INT && ir.inst_ty(ins) == ir.TY_I64 {
+        (true, f.consts[ins.arg0 as Int])
+    } else {
+        (false, 0)
+    }
+}
+
+pure fn lopt_inst_uses_range(f ir.KirFunc, idx Int, lo Int, hi Int) Bool {
+    let ins = f.insts[idx]
+    let op = ir.inst_op(ins)
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+    let extra = ir.inst_extra(ins)
+    if ir.is_binary_val_op(op) {
+        return (a0 >= lo && a0 < hi) || (a1 >= lo && a1 < hi)
+    }
+    if ir.is_unary_val_op(op) {
+        return a0 >= lo && a0 < hi
+    }
+    if op == ir.OP_SELECT || op == ir.OP_CALL || op == ir.OP_TAILCALL || op == ir.OP_JMP || op == ir.OP_RET {
+        var ai = 0
+        while ai < a1 {
+            let v = f.arg_pool[a0 + ai] as Int
+            if v >= lo && v < hi { return true }
+            ai += 1
+        }
+        return false
+    }
+    if op == ir.OP_CALL_INDIRECT {
+        if a0 >= lo && a0 < hi { return true }
+        var ai = 0
+        while ai < extra {
+            let v = f.arg_pool[a1 + ai] as Int
+            if v >= lo && v < hi { return true }
+            ai += 1
+        }
+        return false
+    }
+    if op == ir.OP_ATOMIC_CAS {
+        let ve = f.arg_pool[a1] as Int
+        let vd = f.arg_pool[a1 + 1] as Int
+        return (a0 >= lo && a0 < hi) || (ve >= lo && ve < hi) || (vd >= lo && vd < hi)
+    }
+    if op == ir.OP_SWITCH {
+        return a0 >= lo && a0 < hi
+    }
+    if op == ir.OP_BR {
+        if a0 >= lo && a0 < hi { return true }
+        let t_st = f.arg_pool[a1 + 1] as Int
+        let t_cn = f.arg_pool[a1 + 2] as Int
+        let f_st = f.arg_pool[a1 + 4] as Int
+        let f_cn = f.arg_pool[a1 + 5] as Int
+        var ti = 0
+        while ti < t_cn {
+            let v = f.arg_pool[t_st + ti] as Int
+            if v >= lo && v < hi { return true }
+            ti += 1
+        }
+        var fi = 0
+        while fi < f_cn {
+            let v = f.arg_pool[f_st + fi] as Int
+            if v >= lo && v < hi { return true }
+            fi += 1
+        }
+        return false
+    }
+    false
+}
+
+pure fn lopt_count_preds(f ir.KirFunc) List[Int32] {
+    let nb = len(f.blocks)
+    var pred_cnt = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count as Int
+        if ic > 0 {
+            let term = f.insts[(blk.inst_start as Int) + ic - 1]
+            let op = ir.inst_op(term)
+            match op {
+                ir.OP_JMP => {
+                    let t = ir.inst_extra(term)
+                    if t >= 0 && t < nb { pred_cnt[t] = ((pred_cnt[t] as Int) + 1) as Int32 }
+                }
+                ir.OP_BR => {
+                    let bp = term.arg1 as Int
+                    let tb = f.arg_pool[bp] as Int
+                    let fb = f.arg_pool[bp + 3] as Int
+                    if tb >= 0 && tb < nb { pred_cnt[tb] = ((pred_cnt[tb] as Int) + 1) as Int32 }
+                    if fb >= 0 && fb < nb { pred_cnt[fb] = ((pred_cnt[fb] as Int) + 1) as Int32 }
+                }
+                ir.OP_SWITCH => {
+                    let sp = term.arg1 as Int
+                    let nc = ir.inst_extra(term)
+                    let df = f.arg_pool[sp] as Int
+                    if df >= 0 && df < nb { pred_cnt[df] = ((pred_cnt[df] as Int) + 1) as Int32 }
+                    var si = 0
+                    while si < nc {
+                        let cb = f.arg_pool[sp + 2 + si * 2] as Int
+                        if cb >= 0 && cb < nb { pred_cnt[cb] = ((pred_cnt[cb] as Int) + 1) as Int32 }
+                        si += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+        b += 1
+    }
+    pred_cnt
+}
+
+pure fn lopt_emit_cloned_header_br(
+    inout out ir.KirFunc,
+    f ir.KirFunc,
+    h_bb Int,
+    b_new Int,
+    e_new Int,
+    exit_on_true Bool,
+    body_args_new List[Int32],
+    base_remap List[Int32],
+    e_st Int,
+    e_cn Int,
+    br_flags Int
+) {
+    let hblk = f.blocks[h_bb]
+    let hst = hblk.inst_start as Int
+    let hic = hblk.inst_count as Int
+    let hpc = hblk.param_count as Int
+    var lmap = base_remap
+    var pi = 0
+    while pi < hpc {
+        lmap[hst + pi] = body_args_new[pi]
+        pi += 1
+    }
+    var k = hpc
+    while k < hic - 1 {
+        let idx = hst + k
+        lmap[idx] = emit_remapped_inst(out, f, idx, lmap, 0, []) as Int32
+        k += 1
+    }
+    let hterm = f.insts[hst + hic - 1]
+    let rcond = cfg_remap(lmap, hterm.arg0 as Int)
+    var ea List[Int32] = []
+    var ei = 0
+    while ei < e_cn {
+        ea.push(cfg_remap(lmap, f.arg_pool[e_st + ei] as Int) as Int32)
+        ei += 1
+    }
+    let b_ast = out.push_args(body_args_new)
+    let e_ast = out.push_args(ea)
+    let bp = if exit_on_true {
+        out.push_args([
+                e_new as Int32, e_ast as Int32, e_cn as Int32,
+                b_new as Int32, b_ast as Int32, len(body_args_new) as Int32,
+        ])
+    } else {
+        out.push_args([
+                b_new as Int32, b_ast as Int32, len(body_args_new) as Int32,
+                e_new as Int32, e_ast as Int32, e_cn as Int32,
+        ])
+    }
+    discard out.emit(ir.make_inst(ir.OP_BR, clamp_u16(br_flags), ir.TY_VOID, 0, rcond, bp))
+}
+
+// Attempt to rotate ONE clean 2-block `{H, B}` top-tested natural loop; returns `(rotated?, new_f)`.
+pure fn rotate_one_loop(f ir.KirFunc) (Bool, ir.KirFunc) {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb < 3 {
+        return (false, f)
+    }
+    let li = analyze_loops(f)
+    if len(li.loops) == 0 {
+        return (false, f)
+    }
+    let pred_cnt = lopt_count_preds(f)
+
+    var pick_lp = -1
+    var pick_b = -1
+    var pick_e = -1
+    var pick_exit_true = false
+    var pick_e_st = 0
+    var pick_e_cn = 0
+
+    var lpi = 0
+    while lpi < len(li.loops) && pick_lp < 0 {
+        let lp = li.loops[lpi]
+        let h = lp.header
+        let pre = lp.preheader
+        if pre >= 0 && pre < h && len(lp.latches) == 1 && (pred_cnt[h] as Int) == 2 {
+            let b = lp.latches[0] as Int
+            if b > h && b < nb && (pred_cnt[b] as Int) == 1 {
+                // Verify loop has strictly 2 blocks `{h, b}`
+                var cnt_in = 0
+                var bi = 0
+                while bi < nb {
+                    if lp.blocks[bi] { cnt_in += 1 }
+                    bi += 1
+                }
+                let pblk = f.blocks[pre]
+                let hblk = f.blocks[h]
+                let bblk = f.blocks[b]
+                let hpc = hblk.param_count as Int
+                let hic = hblk.inst_count as Int
+                let bpc = bblk.param_count as Int
+                let bic = bblk.inst_count as Int
+                let pic = pblk.inst_count as Int
+                if cnt_in == 2 && bpc == 0 && pic > 0 && bic > 0 && hic > hpc && (hic - hpc) <= 8 {
+                    let pterm = f.insts[(pblk.inst_start as Int) + pic - 1]
+                    let hterm = f.insts[(hblk.inst_start as Int) + hic - 1]
+                    let bterm = f.insts[(bblk.inst_start as Int) + bic - 1]
+                    let pre_ok = ir.inst_op(pterm) == ir.OP_JMP
+                        && ir.inst_extra(pterm) == h
+                        && (pterm.arg1 as Int) == hpc
+                    let latch_ok = ir.inst_op(bterm) == ir.OP_JMP
+                        && ir.inst_extra(bterm) == h
+                        && (bterm.arg1 as Int) == hpc
+                    if pre_ok && latch_ok && ir.inst_op(hterm) == ir.OP_BR {
+                        let bp = hterm.arg1 as Int
+                        let t_bb = f.arg_pool[bp] as Int
+                        let t_st = f.arg_pool[bp + 1] as Int
+                        let t_cn = f.arg_pool[bp + 2] as Int
+                        let f_bb = f.arg_pool[bp + 3] as Int
+                        let f_st = f.arg_pool[bp + 4] as Int
+                        let f_cn = f.arg_pool[bp + 5] as Int
+                        var shape_ok = false
+                        var e_bb = -1
+                        var exit_t = false
+                        var e_st = 0
+                        var e_cn = 0
+                        if t_bb == b && t_cn == 0 && f_bb != h && f_bb != b && f_bb != pre {
+                            shape_ok = true
+                            e_bb = f_bb
+                            exit_t = false
+                            e_st = f_st
+                            e_cn = f_cn
+                        } else if f_bb == b && f_cn == 0 && t_bb != h && t_bb != b && t_bb != pre {
+                            shape_ok = true
+                            e_bb = t_bb
+                            exit_t = true
+                            e_st = t_st
+                            e_cn = t_cn
+                        }
+                        if shape_ok {
+                            // Verify all non-terminator header insts are pure & hoistable
+                            let hst = hblk.inst_start as Int
+                            var pure_hdr = true
+                            var hk = hpc
+                            while hk < hic - 1 && pure_hdr {
+                                let hins = f.insts[hst + hk]
+                                if !ir.is_licm_hoistable_op(ir.inst_op(hins), ir.inst_flags(hins)) {
+                                    pure_hdr = false
+                                }
+                                hk += 1
+                            }
+                            // Verify ZERO uses of H's non-param insts outside H, AND ZERO direct uses
+                            // of H's block params outside `{H, B}` (E may only receive them via `e_args`)!
+                            if pure_hdr {
+                                let h_nonp_lo = hst + hpc
+                                let h_end = hst + hic
+                                var safe_uses = true
+                                var ob = 0
+                                while ob < nb && safe_uses {
+                                    if ob != h {
+                                        let oblk = f.blocks[ob]
+                                        let ost = oblk.inst_start as Int
+                                        let oic = oblk.inst_count as Int
+                                        var ok = oblk.param_count as Int
+                                        while ok < oic && safe_uses {
+                                            if ob == b {
+                                                if lopt_inst_uses_range(f, ost + ok, h_nonp_lo, h_end) {
+                                                    safe_uses = false
+                                                }
+                                            } else if lopt_inst_uses_range(f, ost + ok, hst, h_end) {
+                                                safe_uses = false
+                                            }
+                                            ok += 1
+                                        }
+                                    }
+                                    ob += 1
+                                }
+                                // Also check `e_args` don't reference H's internal non-param insts
+                                var ei = 0
+                                while ei < e_cn && safe_uses {
+                                    let ev = f.arg_pool[e_st + ei] as Int
+                                    if ev >= h_nonp_lo && ev < h_end {
+                                        safe_uses = false
+                                    }
+                                    ei += 1
+                                }
+                                if safe_uses {
+                                    pick_lp = lpi
+                                    pick_b = b
+                                    pick_e = e_bb
+                                    pick_exit_true = exit_t
+                                    pick_e_st = e_st
+                                    pick_e_cn = e_cn
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        lpi += 1
+    }
+
+    if pick_lp < 0 {
+        return (false, f)
+    }
+
+    let lp = li.loops[pick_lp]
+    let h = lp.header
+    let pre = lp.preheader
+    let b_loop = pick_b
+    let e_bb = pick_e
+
+    // Compact block map: drop `h`, shift blocks `> h` down by 1
+    var old_to_new = List.filled(nb, -1i32)
+    var nbi = 0
+    var bi = 0
+    while bi < nb {
+        if bi != h {
+            old_to_new[bi] = nbi as Int32
+            nbi += 1
+        }
+        bi += 1
+    }
+    let b_new = old_to_new[b_loop] as Int
+    let e_new = old_to_new[e_bb] as Int
+    let hblk = f.blocks[h]
+    let hst = hblk.inst_start as Int
+    let hpc = hblk.param_count as Int
+    let hterm = f.insts[hst + (hblk.inst_count as Int) - 1]
+    let br_flags = ir.inst_flags(hterm)
+
+    var out = ir.KirFunc.new(f.name, f.cc, f.param_tys, f.ret_tys)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+
+    bi = 0
+    while bi < nb {
+        if bi == h {
+            bi += 1
+            continue
+        }
+        let blk = f.blocks[bi]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+
+        if bi == b_loop {
+            // `b_loop` inherits `h`'s block parameter types!
+            var ptys List[Int32] = []
+            var pi = 0
+            while pi < hpc {
+                ptys.push(ir.inst_ty(f.insts[hst + pi]) as Int32)
+                pi += 1
+            }
+            discard out.add_block(ptys)
+            let nst = out.blocks[b_new].inst_start as Int
+            pi = 0
+            while pi < hpc {
+                remap[hst + pi] = (nst + pi) as Int32
+                pi += 1
+            }
+            // Emit body non-terminators
+            var k = 0
+            while k < ic - 1 {
+                remap[st + k] = emit_remapped_inst(out, f, st + k, remap, nb, old_to_new) as Int32
+                k += 1
+            }
+            // Replace latch `jmp h(next_args)` with cloned header condition & bottom-tested `br`!
+            let bterm = f.insts[st + ic - 1]
+            let n_st = bterm.arg0 as Int
+            var next_args List[Int32] = []
+            pi = 0
+            while pi < hpc {
+                next_args.push(cfg_remap(remap, f.arg_pool[n_st + pi] as Int) as Int32)
+                pi += 1
+            }
+            lopt_emit_cloned_header_br(
+                out, f, h, b_new, e_new, pick_exit_true, next_args, remap, pick_e_st, pick_e_cn, br_flags
+            )
+        } else if bi == pre {
+            var ptys List[Int32] = []
+            var pi = 0
+            while pi < pc {
+                ptys.push(ir.inst_ty(f.insts[st + pi]) as Int32)
+                pi += 1
+            }
+            discard out.add_block(ptys)
+            let nst = out.blocks[old_to_new[bi] as Int].inst_start as Int
+            pi = 0
+            while pi < pc {
+                remap[st + pi] = (nst + pi) as Int32
+                pi += 1
+            }
+            var k = pc
+            while k < ic - 1 {
+                remap[st + k] = emit_remapped_inst(out, f, st + k, remap, nb, old_to_new) as Int32
+                k += 1
+            }
+            // Replace `jmp h(init_args)` with preheader guard branching directly to `b_new` or `e_new`!
+            let pterm = f.insts[st + ic - 1]
+            let i_st = pterm.arg0 as Int
+            var init_args List[Int32] = []
+            pi = 0
+            while pi < hpc {
+                init_args.push(cfg_remap(remap, f.arg_pool[i_st + pi] as Int) as Int32)
+                pi += 1
+            }
+            lopt_emit_cloned_header_br(
+                out, f, h, b_new, e_new, pick_exit_true, init_args, remap, pick_e_st, pick_e_cn, br_flags
+            )
+        } else {
+            var ptys List[Int32] = []
+            var pi = 0
+            while pi < pc {
+                ptys.push(ir.inst_ty(f.insts[st + pi]) as Int32)
+                pi += 1
+            }
+            discard out.add_block(ptys)
+            let nst = out.blocks[old_to_new[bi] as Int].inst_start as Int
+            pi = 0
+            while pi < pc {
+                remap[st + pi] = (nst + pi) as Int32
+                pi += 1
+            }
+            var k = pc
+            while k < ic {
+                remap[st + k] = emit_remapped_inst(out, f, st + k, remap, nb, old_to_new) as Int32
+                k += 1
+            }
+        }
+        bi += 1
+    }
+    (true, out)
+}
+
+// Attempt ONE exact overflow-sound IV Loop Strength Reduction on a rotated single-block loop!
+// Transforms `m = mul(.ovf)(p_iv, C)` (`1 < C <= 2047`, `p_iv` starts at `c0` & steps by `+1`)
+// into `p_ivc` initialized to `c0 * C - C` on entry and stepped in-place at `m` via `add(.ovf)(p_ivc, C)`.
+pure fn lsr_one_iv_mul(f ir.KirFunc) (Bool, ir.KirFunc) {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb < 2 {
+        return (false, f)
+    }
+    let pred_cnt = lopt_count_preds(f)
+
+    var pick_b = -1
+    var pick_pre = -1
+    var pick_mul = -1
+    var pick_c = 0
+    var pick_init = 0
+    var pick_self_is_then = true
+
+    var b = 1
+    while b < nb && pick_mul < 0 {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        if (pred_cnt[b] as Int) == 2 && pc > 0 && ic > pc {
+            let term = f.insts[st + ic - 1]
+            if ir.inst_op(term) == ir.OP_BR {
+                let bp = term.arg1 as Int
+                let t_bb = f.arg_pool[bp] as Int
+                let t_st = f.arg_pool[bp + 1] as Int
+                let t_cn = f.arg_pool[bp + 2] as Int
+                let f_bb = f.arg_pool[bp + 3] as Int
+                let f_st = f.arg_pool[bp + 4] as Int
+                let f_cn = f.arg_pool[bp + 5] as Int
+                var has_self = false
+                var self_then = true
+                var self_st = 0
+                if t_bb == b && f_bb != b && t_cn == pc {
+                    has_self = true
+                    self_then = true
+                    self_st = t_st
+                } else if f_bb == b && t_bb != b && f_cn == pc {
+                    has_self = true
+                    self_then = false
+                    self_st = f_st
+                }
+                if has_self {
+                    // Locate sole external predecessor `pre < b` and its edge args into `b`
+                    var pre = -1
+                    var pre_ast = -1
+                    var pb = 0
+                    while pb < b && pre < 0 {
+                        let pblk = f.blocks[pb]
+                        let pic = pblk.inst_count as Int
+                        if pic > 0 {
+                            let pterm = f.insts[(pblk.inst_start as Int) + pic - 1]
+                            let pop = ir.inst_op(pterm)
+                            if pop == ir.OP_JMP && ir.inst_extra(pterm) == b && (pterm.arg1 as Int) == pc {
+                                pre = pb
+                                pre_ast = pterm.arg0 as Int
+                            } else if pop == ir.OP_BR {
+                                let pbp = pterm.arg1 as Int
+                                if (f.arg_pool[pbp] as Int) == b && (f.arg_pool[pbp + 2] as Int) == pc {
+                                    pre = pb
+                                    pre_ast = f.arg_pool[pbp + 1] as Int
+                                } else if (f.arg_pool[pbp + 3] as Int) == b && (f.arg_pool[pbp + 5] as Int) == pc {
+                                    pre = pb
+                                    pre_ast = f.arg_pool[pbp + 4] as Int
+                                }
+                            }
+                        }
+                        pb += 1
+                    }
+                    if pre >= 0 && pre_ast >= 0 {
+                        // Scan `b`'s params for a basic IV (`init = const c0`, `step = add(p, 1)`)
+                        var pi = 0
+                        while pi < pc && pick_mul < 0 {
+                            let pvid = st + pi
+                            if ir.inst_ty(f.insts[pvid]) == ir.TY_I64 {
+                                let (ok_c0, c0) = lopt_const_i64(f, f.arg_pool[pre_ast + pi] as Int)
+                                let step_v = f.arg_pool[self_st + pi] as Int
+                                if ok_c0 && c0 >= -1000000 && c0 <= 1000000 && step_v >= st && step_v < st + ic {
+                                    let sins = f.insts[step_v]
+                                    if ir.inst_op(sins) == ir.OP_ADD && ir.inst_ty(sins) == ir.TY_I64 {
+                                        let sa0 = sins.arg0 as Int
+                                        let sa1 = sins.arg1 as Int
+                                        let (ok1a, v1a) = lopt_const_i64(f, sa1)
+                                        let (ok1b, v1b) = lopt_const_i64(f, sa0)
+                                        let is_inc1 = (sa0 == pvid && ok1a && v1a == 1)
+                                            || (sa1 == pvid && ok1b && v1b == 1)
+                                        if is_inc1 {
+                                            // Look for `OP_MUL(pvid, C)` with `3 <= C <= 2047` in `b`!
+                                            var k = pc
+                                            while k < ic - 1 && pick_mul < 0 {
+                                                let midx = st + k
+                                                let mins = f.insts[midx]
+                                                if ir.inst_op(mins) == ir.OP_MUL && ir.inst_ty(mins) == ir.TY_I64 {
+                                                    let ma0 = mins.arg0 as Int
+                                                    let ma1 = mins.arg1 as Int
+                                                    let (ok_r, cr) = lopt_const_i64(f, ma1)
+                                                    let (ok_l, cl) = lopt_const_i64(f, ma0)
+                                                    var found_c = 0
+                                                    if ma0 == pvid && ok_r && cr >= 3 && cr <= 2047 {
+                                                        found_c = cr
+                                                    } else if ma1 == pvid && ok_l && cl >= 3 && cl <= 2047 {
+                                                        found_c = cl
+                                                    }
+                                                    if found_c >= 3 {
+                                                        pick_b = b
+                                                        pick_pre = pre
+                                                        pick_mul = midx
+                                                        pick_c = found_c
+                                                        pick_init = c0 * found_c - found_c
+                                                        pick_self_is_then = self_then
+                                                    }
+                                                }
+                                                k += 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            pi += 1
+                        }
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+
+    if pick_mul < 0 {
+        return (false, f)
+    }
+
+    let mul_flags = ir.inst_flags(f.insts[pick_mul])
+    var out = ir.KirFunc.new(f.name, f.cc, f.param_tys, f.ret_tys)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+
+        var ptys List[Int32] = []
+        var pi = 0
+        while pi < pc {
+            ptys.push(ir.inst_ty(f.insts[st + pi]) as Int32)
+            pi += 1
+        }
+        if b == pick_b {
+            ptys.push(ir.TY_I64 as Int32) // new `p_ivc` block param!
+        }
+        discard out.add_block(ptys)
+        let nst = out.blocks[b].inst_start as Int
+        pi = 0
+        while pi < pc {
+            remap[st + pi] = (nst + pi) as Int32
+            pi += 1
+        }
+        let p_ivc = nst + pc
+
+        if b == pick_pre {
+            var k = pc
+            while k < ic - 1 {
+                remap[st + k] = emit_remapped_inst(out, f, st + k, remap, 0, []) as Int32
+                k += 1
+            }
+            // Emit `c_init = const.i64 (c0 * C - C)` & append to the edge targeting `pick_b`!
+            let c_idx = out.add_const(pick_init)
+            let v_init = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, c_idx, 0))
+            let tidx = st + ic - 1
+            let pterm = f.insts[tidx]
+            let pop = ir.inst_op(pterm)
+            if pop == ir.OP_JMP {
+                let ast = pterm.arg0 as Int
+                let acn = pterm.arg1 as Int
+                var na List[Int32] = []
+                var ai = 0
+                while ai < acn {
+                    na.push(cfg_remap(remap, f.arg_pool[ast + ai] as Int) as Int32)
+                    ai += 1
+                }
+                na.push(v_init as Int32)
+                let np = out.push_args(na)
+                remap[tidx] = out.emit(ir.make_inst(ir.OP_JMP, ir.inst_flags(pterm), ir.TY_VOID, clamp_u16(pick_b), np, len(na))) as Int32
+            } else {
+                let rc = cfg_remap(remap, pterm.arg0 as Int)
+                let bp = pterm.arg1 as Int
+                let t_bb = f.arg_pool[bp] as Int
+                let t_st = f.arg_pool[bp + 1] as Int
+                let t_cn = f.arg_pool[bp + 2] as Int
+                let f_bb = f.arg_pool[bp + 3] as Int
+                let f_st = f.arg_pool[bp + 4] as Int
+                let f_cn = f.arg_pool[bp + 5] as Int
+                var ta List[Int32] = []
+                var ti = 0
+                while ti < t_cn {
+                    ta.push(cfg_remap(remap, f.arg_pool[t_st + ti] as Int) as Int32)
+                    ti += 1
+                }
+                if t_bb == pick_b { ta.push(v_init as Int32) }
+                let nt_st = out.push_args(ta)
+                var fa List[Int32] = []
+                var fi = 0
+                while fi < f_cn {
+                    fa.push(cfg_remap(remap, f.arg_pool[f_st + fi] as Int) as Int32)
+                    fi += 1
+                }
+                if f_bb == pick_b { fa.push(v_init as Int32) }
+                let nf_st = out.push_args(fa)
+                let nbp = out.push_args([
+                        t_bb as Int32, nt_st as Int32, len(ta) as Int32,
+                        f_bb as Int32, nf_st as Int32, len(fa) as Int32,
+                ])
+                remap[tidx] = out.emit(ir.make_inst(ir.OP_BR, ir.inst_flags(pterm), ir.TY_VOID, 0, rc, nbp)) as Int32
+            }
+        } else if b == pick_b {
+            var cur_ivc = -1
+            var k = pc
+            while k < ic - 1 {
+                let idx = st + k
+                if idx == pick_mul {
+                    let cs_idx = out.add_const(pick_c)
+                    let v_step = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, cs_idx, 0))
+                    cur_ivc = out.emit(ir.make_inst(ir.OP_ADD, mul_flags, ir.TY_I64, 0, p_ivc, v_step))
+                    remap[idx] = cur_ivc as Int32
+                } else {
+                    remap[idx] = emit_remapped_inst(out, f, idx, remap, 0, []) as Int32
+                }
+                k += 1
+            }
+            // Append `cur_ivc` to `pick_b`'s self back-edge args!
+            let tidx = st + ic - 1
+            let bterm = f.insts[tidx]
+            let rc = cfg_remap(remap, bterm.arg0 as Int)
+            let bp = bterm.arg1 as Int
+            let t_bb = f.arg_pool[bp] as Int
+            let t_st = f.arg_pool[bp + 1] as Int
+            let t_cn = f.arg_pool[bp + 2] as Int
+            let f_bb = f.arg_pool[bp + 3] as Int
+            let f_st = f.arg_pool[bp + 4] as Int
+            let f_cn = f.arg_pool[bp + 5] as Int
+            var ta List[Int32] = []
+            var ti = 0
+            while ti < t_cn {
+                ta.push(cfg_remap(remap, f.arg_pool[t_st + ti] as Int) as Int32)
+                ti += 1
+            }
+            if pick_self_is_then { ta.push(cur_ivc as Int32) }
+            let nt_st = out.push_args(ta)
+            var fa List[Int32] = []
+            var fi = 0
+            while fi < f_cn {
+                fa.push(cfg_remap(remap, f.arg_pool[f_st + fi] as Int) as Int32)
+                fi += 1
+            }
+            if !pick_self_is_then { fa.push(cur_ivc as Int32) }
+            let nf_st = out.push_args(fa)
+            let nbp = out.push_args([
+                    t_bb as Int32, nt_st as Int32, len(ta) as Int32,
+                    f_bb as Int32, nf_st as Int32, len(fa) as Int32,
+            ])
+            remap[tidx] = out.emit(ir.make_inst(ir.OP_BR, ir.inst_flags(bterm), ir.TY_VOID, 0, rc, nbp)) as Int32
+        } else {
+            var k = pc
+            while k < ic {
+                remap[st + k] = emit_remapped_inst(out, f, st + k, remap, 0, []) as Int32
+                k += 1
+            }
+        }
+        b += 1
+    }
+    (true, out)
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn loop_opt_func(f ir.KirFunc) (ir.KirFunc, LoopOptStats) {
+    var stats = LoopOptStats { loops_rotated = 0, iv_muls_lsr = 0 }
+    if f.is_extern || len(f.blocks) < 2 {
+        return (f, stats)
+    }
+    var cur = f
+    var r_iters = 0
+    while r_iters < 8 {
+        let (ok, nf) = rotate_one_loop(cur)
+        if !ok { break }
+        cur = nf
+        stats.loops_rotated += 1
+        r_iters += 1
+    }
+    var l_iters = 0
+    while l_iters < 4 {
+        let (ok, nf) = lsr_one_iv_mul(cur)
+        if !ok { break }
+        cur = nf
+        stats.iv_muls_lsr += 1
+        l_iters += 1
+    }
+    (cur, stats)
+}

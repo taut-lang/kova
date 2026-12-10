@@ -1,0 +1,188 @@
+// opt/pipeline.taut — Layer 2: Declarative 4-Stage Monotonic Optimization Pass Manager
+// Eliminates LLVM's phase-ordering conflicts & pass-ping-pong via strict stage boundaries:
+//   Stage 0 [SsaCanon]      : `mem2reg` (int+fp) -> `mem_opt` (intra-block AA, forwarding, DSE)
+//   Stage 1 [CfgInline]     : `inline` (<= 8 blocks) -> `cfg_opt` (threading, diamond select, merge)
+//   Stage 2 [LoopVec]       : `licm` (pre-rotation hoist) -> `loop_opt` (rotation + exact IV-LSR) -> `autovec` (SLP)
+//   Stage 3 [ValueConverge] : `aegraph` (single-pass E-Graph: ConstFold + GVN + Algebraic + Strength + DCE)
+//   Mandatory Post-Gate     : `ir.verify_module` (plus `verify_each` mode for per-pass formal auditing!)
+
+import std.ffi
+import ir
+import guard
+
+@derive(FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum OptStage {
+    SsaCanon = 0
+    CfgInline = 1
+    LoopVec = 2
+    ValueConverge = 3
+}
+
+pub record OptPipelineConfig {
+    opt_size        Bool
+    enable_mem2reg  Bool
+    enable_mem_opt  Bool
+    enable_inline   Bool
+    enable_cfg_opt  Bool
+    enable_licm     Bool
+    enable_loop_opt Bool
+    enable_autovec  Bool
+    verify_each     Bool
+}
+
+pub pure fn default_pipeline_config(opt_size Bool) OptPipelineConfig {
+    OptPipelineConfig {
+        opt_size = opt_size,
+        enable_mem2reg = true,
+        enable_mem_opt = true,
+        enable_inline = true,
+        enable_cfg_opt = true,
+        enable_licm = true,
+        enable_loop_opt = !opt_size,
+        enable_autovec = !opt_size,
+        verify_each = false,
+    }
+}
+
+pure fn check_stage_gate(m ir.KirModule, stage_tag Text) Result[Bool, Text] {
+    match ir.verify_module(m) {
+        Ok(_) => Ok(true)
+        Err(ve) => Err(f"opt pipeline [{stage_tag}] verify error in @{ve.fn_name}: {ve.message}")
+    }
+}
+
+pure fn map_funcs_module(m ir.KirModule, funcs List[ir.KirFunc]) ir.KirModule {
+    var out = ir.KirModule.new(m.name)
+    out.data_blobs = m.data_blobs
+    var i = 0
+    while i < len(funcs) {
+        discard out.add_func(funcs[i])
+        i += 1
+    }
+    out
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn run_opt_pipeline(
+    m ir.KirModule,
+    cfg OptPipelineConfig
+) Result[(ir.KirModule, OptStats), Text] {
+    var cur = m
+    var inlined_calls = 0
+
+    // =========================================================================
+    // Stage 0 — SSA Canonicalization (`mem2reg` -> `mem_opt`)
+    // =========================================================================
+    if cfg.enable_mem2reg {
+        let (promoted, _) = promote_module(cur)?
+        cur = promoted
+        if cfg.verify_each { discard check_stage_gate(cur, "Stage0:mem2reg")? }
+    }
+    if cfg.enable_mem_opt {
+        var next_f List[ir.KirFunc] = []
+        var i = 0
+        while i < len(cur.funcs) {
+            next_f.push(optimize_mem_func(cur.funcs[i]))
+            i += 1
+        }
+        cur = map_funcs_module(cur, next_f)
+        if cfg.verify_each { discard check_stage_gate(cur, "Stage0:mem_opt")? }
+    }
+
+    // =========================================================================
+    // Stage 1 — Interprocedural & CFG Canonicalization (`inline` -> `cfg_opt`)
+    // =========================================================================
+    if cfg.enable_inline {
+        let budget = if cfg.opt_size { 8 } else { 32 }
+        let (inlined, istats) = inline_module(cur, budget)?
+        inlined_calls = istats.inlined_calls
+        cur = inlined
+        if cfg.verify_each { discard check_stage_gate(cur, "Stage1:inline")? }
+    }
+    if cfg.enable_cfg_opt {
+        var next_f List[ir.KirFunc] = []
+        var i = 0
+        while i < len(cur.funcs) {
+            let (cf, _) = cfg_opt_func(cur.funcs[i])
+            next_f.push(cf)
+            i += 1
+        }
+        cur = map_funcs_module(cur, next_f)
+        if cfg.verify_each { discard check_stage_gate(cur, "Stage1:cfg_opt")? }
+    }
+
+    // =========================================================================
+    // Stage 2 — Loop & Vector Canonicalization (`licm` -> `loop_opt` -> `autovec`)
+    // =========================================================================
+    if cfg.enable_licm {
+        var next_f List[ir.KirFunc] = []
+        var i = 0
+        while i < len(cur.funcs) {
+            next_f.push(hoist_loop_constants_func(cur.funcs[i]))
+            i += 1
+        }
+        cur = map_funcs_module(cur, next_f)
+        if cfg.verify_each { discard check_stage_gate(cur, "Stage2:licm")? }
+    }
+    if cfg.enable_loop_opt {
+        var next_f List[ir.KirFunc] = []
+        var i = 0
+        while i < len(cur.funcs) {
+            let (lf, _) = loop_opt_func(cur.funcs[i])
+            next_f.push(lf)
+            i += 1
+        }
+        cur = map_funcs_module(cur, next_f)
+        if cfg.verify_each { discard check_stage_gate(cur, "Stage2:loop_opt")? }
+    }
+    if cfg.enable_autovec {
+        var next_f List[ir.KirFunc] = []
+        var i = 0
+        while i < len(cur.funcs) {
+            let (vf, _) = autovec_func(cur.funcs[i])
+            next_f.push(vf)
+            i += 1
+        }
+        cur = map_funcs_module(cur, next_f)
+        if cfg.verify_each { discard check_stage_gate(cur, "Stage2:autovec")? }
+    }
+
+    // =========================================================================
+    // Stage 3 — Single-Pass Algebraic & Value Convergence (`aegraph`)
+    // =========================================================================
+    var stats = OptStats {
+        before_insts = 0,
+        after_insts = 0,
+        folded_consts = 0,
+        gvn_hits = 0,
+        algebraic_rewrites = 0,
+        strength_reduced = 0,
+        dce_removed = 0,
+        inlined_calls = inlined_calls,
+    }
+    var out = ir.KirModule.new(cur.name)
+    out.data_blobs = cur.data_blobs
+    var fi = 0
+    while fi < len(cur.funcs) {
+        let of = optimize_func(cur.funcs[fi], cfg.opt_size, stats)?
+        discard out.add_func(of)
+        fi += 1
+    }
+
+    // Mandatory post-pipeline formal verification gate!
+    discard check_stage_gate(out, "Stage3:aegraph")?
+    Ok((out, stats))
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn verify_opt_pipeline_each_stage(
+    m ir.KirModule,
+    opt_size Bool
+) Result[(ir.KirModule, OptStats), Text] {
+    var cfg = default_pipeline_config(opt_size)
+    cfg.verify_each = true
+    run_opt_pipeline(m, cfg)
+}
