@@ -97,19 +97,26 @@ PY
     l_sz=$(stat -f%z "$bin_l")
 
     k_run_info=$(python3 - "$bin_k" <<'PY'
-import subprocess, sys, time
-t0 = time.perf_counter()
-r = subprocess.run([sys.argv[1]], capture_output=True, text=True, check=True)
-t1 = time.perf_counter()
-print(f"{(t1 - t0) * 1000:.1f}ms|{r.stdout.strip()}")
+import statistics, subprocess, sys, time
+# 1 warmup run (avoids one-time macOS AMFI/Gatekeeper cold scan skew) + median of 5 steady runs
+out = subprocess.run([sys.argv[1]], capture_output=True, text=True, check=True).stdout.strip()
+runs = []
+for _ in range(5):
+    t0 = time.perf_counter()
+    subprocess.run([sys.argv[1]], capture_output=True, text=True, check=True)
+    runs.append((time.perf_counter() - t0) * 1000)
+print(f"{statistics.median(runs):.1f}ms|{out}")
 PY
 )
     l_run_info=$(python3 - "$bin_l" <<'PY'
-import subprocess, sys, time
-t0 = time.perf_counter()
-r = subprocess.run([sys.argv[1]], capture_output=True, text=True, check=True)
-t1 = time.perf_counter()
-print(f"{(t1 - t0) * 1000:.1f}ms|{r.stdout.strip()}")
+import statistics, subprocess, sys, time
+out = subprocess.run([sys.argv[1]], capture_output=True, text=True, check=True).stdout.strip()
+runs = []
+for _ in range(5):
+    t0 = time.perf_counter()
+    subprocess.run([sys.argv[1]], capture_output=True, text=True, check=True)
+    runs.append((time.perf_counter() - t0) * 1000)
+print(f"{statistics.median(runs):.1f}ms|{out}")
 PY
 )
     k_run_ms="${k_run_info%%|*}"

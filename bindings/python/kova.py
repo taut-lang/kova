@@ -1,0 +1,147 @@
+"""Zero-dependency Python 3 ctypes binding for `libkova` (Kova C ABI)."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import platform
+import tempfile
+from pathlib import Path
+
+
+TARGET_AARCH64_MACOS = 1
+TARGET_AARCH64_LINUX = 2
+TARGET_X86_64_LINUX = 3
+TARGET_X86_64_WIN64 = 4
+TARGET_RISCV32 = 5
+TARGET_RISCV64 = 6
+TARGET_XTENSA = 7
+TARGET_WASM32 = 8
+
+
+def _default_lib_candidates() -> list[Path]:
+    ext = {"Darwin": "dylib", "Windows": "dll"}.get(platform.system(), "so")
+    lib_name = f"libkova.{ext}" if ext != "dll" else "kova.dll"
+    candidates: list[Path] = []
+    if env_path := os.environ.get("KOVA_LIB_PATH"):
+        candidates.append(Path(env_path))
+    candidates.append(Path.home() / ".local" / "lib" / lib_name)
+    candidates.append(Path(__file__).resolve().parents[2] / "build" / lib_name)
+    candidates.append(Path("/usr/local/lib") / lib_name)
+    return candidates
+
+
+class Kova:
+    """Thin, safe wrapper around the Kova shared library (`libkova`)."""
+
+    def __init__(self, lib_path: str | os.PathLike[str] | None = None) -> None:
+        if lib_path is not None:
+            resolved = Path(lib_path)
+        else:
+            resolved = next((p for p in _default_lib_candidates() if p.exists()), None)
+            if resolved is None:
+                raise FileNotFoundError(
+                    "Could not locate libkova; set KOVA_LIB_PATH or install to ~/.local/lib/libkova.{dylib,so}"
+                )
+        lib = ctypes.CDLL(str(resolved))
+        self._lib = lib
+        c_i64 = ctypes.c_int64
+        c_str = ctypes.c_char_p
+
+        lib.kova_abi_version.argtypes = []
+        lib.kova_abi_version.restype = c_i64
+        lib.kova_verify_all_target_packs.argtypes = []
+        lib.kova_verify_all_target_packs.restype = c_i64
+        lib.kova_verify_rules_count.argtypes = []
+        lib.kova_verify_rules_count.restype = c_i64
+        lib.kova_verify_kir_cstr.argtypes = [c_str]
+        lib.kova_verify_kir_cstr.restype = c_i64
+        lib.kova_compile_kir_file.argtypes = [c_str, c_i64, c_i64, c_str]
+        lib.kova_compile_kir_file.restype = c_i64
+        lib.kova_compile_file.argtypes = [c_str, c_i64, c_i64, c_str]
+        lib.kova_compile_file.restype = c_i64
+        lib.kova_build_exe_file.argtypes = [c_str, c_i64, c_i64, c_str, c_str]
+        lib.kova_build_exe_file.restype = c_i64
+        lib.kova_build_exe_from_file.argtypes = [c_str, c_i64, c_i64, c_str, c_i64, c_str]
+        lib.kova_build_exe_from_file.restype = c_i64
+        lib.kova_jit_eval_2_i64.argtypes = [c_str, c_str, c_i64, c_i64]
+        lib.kova_jit_eval_2_i64.restype = c_i64
+        lib.kova_compile_smoke_code_bytes.argtypes = [c_i64, c_i64]
+        lib.kova_compile_smoke_code_bytes.restype = c_i64
+
+    def abi_version(self) -> int:
+        return int(self._lib.kova_abi_version())
+
+    def verify_all_target_packs(self) -> int:
+        return int(self._lib.kova_verify_all_target_packs())
+
+    def verify_rules_count(self) -> int:
+        return int(self._lib.kova_verify_rules_count())
+
+    def verify_kir(self, src: str) -> bool:
+        return int(self._lib.kova_verify_kir_cstr(src.encode("utf-8"))) >= 0
+
+    def jit_eval_2_i64(self, src: str, fn_name: str, a0: int, a1: int) -> int:
+        return int(
+            self._lib.kova_jit_eval_2_i64(
+                src.encode("utf-8"), fn_name.encode("utf-8"), int(a0), int(a1)
+            )
+        )
+
+    def compile_kir_file(
+        self, src: str, target_id: int, opt_level: int, out_path: str | os.PathLike[str]
+    ) -> int:
+        return int(
+            self._lib.kova_compile_kir_file(
+                src.encode("utf-8"), int(target_id), int(opt_level), str(out_path).encode("utf-8")
+            )
+        )
+
+    def compile_file(
+        self,
+        in_path: str | os.PathLike[str],
+        target_id: int,
+        opt_level: int,
+        out_path: str | os.PathLike[str],
+    ) -> int:
+        return int(
+            self._lib.kova_compile_file(
+                str(in_path).encode("utf-8"),
+                int(target_id),
+                int(opt_level),
+                str(out_path).encode("utf-8"),
+            )
+        )
+
+
+if __name__ == "__main__":
+    kova = Kova()
+    ver = kova.abi_version()
+    packs = kova.verify_all_target_packs()
+    rules = kova.verify_rules_count()
+    assert ver >= 1, f"unexpected ABI version {ver}"
+    assert packs >= 5, f"expected >= 5 verified target packs, got {packs}"
+    assert rules >= 14, f"expected >= 14 proved Track-B rules, got {rules}"
+
+    kir = (
+        'module "py_demo"\n'
+        "fn @mac(i64, i64) -> (i64) cc(c) {\n"
+        "entry(i64 %a, i64 %b):\n"
+        "    %p = mul.i64 %a, %b\n"
+        "    %s = add.i64 %p, %a\n"
+        "    ret %s\n"
+        "}\n"
+    )
+    assert kova.verify_kir(kir)
+    jit_val = kova.jit_eval_2_i64(kir, "mac", 7, 11)
+    assert jit_val == 84, f"expected 7*11+7=84, got {jit_val}"
+
+    with tempfile.TemporaryDirectory(prefix="kova_py_") as td:
+        out_obj = Path(td) / "mac_rv64.o"
+        rc = kova.compile_kir_file(kir, TARGET_RISCV64, 2, out_obj)
+        assert rc >= 0 and out_obj.exists() and out_obj.stat().st_size > 128
+
+    print(
+        f"PYTHON libkova BINDING PASS: abi_v={ver}, packs={packs}, rules={rules}, "
+        f"MAP_JIT mac(7,11)={jit_val}, rv64.o OK!"
+    )
