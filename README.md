@@ -97,7 +97,8 @@ taut build main.taut --backend kova --opt O2 -o /tmp/kova_stage1  # 经 .kbc + �
 9. [08-cross-compilation-and-linking.md](docs/08-cross-compilation-and-linking.md) — **零配置跨平台编译与内置增量链接**：`.ktpk`（架构包）× `.kplat`（KB 级 OS/板级符号桩）正交解耦、`kova-link` 内存直通增量链接（ELF/Mach-O+ad-hoc签名/PE-COFF/Wasm）、以及按需即时编译的 `kova-builtins.kbc`（消灭 `compiler-rt` 地狱）。
 10. [09-phase0.5-spike-report.md](docs/09-phase0.5-spike-report.md) — **Phase 0.5 宿主就绪度探针实测报告（4/4 全绿）**：16B 紧凑 `List[InstData]` 1.05ms/1M 构建 + 0.68ms/1M 验证、8 核 8.3× 并行、0 符号泄漏 `--lib shared` / `--no-runtime`、Apple Silicon `MAP_JIT` 14.6 µs 零拷贝执行 + 100% L0Fast 位域无重叠证明。
 11. [10-per-layer-formal-verification.md](docs/10-per-layer-formal-verification.md) — **逐层形式化验证蓝图**：三轨分层验证体系（Taut 静态证明 + 规则离线 AOT 证明 + 极小 Post-Pass 校验器），实现 Layer 0 ~ Layer 4.5 全栈高可信且零拖慢日常编译。
-12. [docs/spec/kir-v0.1.md](docs/spec/kir-v0.1.md) — **KIR v0.1 正式规范**：16B 定长指令、块参数 SSA、调用约定（含 `stdcall`/`win64`/`sysv`/`tailcc`）、核心操作码表与 `.kbc` 二进制格式。
-13. [docs/spec/target-contract-v0.1.md](docs/spec/target-contract-v0.1.md) — **Target Contract v0.1 正式规范**：`.ktpk` 目标包二进制结构、`TargetCaps`、`AbiSpec`、KISLE 规则表、统一 MIR 与逐层验证门禁。
-14. [docs/spec/v1.0-stability.md](docs/spec/v1.0-stability.md) — **Kova v1.0.0 稳定协议与兼容承诺**：冻结 `.kir`/`.kbc`/`.ktpk` v3/`KMIR` v1/`.kpgo` v1/`KSM0` v1/二进制 SPIR-V 线缆格式、`libkova` C-ABI `>= 700` 与三圈层质量门禁。
-15. [roadmap.md](docs/roadmap.md) — **演进路线图**：Phase 0 ~ Phase 10（`kova 1.0.0`）全部核心与生产级能力均已落地并通过多平台与外部工具链实测。
+12. [11-isa-extensions-and-intrinsics.md](docs/11-isa-extensions-and-intrinsics.md) — **指令集扩展、便携原语与正交 ABI / 寄存器控制架构**：4 层 ISA 扩展与 `OP_INTRIN` / `OP_TARGET_OP` / `@target_dispatch` 模型、正交 `CallConv × PreserveMode`、`ctx(0..3)` 多固定上下文寄存器、`pinned_regs` / `--reserve-reg` 预留寄存器、RA Fixed-Reg 解放参数寄存器、数据段重定位、原生 TLS / 符号可见性与 Phase 0–E 实施路线。
+13. [docs/spec/kir-v0.1.md](docs/spec/kir-v0.1.md) — **KIR v0.1 正式规范**：16B 定长指令、块参数 SSA、调用约定（含 `stdcall`/`win64`/`sysv`/`tailcc`）、核心操作码表与 `.kbc` 二进制格式。
+14. [docs/spec/target-contract-v0.1.md](docs/spec/target-contract-v0.1.md) — **Target Contract v0.1 正式规范**：`.ktpk` 目标包二进制结构、`TargetCaps`、`AbiSpec`、KISLE 规则表、统一 MIR 与逐层验证门禁。
+15. [docs/spec/v1.0-stability.md](docs/spec/v1.0-stability.md) — **Kova v1.0.0 稳定协议与兼容承诺**：冻结 `.kir`/`.kbc`/`.ktpk` v3/`KMIR` v1/`.kpgo` v1/`KSM0` v1/二进制 SPIR-V 线缆格式、`libkova` C-ABI `>= 700` 与三圈层质量门禁。
+16. [roadmap.md](docs/roadmap.md) — **演进路线图**：Phase 0 ~ Phase 10（`kova 1.0.0`）全部核心与生产级能力均已落地并通过多平台与外部工具链实测。
