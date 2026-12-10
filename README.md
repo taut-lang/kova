@@ -28,22 +28,20 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ---
 
-## 当前实现状态（`kova 1.3.1` — Phase 0–E 全栈完结 + AArch64/中端深度优化：4 层 ISA 扩展 + 正交 ABI + 3 档跨语言形式化校验）
+## 当前实现状态（`kova 1.3.2` — Phase 0–E 全栈完结 + AArch64/中端/RA 深度优化：4 层 ISA 扩展 + 正交 ABI + 3 档跨语言形式化校验）
 
-> **全仓库已验证（100% 纯 Taut 零 C 垫片）**：`20,016` 条编译期形式化证明全绿（`19,387 L0-fast + 629 L1-SMT`），热缓存 `taut check --tests main.taut` 仅 **`0.28 s`**；**`1,740/1,740` 条全 5 架构编码器与规则证明器定理通过独立 Lean 4 内核机检**（[`scripts/verify_lean4.py`](scripts/verify_lean4.py)，`0 sorry`、`0` 非法公理）；**`15/15` 条 QF_BV 规则证明（1,602 穷举用例 + Z3 5/5 2⁶⁴ 复验）**；**`85/85` AOT 零泄漏测试（全部 `live=0`）、`85/85` ASan+UBSan 全绿与 `85/85` `--backend kova` 自编译测试全绿**；Stage-1 Kova `-O3` 自编译 `main.taut`（1,404 函数、12.02 MB KIR）直出 **`1.90 MB`**（比 LLVM `-O2` 的 `3.93 MB` **小 2.07×**）且 `verify-rules` 证书 SHA-256 比特一致；`libkova.dylib` 严格 12 个 `_kova_*` 导出（支持 `opt_level=4` `-O3`）、**0 个 `_taut_*` 符号泄漏**；全仓严格拓扑无环 DAG（`0` `opt → target` / `ir → target` / `ir → verify` 泄漏）。
+> **全仓库已验证（100% 纯 Taut 零 C 垫片）**：`20,096` 条编译期形式化证明全绿（`19,465 L0-fast + 631 L1-SMT`），热缓存 `taut check --tests main.taut` 仅 **`0.39 s`**；**`1,740/1,740` 条全 5 架构编码器与规则证明器定理通过独立 Lean 4 内核机检**（[`scripts/verify_lean4.py`](scripts/verify_lean4.py)，`0 sorry`、`0` 非法公理）；**`15/15` 条 QF_BV 规则证明（1,602 穷举用例 + Z3 5/5 2⁶⁴ 复验）**；**`86/86` AOT 零泄漏测试（全部 `live=0`）、`86/86` ASan+UBSan 全绿与 `86/86` `--backend kova` 自编译测试全绿**；Stage-1 Kova `-O3` 自编译 `main.taut`（1,413 函数、12.16 MB KIR）直出 **`1.70 MB`**（比 LLVM `-O2` 的 `3.95 MB` **小 2.21×**）且 `verify-rules` 证书 SHA-256 比特一致；`libkova.dylib` 严格 12 个 `_kova_*` 导出（支持 `opt_level=4` `-O3`）、**0 个 `_taut_*` 符号泄漏**；全仓严格拓扑无环 DAG（`0` `opt → target` / `ir → target` / `ir → verify` 泄漏）。
 
-### Apple Silicon ARM64 实测基准对比（`Kova v1.3.0` vs `v1.2.0` vs LLVM `-O2`）
+### Apple Silicon ARM64 实测基准对比（`Kova v1.3.2` `-O3` vs LLVM `-O2`，15 轮交替中位数）
 
-| 基准负载 | `Kova v1.2.0` | **Kova `v1.3.0`** | LLVM `-O2` | 相对 LLVM 对比 | 产物体积（Kova / LLVM） |
-| :--- | :---: | :---: | :---: | :--- | :---: |
-| **`bench_inline`**（10M 多块内联+夹紧） | `8.8 ms` | **`5.1 ms`** | `14.4 ms` | **领先 LLVM `-O2` 2.82×**（较 `v1.2.0` 提速 **1.73×**） | `16.6 KB` / `33.6 KB`（**-50%**） |
-| **`12_list_sort`**（Taut pdqsort 真实容器） | `21.14 ms` (`2.20×`) | **`12.98 ms`** | `14.40 ms` | **反超 LLVM `-O2` 10%（`0.90×`，较 `v1.2.0` 提速 2.44×！）** | `70.8 KB` / `36.1 KB` |
-| **`03_sieve`**（Taut 素数筛） | `1.06×` | **`12.62 ms`** | `13.55 ms` | **领先 LLVM `-O2` 7%（`0.93×`）** | `52.9 KB` / `35.3 KB` |
-| **`01_fib(40)`**（Taut 递归斐波那契） | `226.8 ms` | **`220.63 ms`** | `225.55 ms` | **快于 LLVM `-O2`（`0.98×`）** | `16.6 KB` / `33.9 KB`（**-51%**） |
-| **`bench_int`**（20M 标量算术循环） | `14.9 ms` | **`11.5 ms`** | `11.5 ms` | **与 LLVM `-O2` 1.00× 持平，编译快 1.28×** | `16.6 KB` / `33.8 KB`（**-51%**） |
-| **`bench_fp`**（10M 浮点 FMA 循环） | `9.6 ms` | **`8.5 ms`** | `7.8 ms` | **较 `v1.2.0` 提速 13%，编译快 1.34×** | `16.6 KB` / `33.6 KB`（**-51%**） |
-| **`16_pod_record_vec`**（500K POD 结构体向量） | `1.54×` | **`11.51 ms`** | `8.78 ms` | **差距收敛至 `1.31×`**（`LDP`/`STP` + preheader LICM + 跨块 DSE） | `53.1 KB` / `36.0 KB` |
-| **`kova/main.taut`**（1,399 函数自编译 Stage-1） | `1.5 MB` (1,091 fn) | **`1.85 MB`** | `3.90 MB` | **自编译产物体积小 2.10×，`fuzz-opt 100` 仅 `18.9 ms`** | `1.85 MB` / `3.90 MB`（**-52%**） |
+| 基准负载 | LLVM `-O2` | **Kova `v1.3.2` `-O3`** | 相对 LLVM 对比 | 冷编译耗时（LLVM / Kova） | 产物体积（LLVM / Kova） |
+| :--- | :---: | :---: | :--- | :---: | :---: |
+| **`01_fib(40)`**（Taut 递归斐波那契） | `234.80 ms` | **`223.97 ms`** | **领先 LLVM `-O2` 5%（`0.95×`）** | `129 ms` / **`12 ms`**（**10.8×**） | `33.1 KB` / **`16.2 KB`**（**-51%**） |
+| **`03_sieve`**（Taut 素数筛） | `10.27 ms` | **`10.39 ms`** | **与 LLVM `-O2` 持平（`1.01×`）** | `276 ms` / **`63 ms`**（**4.4×**） | `34.5 KB` / `51.6 KB` |
+| **`16_pod_record_vec`**（500K POD 结构体向量） | `5.39 ms` | **`5.86 ms`** | **接近持平（`1.09×`，仅 `+0.47 ms`）** | `290 ms` / **`79 ms`**（**3.7×**） | `34.9 KB` / `51.8 KB` |
+| **`12_list_sort`**（200K pdqsort + 100K lower_bound） | `7.22 ms` | **`8.19 ms`** | **`1.13×`**（`insertion_sort` `1,111 → 455` 指令，`cset` `58 → 13`） | `492 ms` / **`292 ms`**（**1.7×**） | `34.8 KB` / `53.0 KB`（较上轮 **-23%**） |
+| **`11_int_hashmap`**（200K SwissTable Map） | `13.14 ms` | **`17.48 ms`** | **`1.33×`**（较 `v1.2` `36.05 ms` 提速 **2.06×**；`Map.get_or` `1.11×–1.32×`、`Map.set` `1.15×`） | `453 ms` / **`250 ms`**（**1.8×**） | `51.8 KB` / `69.4 KB` |
+| **`kova/main.taut`**（1,413 函数自编译 Stage-1） | `3.95 MB` | **`1.70 MB`** | **自编译体积小 2.21×，`fuzz-opt 100` 仅 `20.7 ms`** | — | `3.95 MB` / **`1.70 MB`**（**-55%**） |
 
 ### Phase 0–E 新增核心能力总览（`v1.3.0`）
 
@@ -71,12 +69,12 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-taut check --tests --receipt-out /tmp/kova_receipt.json main.taut # 19,796 条形式化证明（热缓存 0.72s）
-taut check libkova/libkova.taut                                   # 17,238 条形式化证明校验独立 C-ABI 库包
+taut check --tests --receipt-out /tmp/kova_receipt.json main.taut # 20,096 条形式化证明（热缓存 0.39s）
+taut check libkova/libkova.taut                                   # 17,515 条形式化证明校验独立 C-ABI 库包
 python3 scripts/verify_lean4.py                                   # 1,740/1,740 定理独立 Lean 4 内核机检 + #print axioms
-taut test --backend aot main_test.taut                            # 运行 84 项全量 AOT 零泄漏测试（全部 live=0）
-TAUT_SANITIZE=address,undefined taut test --backend aot main_test.taut # 84/84 ASan+UBSan 全绿
-taut test --backend kova main_test.taut                           # 运行 84 项全量 Kova 自编译 AOT 测试
+taut test --backend aot main_test.taut                            # 运行 86 项全量 AOT 零泄漏测试（全部 live=0）
+TAUT_SANITIZE=address,undefined taut test --backend aot main_test.taut # 86/86 ASan+UBSan 全绿
+taut test --backend kova main_test.taut                           # 运行 86 项全量 Kova 自编译 AOT 测试
 taut build main.taut --backend llvm --opt O2 -o ~/.local/bin/kova # 构建安装原生 kova CLI
 taut build libkova/libkova.taut --lib static --no-runtime --opt O2 -o ~/.local/lib/libkova.a
 taut build libkova/libkova.taut --lib shared --opt O2 --emit-header include/kova.h -o ~/.local/lib/libkova.dylib
