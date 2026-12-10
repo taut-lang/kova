@@ -1,0 +1,214 @@
+// backend/codegen/dispatch.taut — Tier-4 `@target_dispatch` Runtime Multi-Versioning Synthesizer
+// Synthesizes a pure-KIR dispatch entry `@<dispatch_name>` that probes host CPU capabilities at
+// runtime via `OP_TARGET_OP "cpu.detect_feats"` (hardware `CPUID` on x86_64, active pack/CPU probe
+// on AArch64/RV64/Xtensa), optionally caches the resolved dispatch state (`0=uninit, 1=base, 2=fast`)
+// in an atomic `data.mut` global slot (`atomic_load.acquire` fast path -> 1 predicted branch + direct
+// `call`), avoiding indirect-branch overhead and staying 100% portable across 32-bit & 64-bit targets!
+
+import ir
+import target
+
+pub record DispatchSpec {
+    dispatch_name Text
+    fast_fn       Text
+    base_fn       Text
+    req_feat_lo   Int
+    use_cache     Bool // true = atomic global state cache (AOT/ELF/Mach-O); false = stateless (MAP_JIT W^X)
+}
+
+// Parse a `+feat1+feat2` specification string into a `TargetCaps.feat_lo` bitmask (Fail-Closed on unknown token!).
+pub pure fn parse_feat_spec(spec Text) Result[Int, Text] {
+    let parts = spec.split("+")
+    var mask = 0
+    var i = 0
+    while i < len(parts) {
+        let tok = parts[i].trim()
+        if len(tok) > 0 {
+            let bit = match tok {
+                "mul" => target.FEAT_MUL
+                "lse" => target.FEAT_LSE
+                "rvc" => target.FEAT_RVC
+                "zba" => target.FEAT_ZBA
+                "zbb" => target.FEAT_ZBB
+                "zbc" | "zbkc" | "clmul" => target.FEAT_CLMUL
+                "zbs" => target.FEAT_ZBS
+                "zkn" | "crypto" => target.FEAT_AES | target.FEAT_SHA256 | target.FEAT_CLMUL
+                "rvv" | "v" => target.FEAT_RVV | target.FEAT_SIMD128
+                "simd128" | "neon" => target.FEAT_SIMD128
+                "sse42" => target.FEAT_SSE42
+                "avx2" => target.FEAT_AVX2
+                "fma" => target.FEAT_FMA
+                "bmi1" => target.FEAT_BMI1
+                "bmi2" => target.FEAT_BMI2
+                "aes" => target.FEAT_AES
+                "sha256" => target.FEAT_SHA256
+                "crc32" => target.FEAT_CRC32
+                "dotprod" => target.FEAT_DOTPROD
+                "hwloop" => target.FEAT_HWLOOP
+                "mac16" => target.FEAT_MAC16
+                "esp-pie" => target.FEAT_ESP_PIE
+                "avx512" => target.FEAT_AVX512
+                "sve" => target.FEAT_SVE
+                _ => return Err(f"target_dispatch: unknown CPU feature token `+{tok}`")
+            }
+            mask = mask | bit
+        }
+        i += 1
+    }
+    Ok(mask)
+}
+
+pure fn emit_direct_call_ret(
+    inout df ir.KirFunc,
+    callee_idx Int,
+    p_vals List[Int32],
+    ret_tys List[Int32]
+) {
+    let nret = len(ret_tys)
+    let raw_ty = if nret == 1 { ret_tys[0] as Int } else { ir.TY_VOID }
+    let ret_ty = if raw_ty >= 0 && raw_ty <= 65535 { raw_ty } else { ir.TY_VOID }
+    let c_extra = callee_idx & 65535
+    let c_st = if len(p_vals) > 0 { df.push_args(p_vals) } else { 0 }
+    let v_res = df.emit(ir.make_inst(ir.OP_CALL, 0, ret_ty, c_extra, c_st, len(p_vals)))
+    if nret == 1 {
+        let r_st = df.push_args([v_res as Int32])
+        discard df.emit(ir.make_inst(ir.OP_RET, 0, ir.TY_VOID, 0, r_st, 1))
+    } else {
+        discard df.emit(ir.make_inst(ir.OP_RET, 0, ir.TY_VOID, 0, 0, 0))
+    }
+}
+
+// Validate signature identity between `@fast_fn` and `@base_fn` and synthesize `@dispatch_name`.
+pub pure fn synthesize_target_dispatch(m ir.KirModule, spec DispatchSpec) Result[ir.KirModule, Text] {
+    let fi_fast = m.find_func(spec.fast_fn)
+    if fi_fast < 0 {
+        return Err(f"target_dispatch @{spec.dispatch_name}: fast target @{spec.fast_fn} not found")
+    }
+    let fi_base = m.find_func(spec.base_fn)
+    if fi_base < 0 {
+        return Err(f"target_dispatch @{spec.dispatch_name}: base target @{spec.base_fn} not found")
+    }
+    if m.find_func(spec.dispatch_name) >= 0 {
+        return Err(f"target_dispatch: symbol @{spec.dispatch_name} already exists")
+    }
+    let ff = m.funcs[fi_fast]
+    let fb = m.funcs[fi_base]
+    if len(ff.param_tys) != len(fb.param_tys) || len(ff.ret_tys) != len(fb.ret_tys) {
+        return Err(f"target_dispatch @{spec.dispatch_name}: signature arity mismatch between @{spec.fast_fn} and @{spec.base_fn}")
+    }
+    var pi = 0
+    while pi < len(ff.param_tys) {
+        if ff.param_tys[pi] != fb.param_tys[pi] {
+            return Err(f"target_dispatch @{spec.dispatch_name}: param #{pi} type mismatch")
+        }
+        pi += 1
+    }
+    var ri = 0
+    while ri < len(ff.ret_tys) {
+        if ff.ret_tys[ri] != fb.ret_tys[ri] {
+            return Err(f"target_dispatch @{spec.dispatch_name}: return #{ri} type mismatch")
+        }
+        ri += 1
+    }
+    if len(ff.ret_tys) > 1 {
+        return Err(f"target_dispatch @{spec.dispatch_name}: multi-return dispatch (>1) not yet supported")
+    }
+
+    var out = m
+    let detect_tid = out.intern_target_op("cpu.detect_feats") & 65535
+    var slot_data_idx = 0
+    if spec.use_cache {
+        var zeros = Bytes.new(8)
+        var zi = 0
+        while zi < 8 {
+            zeros.push(0u8)
+            zi += 1
+        }
+        slot_data_idx = len(out.data_blobs) & 65535
+        out.data_blobs.push(ir.DataBlob {
+                name = f"__kova_disp_{spec.dispatch_name}",
+                bytes = zeros,
+                align = 8,
+                kind = ir.DataKind.Data,
+                bss_size = 0,
+                relocs = [],
+        })
+    }
+
+    var df = ir.KirFunc.new(spec.dispatch_name, ff.cc, ff.param_tys, ff.ret_tys)
+    let c_req = df.add_const(spec.req_feat_lo)
+
+    // Block 0: entry(params...)
+    discard df.add_block(ff.param_tys)
+    var p_vals List[Int32] = []
+    pi = 0
+    while pi < len(ff.param_tys) {
+        p_vals.push(pi as Int32)
+        pi += 1
+    }
+
+    if !spec.use_cache {
+        // Blocks: 0=entry, 1=fast, 2=base
+        let v_feats = df.emit(ir.make_inst(ir.OP_TARGET_OP, 0, ir.TY_I64, detect_tid, 0, 0))
+        let v_req = df.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I64, 0, c_req, 0))
+        let v_masked = df.emit(ir.make_inst(ir.OP_AND, 0, ir.TY_I64, 0, v_feats, v_req))
+        let v_ok = df.emit(ir.make_inst(ir.OP_ICMP, 0, ir.TY_I1, ir.ICMP_EQ, v_masked, v_req))
+        let br_desc = df.push_args([1i32, 0i32, 0i32, 2i32, 0i32, 0i32])
+        discard df.emit(ir.make_inst(ir.OP_BR, 0, ir.TY_VOID, 0, v_ok, br_desc))
+
+        // Block 1: fast
+        discard df.add_block([])
+        emit_direct_call_ret(df, fi_fast, p_vals, ff.ret_tys)
+
+        // Block 2: base
+        discard df.add_block([])
+        emit_direct_call_ret(df, fi_base, p_vals, ff.ret_tys)
+    } else {
+        // Blocks: 0=entry, 1=resolve, 2=route(i64), 3=fast, 4=base
+        let c_zero = df.add_const(0)
+        let c_one = df.add_const(1)
+        let c_two = df.add_const(2)
+
+        // Block 0 (entry): atomic load cache -> hit ? route(st) : resolve()
+        let v_slot = df.emit(ir.make_inst(ir.OP_SYM_ADDR, 0, ir.TY_PTR_AS0, slot_data_idx, 0, 0))
+        let v_st = df.emit(ir.make_inst(ir.OP_ATOMIC_LOAD, 0, ir.TY_I64, ir.ORD_ACQUIRE, v_slot, 0))
+        let v_z = df.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I64, 0, c_zero, 0))
+        let v_hit = df.emit(ir.make_inst(ir.OP_ICMP, 0, ir.TY_I1, ir.ICMP_NE, v_st, v_z))
+        let hit_arg = df.push_args([v_st as Int32])
+        let br1 = df.push_args([2i32, hit_arg as Int32, 1i32, 1i32, 0i32, 0i32])
+        discard df.emit(ir.make_inst(ir.OP_BR, 0, ir.TY_VOID, 0, v_hit, br1))
+
+        // Block 1 (resolve): probe -> atomic store (2=fast, 1=base) -> jmp route(chosen)
+        discard df.add_block([])
+        let v_feats = df.emit(ir.make_inst(ir.OP_TARGET_OP, 0, ir.TY_I64, detect_tid, 0, 0))
+        let v_req = df.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I64, 0, c_req, 0))
+        let v_masked = df.emit(ir.make_inst(ir.OP_AND, 0, ir.TY_I64, 0, v_feats, v_req))
+        let v_ok = df.emit(ir.make_inst(ir.OP_ICMP, 0, ir.TY_I1, ir.ICMP_EQ, v_masked, v_req))
+        let v_one = df.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I64, 0, c_one, 0))
+        let v_two = df.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I64, 0, c_two, 0))
+        let sel_a = df.push_args([v_ok as Int32, v_two as Int32, v_one as Int32])
+        let v_chosen = df.emit(ir.make_inst(ir.OP_SELECT, 0, ir.TY_I64, 0, sel_a, 3))
+        discard df.emit(ir.make_inst(ir.OP_ATOMIC_STORE, 0, ir.TY_VOID, ir.ORD_RELEASE, v_slot, v_chosen))
+        let jmp_a = df.push_args([v_chosen as Int32])
+        discard df.emit(ir.make_inst(ir.OP_JMP, 0, ir.TY_VOID, 2, jmp_a, 1))
+
+        // Block 2 (route(i64 %st)): st == 2 ? fast : base
+        let st_param = len(df.insts)
+        discard df.add_block([ir.TY_I64 as Int32])
+        let v_two2 = df.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I64, 0, c_two, 0))
+        let v_is_fast = df.emit(ir.make_inst(ir.OP_ICMP, 0, ir.TY_I1, ir.ICMP_EQ, st_param, v_two2))
+        let br2 = df.push_args([3i32, 0i32, 0i32, 4i32, 0i32, 0i32])
+        discard df.emit(ir.make_inst(ir.OP_BR, 0, ir.TY_VOID, 0, v_is_fast, br2))
+
+        // Block 3 (fast)
+        discard df.add_block([])
+        emit_direct_call_ret(df, fi_fast, p_vals, ff.ret_tys)
+
+        // Block 4 (base)
+        discard df.add_block([])
+        emit_direct_call_ret(df, fi_base, p_vals, ff.ret_tys)
+    }
+
+    out.add_func(df)
+    Ok(out)
+}
