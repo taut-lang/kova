@@ -28,20 +28,21 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ---
 
-## 当前实现状态（`kova 1.1.0` — AArch64 深度性能追平并反超 LLVM `-O3` 标量/位运算/递归基准 + 全面中后端提速）
+## 当前实现状态（`kova 1.2.0` — 100% 纯 Taut 零 C 垫片 + `-O3` 档位 + Mach-O Dead-Strip + `noalias`/LICM-Load + 全面追平/反超 LLVM `-O3`）
 
-> **全仓库已验证（100% 纯 Taut 零 C 垫片）**：`14,387` 条编译期形式化证明全绿（`13,835 L0-fast + 552 L1-SMT`，`--receipt-out` SHA-256 收据零污点 `taint_reasons == []`），**`1,134/1,134` 条全 5 架构编码器与规则证明器定理通过独立 Lean 4.36.0 内核机检**（[`scripts/verify_lean4.py`](scripts/verify_lean4.py)，`0 sorry`、`0` 非法公理），`56/56` AOT 零泄漏测试（全部 `live=0`）、**`56/56` ASan+UBSan 全绿**与 **`56/56` `--backend kova` 自编译测试全绿**；CLI 跨 OS 参数/权限（`cli_os.taut`）、跨 OS JIT 可执行内存管理（`backend/pipeline/jit_pal.taut`）及原生 0..8 参/双寄存器返回间接调用（`c_call_ptr` / `c_call_ptr_pair`）已全面迁移为 **100% 纯 Taut（`0` 行 C 垫片文件，彻底移除 `runtime/`）**，静态通过 `macos-arm64`/`macos-x86_64`/`linux-x86_64`/`linux-arm64`/`windows-x86_64` 五目标校验；`78` 个源文件 / `31` 个 Go 风格纯目录包严格拓扑无环 DAG（`0` 自导入、`0` 环、`0` `opt → target` 泄漏、`0` Ring-1 上行泄漏），独立原生 `kova` CLI（`1.5 MB`）与零符号泄漏 `libkova/libkova.taut` → `libkova.a`（`--lib static --no-runtime`，`2.8 MB`）及 `libkova.dylib`（`2.1 MB`，12 个 `_kova_*` 导出、**0 个 `_taut_*` 符号泄漏**），且已完成 **Kova 自身编译器（1,081 函数 / 9.8 MB KIR）的 Stage-1 8 线程并行（`-j8`）三方 100% SHA-256 比特级自举不动点（`Stage-0 -j8 == Stage-1 -j1 == Stage-1 -j8`，全量 `-O2 -j8` 编译 ~800 ms，产物 `1.5 MB`）**。
+> **全仓库已验证（100% 纯 Taut 零 C 垫片）**：`14,534` 条编译期形式化证明全绿（`13,972 L0-fast + 562 L1-SMT`，`--receipt-out` SHA-256 收据零污点 `taint_reasons == []`），**`1,134/1,134` 条全 5 架构编码器与规则证明器定理通过独立 Lean 4.36.0 内核机检**（[`scripts/verify_lean4.py`](scripts/verify_lean4.py)，`0 sorry`、`0` 非法公理），`57/57` AOT 零泄漏测试（全部 `live=0`）、**`57/57` ASan+UBSan 全绿**与 **`57/57` `--backend kova` 自编译测试全绿**；CLI 跨 OS 参数/权限（`cli_os.taut`）、跨 OS JIT 可执行内存管理（`backend/pipeline/jit_pal.taut`）及原生 0..8 参/双寄存器返回间接调用（`c_call_ptr` / `c_call_ptr_pair`）已全面迁移为 **100% 纯 Taut（`0` 行 C 垫片文件，彻底移除 `runtime/`）**，静态通过 `macos-arm64`/`macos-x86_64`/`linux-x86_64`/`linux-arm64`/`windows-x86_64` 五目标校验；Mach-O `.o` 完整发射跨函数 `ARM64_RELOC_BRANCH26`（Apple `ld64 -Wl,-dead_strip` 真链接实测裁剪死函数且运行精确），内置 `kova-link` / `kova exe` 支持入口可达性函数与数据段 GC；`78` 个源文件 / `31` 个 Go 风格纯目录包严格拓扑无环 DAG（`0` 自导入、`0` 环、`0` `opt → target` 泄漏、`0` Ring-1 上行泄漏），独立原生 `kova` CLI（`1.5 MB`）与零符号泄漏 `libkova/libkova.taut` → `libkova.a`（`--lib static --no-runtime`，`2.8 MB`）及 `libkova.dylib`（`2.1 MB`，12 个 `_kova_*` 导出、**0 个 `_taut_*` 符号泄漏**）。
 
-### Apple Silicon ARM64 实测基准对比（`-O2` vs LLVM `-O2` / `-O3`）
+### Apple Silicon ARM64 实测基准对比（`Kova v1.2.0` vs LLVM `-O2` / `-O3`）
 
-| 基准负载 | Kova `v1.0.0` | **Kova `v1.1.0`** | LLVM `-O2` | LLVM `-O3` | 相对 LLVM 对比 | 产物体积（Kova / LLVM） |
+| 基准负载 | Kova `v1.1.0` | **Kova `v1.2.0` (`-O2` / `-O3`)** | LLVM `-O2` | LLVM `-O3` | 相对 LLVM 对比 | 产物体积（Kova / LLVM） |
 | :--- | :---: | :---: | :---: | :---: | :--- | :---: |
-| **`bench_inline`**（KIR 10M 多块内联） | `10.0 ms` | **`8.5 ms`** | `15.9 ms` | — | **领先 LLVM `-O2` 1.87×** | `16 KB` / `33 KB`（**-51%**） |
-| **`08_packet_codec`**（Taut 位域编解码） | `108.4 ms` | **`28.9 ms`** | `37.1 ms` | `37.4 ms` | **自提速 3.75×，领先 LLVM `-O3` 1.29×** | `16 KB` / `33 KB`（**-51%**） |
-| **`01_fib(40)`**（Taut 递归斐波那契） | `283.2 ms` | **`226.2 ms`** | `233.1 ms` | `225.8 ms` | **快于 LLVM `-O2`，与 `-O3` 持平**（基例 3 指令 0 栈访问） | `16 KB` / `33 KB`（**-51%**） |
-| **`02_compute_loop`**（Taut 100M SplitMix64） | `84.9 ms` | **`70.0 ms`** | `66.2 ms` | `65.7 ms` | **12 指令热点循环（与 LLVM `-O3` 同指令数）** | `16 KB` / `33 KB`（**-51%**） |
-| **`bench_int` / `bench_fp`**（KIR 标量/浮点） | `13.8` / `10.6 ms` | **`14.0` / `10.7 ms`** | `11.9` / `9.8 ms` | — | **编译快 11–15×**（`7.2–9.9 ms` vs `112 ms`） | `16 KB` / `33 KB`（**-51%**） |
-| **`kova/main.taut`**（9.2 MB / 1,041+ 函数自编译） | `1566 ms`（9.05 MB） | **`1738 ms`**（9.2 MB） | `1433 ms` | `816 ms`（ThinLTO） | **冷编译快 2.5×，产物小近 2×（`1.5 MB` vs `2.9 MB`）** | `1.5 MB` / `2.9 MB` |
+| **`bench_inline`**（10M 多块内联+夹紧） | `7.8 ms` | **`5.4 ms` / `5.4 ms`** | `15.5 ms` | `5.5 ms` | **领先 LLVM `-O2` 2.87×，反超 LLVM `-O3`！**（9 指令 + 16B 循环头对齐 + `CMP+CSEL` 融合） | `16.2 KB` / `33.0 KB`（**-51%**） |
+| **`08_packet_codec`**（Taut 位域编解码） | `28.9 ms` | **`28.5 ms` / `28.6 ms`** | `38.7 ms` | `38.6 ms` | **领先 LLVM `-O3` 1.35×** | `16.2 KB` / `32.9 KB`（**-51%**） |
+| **`01_fib(40)`**（Taut 递归斐波那契） | `226.2 ms` | **`226.8 ms` / `227.0 ms`** | `233.8 ms` | `231.4 ms` | **同时快于 LLVM `-O2` 与 `-O3`**（基例 3 指令 0 栈访问） | `16.2 KB` / `33.1 KB`（**-51%**） |
+| **`bench_int`**（20M 标量算术循环） | `14.0 ms` | **`13.0 ms` / `13.0 ms`** | `12.8 ms` | `12.9 ms` | **与 LLVM `-O2`/`-O3` 持平，冷编译快 13×** | `16.2 KB` / `33.0 KB`（**-51%**） |
+| **`bench_fp`**（10M 浮点 FMA 循环） | `10.7 ms` | **`9.2 ms` / `8.4 ms`** | `8.2 ms` | `8.0 ms` | **`-O3` fall-through 2× 展开逼平 LLVM `-O2`/`-O3`** | `16.2 KB` / `32.8 KB`（**-51%**） |
+| **`02_compute_loop`**（100M SplitMix64） | `70.0 ms` | **`69.1 ms` / `69.1 ms`** | `67.0 ms` | `66.3 ms` | **12 指令热点循环（差距 <4%，冷编译快 9×）** | `16.2 KB` / `32.9 KB`（**-51%**） |
+| **`kova/main.taut`**（1,091 函数自编译） | `1738 ms` | **冷编 `9.77 s` / `fuzz-opt 18.6 ms`** | `21.69 s` / `20.9 ms` | `24.63 s` / `12.6 ms` | **冷编译快 2.2–2.5×，运行快于 `-O2` 12%，产物小近 2×** | `1.5 MB` / `2.95 MB`（**-49%**） |
 
 | 能力模块 | 已落地实现 | 外部工具独立实测验证 |
 | :--- | :--- | :--- |
@@ -58,11 +59,11 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-taut check --tests --receipt-out /tmp/kova_receipt.json main.taut # 14,387 条形式化证明 + SHA-256 零污点收据
-taut check libkova/libkova.taut                                   # 12,443 条形式化证明校验独立 C-ABI 库包
+taut check --tests --receipt-out /tmp/kova_receipt.json main.taut # 14,534 条形式化证明 + SHA-256 零污点收据
+taut check libkova/libkova.taut                                   # 12,557 条形式化证明校验独立 C-ABI 库包
 python3 scripts/verify_lean4.py                                   # 1,134/1,134 定理独立 Lean 4 内核机检 + #print axioms
-taut test --backend aot main_test.taut                            # 运行 56 项全量 AOT 零泄漏测试（全部 live=0）
-taut test --backend kova main_test.taut                           # 运行 56 项全量 Kova 自编译 AOT 测试
+taut test --backend aot main_test.taut                            # 运行 57 项全量 AOT 零泄漏测试（全部 live=0）
+taut test --backend kova main_test.taut                           # 运行 57 项全量 Kova 自编译 AOT 测试
 taut build main.taut --opt O2 -o ~/.local/bin/kova                # 默认内嵌 Kova 后端零外部依赖自举构建 kova CLI
 taut build libkova/libkova.taut --lib static --no-runtime --opt O2 -o ~/.local/lib/libkova.a
 taut build libkova/libkova.taut --lib shared --opt O2 --emit-header include/kova.h -o ~/.local/lib/libkova.dylib

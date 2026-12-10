@@ -47,7 +47,105 @@ pure fn licm_operands_dominate(
         }
         return true
     }
+    if op == ir.OP_LOAD {
+        if a0 < 0 || a0 >= len(eff_blk) { return false }
+        let b0 = eff_blk[a0] as Int
+        return b0 <= target_blk && ir.dominates(idom, b0, target_blk)
+    }
     false
+}
+
+// Sound Loop-Invariant Load Hoisting predicate (`LICM-Load`):
+// Requires:
+//   1. Non-volatile, non-MMIO `OP_LOAD` in the loop header (`b == lp.header`) with unconditional
+//      `pre -> lp.header` jump (so hoisting to `pre` NEVER introduces a speculative fault on 0-trip loops!).
+//   2. Either `FLAG_INVARIANT` is set on the load, OR no instruction inside `lp` can alias the load's
+//      memory location (respecting `FLAG_NOALIAS`, `FLAG_READONLY`, non-escaped `stack_slot`, and exact offsets).
+pure fn licm_load_can_hoist(
+    f ir.KirFunc,
+    lp NaturalLoop,
+    b Int,
+    vid Int,
+    pre Int,
+    escaped List[Bool]
+) Bool {
+    if b != lp.header || pre < 0 || pre >= len(f.blocks) {
+        return false
+    }
+    let pblk = f.blocks[pre]
+    let pic = pblk.inst_count as Int
+    if pic <= 0 {
+        return false
+    }
+    let pterm = f.insts[(pblk.inst_start as Int) + pic - 1]
+    if ir.inst_op(pterm) != ir.OP_JMP || ir.inst_extra(pterm) != lp.header {
+        return false
+    }
+    let lins = f.insts[vid]
+    let lfl = ir.inst_flags(lins)
+    let la0 = lins.arg0 as Int
+    if (lfl & ir.FLAG_VOLATILE) != 0 || la0 < 0 || la0 >= len(f.insts) {
+        return false
+    }
+    if ir.inst_ty(f.insts[la0]) == ir.TY_PTR_MMIO {
+        return false
+    }
+    if (lfl & ir.FLAG_INVARIANT) != 0 {
+        return true
+    }
+    let (lslot, loff) = resolve_mem_loc(f, la0)
+    let lbase = if lslot >= 0 { lslot } else { resolve_mem_base(f, la0) }
+    let lsz = ir.type_byte_size(ir.inst_ty(lins))
+    if lbase < 0 || lsz <= 0 {
+        return false
+    }
+    let nb = len(f.blocks)
+    var lb = 0
+    while lb < nb {
+        if lp.blocks[lb] {
+            let blk = f.blocks[lb]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+            var k = blk.param_count as Int
+            while k < ic {
+                let ins = f.insts[st + k]
+                let op = ir.inst_op(ins)
+                let fl = ir.inst_flags(ins)
+                if op == ir.OP_BARRIER
+                    || op == ir.OP_CALL_INDIRECT
+                    || (op >= ir.OP_ATOMIC_LOAD && op <= ir.OP_ATOMIC_CAS)
+                {
+                    return false
+                }
+                if op == ir.OP_CALL && (fl & ir.FLAG_READONLY) == 0 {
+                    // Non-readonly call may mutate anything except non-escaped stack slots
+                    if !base_is_non_escaped_slot(f, lbase, escaped) {
+                        return false
+                    }
+                } else if op == ir.OP_STORE {
+                    let sa0 = ins.arg0 as Int
+                    let (sslot, soff) = resolve_mem_loc(f, sa0)
+                    let sbase = if sslot >= 0 { sslot } else { resolve_mem_base(f, sa0) }
+                    if sbase < 0 {
+                        if !base_is_non_escaped_slot(f, lbase, escaped) {
+                            return false
+                        }
+                    } else if sbase == lbase {
+                        // Same base: disjoint only if BOTH have exact constant offsets & non-overlapping ranges!
+                        let ssz = ir.type_byte_size(ir.inst_ty(f.insts[ins.arg1 as Int]))
+                        if lslot < 0 || sslot < 0 || ssz <= 0 || ranges_overlap(loff, lsz, soff, ssz) {
+                            return false
+                        }
+                    } else if mem_bases_may_alias(f, lbase, sbase, escaped) {
+                        return false
+                    }
+                }
+                k += 1
+            }
+        }
+        lb += 1
+    }
+    true
 }
 
 pure fn licm_emit_remapped(
@@ -150,6 +248,7 @@ pub pure fn hoist_loop_constants_func_tuned(f ir.KirFunc, max_nonconst Int) ir.K
     }
     let nb = len(f.blocks)
     let ni = len(f.insts)
+    let escaped = find_escaped_slots(f)
     var loop_nonconst_cnt = List.filled(len(li.loops), 0i32)
 
     // Track current effective defining block for every ValId (initially its original block)
@@ -196,15 +295,21 @@ pub pure fn hoist_loop_constants_func_tuned(f ir.KirFunc, max_nonconst Int) ir.K
                             let ins = f.insts[vid]
                             let op = ir.inst_op(ins)
                             let fl = ir.inst_flags(ins)
-                            if ir.is_licm_hoistable_op(op, fl) {
+                            let is_pure_hoist = ir.is_licm_hoistable_op(op, fl)
+                            let is_load_hoist = !is_pure_hoist
+                                && op == ir.OP_LOAD
+                                && licm_load_can_hoist(f, lp, b, vid, pre, escaped)
+                            if is_pure_hoist || is_load_hoist {
                                 let is_cheap_const = op == ir.OP_CONST_INT
                                     || op == ir.OP_CONST_FLOAT
                                     || op == ir.OP_SYM_ADDR
                                 let under_budget = is_cheap_const
                                     || (loop_nonconst_cnt[lidx] as Int) < max_nonconst
-                                // Prefer `bb0` if all operands dominate `bb0`, else `pre = idom[header]`
+                                // Pure ops prefer `bb0` if operands dominate `bb0`; loads stay in `pre`!
                                 let dest = if !under_budget {
                                     -1
+                                } else if is_load_hoist {
+                                    if licm_operands_dominate(f, vid, eff_blk, li.idom, pre) { pre } else { -1 }
                                 } else if licm_operands_dominate(f, vid, eff_blk, li.idom, 0) {
                                     0
                                 } else if pre > 0 && licm_operands_dominate(f, vid, eff_blk, li.idom, pre) {
@@ -256,6 +361,18 @@ pub pure fn hoist_loop_constants_func_tuned(f ir.KirFunc, max_nonconst Int) ir.K
         discard out.add_block(ptys)
         pi = 0
         while pi < pc {
+            let old_pf = ir.inst_flags(f.insts[st + pi])
+            if old_pf != 0 {
+                let np = out.insts[nbase + pi]
+                out.insts[nbase + pi] = ir.make_inst(
+                    ir.OP_PARAM,
+                    old_pf,
+                    ir.inst_ty(np),
+                    ir.inst_extra(np),
+                    np.arg0 as Int,
+                    np.arg1 as Int
+                )
+            }
             remap[st + pi] = (nbase + pi) as Int32
             pi += 1
         }
