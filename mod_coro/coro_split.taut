@@ -1,0 +1,315 @@
+// mod_coro/coro_split.taut — Phase E General Ring-2 KIR Coroutine Splitter (`coro.suspend`)
+// Transforms ANY Ring-0 KIR function containing arbitrary `target_op.i64 "coro.suspend"(%yield)`
+// suspension points into an explicit, zero-magic Ring-0 state machine:
+//   1. Exact live-across-suspend SSA analysis (`V_live = { v : def(v) < s_i && max_use(v) > s_i }`)
+//   2. Explicit GC-scannable `CoroFrameLayout` (`[0..4) state i32`, `[8..) live SSA fields + params`)
+//      with exact `gc_ptr_offsets` compatible with `mod_gc/stackmap.taut`!
+//   3. Synthesizes:
+//        - `@<name>_init(ptr<as0> %frame, <orig_params...>) -> () cc(c)`
+//          (writes `state = 0` and stores initial arguments into frame slots)
+//        - `@<name>_poll(ptr<as0> %frame, i64 %resume_in) -> (i64, i64) cc(c)`
+//          (`OP_SWITCH` state machine executing segment `0..K`, automatically spilling every live
+//          SSA value into `%frame` before returning `(CORO_PENDING=0, yielded)`, and reloading
+//          them upon resume until final `ret` stores `state = -1` and returns `(CORO_READY=1, val)`!)
+
+import ir
+import guard
+
+pure fn coro_is_suspend(m ir.KirModule, ins ir.InstData) Bool {
+    if ir.inst_op(ins) != ir.OP_TARGET_OP {
+        return false
+    }
+    let tid = ir.inst_extra(ins)
+    tid >= 0 && tid < len(m.target_op_names) && m.target_op_names[tid] == "coro.suspend"
+}
+
+pure fn mark_use_max(inout max_use List[Int], v Int, at Int) {
+    if v >= 0 && v < len(max_use) && at > max_use[v] {
+        max_use[v] = at
+    }
+}
+
+pure fn coro_remap_val(remap List[Int], v Int) Int {
+    if v >= 0 && v < len(remap) { remap[v] } else { v }
+}
+
+pure fn coro_emit_frame_store(inout dst ir.KirFunc, frame_v Int, byte_off Int, ty Int, val_v Int) {
+    let co = dst.add_const(byte_off)
+    let vo = dst.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I64, 0, co, 0))
+    let ptr = dst.emit(ir.make_inst(ir.OP_PTR_ADD, 0, ir.TY_PTR_AS0, 0, frame_v, vo))
+    let sz = ir.type_byte_size(ty)
+    let al = if sz > 0 && sz <= 65535 { sz } else { 8 }
+    discard dst.emit(ir.make_inst(ir.OP_STORE, 0, ir.TY_VOID, al, ptr, val_v))
+}
+
+pure fn coro_emit_frame_load(inout dst ir.KirFunc, frame_v Int, byte_off Int, ty Int) Int {
+    let co = dst.add_const(byte_off)
+    let vo = dst.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I64, 0, co, 0))
+    let ptr = dst.emit(ir.make_inst(ir.OP_PTR_ADD, 0, ir.TY_PTR_AS0, 0, frame_v, vo))
+    let sz = ir.type_byte_size(ty)
+    let al = if sz > 0 && sz <= 65535 { sz } else { 8 }
+    let ty_u = if ty >= 0 && ty <= 65535 { ty } else { ir.TY_I64 }
+    dst.emit(ir.make_inst(ir.OP_LOAD, 0, ty_u, al, ptr, 0))
+}
+
+// General Ring-2 KIR Coroutine Splitter: splits `@fn_name` in `m` across all `coro.suspend` points!
+@guard.ring2_optin
+pub pure fn split_coro_func(m ir.KirModule, fn_name Text) Result[(ir.KirModule, CoroFrameLayout), Text] {
+    let fidx = m.find_func(fn_name)
+    if fidx < 0 {
+        return Err(f"mod_coro: function @{fn_name} not found")
+    }
+    let f = m.funcs[fidx]
+    if f.is_extern || len(f.blocks) != 1 {
+        return Err(f"mod_coro @{fn_name}: general splitter requires a single-region SSA body (1 block with 1..N coro.suspend ops)")
+    }
+    if len(f.ret_tys) != 1 {
+        return Err(f"mod_coro @{fn_name}: coroutine must return exactly 1 value")
+    }
+
+    let ni = len(f.insts)
+    // 1. Discover all `coro.suspend` points + compute exact last-use index of every SSA value
+    var suspends List[Int] = []
+    var max_use = List.filled(ni, -1)
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        let op = ir.inst_op(ins)
+        let a0 = ins.arg0 as Int
+        let a1 = ins.arg1 as Int
+        if coro_is_suspend(m, ins) {
+            suspends.push(i)
+            var ai = 0
+            while ai < a1 {
+                mark_use_max(max_use, f.arg_pool[a0 + ai] as Int, i)
+                ai += 1
+            }
+        } else if ir.is_pool_args_op(op) {
+            var ai = 0
+            while ai < a1 {
+                mark_use_max(max_use, f.arg_pool[a0 + ai] as Int, i)
+                ai += 1
+            }
+        } else if op == ir.OP_CALL_INDIRECT {
+            mark_use_max(max_use, a0, i)
+            let cnt = ir.inst_extra(ins)
+            var ai = 0
+            while ai < cnt {
+                mark_use_max(max_use, f.arg_pool[a1 + ai] as Int, i)
+                ai += 1
+            }
+        } else {
+            if ir.is_unary_val_op(op) || ir.is_binary_val_op(op) { mark_use_max(max_use, a0, i) }
+            if ir.is_binary_val_op(op) { mark_use_max(max_use, a1, i) }
+        }
+        i += 1
+    }
+
+    let n_susp = len(suspends)
+    if n_susp == 0 || n_susp > 4096 {
+        return Err(f"mod_coro @{fn_name}: requires 1..=4096 `coro.suspend` points (found {n_susp})")
+    }
+
+    // 2. Compute exact live-across-suspend SSA values (plus all function parameters stored at init!)
+    //    `val_slot_off[v]` = byte offset in `%frame` (>= 8) if `v` lives in frame, else -1.
+    var val_slot_off = List.filled(ni, -1)
+    var fields List[CoroFrameField] = []
+    var gc_offs List[Int] = []
+    var next_off = 8
+    var n_params = len(f.param_tys)
+    i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        let op = ir.inst_op(ins)
+        let ty = ir.inst_ty(ins)
+        var need_slot = i < n_params // all params live from init -> stage 0
+        if !need_slot && ty != ir.TY_VOID && op != ir.OP_CONST_INT && op != ir.OP_CONST_FLOAT {
+            var si = 0
+            while si < n_susp {
+                let sp = suspends[si]
+                if i < sp && max_use[i] > sp {
+                    need_slot = true
+                }
+                si += 1
+            }
+        }
+        if need_slot {
+            let is_ptr = ir.is_ptr_type(ty)
+            val_slot_off[i] = next_off
+            fields.push(CoroFrameField {
+                    field_idx = len(fields),
+                    kir_ty = ty,
+                    byte_offset = next_off,
+                    is_gc_ptr = is_ptr,
+            })
+            if is_ptr { gc_offs.push(next_off) }
+            next_off += 8
+        }
+        i += 1
+    }
+
+    let layout = CoroFrameLayout {
+        coro_name = fn_name,
+        total_bytes = next_off,
+        align_bytes = 8,
+        fields = fields,
+        gc_ptr_offsets = gc_offs,
+    }
+
+    // 3. Build output module preserving sibling functions + adding `@<name>_init` and `@<name>_poll`!
+    var out = ir.KirModule.new(m.name)
+    out.data_blobs = m.data_blobs
+    out.pinned_reg_count = m.pinned_reg_count
+    out.target_op_names = m.target_op_names
+    var fi_k = 0
+    while fi_k < len(m.funcs) {
+        if fi_k != fidx {
+            discard out.add_func(m.funcs[fi_k])
+        }
+        fi_k += 1
+    }
+
+    // 3a. `@<name>_init(ptr<as0> %frame, <params...>) -> () cc(c)`
+    var init_ptys List[Int32] = [ir.TY_PTR_AS0 as Int32]
+    var pi = 0
+    while pi < n_params {
+        init_ptys.push(f.param_tys[pi])
+        pi += 1
+    }
+    var finit = ir.KirFunc.new(f"{fn_name}_init", ir.CC_C, init_ptys, [])
+    discard finit.add_block(init_ptys)
+    let cz = finit.add_const(0)
+    let vz = finit.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I32, 0, cz, 0))
+    discard finit.emit(ir.make_inst(ir.OP_STORE, 0, ir.TY_VOID, 4, 0, vz))
+    pi = 0
+    while pi < n_params {
+        coro_emit_frame_store(finit, 0, val_slot_off[pi], f.param_tys[pi] as Int, 1 + pi)
+        pi += 1
+    }
+    let ret0 = finit.push_args([])
+    discard finit.emit(ir.make_inst(ir.OP_RET, 0, ir.TY_VOID, 0, ret0, 0))
+    discard out.add_func(finit)
+
+    // 3b. `@<name>_poll(ptr<as0> %frame, i64 %resume_in) -> (i64, i64) cc(c)`
+    // Segments: stage `s` in `0 ..= n_susp` spans instructions `(prev_susp+1) .. cur_end`
+    let n_stages = n_susp + 1
+    let trap_bb = n_stages + 1
+    var fpoll = ir.KirFunc.new(
+        f"{fn_name}_poll",
+        ir.CC_C,
+        [ir.TY_PTR_AS0 as Int32, ir.TY_I64 as Int32],
+        [ir.TY_I64 as Int32, ir.TY_I64 as Int32],
+    )
+    discard fpoll.add_block([ir.TY_PTR_AS0 as Int32, ir.TY_I64 as Int32])
+    let v_st32 = fpoll.emit(ir.make_inst(ir.OP_LOAD, 0, ir.TY_I32, 4, 0, 0))
+    let v_st64 = fpoll.emit(ir.make_inst(ir.OP_SEXT, 0, ir.TY_I64, 0, v_st32, 0))
+    var sw_pool List[Int32] = [trap_bb as Int32]
+    var st = 0
+    while st < n_stages {
+        sw_pool.push(st as Int32)
+        sw_pool.push((st + 1) as Int32)
+        st += 1
+    }
+    let sw_st = fpoll.push_args(sw_pool)
+    discard fpoll.emit(ir.make_inst(ir.OP_SWITCH, 0, ir.TY_VOID, n_stages, v_st64, sw_st))
+
+    // Emit each stage block `bb1 .. bb_{n_stages}`
+    st = 0
+    while st < n_stages {
+        discard fpoll.add_block([])
+        let seg_start = if st == 0 { n_params } else { suspends[st - 1] + 1 }
+        let seg_end = if st < n_susp { suspends[st] } else { ni }
+        var remap = List.filled(ni, -1)
+
+        // Materialize constants & reload any live-in frame slots needed by this stage
+        var v = 0
+        while v < seg_start {
+            let vins = f.insts[v]
+            let vop = ir.inst_op(vins)
+            if vop == ir.OP_CONST_INT {
+                let ci = fpoll.add_const(f.consts[vins.arg0 as Int])
+                remap[v] = fpoll.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.inst_ty(vins), 0, ci, 0))
+            } else if vop == ir.OP_CONST_FLOAT {
+                let ci = fpoll.add_const(f.consts[vins.arg0 as Int])
+                remap[v] = fpoll.emit(ir.make_inst(ir.OP_CONST_FLOAT, 0, ir.inst_ty(vins), 0, ci, 0))
+            } else if st > 0 && v == suspends[st - 1] {
+                // The result of the previous `coro.suspend` is `%resume_in` (ValId 1)!
+                remap[v] = 1
+            } else if val_slot_off[v] >= 0 && max_use[v] >= seg_start {
+                remap[v] = coro_emit_frame_load(fpoll, 0, val_slot_off[v], ir.inst_ty(vins))
+            }
+            v += 1
+        }
+
+        // Clone instructions in `[seg_start .. seg_end)`
+        var k = seg_start
+        while k < seg_end {
+            let ins = f.insts[k]
+            let op = ir.inst_op(ins)
+            let fl = ir.inst_flags(ins)
+            let ty = ir.inst_ty(ins)
+            let ex = ir.inst_extra(ins)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+
+            if op == ir.OP_RET {
+                // Final return -> write `state = -1 (CORO_DONE)` and return `(CORO_READY=1, ret_val)`!
+                let ret_v = coro_remap_val(remap, f.arg_pool[a0] as Int)
+                let c_done = fpoll.add_const(CORO_DONE)
+                let v_done = fpoll.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I32, 0, c_done, 0))
+                discard fpoll.emit(ir.make_inst(ir.OP_STORE, 0, ir.TY_VOID, 4, 0, v_done))
+                let c_ready = fpoll.add_const(CORO_READY)
+                let v_ready = fpoll.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I64, 0, c_ready, 0))
+                let r_pool = fpoll.push_args([v_ready as Int32, ret_v as Int32])
+                discard fpoll.emit(ir.make_inst(ir.OP_RET, 0, ir.TY_VOID, 0, r_pool, 2))
+            } else if op == ir.OP_CONST_INT || op == ir.OP_CONST_FLOAT {
+                let ci = fpoll.add_const(f.consts[a0])
+                remap[k] = fpoll.emit(ir.make_inst(op, fl, ty, ex, ci, 0))
+            } else if ir.is_pool_args_op(op) {
+                var new_args List[Int32] = []
+                var ai = 0
+                while ai < a1 {
+                    new_args.push(coro_remap_val(remap, f.arg_pool[a0 + ai] as Int) as Int32)
+                    ai += 1
+                }
+                let np = fpoll.push_args(new_args)
+                let new_ex = if op == ir.OP_CALL && ex > fidx { (ex - 1) & 65535 } else { ex }
+                remap[k] = fpoll.emit(ir.make_inst(op, fl, ty, new_ex, np, len(new_args)))
+            } else {
+                let na0 = if ir.is_unary_val_op(op) || ir.is_binary_val_op(op) { coro_remap_val(remap, a0) } else { a0 }
+                let na1 = if ir.is_binary_val_op(op) { coro_remap_val(remap, a1) } else { a1 }
+                remap[k] = fpoll.emit(ir.make_inst(op, fl, ty, ex, na0, na1))
+            }
+            // If this newly computed SSA value is live across a later suspend, spill it to frame immediately!
+            if val_slot_off[k] >= 0 && remap[k] >= 0 {
+                coro_emit_frame_store(fpoll, 0, val_slot_off[k], ty, remap[k])
+            }
+            k += 1
+        }
+
+        // If ending at a suspend point `suspends[st]`, store `state = st + 1` and return `(CORO_PENDING=0, yield_val)`!
+        if st < n_susp {
+            let sins = f.insts[suspends[st]]
+            let y_val = if (sins.arg1 as Int) >= 1 {
+                coro_remap_val(remap, f.arg_pool[sins.arg0 as Int] as Int)
+            } else {
+                let cz2 = fpoll.add_const(0)
+                fpoll.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I64, 0, cz2, 0))
+            }
+            let c_nxt = fpoll.add_const(st + 1)
+            let v_nxt = fpoll.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I32, 0, c_nxt, 0))
+            discard fpoll.emit(ir.make_inst(ir.OP_STORE, 0, ir.TY_VOID, 4, 0, v_nxt))
+            let c_pend = fpoll.add_const(CORO_PENDING)
+            let v_pend = fpoll.emit(ir.make_inst(ir.OP_CONST_INT, 0, ir.TY_I64, 0, c_pend, 0))
+            let r_pool = fpoll.push_args([v_pend as Int32, y_val as Int32])
+            discard fpoll.emit(ir.make_inst(ir.OP_RET, 0, ir.TY_VOID, 0, r_pool, 2))
+        }
+        st += 1
+    }
+
+    // Final trap block for invalid/completed state
+    discard fpoll.add_block([])
+    discard fpoll.emit(ir.make_inst(ir.OP_TRAP, 0, ir.TY_VOID, 0, 0, 0))
+    discard out.add_func(fpoll)
+    Ok((out, layout))
+}
