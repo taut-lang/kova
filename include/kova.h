@@ -14,6 +14,8 @@ extern int64_t kova_verify_rules_count(void);
 extern int64_t kova_verify_kir_cstr(const uint8_t* src);
 extern int64_t kova_compile_kir_file(const uint8_t* src, int64_t target_id, int64_t opt_level, const uint8_t* out_path);
 extern int64_t kova_compile_file(const uint8_t* in_path, int64_t target_id, int64_t opt_level, const uint8_t* out_path);
+extern int64_t kova_compile_file_ex(const uint8_t* in_path, int64_t target_id, int64_t opt_level, int64_t debug_flag, const uint8_t* cache_dir, const uint8_t* out_path);
+extern int64_t kova_jit_eval_0_i64(const uint8_t* in_path, const uint8_t* fn_name);
 extern int64_t kova_build_exe_file(const uint8_t* src, int64_t target_id, int64_t opt_level, const uint8_t* entry_cstr, const uint8_t* out_path);
 extern int64_t kova_build_exe_from_file(const uint8_t* in_path, int64_t target_id, int64_t opt_level, const uint8_t* entry_cstr, int64_t print_ret, const uint8_t* out_path);
 extern int64_t kova_jit_eval_2_i64(const uint8_t* src, const uint8_t* fn_name, int64_t a0, int64_t a1);

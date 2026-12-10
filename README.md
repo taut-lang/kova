@@ -30,7 +30,7 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ## 当前实现状态（`kova 1.0.0` — 正式生产版：全套 P0–P3 优化/动态直出/64-bit Z3 证明/二进制 SPIR-V/非 Taut 第二前端与四平台多架构 CI）
 
-> **全仓库已验证**：`13,621` 条编译期形式化证明全绿（`13,164 L0-fast + 457 L1-Z3`，`--receipt-out` SHA-256 收据零污点 `taint_reasons == []`），`53/53` AOT 零泄漏测试（全部 `live=0`），`76` 个源文件 / `31` 个 Go 风格纯目录包严格拓扑无环 DAG（`0` 自导入、`0` 环、`0` `opt → target` 泄漏、`0` Ring-1 上行泄漏），独立原生 `kova` CLI（`2.99 MB`）与零符号泄漏 `libkova/libkova.taut` → `libkova.dylib`（`2.07 MB`，10 个 `_kova_*` 导出、**0 个 `_taut_*` 符号泄漏**，配套 C / Python3 / Rust `kova-sys` 三语言绑定），且已通过 `.kbc` 二进制通道 + 进程内 `libkova.dylib` FFI 完成 **Kova 自身编译器（1,041 函数 / 9.05 MB KIR）的 Stage-1 8 线程并行（`-j8`）100% SHA-256 比特级自举不动点（`1.68 MB` 原生二进制）**。
+> **全仓库已验证**：`13,626` 条编译期形式化证明全绿（`13,169 L0-fast + 457 L1-Z3`，`--receipt-out` SHA-256 收据零污点 `taint_reasons == []`），`54/54` AOT 零泄漏测试（全部 `live=0`）且 **`54/54` Kova 自编译 `--backend kova` 全绿**，`76` 个源文件 / `31` 个 Go 风格纯目录包严格拓扑无环 DAG（`0` 自导入、`0` 环、`0` `opt → target` 泄漏、`0` Ring-1 上行泄漏），独立原生 `kova` CLI（`2.99 MB`）与零符号泄漏 `libkova/libkova.taut` → `libkova.a`（`--lib static --no-runtime`，`2.8 MB`，已静态内嵌至 `taut` 作为内置默认后端）及 `libkova.dylib`（`2.0 MB`，12 个 `_kova_*` 导出含 `kova_compile_file_ex` / `kova_jit_eval_0_i64`、**0 个 `_taut_*` 符号泄漏**，配套 C / Python3 / Rust `kova-sys` 三语言绑定），且已通过默认 `taut build`（零外部 `kova` 二进制 / 零 `libkova.dylib`）完成 **Kova 自身编译器（1,041 函数 / 9.05 MB KIR）的 Stage-1 8 线程并行（`-j8`）100% SHA-256 比特级自举不动点（`1.68 MB` 原生二进制）**。
 
 ### Apple Silicon ARM64 实测基准对比（`scripts/bench_vs_llvm.sh`, `-O2` 稳态）
 
@@ -55,10 +55,12 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-taut check --tests --receipt-out /tmp/kova_receipt.json main.taut # 13,621 条形式化证明 + SHA-256 零污点收据
-taut check libkova/libkova.taut                                   # 11,695 条形式化证明校验独立 C-ABI 共享库包
-taut test --backend aot main_test.taut                            # 运行 53 项全量 AOT 零泄漏测试（全部 live=0）
-taut build main.taut --opt O2 -o ~/.local/bin/kova                # 构建独立 kova CLI（v1.0.0）
+taut check --tests --receipt-out /tmp/kova_receipt.json main.taut # 13,626 条形式化证明 + SHA-256 零污点收据
+taut check libkova/libkova.taut                                   # 11,709 条形式化证明校验独立 C-ABI 库包
+taut test --backend aot main_test.taut                            # 运行 54 项全量 AOT 零泄漏测试（全部 live=0）
+taut test --backend kova main_test.taut                           # 运行 54 项全量 Kova 自编译 AOT 测试
+taut build main.taut --opt O2 -o ~/.local/bin/kova                # 默认内嵌 Kova 后端零外部依赖自举构建 kova CLI
+taut build libkova/libkova.taut --lib static --no-runtime --opt O2 -o ~/.local/lib/libkova.a
 taut build libkova/libkova.taut --lib shared --opt O2 --emit-header include/kova.h -o ~/.local/lib/libkova.dylib
 kova pack-check && kova verify-rules && python3 scripts/verify_smt_z3.py && kova fuzz-opt 100 && kova tck 30
 kova compile examples/sum_loop.kir aarch64 /tmp/s.o -O2 -g --cache-dir /tmp/kmir_cache # 持久化 KMIR 缓存 + 精确行号 DWARF v4
