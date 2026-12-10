@@ -1,0 +1,291 @@
+// opt/tre.taut — Phase C Tail-Recursion-to-Loop Elimination (TRE)
+// Transforms direct self-recursive `OP_TAILCALL` (and direct self `OP_CALL` immediately returned by `OP_RET`)
+// into an explicit zero-call-overhead `OP_JMP` loop (`entry -> loop_hdr(params...)`), immediately unlocking
+// LICM, IV-LSR, and zero-spill Fixed-Reg RA!
+// Soundness guard: skips functions containing `OP_STACK_SLOT` (to preserve per-frame stack identity).
+
+import ir
+import guard
+
+pub record TreStats {
+    fns_converted   Int
+    calls_converted Int
+}
+
+pure fn has_self_tail_candidate(f ir.KirFunc, f_idx Int) Bool {
+    if f.is_extern || len(f.blocks) == 0 || f.fixed_param_count >= 0 {
+        return false
+    }
+    var i = 0
+    let ni = len(f.insts)
+    var found = false
+    while i < ni {
+        let op = ir.inst_op(f.insts[i])
+        if op == ir.OP_STACK_SLOT {
+            return false // conservative: do not merge stack slots across recursive activations
+        }
+        if op == ir.OP_TAILCALL && ir.inst_extra(f.insts[i]) == f_idx {
+            found = true
+        }
+        i += 1
+    }
+    if found { return true }
+
+    // Check for `call @self(...)` immediately followed by `ret %call_res` (or void `ret`)!
+    var b = 0
+    while b < len(f.blocks) {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        if ic >= 2 {
+            let c_idx = st + ic - 2
+            let r_idx = st + ic - 1
+            let ci = f.insts[c_idx]
+            let ri = f.insts[r_idx]
+            if ir.inst_op(ci) == ir.OP_CALL && ir.inst_extra(ci) == f_idx && ir.inst_op(ri) == ir.OP_RET {
+                let nret = ri.arg1 as Int
+                if nret == 0 && len(f.ret_tys) == 0 {
+                    return true
+                }
+                if nret == 1 && len(f.ret_tys) == 1 && (f.arg_pool[ri.arg0 as Int] as Int) == c_idx {
+                    return true
+                }
+            }
+        }
+        b += 1
+    }
+    false
+}
+
+pure fn tre_remap_val(remap List[Int32], v Int) Int {
+    if v >= 0 && v < len(remap) && (remap[v] as Int) >= 0 { remap[v] as Int } else { v }
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn tre_func(f ir.KirFunc, f_idx Int, inout stats TreStats) ir.KirFunc {
+    if !has_self_tail_candidate(f, f_idx) {
+        return f
+    }
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    let np = len(f.param_tys)
+    if (f.blocks[0].param_count as Int) != np {
+        return f
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+
+    // New bb0 (preheader): binds incoming function parameters and jumps straight to bb1 (= old bb0)!
+    discard out.add_block(f.param_tys)
+    var init_args List[Int32] = []
+    var pi = 0
+    while pi < np {
+        init_args.push(pi as Int32)
+        pi += 1
+    }
+    let init_pool = out.push_args(init_args)
+    discard out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, 1, init_pool, np))
+
+    // Pre-allocate all shifted blocks `1..=nb` and compute old ValId -> new ValId mapping!
+    // Since bb0 has `np + 1` instructions and every self-call+ret shrinks by 1 while every other inst stays 1:1,
+    // track exact `remap[old_v]` while emitting blocks in order.
+    // Note: in valid SSA, every operand is defined in a dominating block (earlier in reverse-postorder or earlier in block).
+    // Two-pass approach guarantees 100% accuracy even for arbitrary block orderings!
+    var skip_call = List.filled(ni, false)
+    var self_ret_call = List.filled(nb, -1i32)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        if ic >= 2 {
+            let c_idx = st + ic - 2
+            let r_idx = st + ic - 1
+            let ci = f.insts[c_idx]
+            let ri = f.insts[r_idx]
+            if ir.inst_op(ci) == ir.OP_CALL && ir.inst_extra(ci) == f_idx && ir.inst_op(ri) == ir.OP_RET {
+                let nret = ri.arg1 as Int
+                if (nret == 0 && len(f.ret_tys) == 0)
+                    || (nret == 1 && len(f.ret_tys) == 1 && (f.arg_pool[ri.arg0 as Int] as Int) == c_idx)
+                {
+                    skip_call[c_idx] = true
+                    self_ret_call[b] = c_idx as Int32
+                }
+            }
+        }
+        b += 1
+    }
+
+    // Pass 1: compute exact new ValId for every old instruction `0..<ni`!
+    var remap = List.filled(ni, -1i32)
+    var cur_id = np + 1 // after new bb0 (np params + 1 OP_JMP)
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        var k = 0
+        while k < ic {
+            let idx = st + k
+            if !skip_call[idx] {
+                remap[idx] = cur_id as Int32
+                cur_id += 1
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Pass 2: emit shifted blocks `1..=nb` with self-tailcalls converted to `OP_JMP 1(args...)`!
+    var converted = 0
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        var ptys List[Int32] = []
+        var p = 0
+        while p < pc {
+            ptys.push(ir.inst_ty(f.insts[st + p]) as Int32)
+            p += 1
+        }
+        discard out.add_block(ptys)
+
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            if skip_call[idx] {
+                k += 1
+                continue
+            }
+            let ins = f.insts[idx]
+            let op = ir.inst_op(ins)
+            let flags = ir.inst_flags(ins)
+            let ty = ir.inst_ty(ins)
+            let extra = ir.inst_extra(ins)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+
+            if op == ir.OP_TAILCALL && extra == f_idx {
+                var jargs List[Int32] = []
+                var ai = 0
+                while ai < a1 {
+                    jargs.push(tre_remap_val(remap, f.arg_pool[a0 + ai] as Int) as Int32)
+                    ai += 1
+                }
+                let jp = out.push_args(jargs)
+                discard out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, 1, jp, a1))
+                converted += 1
+            } else if k == ic - 1 && (self_ret_call[b] as Int) >= 0 {
+                let ci = f.insts[self_ret_call[b] as Int]
+                let ca0 = ci.arg0 as Int
+                let ca1 = ci.arg1 as Int
+                var jargs List[Int32] = []
+                var ai = 0
+                while ai < ca1 {
+                    jargs.push(tre_remap_val(remap, f.arg_pool[ca0 + ai] as Int) as Int32)
+                    ai += 1
+                }
+                let jp = out.push_args(jargs)
+                discard out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, 1, jp, ca1))
+                converted += 1
+            } else if op == ir.OP_JMP {
+                var jargs List[Int32] = []
+                var ai = 0
+                while ai < a1 {
+                    jargs.push(tre_remap_val(remap, f.arg_pool[a0 + ai] as Int) as Int32)
+                    ai += 1
+                }
+                let jp = out.push_args(jargs)
+                discard out.emit(ir.make_inst(ir.OP_JMP, flags, ty, (extra + 1) & 65535, jp, a1))
+            } else if op == ir.OP_BR {
+                let cond = tre_remap_val(remap, a0)
+                let tb = (f.arg_pool[a1] as Int) + 1
+                let tst = f.arg_pool[a1 + 1] as Int
+                let tcn = f.arg_pool[a1 + 2] as Int
+                let fb = (f.arg_pool[a1 + 3] as Int) + 1
+                let fst = f.arg_pool[a1 + 4] as Int
+                let fcn = f.arg_pool[a1 + 5] as Int
+                var targs List[Int32] = []
+                var ti = 0
+                while ti < tcn {
+                    targs.push(tre_remap_val(remap, f.arg_pool[tst + ti] as Int) as Int32)
+                    ti += 1
+                }
+                let nt_st = out.push_args(targs)
+                var fargs List[Int32] = []
+                var fi2 = 0
+                while fi2 < fcn {
+                    fargs.push(tre_remap_val(remap, f.arg_pool[fst + fi2] as Int) as Int32)
+                    fi2 += 1
+                }
+                let nf_st = out.push_args(fargs)
+                let bp = out.push_args([tb as Int32, nt_st as Int32, tcn as Int32, fb as Int32, nf_st as Int32, fcn as Int32])
+                discard out.emit(ir.make_inst(ir.OP_BR, flags, ty, 0, cond, bp))
+            } else if op == ir.OP_SWITCH {
+                let sv = tre_remap_val(remap, a0)
+                var sw List[Int32] = [((f.arg_pool[a1] as Int) + 1) as Int32]
+                var si = 0
+                while si < extra {
+                    sw.push(f.arg_pool[a1 + 1 + si * 2])
+                    sw.push(((f.arg_pool[a1 + 2 + si * 2] as Int) + 1) as Int32)
+                    si += 1
+                }
+                let np_sw = out.push_args(sw)
+                discard out.emit(ir.make_inst(ir.OP_SWITCH, flags, ty, extra, sv, np_sw))
+            } else if ir.is_binary_val_op(op) {
+                discard out.emit(ir.make_inst(op, flags, ty, extra, tre_remap_val(remap, a0), tre_remap_val(remap, a1)))
+            } else if ir.is_unary_val_op(op) {
+                discard out.emit(ir.make_inst(op, flags, ty, extra, tre_remap_val(remap, a0), a1))
+            } else if ir.is_pool_args_op(op) {
+                var na List[Int32] = []
+                var ai = 0
+                while ai < a1 {
+                    na.push(tre_remap_val(remap, f.arg_pool[a0 + ai] as Int) as Int32)
+                    ai += 1
+                }
+                let np_a = out.push_args(na)
+                discard out.emit(ir.make_inst(op, flags, ty, extra, np_a, a1))
+            } else if op == ir.OP_CALL_INDIRECT {
+                var na List[Int32] = []
+                var ai = 0
+                while ai < extra {
+                    na.push(tre_remap_val(remap, f.arg_pool[a1 + ai] as Int) as Int32)
+                    ai += 1
+                }
+                let np_a = out.push_args(na)
+                discard out.emit(ir.make_inst(op, flags, ty, extra, tre_remap_val(remap, a0), np_a))
+            } else if op == ir.OP_ATOMIC_CAS {
+                let ve = tre_remap_val(remap, f.arg_pool[a1] as Int)
+                let vd = tre_remap_val(remap, f.arg_pool[a1 + 1] as Int)
+                let cp = out.push_args([ve as Int32, vd as Int32])
+                discard out.emit(ir.make_inst(op, flags, ty, extra, tre_remap_val(remap, a0), cp))
+            } else {
+                discard out.emit(ins)
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    if converted == 0 {
+        return f
+    }
+    stats.fns_converted += 1
+    stats.calls_converted += converted
+    out
+}
+
+pub pure fn tre_module(m ir.KirModule) (ir.KirModule, TreStats) {
+    var stats = TreStats { fns_converted = 0, calls_converted = 0 }
+    var out = ir.KirModule.new_like(m)
+    var fi = 0
+    while fi < len(m.funcs) {
+        discard out.add_func(tre_func(m.funcs[fi], fi, stats))
+        fi += 1
+    }
+    (out, stats)
+}

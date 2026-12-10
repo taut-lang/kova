@@ -1,0 +1,717 @@
+// ir/abstract.taut — Unified Dominator-Tree Abstract Domain Engine (`Interval x KnownBits x SlotBounds x NonNull`)
+// Target-independent Layer-1 analysis serving BOTH:
+//   1. Phase C CVP/VRP mid-level optimization (`opt/vrp.taut`: branch pruning, ovf elision, pow2 sdiv->lshr)
+//   2. Cross-language 3-tier `kova check --mode=off|bugfind|strict` (`verify/checker.taut`)
+// Soundness invariants:
+//   - Every `AbsVal` over-approximates all reachable concrete values at its defining/narrowed program point.
+//   - `(known_zero & known_one) == 0` holds everywhere.
+//   - Block parameters merge conservatively (no optimistic widening without explicit loop invariant / OP_ASSUME).
+
+const ABS_I64_MIN Int = -9223372036854775807 - 1
+const ABS_I64_MAX Int = 9223372036854775807
+
+pub record AbsVal {
+    lo            Int  // sound signed lower bound
+    hi            Int  // sound signed upper bound
+    known_zero    Int  // bitmask of bits proved 0
+    known_one     Int  // bitmask of bits proved 1
+    is_poison     Bool // definitely poison
+    non_null      Bool // pointer proved non-null
+    slot_size     Int  // > 0 iff derived from stack_slot or data_blob of known byte size
+    slot_off_lo   Int  // sound min byte offset inside slot/blob
+    slot_off_hi   Int  // sound max byte offset inside slot/blob
+    slot_readonly Bool // true for .rodata or ptr<flash>
+    align         Int  // proved power-of-2 alignment (>= 1)
+    proved_nz     Bool // proved != 0 (even if interval spans 0, e.g. from `assume x != 0`)
+}
+
+pub pure fn abs_top_width(w Int) AbsVal {
+    let lo = if w == 1 { 0 } else { signed_min(w) }
+    let hi = if w == 1 { 1 } else { signed_max(w) }
+    AbsVal {
+        lo = lo,
+        hi = hi,
+        known_zero = if w == 1 { ~1 } else { 0 },
+        known_one = 0,
+        is_poison = false,
+        non_null = false,
+        slot_size = 0,
+        slot_off_lo = 0,
+        slot_off_hi = 0,
+        slot_readonly = false,
+        align = 1,
+        proved_nz = false,
+    }
+}
+
+pub pure fn abs_const(val Int, w Int) AbsVal {
+    let sv = if w == 1 { val & 1 } else { sext_from_width(val, w) }
+    let uv = trunc_to_width(val, w)
+    AbsVal {
+        lo = sv,
+        hi = sv,
+        known_zero = ~uv,
+        known_one = uv,
+        is_poison = false,
+        non_null = sv != 0,
+        slot_size = 0,
+        slot_off_lo = 0,
+        slot_off_hi = 0,
+        slot_readonly = false,
+        align = 1,
+        proved_nz = sv != 0,
+    }
+}
+
+pub pure fn abs_is_const(a AbsVal) Bool {
+    !a.is_poison && a.lo == a.hi
+}
+
+pub pure fn abs_is_nonzero(a AbsVal) Bool {
+    !a.is_poison && (a.lo > 0 || a.hi < 0 || a.known_one != 0 || a.proved_nz)
+}
+
+pub pure fn abs_is_zero(a AbsVal) Bool {
+    !a.is_poison && a.lo == 0 && a.hi == 0
+}
+
+pub pure fn abs_is_pow2_pos(a AbsVal) (Bool, Int) {
+    if !abs_is_const(a) || a.lo <= 0 {
+        return (false, 0)
+    }
+    let v = a.lo
+    if (v & (v - 1)) != 0 {
+        return (false, 0)
+    }
+    var k = 0
+    var cur = v
+    while cur > 1 && k < 63 {
+        cur = cur >> 1
+        k += 1
+    }
+    (true, k)
+}
+
+// Sound check: can `a + b` overflow signed width `w`?
+pub pure fn abs_add_may_ovf_signed(a AbsVal, b AbsVal, w Int) Bool {
+    if a.is_poison || b.is_poison { return true }
+    let smin = signed_min(w)
+    let smax = signed_max(w)
+    // Check both extreme corners without triggering host signed overflow!
+    if b.hi > 0 && a.hi > smax.wrapping_sub(b.hi) { return true }
+    if b.lo < 0 && a.lo < smin.wrapping_sub(b.lo) { return true }
+    // Also guard width < 64 bounds
+    if w < 64 {
+        let lo_sum = a.lo + b.lo
+        let hi_sum = a.hi + b.hi
+        if lo_sum < smin || hi_sum > smax { return true }
+    }
+    false
+}
+
+pub pure fn abs_sub_may_ovf_signed(a AbsVal, b AbsVal, w Int) Bool {
+    if a.is_poison || b.is_poison { return true }
+    let smin = signed_min(w)
+    let smax = signed_max(w)
+    if b.lo < 0 && a.hi > smax.wrapping_add(b.lo) { return true }
+    if b.hi > 0 && a.lo < smin.wrapping_add(b.hi) { return true }
+    if w < 64 {
+        let lo_d = a.lo - b.hi
+        let hi_d = a.hi - b.lo
+        if lo_d < smin || hi_d > smax { return true }
+    }
+    false
+}
+
+pub pure fn abs_mul_may_ovf_signed(a AbsVal, b AbsVal, w Int) Bool {
+    if a.is_poison || b.is_poison { return true }
+    // Safe fast-path for bounded operands within [-1<<30, 1<<30] for i64 or exact corners for narrow widths
+    let lim = if w == 64 { 1073741824 } else { 32767 }
+    if a.lo >= -lim && a.hi <= lim && b.lo >= -lim && b.hi <= lim {
+        let p0 = a.lo * b.lo
+        let p1 = a.lo * b.hi
+        let p2 = a.hi * b.lo
+        let p3 = a.hi * b.hi
+        let mn0 = if p0 < p1 { p0 } else { p1 }
+        let mn1 = if p2 < p3 { p2 } else { p3 }
+        let mn = if mn0 < mn1 { mn0 } else { mn1 }
+        let mx0 = if p0 > p1 { p0 } else { p1 }
+        let mx1 = if p2 > p3 { p2 } else { p3 }
+        let mx = if mx0 > mx1 { mx0 } else { mx1 }
+        return mn < signed_min(w) || mx > signed_max(w)
+    }
+    if abs_is_zero(a) || abs_is_zero(b) { return false }
+    if abs_is_const(a) && a.lo == 1 { return false }
+    if abs_is_const(b) && b.lo == 1 { return false }
+    true
+}
+
+// Sound proof of `icmp.<pred> a, b`: returns `Some(true)`, `Some(false)`, or `None` (unknown)
+pub pure fn abs_eval_icmp(pred Int, a AbsVal, b AbsVal, w Int) Option[Bool] {
+    if a.is_poison || b.is_poison {
+        return None
+    }
+    if a.lo == a.hi && b.lo == b.hi {
+        let l = trunc_to_width(a.lo, w)
+        let r = trunc_to_width(b.lo, w)
+        let res = match pred {
+            ICMP_EQ => l == r
+            ICMP_NE => l != r
+            ICMP_SLT => a.lo < b.lo
+            ICMP_SLE => a.lo <= b.lo
+            ICMP_SGT => a.lo > b.lo
+            ICMP_SGE => a.lo >= b.lo
+            ICMP_ULT => unsigned_lt(l, r, w)
+            ICMP_ULE => unsigned_lt(l, r, w) || l == r
+            ICMP_UGT => unsigned_lt(r, l, w)
+            _ => unsigned_lt(r, l, w) || l == r
+        }
+        return Some(res)
+    }
+    match pred {
+        ICMP_EQ => {
+            if a.hi < b.lo || b.hi < a.lo { return Some(false) }
+            if ((a.known_one & b.known_zero) != 0) || ((a.known_zero & b.known_one) != 0) { return Some(false) }
+            if a.proved_nz && abs_is_zero(b) { return Some(false) }
+            if b.proved_nz && abs_is_zero(a) { return Some(false) }
+            None
+        }
+        ICMP_NE => {
+            if a.hi < b.lo || b.hi < a.lo { return Some(true) }
+            if ((a.known_one & b.known_zero) != 0) || ((a.known_zero & b.known_one) != 0) { return Some(true) }
+            if a.proved_nz && abs_is_zero(b) { return Some(true) }
+            if b.proved_nz && abs_is_zero(a) { return Some(true) }
+            None
+        }
+        ICMP_SLT => {
+            if a.hi < b.lo { Some(true) } else if a.lo >= b.hi { Some(false) } else { None }
+        }
+        ICMP_SLE => {
+            if a.hi <= b.lo { Some(true) } else if a.lo > b.hi { Some(false) } else { None }
+        }
+        ICMP_SGT => {
+            if a.lo > b.hi { Some(true) } else if a.hi <= b.lo { Some(false) } else { None }
+        }
+        ICMP_SGE => {
+            if a.lo >= b.hi { Some(true) } else if a.hi < b.lo { Some(false) } else { None }
+        }
+        ICMP_ULT => {
+            if a.lo >= 0 && b.lo >= 0 {
+                if a.hi < b.lo { Some(true) } else if a.lo >= b.hi { Some(false) } else { None }
+            } else {
+                None
+            }
+        }
+        ICMP_ULE => {
+            if a.lo >= 0 && b.lo >= 0 {
+                if a.hi <= b.lo { Some(true) } else if a.lo > b.hi { Some(false) } else { None }
+            } else {
+                None
+            }
+        }
+        ICMP_UGT => {
+            if a.lo >= 0 && b.lo >= 0 {
+                if a.lo > b.hi { Some(true) } else if a.hi <= b.lo { Some(false) } else { None }
+            } else {
+                None
+            }
+        }
+        ICMP_UGE => {
+            if a.lo >= 0 && b.lo >= 0 {
+                if a.lo >= b.hi { Some(true) } else if a.hi < b.lo { Some(false) } else { None }
+            } else {
+                None
+            }
+        }
+        _ => None
+    }
+}
+
+pure fn abs_invert_icmp(pred Int) Int {
+    match pred {
+        ICMP_EQ => ICMP_NE
+        ICMP_NE => ICMP_EQ
+        ICMP_SLT => ICMP_SGE
+        ICMP_SLE => ICMP_SGT
+        ICMP_SGT => ICMP_SLE
+        ICMP_SGE => ICMP_SLT
+        ICMP_ULT => ICMP_UGE
+        ICMP_ULE => ICMP_UGT
+        ICMP_UGT => ICMP_ULE
+        _ => ICMP_ULT
+    }
+}
+
+pure fn abs_clamp_lo(a AbsVal, new_lo Int) AbsVal {
+    let lo = if new_lo > a.lo { new_lo } else { a.lo }
+    let hi = if a.hi < lo { lo } else { a.hi }
+    let kz = if lo >= 0 { a.known_zero | (1 << 63) } else { a.known_zero }
+    let ko = a.known_one & (~kz)
+    AbsVal {
+        lo = lo,
+        hi = hi,
+        known_zero = kz,
+        known_one = ko,
+        is_poison = a.is_poison,
+        non_null = a.non_null || lo > 0,
+        slot_size = a.slot_size,
+        slot_off_lo = a.slot_off_lo,
+        slot_off_hi = a.slot_off_hi,
+        slot_readonly = a.slot_readonly,
+        align = a.align,
+        proved_nz = a.proved_nz || lo > 0,
+    }
+}
+
+pure fn abs_clamp_hi(a AbsVal, new_hi Int) AbsVal {
+    let hi = if new_hi < a.hi { new_hi } else { a.hi }
+    let lo = if a.lo > hi { hi } else { a.lo }
+    AbsVal {
+        lo = lo,
+        hi = hi,
+        known_zero = a.known_zero,
+        known_one = a.known_one,
+        is_poison = a.is_poison,
+        non_null = a.non_null || hi < 0,
+        slot_size = a.slot_size,
+        slot_off_lo = a.slot_off_lo,
+        slot_off_hi = a.slot_off_hi,
+        slot_readonly = a.slot_readonly,
+        align = a.align,
+        proved_nz = a.proved_nz || hi < 0,
+    }
+}
+
+pure fn abs_mark_nz(a AbsVal) AbsVal {
+    var out = a
+    out.proved_nz = true
+    out.non_null = true
+    if out.lo == 0 && out.hi > 0 { out.lo = 1 }
+    if out.hi == 0 && out.lo < 0 { out.hi = -1 }
+    out
+}
+
+// Refine environment `env` using `cond_v == want_true` (supports `icmp` and `and.i1` conjunctions!)
+pure fn refine_env_from_cond(
+    f KirFunc,
+    inout env List[AbsVal],
+    cond_v Int,
+    want_true Bool,
+    depth Int
+) {
+    if depth > 6 || cond_v < 0 || cond_v >= len(f.insts) { return }
+    let ins = f.insts[cond_v]
+    let op = inst_op(ins)
+    if op == OP_AND && want_true && inst_ty(ins) == TY_I1 {
+        refine_env_from_cond(f, env, ins.arg0 as Int, true, depth + 1)
+        refine_env_from_cond(f, env, ins.arg1 as Int, true, depth + 1)
+        return
+    }
+    if op != OP_ICMP { return }
+    let lv = ins.arg0 as Int
+    let rv = ins.arg1 as Int
+    if lv < 0 || lv >= len(env) || rv < 0 || rv >= len(env) { return }
+    let pred = if want_true { inst_extra(ins) } else { abs_invert_icmp(inst_extra(ins)) }
+    let la = env[lv]
+    let ra = env[rv]
+    match pred {
+        ICMP_EQ => {
+            if abs_is_const(ra) {
+                env[lv] = abs_clamp_hi(abs_clamp_lo(la, ra.lo), ra.hi)
+            } else if abs_is_const(la) {
+                env[rv] = abs_clamp_hi(abs_clamp_lo(ra, la.lo), la.hi)
+            }
+        }
+        ICMP_NE => {
+            if abs_is_zero(ra) { env[lv] = abs_mark_nz(la) }
+            else if abs_is_zero(la) { env[rv] = abs_mark_nz(ra) }
+        }
+        ICMP_SLT => {
+            if ra.hi > ABS_I64_MIN { env[lv] = abs_clamp_hi(la, ra.hi - 1) }
+            if la.lo < ABS_I64_MAX { env[rv] = abs_clamp_lo(ra, la.lo + 1) }
+        }
+        ICMP_SLE => {
+            env[lv] = abs_clamp_hi(la, ra.hi)
+            env[rv] = abs_clamp_lo(ra, la.lo)
+        }
+        ICMP_SGT => {
+            if ra.lo < ABS_I64_MAX { env[lv] = abs_clamp_lo(la, ra.lo + 1) }
+            if la.hi > ABS_I64_MIN { env[rv] = abs_clamp_hi(ra, la.hi - 1) }
+        }
+        ICMP_SGE => {
+            env[lv] = abs_clamp_lo(la, ra.lo)
+            env[rv] = abs_clamp_hi(ra, la.hi)
+        }
+        ICMP_ULT => {
+            if ra.lo >= 0 && ra.hi > 0 {
+                env[lv] = abs_clamp_hi(abs_clamp_lo(la, 0), ra.hi - 1)
+            }
+        }
+        ICMP_ULE => {
+            if ra.lo >= 0 {
+                env[lv] = abs_clamp_hi(abs_clamp_lo(la, 0), ra.hi)
+            }
+        }
+        _ => {}
+    }
+}
+
+pure fn abs_transfer_inst(
+    f KirFunc,
+    m KirModule,
+    idx Int,
+    env List[AbsVal]
+) AbsVal {
+    let ins = f.insts[idx]
+    let op = inst_op(ins)
+    let ty = inst_ty(ins)
+    let w = if is_int_type(ty) { int_bit_width(ty) } else { 64 }
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+    let extra = inst_extra(ins)
+
+    match op {
+        OP_CONST_INT => {
+            if a0 >= 0 && a0 < len(f.consts) {
+                abs_const(f.consts[a0], w)
+            } else {
+                abs_top_width(w)
+            }
+        }
+        OP_POISON => {
+            var pv = abs_top_width(w)
+            pv.is_poison = true
+            pv
+        }
+        OP_FREEZE => {
+            if a0 >= 0 && a0 < len(env) {
+                var v = env[a0]
+                if v.is_poison { abs_top_width(w) } else { v }
+            } else {
+                abs_top_width(w)
+            }
+        }
+        OP_STACK_SLOT => {
+            var v = abs_top_width(64)
+            v.non_null = true
+            v.slot_size = a0
+            v.slot_off_lo = 0
+            v.slot_off_hi = 0
+            v.slot_readonly = ty == TY_PTR_FLASH
+            v.align = if a1 > 0 { a1 } else { 1 }
+            v
+        }
+        OP_SYM_ADDR => {
+            var v = abs_top_width(64)
+            v.non_null = true
+            if a0 == 0 && extra >= 0 && extra < len(m.data_blobs) {
+                let db = m.data_blobs[extra]
+                v.slot_size = data_blob_size(db)
+                v.slot_off_lo = 0
+                v.slot_off_hi = 0
+                v.slot_readonly = match db.kind { DataKind.Rodata => true, _ => false }
+                v.align = if db.align > 0 { db.align } else { 1 }
+            }
+            v
+        }
+        OP_PTR_ADD => {
+            let base = env[a0]
+            let off = env[a1]
+            if base.is_poison || off.is_poison {
+                var pv = abs_top_width(64); pv.is_poison = true; return pv
+            }
+            var v = abs_top_width(64)
+            v.non_null = base.non_null
+            v.slot_readonly = base.slot_readonly || ty == TY_PTR_FLASH
+            if base.slot_size > 0 {
+                v.slot_size = base.slot_size
+                let lim = 1000000000
+                if base.slot_off_lo >= -lim && base.slot_off_hi <= lim && off.lo >= -lim && off.hi <= lim {
+                    v.slot_off_lo = base.slot_off_lo + off.lo
+                    v.slot_off_hi = base.slot_off_hi + off.hi
+                } else {
+                    v.slot_off_lo = ABS_I64_MIN
+                    v.slot_off_hi = ABS_I64_MAX
+                }
+            }
+            if abs_is_const(off) {
+                let d = off.lo
+                if base.align >= 16 && (d % 16) == 0 { v.align = 16 }
+                else if base.align >= 8 && (d % 8) == 0 { v.align = 8 }
+                else if base.align >= 4 && (d % 4) == 0 { v.align = 4 }
+                else if base.align >= 2 && (d % 2) == 0 { v.align = 2 }
+            }
+            v
+        }
+        OP_ADD => {
+            let l = env[a0]; let r = env[a1]
+            if l.is_poison || r.is_poison {
+                var pv = abs_top_width(w)
+                pv.is_poison = true
+                return pv
+            }
+            if !abs_add_may_ovf_signed(l, r, w) {
+                let lo = l.lo + r.lo
+                let hi = l.hi + r.hi
+                var out = abs_clamp_hi(abs_clamp_lo(abs_top_width(w), lo), hi)
+                if lo == hi { out = abs_const(lo, w) }
+                out
+            } else {
+                abs_top_width(w)
+            }
+        }
+        OP_SUB => {
+            let l = env[a0]; let r = env[a1]
+            if l.is_poison || r.is_poison {
+                var pv = abs_top_width(w)
+                pv.is_poison = true
+                return pv
+            }
+            if !abs_sub_may_ovf_signed(l, r, w) {
+                let lo = l.lo - r.hi
+                let hi = l.hi - r.lo
+                var out = abs_clamp_hi(abs_clamp_lo(abs_top_width(w), lo), hi)
+                if lo == hi { out = abs_const(lo, w) }
+                out
+            } else {
+                abs_top_width(w)
+            }
+        }
+        OP_MUL => {
+            let l = env[a0]; let r = env[a1]
+            if l.is_poison || r.is_poison {
+                var pv = abs_top_width(w)
+                pv.is_poison = true
+                return pv
+            }
+            if abs_is_zero(l) || abs_is_zero(r) { return abs_const(0, w) }
+            if !abs_mul_may_ovf_signed(l, r, w) {
+                let lim = 1073741824
+                if l.lo >= -lim && l.hi <= lim && r.lo >= -lim && r.hi <= lim {
+                    let p0 = l.lo * r.lo; let p1 = l.lo * r.hi
+                    let p2 = l.hi * r.lo; let p3 = l.hi * r.hi
+                    let mn0 = if p0 < p1 { p0 } else { p1 }
+                    let mn1 = if p2 < p3 { p2 } else { p3 }
+                    let mx0 = if p0 > p1 { p0 } else { p1 }
+                    let mx1 = if p2 > p3 { p2 } else { p3 }
+                    let mn = if mn0 < mn1 { mn0 } else { mn1 }
+                    let mx = if mx0 > mx1 { mx0 } else { mx1 }
+                    if mn == mx { return abs_const(mn, w) }
+                    return abs_clamp_hi(abs_clamp_lo(abs_top_width(w), mn), mx)
+                }
+            }
+            abs_top_width(w)
+        }
+        OP_AND => {
+            let l = env[a0]; let r = env[a1]
+            if l.is_poison || r.is_poison {
+                var pv = abs_top_width(w)
+                pv.is_poison = true
+                return pv
+            }
+            let kz = l.known_zero | r.known_zero
+            let ko = l.known_one & r.known_one
+            var out = abs_top_width(w)
+            out.known_zero = kz
+            out.known_one = ko
+            if abs_is_const(r) && r.lo >= 0 {
+                out = abs_clamp_hi(abs_clamp_lo(out, 0), r.lo)
+            } else if abs_is_const(l) && l.lo >= 0 {
+                out = abs_clamp_hi(abs_clamp_lo(out, 0), l.lo)
+            }
+            out
+        }
+        OP_OR => {
+            let l = env[a0]; let r = env[a1]
+            if l.is_poison || r.is_poison {
+                var pv = abs_top_width(w)
+                pv.is_poison = true
+                return pv
+            }
+            var out = abs_top_width(w)
+            out.known_zero = l.known_zero & r.known_zero
+            out.known_one = l.known_one | r.known_one
+            if out.known_one != 0 { out.proved_nz = true }
+            out
+        }
+        OP_XOR => {
+            let l = env[a0]; let r = env[a1]
+            if l.is_poison || r.is_poison {
+                var pv = abs_top_width(w)
+                pv.is_poison = true
+                return pv
+            }
+            if a0 == a1 { return abs_const(0, w) }
+            var out = abs_top_width(w)
+            out.known_zero = (l.known_zero & r.known_zero) | (l.known_one & r.known_one)
+            out.known_one = (l.known_zero & r.known_one) | (l.known_one & r.known_zero)
+            if out.known_one != 0 { out.proved_nz = true }
+            out
+        }
+        OP_LSHR => {
+            let l = env[a0]; let r = env[a1]
+            if l.is_poison || r.is_poison {
+                var pv = abs_top_width(w)
+                pv.is_poison = true
+                return pv
+            }
+            if abs_is_const(r) && r.lo >= 1 && r.lo < w {
+                let max_v = ((width_mask(w) as UInt64) >> (r.lo as UInt64)) as Int
+                var out = abs_clamp_hi(abs_clamp_lo(abs_top_width(w), 0), max_v)
+                if l.lo >= 0 {
+                    let h = l.hi >> r.lo
+                    let lo2 = l.lo >> r.lo
+                    out = abs_clamp_hi(abs_clamp_lo(out, lo2), h)
+                }
+                out
+            } else {
+                abs_top_width(w)
+            }
+        }
+        OP_ZEXT => {
+            let src = env[a0]
+            let sw = int_bit_width(inst_ty(f.insts[a0]))
+            if src.is_poison {
+                var pv = abs_top_width(w)
+                pv.is_poison = true
+                return pv
+            }
+            let hi_cap = if sw < 63 { width_mask(sw) } else { ABS_I64_MAX }
+            var out = abs_clamp_hi(abs_clamp_lo(abs_top_width(w), 0), hi_cap)
+            if src.lo >= 0 && src.hi <= hi_cap {
+                out = abs_clamp_hi(abs_clamp_lo(out, src.lo), src.hi)
+            }
+            out
+        }
+        OP_SEXT => {
+            let src = env[a0]
+            if src.is_poison {
+                var pv = abs_top_width(w)
+                pv.is_poison = true
+                return pv
+            }
+            abs_clamp_hi(abs_clamp_lo(abs_top_width(w), src.lo), src.hi)
+        }
+        OP_ICMP => {
+            let op_ty = inst_ty(f.insts[a0])
+            let cw = if is_int_type(op_ty) { int_bit_width(op_ty) } else { 64 }
+            match abs_eval_icmp(extra, env[a0], env[a1], cw) {
+                Some(b) => abs_const(if b { 1 } else { 0 }, 1)
+                None => abs_clamp_hi(abs_clamp_lo(abs_top_width(1), 0), 1)
+            }
+        }
+        OP_SELECT => {
+            let vc = f.arg_pool[a0] as Int
+            let vt = f.arg_pool[a0 + 1] as Int
+            let vf = f.arg_pool[a0 + 2] as Int
+            let c = env[vc]; let t = env[vt]; let e = env[vf]
+            if c.is_poison {
+                var pv = abs_top_width(w)
+                pv.is_poison = true
+                return pv
+            }
+            if abs_is_const(c) {
+                if (c.lo & 1) != 0 { return t } else { return e }
+            }
+            let lo = if t.lo < e.lo { t.lo } else { e.lo }
+            let hi = if t.hi > e.hi { t.hi } else { e.hi }
+            var out = abs_clamp_hi(abs_clamp_lo(abs_top_width(w), lo), hi)
+            out.known_zero = t.known_zero & e.known_zero
+            out.known_one = t.known_one & e.known_one
+            out.non_null = t.non_null && e.non_null
+            out.proved_nz = abs_is_nonzero(t) && abs_is_nonzero(e)
+            out
+        }
+        _ => abs_top_width(w)
+    }
+}
+
+pub record FuncAbsState {
+    // Per-block narrowed environments (`block_envs[b][val_id]`) for sound local queries
+    block_envs List[List[AbsVal]]
+    reachable  List[Bool]
+}
+
+// Dominator-tree abstract interpretation with branch narrowing & `OP_ASSUME` absorption!
+pub pure fn analyze_func_abstract(f KirFunc, m KirModule) FuncAbsState {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb == 0 || ni == 0 {
+        return FuncAbsState { block_envs = [], reachable = [] }
+    }
+    let (preds, idom, queue) = compute_cfg_and_idom(f)
+
+    // Build base top environment sized to `ni`
+    var base_env List[AbsVal] = []
+    var vi = 0
+    while vi < ni {
+        let ty = inst_ty(f.insts[vi])
+        let w = if is_int_type(ty) { int_bit_width(ty) } else { 64 }
+        base_env.push(abs_top_width(w))
+        vi += 1
+    }
+
+    var block_envs List[List[AbsVal]] = []
+    var reachable = List.filled(nb, false)
+    var bi = 0
+    while bi < nb {
+        block_envs.push([])
+        bi += 1
+    }
+
+    // Visit reachable blocks in BFS/dominator order; inherit `idom[b]` environment + single-pred branch narrowing!
+    var qi = 0
+    while qi < len(queue) {
+        let b = queue[qi] as Int
+        reachable[b] = true
+        var env = if b == 0 {
+            base_env
+        } else {
+            let id = idom[b] as Int
+            if id >= 0 && id < nb && len(block_envs[id]) == ni { block_envs[id] } else { base_env }
+        }
+
+        // Apply branch narrowing when `b` has a unique reachable predecessor ending in `OP_BR`!
+        if len(preds[b]) == 1 {
+            let p = preds[b][0] as Int
+            let pblk = f.blocks[p]
+            let pic = pblk.inst_count as Int
+            if pic > 0 {
+                let term = f.insts[(pblk.inst_start as Int) + pic - 1]
+                if inst_op(term) == OP_BR {
+                    let bp = term.arg1 as Int
+                    let tb = f.arg_pool[bp] as Int
+                    let fb = f.arg_pool[bp + 3] as Int
+                    if tb != fb {
+                        if b == tb {
+                            refine_env_from_cond(f, env, term.arg0 as Int, true, 0)
+                        } else if b == fb {
+                            refine_env_from_cond(f, env, term.arg0 as Int, false, 0)
+                        }
+                    }
+                }
+            }
+        }
+
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            let op = inst_op(ins)
+            if op == OP_ASSUME {
+                refine_env_from_cond(f, env, ins.arg0 as Int, true, 0)
+            } else if inst_ty(ins) != TY_VOID {
+                env[idx] = abs_transfer_inst(f, m, idx, env)
+            }
+            k += 1
+        }
+        block_envs[b] = env
+        qi += 1
+    }
+
+    FuncAbsState { block_envs = block_envs, reachable = reachable }
+}

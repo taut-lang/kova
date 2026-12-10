@@ -1,0 +1,397 @@
+// phaseC_test.taut — Phase C End-to-End Verification Suite:
+//   1. Shared Abstract Domain Engine (`ir/abstract.taut`) + VRP/CVP (`opt/vrp.taut`: branch fold, ovf elision, pow2 div)
+//   2. Cross-Language 3-Tier `kova check` (`off|bugfind|strict`) across all 7 UB/safety classes
+//   3. Alive2-Style `QF_BV` Translation Validation (`verify/equiv.taut`) & Bugfind SMT exporter
+//   4. Bottom-Up `InferAttrs`, Tail-Recursion-to-Loop (`TRE`), Counted Loop AutoVec (`v128` + epilogue), & Multi-`.kbc` LTO
+
+import ir
+import opt
+import verify
+import backend.pipeline
+import backend.link
+
+@test
+fn test_phaseC_vrp_cvp_branch_narrowing_ovf_elision_and_pow2_div() {
+    let src = """
+    module "phaseC_vrp"
+
+    fn @clamped_math(i64) -> (i64) cc(c) {
+    entry(i64 %x):
+        %c0 = const.i64 0
+        %c1000 = const.i64 1000
+        %c8 = const.i64 8
+        %c3 = const.i64 3
+        %c7 = const.i64 7
+        %ge0 = icmp.sge %x, %c0
+        %le1000 = icmp.sle %x, %c1000
+        %in_rng = and.i1 %ge0, %le1000
+        assume %in_rng
+        %always_ok = icmp.slt %x, %c1000
+        %c2000 = const.i64 2000
+        %strict_lt = icmp.slt %x, %c2000
+        assert %strict_lt
+        %sum = add.ovf.i64 %x, %c1000
+        %q = sdiv.i64 %sum, %c8
+        %r = srem.i64 %sum, %c8
+        %out = add.i64 %q, %r
+        ret %out
+    }
+    """
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => panic(f"vrp parse: {e}") }
+    assert ir.verify_module(m).is_ok()
+
+    // VRP MUST: fold `%strict_lt`, erase proved `OP_ASSERT`, elide `.ovf` on `%sum`, and lower `sdiv/srem 8` -> `lshr/and`!
+    let (m_vrp, st) = opt.vrp_module(m)
+    assert st.cmps_folded >= 1
+    assert st.asserts_proved >= 1
+    assert st.ovfs_elided >= 1
+    assert st.divs_strengthened == 2
+    assert ir.verify_module(m_vrp).is_ok()
+
+    // Differential check across Oracle == VRP == Full Pipeline == Apple Silicon JIT!
+    let (m_opt, _) = match opt.run_opt_pipeline(m, opt.default_pipeline_config(false)) {
+        Ok(v) => v
+        Err(e) => panic(f"vrp opt: {e}")
+    }
+    var x = 0
+    while x <= 1000 {
+        let ir.InterpOutcome.Returned(o0) = ir.eval_func(m, "clamped_math", [x], 5000) else { panic("o0") }
+        let ir.InterpOutcome.Returned(o1) = ir.eval_func(m_opt, "clamped_math", [x], 5000) else { panic("o1") }
+        let Ok(j1) = pipeline.jit_exec_aarch64(m_opt, "clamped_math", [x]) else { panic("jit vrp") }
+        assert o0[0].bits == o1[0].bits
+        assert j1[0] == o0[0].bits
+        x += 137
+    }
+}
+
+@test
+fn test_phaseC_3tier_kova_check_all_7_ub_classes_and_strict_proof() {
+    // 1. Definite bugs across ALL 7 classes MUST be caught in `bugfind` AND `strict`!
+    let buggy = """
+    module "phaseC_bugs"
+    data @ro = "const", align 4
+
+    fn @mutator(ptr<as0>) -> (i64) cc(fast) {
+    entry(ptr<as0> %p):
+        %c1 = const.i64 1
+        store %p, %c1
+        ret %c1
+    }
+
+    fn @all_bugs(ptr<mmio>, ptr<iram>, ptr<as0>) -> (i64) cc(c) {
+    entry(ptr<mmio> %mp, ptr<iram> %ip, ptr<as0> %gp):
+        %c10 = const.i64 10
+        %c0  = const.i64 0
+        %c64 = const.i64 64
+        %d0  = sdiv.i64 %c10, %c0
+        %sh  = shl.i64 %c10, %c64
+        %max = const.i64 9223372036854775807
+        %c1  = const.i64 1
+        %ov  = add.ovf.i64 %max, %c1
+        %rp  = sym_addr.ptr<as0> @ro
+        store %rp, %c1
+        %slot = stack_slot.ptr<as0> 8, align 8
+        %o16 = const.i64 16
+        %badp = ptr_add.ptr<as0> %slot, %o16
+        store %badp, %c1
+        %mv  = load.i64 %mp
+        %ro_bad = call.readonly.i64 @mutator(%gp)
+        %f_cond = const.i1 0
+        assert %f_cond
+        %pz  = poison.i64
+        ret %pz
+    }
+    """
+    let mb = match ir.parse_module(buggy) { Ok(v) => v, Err(e) => panic(f"buggy parse: {e}") }
+    assert ir.verify_module(mb).is_ok()
+
+    // Tier 0 (`off`): SSA/type-valid module passes with 0 dataflow checks
+    let r_off = verify.check_module_tiered(mb, verify.CHECK_MODE_OFF)
+    assert verify.check_report_passed(r_off)
+
+    // Tier 1 (`bugfind`): catches ALL 9 definite dynamic/semantic UB bugs!
+    let r_bug = verify.check_module_tiered(mb, verify.CHECK_MODE_BUGFIND)
+    assert !verify.check_report_passed(r_bug)
+    assert len(r_bug.bugs) >= 9
+
+    // Also test Tier-1 IR-level atomic-order & iram-width checks directly via `check_module_tiered`
+    let bad_hw = """
+    module "phaseC_hw_bugs"
+    fn @hw(ptr<iram>, ptr<as0>) -> (i64) cc(c) {
+    entry(ptr<iram> %ip, ptr<as0> %gp):
+        %iv = load.i8 %ip
+        %al = atomic_load.release.i64 %gp
+        ret %al
+    }
+    """
+    let Ok(mhw) = ir.parse_module(bad_hw) else { panic("hw parse") }
+    assert ir.verify_module(mhw).is_err() // Tier-0 already rejects sub-32b IRAM / invalid atomic order!
+    let r_hw = verify.check_module_tiered(mhw, verify.CHECK_MODE_BUGFIND)
+    assert len(r_hw.bugs) >= 2
+
+    // 2. Unproved dynamic divisor: `bugfind` = 0 false positives (PASS), `strict` = FAIL-CLOSED!
+    let unguarded = """
+    module "phaseC_unguarded"
+    fn @div_any(i64, i64) -> (i64) cc(c) {
+    entry(i64 %a, i64 %b):
+        %q = udiv.i64 %a, %b
+        ret %q
+    }
+    """
+    let Ok(mu) = ir.parse_module(unguarded) else { panic("unguarded parse") }
+    assert verify.check_report_passed(verify.check_module_tiered(mu, verify.CHECK_MODE_BUGFIND))
+    assert !verify.check_report_passed(verify.check_module_tiered(mu, verify.CHECK_MODE_STRICT))
+
+    // 3. Guarded with `assume` + stack bounds -> 100% PROVED in `strict` mode (`bugs=0, unproved=0`)!
+    let verified_safe = """
+    module "phaseC_safe"
+    fn @safe_kernel(i64, i64) -> (i64) cc(c) {
+    entry(i64 %a, i64 %b):
+        %c1 = const.i64 1
+        %c100 = const.i64 100
+        %c63 = const.i64 63
+        %ok_a = icmp.sge %a, %c1
+        %ok_a2 = icmp.sle %a, %c100
+        %ok_b = icmp.sge %b, %c1
+        %ok_b2 = icmp.sle %b, %c63
+        %g1 = and.i1 %ok_a, %ok_a2
+        %g2 = and.i1 %ok_b, %ok_b2
+        %ga = and.i1 %g1, %g2
+        assume %ga
+        %q = sdiv.i64 %a, %b
+        %s = shl.i64 %q, %b
+        %sum = add.ovf.i64 %a, %b
+        %slot = stack_slot.ptr<as0> 16, align 8
+        store %slot, %sum
+        %ld = load.i64 %slot
+        %gt0 = icmp.sgt %sum, %c1
+        assert %gt0
+        %res = add.i64 %ld, %s
+        ret %res
+    }
+    """
+    let Ok(ms) = ir.parse_module(verified_safe) else { panic("safe parse") }
+    let r_strict = verify.check_module_tiered(ms, verify.CHECK_MODE_STRICT)
+    assert verify.check_report_passed(r_strict)
+    assert r_strict.proved_l0 >= 6
+}
+
+@test
+fn test_phaseC_alive2_equiv_qf_bv_and_bugfind_smt_export() {
+    let before_s = """
+    module "eq_before"
+    fn @dbl(i64) -> (i64) cc(c) {
+    entry(i64 %x):
+        %c2 = const.i64 2
+        %r = mul.ovf.i64 %x, %c2
+        ret %r
+    }
+    """
+    let after_s = """
+    module "eq_after"
+    fn @dbl(i64) -> (i64) cc(c) {
+    entry(i64 %x):
+        %r = add.ovf.i64 %x, %x
+        ret %r
+    }
+    """
+    let Ok(mb) = ir.parse_module(before_s) else { panic("eq before") }
+    let Ok(ma) = ir.parse_module(after_s) else { panic("eq after") }
+    let Ok(smt_eq) = verify.export_equiv_smt2(mb.funcs[0], ma.funcs[0]) else { panic("export_equiv_smt2 failed") }
+    assert smt_eq.contains("(set-logic QF_BV)")
+    assert smt_eq.contains("(distinct b_trap a_trap)")
+    assert smt_eq.contains("(check-sat)")
+
+    let Ok(smt_bf) = verify.export_bugfind_smt2(mb.funcs[0]) else { panic("export_bugfind_smt2 failed") }
+    assert smt_bf.contains("(assert f_trap)")
+}
+
+@test
+fn test_phaseC_infer_attrs_tre_and_counted_loop_autovec_jit() {
+    // 1. Bottom-up `InferAttrs`: internal `@pure_add` inferred readonly -> caller `OP_CALL` tagged `FLAG_READONLY`!
+    let attr_src = """
+    module "phaseC_attrs"
+    fn @pure_add(i64, i64) -> (i64) cc(fast) {
+    entry(i64 %a, i64 %b):
+        %s = add.i64 %a, %b
+        ret %s
+    }
+    fn @caller(i64, i64) -> (i64) cc(c) {
+    entry(i64 %x, i64 %y):
+        %r = call.i64 @pure_add(%x, %y)
+        ret %r
+    }
+    """
+    let Ok(ma) = ir.parse_module(attr_src) else { panic("attr parse") }
+    let (ma2, ast) = opt.infer_attrs_module(ma)
+    assert ast.readonly_fns_inferred == 2
+    assert ast.readonly_calls_tagged == 1
+
+    // 2. Tail-Recursion-to-Loop (`TRE`): direct `call @sum_rec; ret %r` converted to zero-call loop!
+    let tre_src = """
+    module "phaseC_tre"
+    fn @sum_rec(i64, i64) -> (i64) cc(c) {
+    entry(i64 %n, i64 %acc):
+        %c0 = const.i64 0
+        %done = icmp.sle %n, %c0
+        br %done, exit(), rec()
+    rec():
+        %c1 = const.i64 1
+        %n1 = sub.i64 %n, %c1
+        %a1 = add.i64 %acc, %n
+        %res = call.i64 @sum_rec(%n1, %a1)
+        ret %res
+    exit():
+        ret %acc
+    }
+    """
+    let Ok(mt) = ir.parse_module(tre_src) else { panic("tre parse") }
+    let (mt2, tst) = opt.tre_module(mt)
+    assert tst.fns_converted == 1 && tst.calls_converted == 1
+    assert ir.verify_module(mt2).is_ok()
+    // Execute 100,000 iterations live on Apple Silicon via TRE loop (0 recursion, 0 stack growth!)
+    let Ok(jtre) = pipeline.jit_exec_aarch64(mt2, "sum_rec", [100000, 0]) else { panic("tre jit") }
+    assert jtre[0] == 5000050000
+
+    // 3. Counted Loop Auto-Vectorization (`i32` 4-lane NEON main loop + scalar epilogue) on Apple Silicon JIT!
+    let vec_loop_src = """
+    module "phaseC_autovec"
+
+    fn @vec_add_i32(ptr<as0>, ptr<as0>, ptr<as0>, i64) -> (i64) cc(fast) {
+    entry(noalias ptr<as0> %dst, noalias ptr<as0> %a, noalias ptr<as0> %b, i64 %n):
+        %z = const.i64 0
+        jmp hdr(%z)
+    hdr(i64 %i):
+        %c = icmp.slt %i, %n
+        br %c, body(), exit()
+    body():
+        %c4 = const.i64 4
+        %c1 = const.i64 1
+        %off = mul.i64 %i, %c4
+        %pa = ptr_add.ptr<as0> %a, %off
+        %pb = ptr_add.ptr<as0> %b, %off
+        %pd = ptr_add.ptr<as0> %dst, %off
+        %va = load.i32 %pa
+        %vb = load.i32 %pb
+        %vs = add.i32 %va, %vb
+        store %pd, %vs
+        %i1 = add.i64 %i, %c1
+        jmp hdr(%i1)
+    exit():
+        ret %n
+    }
+
+    fn @driver(i64) -> (i64) cc(c) {
+    entry(i64 %n):
+        %a   = stack_slot.ptr<as0> 128, align 16
+        %b   = stack_slot.ptr<as0> 128, align 16
+        %dst = stack_slot.ptr<as0> 128, align 16
+        %z   = const.i64 0
+        jmp init(%z)
+    init(i64 %k):
+        %ic = icmp.slt %k, %n
+        br %ic, init_body(), run_vec()
+    init_body():
+        %c4 = const.i64 4
+        %c1 = const.i64 1
+        %c10 = const.i64 10
+        %off = mul.i64 %k, %c4
+        %pa = ptr_add.ptr<as0> %a, %off
+        %pb = ptr_add.ptr<as0> %b, %off
+        %tk = trunc.i32 %k
+        %k10 = add.i64 %k, %c10
+        %tk10 = trunc.i32 %k10
+        store %pa, %tk
+        store %pb, %tk10
+        %k1 = add.i64 %k, %c1
+        jmp init(%k1)
+    run_vec():
+        %ign = call.i64 @vec_add_i32(%dst, %a, %b, %n)
+        jmp sum(%z, %z)
+    sum(i64 %j, i64 %acc):
+        %sc = icmp.slt %j, %n
+        br %sc, sum_body(), done()
+    sum_body():
+        %s4 = const.i64 4
+        %s1 = const.i64 1
+        %soff = mul.i64 %j, %s4
+        %pd = ptr_add.ptr<as0> %dst, %soff
+        %dv = load.i32 %pd
+        %dv64 = zext.i64 %dv
+        %acc1 = add.i64 %acc, %dv64
+        %j1 = add.i64 %j, %s1
+        jmp sum(%j1, %acc1)
+    done():
+        ret %acc
+    }
+    """
+    let mv = match ir.parse_module(vec_loop_src) { Ok(v) => v, Err(e) => panic(f"autovec parse: {e}") }
+    assert ir.verify_module(mv).is_ok()
+    let (mv_opt, avst) = match opt.autovec_module(mv) { Ok(v) => v, Err(e) => panic(f"autovec err: {e}") }
+    assert avst.packs_vectorized == 1
+    assert len(mv_opt.funcs[0].blocks) == 6 // preheader + vec_hdr + vec_body + scalar_hdr + scalar_body + exit!
+
+    // Test every edge case: n = 0, 1, 3, 4, 7, 13, 16 (Oracle == Vectorized Oracle == Apple Silicon NEON JIT!)
+    let lens = [0, 1, 3, 4, 7, 13, 16]
+    var li = 0
+    while li < len(lens) {
+        let n = lens[li]
+        let ir.InterpOutcome.Returned(o0) = ir.eval_func(mv, "driver", [n], 50000) else { panic("av o0") }
+        let ir.InterpOutcome.Returned(o1) = ir.eval_func(mv_opt, "driver", [n], 50000) else { panic("av o1") }
+        let Ok(jv) = pipeline.jit_exec_aarch64(mv_opt, "driver", [n]) else { panic("av jit") }
+        assert o0[0].bits == o1[0].bits
+        assert jv[0] == o0[0].bits
+        li += 1
+    }
+}
+
+@test
+fn test_phaseC_multi_kbc_in_memory_lto_cross_module_inline_jit() {
+    let mod_a_src = """
+    module "mod_a"
+    extern fn @scale_add(i64, i64) -> (i64) cc(fast)
+
+    fn @entry_main(i64) -> (i64) cc(c) {
+    entry(i64 %x):
+        %c7 = const.i64 7
+        %r = call.i64 @scale_add(%x, %c7)
+        ret %r
+    }
+    """
+    let mod_b_src = """
+    module "mod_b"
+    fn @scale_add(i64, i64) -> (i64) cc(fast) {
+    entry(i64 %a, i64 %b):
+        %c3 = const.i64 3
+        %p = mul.i64 %a, %c3
+        %s = add.i64 %p, %b
+        ret %s
+    }
+    """
+    let Ok(ma0) = ir.parse_module(mod_a_src) else { panic("lto ma parse") }
+    let Ok(mb0) = ir.parse_module(mod_b_src) else { panic("lto mb parse") }
+    // Binary `.kbc` roundtrip before in-memory LTO!
+    let Ok(ma) = ir.decode_module(ir.encode_module(ma0)) else { panic("lto ma kbc") }
+    let Ok(mb) = ir.decode_module(ir.encode_module(mb0)) else { panic("lto mb kbc") }
+
+    let (lto_m, res_ext) = match link.merge_kir_modules_lto([ma, mb], true) {
+        Ok(v) => v
+        Err(e) => panic(f"lto merge failed: {e}")
+    }
+    assert res_ext == 1
+    assert ir.verify_module(lto_m).is_ok()
+    // Cross-module inlining MUST have eliminated OP_CALL inside `@entry_main`!
+    let em_idx = lto_m.find_func("entry_main")
+    assert em_idx >= 0
+    var has_call = false
+    var ci = 0
+    while ci < len(lto_m.funcs[em_idx].insts) {
+        if ir.inst_op(lto_m.funcs[em_idx].insts[ci]) == ir.OP_CALL { has_call = true }
+        ci += 1
+    }
+    assert !has_call
+
+    // Live Apple Silicon MAP_JIT execution of LTO whole-program binary: 14*3 + 7 == 49!
+    let Ok(got) = pipeline.jit_exec_aarch64(lto_m, "entry_main", [14]) else { panic("lto jit failed") }
+    assert got[0] == 49
+}

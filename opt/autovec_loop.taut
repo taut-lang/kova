@@ -1,0 +1,366 @@
+// opt/autovec_loop.taut — Phase C Counted Scalar Array Loop Auto-Vectorization (`i32`/`i64`/`f32`/`f64` -> `v128`)
+// Transforms canonical counted elementwise array loops (`dst[i] = a[i] op b[i]` with noalias/disjoint buffers)
+// into a native `v128` vector main loop (4-lane i32/f32 or 2-lane i64/f64) + exact scalar epilogue loop!
+// Target-independent KIR-to-KIR transform: works identically on KIR Oracle, AArch64 NEON, and x86_64 SSE!
+
+import ir
+import guard
+
+pure fn av_is_const_val(f ir.KirFunc, v Int, want Int) Bool {
+    if v < 0 || v >= len(f.insts) { return false }
+    let ins = f.insts[v]
+    ir.inst_op(ins) == ir.OP_CONST_INT && f.consts[ins.arg0 as Int] == want
+}
+
+// Match `ptr_add(base, mul(iv, stride))` OR `ptr_add(base, shl(iv, log2_stride))` where `base` is invariant (`< b1_st`)!
+pure fn av_match_indexed_ptr(f ir.KirFunc, ptr_v Int, iv Int, b1_st Int, elem_bytes Int) (Bool, Int) {
+    if ptr_v < b1_st || ptr_v >= len(f.insts) { return (false, -1) }
+    let ins = f.insts[ptr_v]
+    if ir.inst_op(ins) != ir.OP_PTR_ADD { return (false, -1) }
+    let base = ins.arg0 as Int
+    let off = ins.arg1 as Int
+    if base < 0 || base >= b1_st || off < 0 || off >= len(f.insts) { return (false, -1) }
+    let oins = f.insts[off]
+    let oop = ir.inst_op(oins)
+    if oop == ir.OP_MUL && (ir.inst_flags(oins) & ir.FLAG_OVF) == 0 {
+        if (oins.arg0 as Int) == iv && av_is_const_val(f, oins.arg1 as Int, elem_bytes) { return (true, base) }
+        if (oins.arg1 as Int) == iv && av_is_const_val(f, oins.arg0 as Int, elem_bytes) { return (true, base) }
+    } else if oop == ir.OP_SHL && (ir.inst_flags(oins) & ir.FLAG_OVF) == 0 {
+        let log2 = if elem_bytes == 4 { 2 } else if elem_bytes == 8 { 3 } else { -1 }
+        if log2 > 0 && (oins.arg0 as Int) == iv && av_is_const_val(f, oins.arg1 as Int, log2) {
+            return (true, base)
+        }
+    }
+    (false, -1)
+}
+
+// Sound disjointness check for loop vectorization: `dst` must not alias `src`!
+pure fn av_ptrs_disjoint(f ir.KirFunc, p1 Int, p2 Int) Bool {
+    if p1 == p2 { return false }
+    if p1 < 0 || p2 < 0 || p1 >= len(f.insts) || p2 >= len(f.insts) { return false }
+    let i1 = f.insts[p1]
+    let i2 = f.insts[p2]
+    let op1 = ir.inst_op(i1)
+    let op2 = ir.inst_op(i2)
+    if op1 == ir.OP_STACK_SLOT && op2 == ir.OP_STACK_SLOT { return true }
+    if op1 == ir.OP_PARAM && (ir.inst_flags(i1) & ir.FLAG_NOALIAS) != 0 { return true }
+    if op2 == ir.OP_PARAM && (ir.inst_flags(i2) & ir.FLAG_NOALIAS) != 0 { return true }
+    if (op1 == ir.OP_STACK_SLOT && op2 == ir.OP_PARAM) || (op2 == ir.OP_STACK_SLOT && op1 == ir.OP_PARAM) {
+        return true
+    }
+    false
+}
+
+// Map scalar `(op, elem_ty)` -> `(ok, is_core_v128_op, v128_op_or_intrin_id, elem_bytes, vec_lanes)`
+pure fn av_map_vector_op(op Int, flags Int, ty Int) (Bool, Bool, Int, Int, Int) {
+    if (flags & ir.FLAG_OVF) != 0 {
+        return (false, false, 0, 0, 0)
+    }
+    if ty == ir.TY_I32 {
+        match op {
+            ir.OP_ADD => (true, true, ir.OP_V128_ADD_I32, 4, 4)
+            ir.OP_MUL => (true, true, ir.OP_V128_MUL_I32, 4, 4)
+            ir.OP_SUB => (true, false, ir.INTRIN_V128_SUB_I32, 4, 4)
+            ir.OP_AND => (true, false, ir.INTRIN_V128_AND, 4, 4)
+            ir.OP_OR => (true, false, ir.INTRIN_V128_OR, 4, 4)
+            ir.OP_XOR => (true, false, ir.INTRIN_V128_XOR, 4, 4)
+            _ => (false, false, 0, 0, 0)
+        }
+    } else if ty == ir.TY_I64 {
+        match op {
+            ir.OP_ADD => (true, false, ir.INTRIN_V128_ADD_I64, 8, 2)
+            ir.OP_AND => (true, false, ir.INTRIN_V128_AND, 8, 2)
+            ir.OP_OR => (true, false, ir.INTRIN_V128_OR, 8, 2)
+            ir.OP_XOR => (true, false, ir.INTRIN_V128_XOR, 8, 2)
+            _ => (false, false, 0, 0, 0)
+        }
+    } else if ty == ir.TY_F32 {
+        match op {
+            ir.OP_FADD => (true, true, ir.OP_V128_ADD_F32, 4, 4)
+            ir.OP_FMUL => (true, false, ir.INTRIN_V128_MUL_F32, 4, 4)
+            _ => (false, false, 0, 0, 0)
+        }
+    } else if ty == ir.TY_F64 {
+        match op {
+            ir.OP_FADD => (true, false, ir.INTRIN_V128_ADD_F64, 8, 2)
+            ir.OP_FMUL => (true, false, ir.INTRIN_V128_MUL_F64, 8, 2)
+            _ => (false, false, 0, 0, 0)
+        }
+    } else {
+        (false, false, 0, 0, 0)
+    }
+}
+
+// Counted Loop Auto-Vectorizer for clean 4-block canonical loops:
+//   bb0 (preheader): ...; jmp bb1(%init_0)
+//   bb1 (hdr(i64 %i)): %c = icmp.slt %i, %n; br %c, bb2(), bb3()
+//   bb2 (body): load a[i], load b[i], op, store dst[i], %i1 = add %i, 1, jmp bb1(%i1)
+//   bb3 (exit): ret ...
+// Emits: bb0 -> bb_vhdr(%iv) -> bb_vbody (v128_load/op/v128_store, iv += VL) -> bb_shdr(%is) -> bb_sbody -> bb_exit!
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn autovec_counted_loop_func(f ir.KirFunc, inout stats AutoVecStats) ir.KirFunc {
+    if f.is_extern || len(f.blocks) != 4 {
+        return f
+    }
+    let b0 = f.blocks[0]
+    let b1 = f.blocks[1]
+    let b2 = f.blocks[2]
+    let b3 = f.blocks[3]
+    let b0_st = b0.inst_start as Int
+    let b0_ic = b0.inst_count as Int
+    let b1_st = b1.inst_start as Int
+    let b1_ic = b1.inst_count as Int
+    let b2_st = b2.inst_start as Int
+    let b2_ic = b2.inst_count as Int
+    let b3_st = b3.inst_start as Int
+    let b3_ic = b3.inst_count as Int
+    if b0_ic < 1 || b1_ic < 2 || b2_ic < 5 || b3_ic < 1 {
+        return f
+    }
+    if (b1.param_count as Int) != 1 || (b2.param_count as Int) != 0 || (b3.param_count as Int) != 0 {
+        return f
+    }
+    // Check bb0 ends with `jmp bb1(%init)` where `%init` is const 0 (i64)
+    let b0_term = f.insts[b0_st + b0_ic - 1]
+    if ir.inst_op(b0_term) != ir.OP_JMP || ir.inst_extra(b0_term) != 1 || (b0_term.arg1 as Int) != 1 {
+        return f
+    }
+    let init_v = f.arg_pool[b0_term.arg0 as Int] as Int
+    if !av_is_const_val(f, init_v, 0) {
+        return f
+    }
+    // Check bb1: param `%i: i64`, `%cmp = icmp.slt %i, %n`, `br %cmp, bb2(), bb3()`
+    let iv = b1_st
+    if ir.inst_ty(f.insts[iv]) != ir.TY_I64 { return f }
+    let b1_term = f.insts[b1_st + b1_ic - 1]
+    if ir.inst_op(b1_term) != ir.OP_BR { return f }
+    let bp1 = b1_term.arg1 as Int
+    if (f.arg_pool[bp1] as Int) != 2 || (f.arg_pool[bp1 + 3] as Int) != 3 { return f }
+    if (f.arg_pool[bp1 + 2] as Int) != 0 || (f.arg_pool[bp1 + 5] as Int) != 0 { return f }
+    let cmp_v = b1_term.arg0 as Int
+    if cmp_v < b1_st || cmp_v >= b1_st + b1_ic { return f }
+    let cmp_ins = f.insts[cmp_v]
+    if ir.inst_op(cmp_ins) != ir.OP_ICMP || ir.inst_extra(cmp_ins) != ir.ICMP_SLT { return f }
+    if (cmp_ins.arg0 as Int) != iv { return f }
+    let n_v = cmp_ins.arg1 as Int
+    if n_v < 0 || n_v >= b1_st { return f }
+
+    // Check bb2 ends with `jmp bb1(%inext)` where `%inext = add %i, 1`
+    let b2_term = f.insts[b2_st + b2_ic - 1]
+    if ir.inst_op(b2_term) != ir.OP_JMP || ir.inst_extra(b2_term) != 1 || (b2_term.arg1 as Int) != 1 {
+        return f
+    }
+    let inext_v = f.arg_pool[b2_term.arg0 as Int] as Int
+    if inext_v < b2_st || inext_v >= b2_st + b2_ic { return f }
+    let inc_ins = f.insts[inext_v]
+    if ir.inst_op(inc_ins) != ir.OP_ADD { return f }
+    let step_ok = ((inc_ins.arg0 as Int) == iv && av_is_const_val(f, inc_ins.arg1 as Int, 1))
+        || ((inc_ins.arg1 as Int) == iv && av_is_const_val(f, inc_ins.arg0 as Int, 1))
+    if !step_ok { return f }
+
+    // Scan bb2 for the unique `OP_STORE(pdst, vres)` where `vres = op(load(pa), load(pb))`
+    var store_idx = -1
+    var store_cnt = 0
+    var side_eff = false
+    var k = 0
+    while k < b2_ic - 1 {
+        let idx = b2_st + k
+        let op = ir.inst_op(f.insts[idx])
+        if op == ir.OP_STORE {
+            store_idx = idx
+            store_cnt += 1
+        } else if op == ir.OP_CALL || op == ir.OP_CALL_INDIRECT || op == ir.OP_ATOMIC_STORE
+            || op == ir.OP_ATOMIC_ADD || op == ir.OP_ATOMIC_CAS || op == ir.OP_INTRIN
+            || op == ir.OP_TRAP || op == ir.OP_ASSUME || op == ir.OP_ASSERT
+        {
+            side_eff = true
+        }
+        k += 1
+    }
+    if side_eff || store_cnt != 1 || store_idx < 0 { return f }
+    let st_ins = f.insts[store_idx]
+    let pdst_v = st_ins.arg0 as Int
+    let vres_v = st_ins.arg1 as Int
+    if vres_v < b2_st || vres_v >= b2_st + b2_ic { return f }
+    let op_ins = f.insts[vres_v]
+    let elem_ty = ir.inst_ty(op_ins)
+    let (
+        v_ok,
+        is_core_vop,
+        vop_id,
+        elem_bytes,
+        vl
+    ) = av_map_vector_op(ir.inst_op(op_ins), ir.inst_flags(op_ins), elem_ty)
+    if !v_ok { return f }
+
+    let (d_ok, base_dst) = av_match_indexed_ptr(f, pdst_v, iv, b1_st, elem_bytes)
+    if !d_ok { return f }
+    let la_v = op_ins.arg0 as Int
+    let lb_v = op_ins.arg1 as Int
+    if la_v < b2_st || la_v >= b2_st + b2_ic || lb_v < b2_st || lb_v >= b2_st + b2_ic { return f }
+    let la_ins = f.insts[la_v]
+    let lb_ins = f.insts[lb_v]
+    if ir.inst_op(la_ins) != ir.OP_LOAD || ir.inst_op(lb_ins) != ir.OP_LOAD { return f }
+    if ir.inst_ty(la_ins) != elem_ty || ir.inst_ty(lb_ins) != elem_ty { return f }
+    let (a_ok, base_a) = av_match_indexed_ptr(f, la_ins.arg0 as Int, iv, b1_st, elem_bytes)
+    let (b_ok, base_b) = av_match_indexed_ptr(f, lb_ins.arg0 as Int, iv, b1_st, elem_bytes)
+    if !a_ok || !b_ok { return f }
+    if !av_ptrs_disjoint(f, base_dst, base_a) || !av_ptrs_disjoint(f, base_dst, base_b) { return f }
+
+    // Ensure exit block bb3 does not reference any value defined inside bb1/bb2!
+    var ek = 0
+    while ek < b3_ic {
+        let eins = f.insts[b3_st + ek]
+        let eop = ir.inst_op(eins)
+        if ir.is_binary_val_op(eop) && ((eins.arg0 as Int) >= b1_st || (eins.arg1 as Int) >= b1_st) { return f }
+        if ir.is_unary_val_op(eop) && (eins.arg0 as Int) >= b1_st { return f }
+        if ir.is_pool_args_op(eop) {
+            var ai = 0
+            while ai < (eins.arg1 as Int) {
+                let av = f.arg_pool[(eins.arg0 as Int) + ai] as Int
+                if av >= b1_st && av < b3_st { return f }
+                ai += 1
+            }
+        }
+        ek += 1
+    }
+
+    // Build transformed 6-block function:
+    //   bb0: original preheader + vector constants (`c_vl`, `c_eb`) -> jmp bb1(0)
+    //   bb1 (vec_hdr(i64 %iv)): %iv_end = add %iv, VL; %vcmp = icmp.sle %iv_end, %n; br %vcmp, bb2(), bb3(%iv)
+    //   bb2 (vec_body): byte_off = mul %iv, elem_bytes; v128_load a, b; v128_op; v128_store dst; jmp bb1(%iv_end)
+    //   bb3 (scalar_hdr(i64 %is)): %scmp = icmp.slt %is, %n; br %scmp, bb4(), bb5()
+    //   bb4 (scalar_body): scalar load a, b, op, store dst, %is1 = add %is, 1; jmp bb3(%is1)
+    //   bb5 (exit): original bb3!
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+
+    // bb0: copy all bb0 insts except terminator, add c_vl / c_eb / c_1, then jmp bb1(%init)
+    var b0_ptys List[Int32] = []
+    var p = 0
+    while p < (b0.param_count as Int) {
+        b0_ptys.push(ir.inst_ty(f.insts[b0_st + p]) as Int32)
+        p += 1
+    }
+    discard out.add_block(b0_ptys)
+    var k0 = b0.param_count as Int
+    while k0 < b0_ic - 1 {
+        let ins0 = f.insts[b0_st + k0]
+        if ir.is_pool_args_op(ir.inst_op(ins0)) {
+            var cp List[Int32] = []
+            var ai = 0
+            while ai < (ins0.arg1 as Int) {
+                cp.push(f.arg_pool[(ins0.arg0 as Int) + ai])
+                ai += 1
+            }
+            let np = out.push_args(cp)
+            discard out.emit(ir.make_inst(ir.inst_op(ins0), ir.inst_flags(ins0), ir.inst_ty(ins0), ir.inst_extra(ins0), np, ins0.arg1 as Int))
+        } else {
+            discard out.emit(ins0)
+        }
+        k0 += 1
+    }
+    let c_vl_i = out.add_const(vl)
+    let c_vl = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, c_vl_i, 0))
+    let c_eb_i = out.add_const(elem_bytes)
+    let c_eb = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, c_eb_i, 0))
+    let c_one_i = out.add_const(1)
+    let c_one = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, c_one_i, 0))
+    let c_neg1_i = out.add_const(-1)
+    let c_neg1 = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, c_neg1_i, 0))
+    // Overflow-proof vector trip limit for ALL 64-bit signed `n`: `v_lim = (n >= VL) ? (n - VL) : -1`
+    let has_vec_trip = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SGE, n_v, c_vl))
+    let n_minus_vl = out.emit(ir.make_inst(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, n_v, c_vl))
+    let v_lim = out.emit(ir.make_inst(
+            ir.OP_SELECT, ir.FLAG_NONE, ir.TY_I64, 0, out.push_args([has_vec_trip as Int32, n_minus_vl as Int32, c_neg1 as Int32]), 3
+    ))
+    let p_init = out.push_args([init_v as Int32])
+    discard out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, 1, p_init, 1))
+
+    // bb1: vector header (`v_iv <= v_lim` guarantees `v_iv + VL <= n` without any signed wrap!)
+    discard out.add_block([ir.TY_I64 as Int32])
+    let v_iv = out.blocks[1].inst_start as Int
+    let v_cmp = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SLE, v_iv, v_lim))
+    let p_to_s = out.push_args([v_iv as Int32])
+    let bp_v = out.push_args([2i32, 0i32, 0i32, 3i32, p_to_s as Int32, 1i32])
+    discard out.emit(ir.make_inst(ir.OP_BR, ir.FLAG_NONE, ir.TY_VOID, 0, v_cmp, bp_v))
+
+    // bb2: vector body
+    discard out.add_block([])
+    let v_boff = out.emit(ir.make_inst(ir.OP_MUL, ir.FLAG_WRAP, ir.TY_I64, 0, v_iv, c_eb))
+    let v_pa = out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.inst_ty(f.insts[base_a]), 0, base_a, v_boff))
+    let v_pb = out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.inst_ty(f.insts[base_b]), 0, base_b, v_boff))
+    let v_pd = out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.inst_ty(f.insts[base_dst]), 0, base_dst, v_boff))
+    let va_ld = out.emit(ir.make_inst(ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_LOAD, out.push_args([v_pa as Int32]), 1))
+    let vb_ld = out.emit(ir.make_inst(ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_LOAD, out.push_args([v_pb as Int32]), 1))
+    let vop_u16 = vop_id & 65535
+    let v_res = if is_core_vop {
+        out.emit(ir.make_inst(vop_u16, ir.FLAG_NONE, ir.TY_V128, 0, va_ld, vb_ld))
+    } else {
+        out.emit(ir.make_inst(ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, vop_u16, out.push_args([va_ld as Int32, vb_ld as Int32]), 2))
+    }
+    discard out.emit(ir.make_inst(ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_VOID, ir.INTRIN_V128_STORE, out.push_args([v_pd as Int32, v_res as Int32]), 2))
+    let v_end = out.emit(ir.make_inst(ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, v_iv, c_vl))
+    discard out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, 1, out.push_args([v_end as Int32]), 1))
+
+    // bb3: scalar epilogue header
+    discard out.add_block([ir.TY_I64 as Int32])
+    let s_iv = out.blocks[3].inst_start as Int
+    let s_cmp = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SLT, s_iv, n_v))
+    let bp_s = out.push_args([4i32, 0i32, 0i32, 5i32, 0i32, 0i32])
+    discard out.emit(ir.make_inst(ir.OP_BR, ir.FLAG_NONE, ir.TY_VOID, 0, s_cmp, bp_s))
+
+    // bb4: scalar epilogue body
+    discard out.add_block([])
+    let s_boff = out.emit(ir.make_inst(ir.OP_MUL, ir.FLAG_WRAP, ir.TY_I64, 0, s_iv, c_eb))
+    let s_pa = out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.inst_ty(f.insts[base_a]), 0, base_a, s_boff))
+    let s_pb = out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.inst_ty(f.insts[base_b]), 0, base_b, s_boff))
+    let s_pd = out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.inst_ty(f.insts[base_dst]), 0, base_dst, s_boff))
+    let sa_ld = out.emit(ir.make_inst(ir.OP_LOAD, ir.FLAG_NONE, elem_ty, 0, s_pa, 0))
+    let sb_ld = out.emit(ir.make_inst(ir.OP_LOAD, ir.FLAG_NONE, elem_ty, 0, s_pb, 0))
+    let s_res = out.emit(ir.make_inst(ir.inst_op(op_ins), ir.inst_flags(op_ins), elem_ty, ir.inst_extra(op_ins), sa_ld, sb_ld))
+    discard out.emit(ir.make_inst(ir.OP_STORE, ir.FLAG_NONE, ir.TY_VOID, 0, s_pd, s_res))
+    let s_next = out.emit(ir.make_inst(ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, s_iv, c_one))
+    discard out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, 3, out.push_args([s_next as Int32]), 1))
+
+    // bb5: exit block (copy original bb3)
+    discard out.add_block([])
+    var remap3 = List.filled(len(f.insts), -1i32)
+    var r0 = 0
+    while r0 < b0_ic - 1 {
+        remap3[b0_st + r0] = (b0_st + r0) as Int32
+        r0 += 1
+    }
+    var k3 = 0
+    while k3 < b3_ic {
+        let ins3 = f.insts[b3_st + k3]
+        let op3 = ir.inst_op(ins3)
+        let fl3 = ir.inst_flags(ins3)
+        let ty3 = ir.inst_ty(ins3)
+        let ex3 = ir.inst_extra(ins3)
+        let a0 = ins3.arg0 as Int
+        let a1 = ins3.arg1 as Int
+        let nid = if ir.is_binary_val_op(op3) {
+            out.emit(ir.make_inst(op3, fl3, ty3, ex3, remap_val(remap3, a0), remap_val(remap3, a1)))
+        } else if ir.is_unary_val_op(op3) {
+            out.emit(ir.make_inst(op3, fl3, ty3, ex3, remap_val(remap3, a0), a1))
+        } else if ir.is_pool_args_op(op3) {
+            var na List[Int32] = []
+            var ai = 0
+            while ai < a1 {
+                na.push(remap_val(remap3, f.arg_pool[a0 + ai] as Int) as Int32)
+                ai += 1
+            }
+            out.emit(ir.make_inst(op3, fl3, ty3, ex3, out.push_args(na), a1))
+        } else {
+            out.emit(ins3)
+        }
+        remap3[b3_st + k3] = nid as Int32
+        k3 += 1
+    }
+
+    stats.packs_vectorized += 1
+    stats.scalar_ops_saved += vl - 1
+    out
+}
