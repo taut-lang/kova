@@ -28,9 +28,9 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ---
 
-## 当前实现状态（`kova 1.3.0` — Phase 0–E 全栈完结：4 层 ISA 扩展 + 正交 ABI + 3 档跨语言形式化校验 + 生产级共享库/重定位/展开）
+## 当前实现状态（`kova 1.3.1` — Phase 0–E 全栈完结 + AArch64/中端深度优化：4 层 ISA 扩展 + 正交 ABI + 3 档跨语言形式化校验）
 
-> **全仓库已验证（100% 纯 Taut 零 C 垫片）**：`19,796` 条编译期形式化证明全绿（`19,179 L0-fast + 617 L1-SMT`），热缓存 `taut check --tests main.taut` 仅 **`0.72 s`**（较 `v1.2.0` 的 `2.20 s` **提速 3.06×**）；**`1,740/1,740` 条全 5 架构编码器（含 NEON/AES/SHA256/CRC32/DotProd、RV64 Zba/Zbb/Zbc/Zbs/Zkn/RVV 1.0、Xtensa MAC16/ESP32-S3 PIE）与规则证明器定理通过独立 Lean 4 内核机检**（[`scripts/verify_lean4.py`](scripts/verify_lean4.py)，`0 sorry`、`0` 非法公理）；**`84/84` AOT 零泄漏测试（全部 `live=0`）、`84/84` ASan+UBSan 全绿与 `84/84` `--backend kova` 自编译测试全绿**；Stage-1 Kova 自编译 `main.taut`（1,399 函数、11.78 MB KIR）直出 **`1.85 MB`**（比 LLVM `-O2` 的 `3.90 MB` **小 2.10×**）且 `verify-rules` 证书 SHA-256 比特一致；`libkova.dylib` 严格 12 个 `_kova_*` 导出、**0 个 `_taut_*` 符号泄漏**；全仓严格拓扑无环 DAG（`0` `opt → target` / `ir → target` / `ir → verify` 泄漏）。
+> **全仓库已验证（100% 纯 Taut 零 C 垫片）**：`20,016` 条编译期形式化证明全绿（`19,387 L0-fast + 629 L1-SMT`），热缓存 `taut check --tests main.taut` 仅 **`0.28 s`**；**`1,740/1,740` 条全 5 架构编码器与规则证明器定理通过独立 Lean 4 内核机检**（[`scripts/verify_lean4.py`](scripts/verify_lean4.py)，`0 sorry`、`0` 非法公理）；**`15/15` 条 QF_BV 规则证明（1,602 穷举用例 + Z3 5/5 2⁶⁴ 复验）**；**`85/85` AOT 零泄漏测试（全部 `live=0`）、`85/85` ASan+UBSan 全绿与 `85/85` `--backend kova` 自编译测试全绿**；Stage-1 Kova `-O3` 自编译 `main.taut`（1,404 函数、12.02 MB KIR）直出 **`1.90 MB`**（比 LLVM `-O2` 的 `3.93 MB` **小 2.07×**）且 `verify-rules` 证书 SHA-256 比特一致；`libkova.dylib` 严格 12 个 `_kova_*` 导出（支持 `opt_level=4` `-O3`）、**0 个 `_taut_*` 符号泄漏**；全仓严格拓扑无环 DAG（`0` `opt → target` / `ir → target` / `ir → verify` 泄漏）。
 
 ### Apple Silicon ARM64 实测基准对比（`Kova v1.3.0` vs `v1.2.0` vs LLVM `-O2`）
 
