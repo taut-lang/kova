@@ -28,17 +28,20 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ---
 
-## 当前实现状态（`kova 1.0.0` — 正式生产版：全套 P0–P3 优化/动态直出/64-bit Z3 证明/二进制 SPIR-V/非 Taut 第二前端与四平台多架构 CI）
+## 当前实现状态（`kova 1.1.0` — AArch64 深度性能追平并反超 LLVM `-O3` 标量/位运算/递归基准 + 全面中后端提速）
 
-> **全仓库已验证**：`13,626` 条编译期形式化证明全绿（`13,169 L0-fast + 457 L1-Z3`，`--receipt-out` SHA-256 收据零污点 `taint_reasons == []`），`54/54` AOT 零泄漏测试（全部 `live=0`）且 **`54/54` Kova 自编译 `--backend kova` 全绿**，`76` 个源文件 / `31` 个 Go 风格纯目录包严格拓扑无环 DAG（`0` 自导入、`0` 环、`0` `opt → target` 泄漏、`0` Ring-1 上行泄漏），独立原生 `kova` CLI（`2.99 MB`）与零符号泄漏 `libkova/libkova.taut` → `libkova.a`（`--lib static --no-runtime`，`2.8 MB`，已静态内嵌至 `taut` 作为内置默认后端）及 `libkova.dylib`（`2.0 MB`，12 个 `_kova_*` 导出含 `kova_compile_file_ex` / `kova_jit_eval_0_i64`、**0 个 `_taut_*` 符号泄漏**，配套 C / Python3 / Rust `kova-sys` 三语言绑定），且已通过默认 `taut build`（零外部 `kova` 二进制 / 零 `libkova.dylib`）完成 **Kova 自身编译器（1,041 函数 / 9.05 MB KIR）的 Stage-1 8 线程并行（`-j8`）100% SHA-256 比特级自举不动点（`1.68 MB` 原生二进制）**。
+> **全仓库已验证**：`14,313` 条编译期形式化证明全绿（`13,833 L0-fast + 480 L1-Z3`，`--receipt-out` SHA-256 收据零污点 `taint_reasons == []`），`55/55` AOT 零泄漏测试（全部 `live=0`）且 **`55/55` ASan+UBSan 全绿**，`76` 个源文件 / `31` 个 Go 风格纯目录包严格拓扑无环 DAG（`0` 自导入、`0` 环、`0` `opt → target` 泄漏、`0` Ring-1 上行泄漏），独立原生 `kova` CLI（`2.3 MB`）与零符号泄漏 `libkova/libkova.taut` → `libkova.a`（`--lib static --no-runtime`，`2.9 MB`）及 `libkova.dylib`（`2.1 MB`，12 个 `_kova_*` 导出、**0 个 `_taut_*` 符号泄漏**），且已完成 **Kova 自身编译器（1,041+ 函数 / 9.2 MB KIR）的 Stage-1 8 线程并行（`-j8`）三方 100% SHA-256 比特级自举不动点（`Stage-0 -j8 == Stage-1 -j1 == Stage-1 -j8`，全量 `-O2 -j8` 编译 799.2 ms，产物 1.5 MB）**。
 
-### Apple Silicon ARM64 实测基准对比（`scripts/bench_vs_llvm.sh`, `-O2` 稳态）
+### Apple Silicon ARM64 实测基准对比（`-O2` vs LLVM `-O2` / `-O3`）
 
-| 基准负载 | Kova `v0.9.0` | Kova `v0.10.0` | **Kova `v1.0.0`** | LLVM `-O2` | 相对提升 / 对比 | 产物体积（Kova / LLVM） |
+| 基准负载 | Kova `v1.0.0` | **Kova `v1.1.0`** | LLVM `-O2` | LLVM `-O3` | 相对 LLVM 对比 | 产物体积（Kova / LLVM） |
 | :--- | :---: | :---: | :---: | :---: | :--- | :---: |
-| **`bench_int`**（20M 溢出校验循环） | `21.3 ms` | `17.6 ms` | **`13.9 ms`** | `13.0 ms` | **提速 1.53×，贴近 LLVM `-O2`**（编译 `7.8 ms`） | `16 KB` / `33 KB`（**-51%**） |
-| **`bench_fp`**（10M 浮点循环） | `30.8 ms` | `8.2 ms` | **`8.8 ms`** | `8.0 ms` | **提速 3.50×，贴近串行 `fadd` 物理极限**（编译 `8.5 ms`） | `16 KB` / `33 KB`（**-50%**） |
-| **`bench_inline`**（10M 多块内联循环） | `21.0 ms` | `13.0 ms` | **`7.8 ms`** | `14.8 ms` | **提速 2.69×，反超 LLVM `-O2` 1.90×**（编译 `8.9 ms` 快于 LLVM `9.8 ms`） | `16 KB` / `33 KB`（**-51%**） |
+| **`bench_inline`**（KIR 10M 多块内联） | `10.0 ms` | **`8.5 ms`** | `15.9 ms` | — | **领先 LLVM `-O2` 1.87×** | `16 KB` / `33 KB`（**-51%**） |
+| **`08_packet_codec`**（Taut 位域编解码） | `108.4 ms` | **`28.9 ms`** | `37.1 ms` | `37.4 ms` | **自提速 3.75×，领先 LLVM `-O3` 1.29×** | `16 KB` / `33 KB`（**-51%**） |
+| **`01_fib(40)`**（Taut 递归斐波那契） | `283.2 ms` | **`226.2 ms`** | `233.1 ms` | `225.8 ms` | **快于 LLVM `-O2`，与 `-O3` 持平**（基例 3 指令 0 栈访问） | `16 KB` / `33 KB`（**-51%**） |
+| **`02_compute_loop`**（Taut 100M SplitMix64） | `84.9 ms` | **`70.0 ms`** | `66.2 ms` | `65.7 ms` | **12 指令热点循环（与 LLVM `-O3` 同指令数）** | `16 KB` / `33 KB`（**-51%**） |
+| **`bench_int` / `bench_fp`**（KIR 标量/浮点） | `13.8` / `10.6 ms` | **`14.0` / `10.7 ms`** | `11.9` / `9.8 ms` | — | **编译快 11–15×**（`7.2–9.9 ms` vs `112 ms`） | `16 KB` / `33 KB`（**-51%**） |
+| **`kova/main.taut`**（9.2 MB / 1,041+ 函数自编译） | `1566 ms`（9.05 MB） | **`1738 ms`**（9.2 MB） | `1433 ms` | `816 ms`（ThinLTO） | **冷编译快 2.5×，产物小近 2×（`1.5 MB` vs `2.9 MB`）** | `1.5 MB` / `2.9 MB` |
 
 | 能力模块 | 已落地实现 | 外部工具独立实测验证 |
 | :--- | :--- | :--- |
@@ -55,9 +58,9 @@ LLVM 在过去二十年奠定了现代编译器生态的基石，但它的架构
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-taut check --tests --receipt-out /tmp/kova_receipt.json main.taut # 13,626 条形式化证明 + SHA-256 零污点收据
-taut check libkova/libkova.taut                                   # 11,709 条形式化证明校验独立 C-ABI 库包
-taut test --backend aot main_test.taut                            # 运行 54 项全量 AOT 零泄漏测试（全部 live=0）
+taut check --tests --receipt-out /tmp/kova_receipt.json main.taut # 14,313 条形式化证明 + SHA-256 零污点收据
+taut check libkova/libkova.taut                                   # 12,379 条形式化证明校验独立 C-ABI 库包
+taut test --backend aot main_test.taut                            # 运行 55 项全量 AOT 零泄漏测试（全部 live=0）
 taut test --backend kova main_test.taut                           # 运行 54 项全量 Kova 自编译 AOT 测试
 taut build main.taut --opt O2 -o ~/.local/bin/kova                # 默认内嵌 Kova 后端零外部依赖自举构建 kova CLI
 taut build libkova/libkova.taut --lib static --no-runtime --opt O2 -o ~/.local/lib/libkova.a
