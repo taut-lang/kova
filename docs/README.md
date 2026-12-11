@@ -28,7 +28,7 @@
 | `06` | [06-language-landscape-and-boundaries.md](06-language-landscape-and-boundaries.md) | **现代语言全景与三圈层边界**：防过度拟合、Ring 1/2/3 准入准则 |
 | `07` | [07-taut-synergy-and-self-hosting.md](07-taut-synergy-and-self-hosting.md) | **与 Taut 双向赋能与自举落地**：防腐隔离、形式化赋能、纯 Taut 实现与 Stage-0/Stage-1 比特级自举 |
 | `08` | [08-cross-compilation-and-linking.md](08-cross-compilation-and-linking.md) | **零配置跨平台编译与 `kova-link`**：`.ktpk` × `.kplat`、内存直通静态/动态链接与 `kova-builtins.kbc` |
-| `10` | [10-per-layer-formal-verification.md](10-per-layer-formal-verification.md) | **逐层形式化验证与 `kova check`**：三轨分层验证、Lean 4 1,744 定理、Alive2 `QF_BV` 与三档跨语言 UB 审计 |
+| `10` | [10-per-layer-formal-verification.md](10-per-layer-formal-verification.md) | **逐层形式化验证与 `kova check`**：三轨分层验证、Lean 4 2,077 定理（8 模块）、多块内存 Alive2 `QF_ABV` 与三档跨语言 UB 审计 |
 | `11` | [11-isa-extensions-and-intrinsics.md](11-isa-extensions-and-intrinsics.md) | **ISA 扩展、便携原语与正交 ABI**：4 层 ISA 扩展、`OP_INTRIN`/`OP_TARGET_OP`/`@target_dispatch` 与 `ctx(0..3)`/`preserve(most|all)` |
 
 ---

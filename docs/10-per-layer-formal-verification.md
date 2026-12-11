@@ -41,7 +41,7 @@
 2. **`.kisa` 中对物理硬件 ISA 的语义规格转录本身**（由 `kova-tck` 在真机 / QEMU / 官方 ISA 规范测试套上持续差分对齐）；
 3. **零行 C 胶水**：底层 OS 内存与参数适配已全部收口为 100% 纯 Taut `@target` PAL（[cli_os.taut](../cli_os.taut)、[backend/pipeline/jit_pal.taut](../backend/pipeline/jit_pal.taut)），其余仅剩 OS 系统调用边界与物理硅片本身。
 
-> **当前 `v1.3.4` 实测基线**：`20,337` 条 Taut 编译期证明（`taint_reasons == []`）、`1,744 / 1,744` 条独立 **Lean 4** 编码器与证明器机检定理（`0 sorry`）、`15/15` 条 QF_BV 规则 + Z3 `5/5` `2⁶⁴` 定理、以及 `87/87` AOT / ASan+UBSan / `--backend kova` 零泄漏测试全部绿灯。
+> **当前最新实测基线**：`21,399` 条 Taut 编译期证明（`taint_reasons == []`）、`2,077 / 2,077` 条独立 **Lean 4** 机检定理（覆盖全部 6 架构编码器含 ARM32 Thumb-2 + 规则证明器 + `ir/abstract_proofs.taut` 抽象域/对齐定理，`0 sorry`、`0` 非健全公理）、`18/18` 条 Z3 `2⁶⁴` 定理（10 组 50+ Track-B 规则 + 3 组负对照 + 5 组多基本块双数组 `QF_ABV` 内存 Alive2 TV）、`89/89` 单元测试，以及 5 套行业级验证（`abi-cafe` 103/103、Csmith/YARPGen 120/120 + 20 Live Z3 TV、Berkeley TestFloat 2,165/2,165 位精确 IEEE-754、Wasmtime 36/36 + Apple `xcrun metal` AIR）。
 
 ---
 

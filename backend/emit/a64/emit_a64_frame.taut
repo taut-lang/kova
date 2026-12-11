@@ -1,0 +1,837 @@
+// backend/emit/a64/emit_a64_frame.taut — AArch64 stack/SP helpers, shrink-wrapping, prologue/epilogue & FP ops
+
+import ir
+import target
+import target.aarch64
+import backend.mir
+
+const FIX_B      Int = 1
+const FIX_CBNZ   Int = 2
+const FIX_BL     Int = 3
+const FIX_TAIL   Int = 4
+const FIX_B_COND Int = 5
+const FIX_JTABLE Int = 6
+const FIX_ADR_FN Int = 7
+const FIX_CBZ    Int = 8
+const FIX_CBZ_W  Int = 9
+
+record PatchSite {
+    byte_off Int
+    kind     Int
+    target   Int // block_id (intra-fn) or fn_idx (inter-fn)
+    reg      Int // rt for CBNZ
+}
+
+pure fn clamp_reg5(r Int) aarch64.Reg5 {
+    if r >= 0 && r <= 31 { r } else { 0 }
+}
+
+pure fn clamp_sh6(s Int) Int
+    ensures 0 <= result && result <= 63
+{
+    if s >= 0 && s <= 63 { s } else { 0 }
+}
+
+pure fn align16(v Int) Int {
+    let rem = v % 16
+    if rem == 0 { v } else { v + (16 - rem) }
+}
+
+pure fn emit_u32(inout code Bytes, w UInt32) {
+    code.push_u32_le(w as Int)
+}
+
+pure fn emit_mov_imm64(inout code Bytes, rd aarch64.Reg5, val Int) {
+    if val >= 0 && val <= 65535 {
+        emit_u32(code, aarch64.enc_movz_x(rd, val, 0))
+        return
+    }
+    if val < 0 && val >= -65536 {
+        let inv = (~val) & 65535
+        emit_u32(code, aarch64.enc_movn_x(rd, inv, 0))
+        return
+    }
+    let c0 = val & 65535
+    let c1 = (val >> 16) & 65535
+    let c2 = (val >> 32) & 65535
+    let c3 = (val >> 48) & 65535
+    emit_u32(code, aarch64.enc_movz_x(rd, c0, 0))
+    if c1 != 0 { emit_u32(code, aarch64.enc_movk_x(rd, c1, 1)) }
+    if c2 != 0 { emit_u32(code, aarch64.enc_movk_x(rd, c2, 2)) }
+    if c3 != 0 { emit_u32(code, aarch64.enc_movk_x(rd, c3, 3)) }
+}
+
+pure fn emit_sp_adjust(inout code Bytes, frame_size Int, is_sub Bool) {
+    if frame_size <= 0 { return }
+    if frame_size <= 4095 {
+        if is_sub {
+            emit_u32(code, aarch64.enc_sub_imm_x(31, 31, frame_size))
+        } else {
+            emit_u32(code, aarch64.enc_add_imm_x(31, 31, frame_size))
+        }
+    } else {
+        // Materialize large frame_size in x16 and adjust SP in chunks of 4080
+        var rem = frame_size
+        while rem > 0 {
+            let step = if rem > 4080 { 4080 } else { rem }
+            if is_sub {
+                emit_u32(code, aarch64.enc_sub_imm_x(31, 31, step))
+            } else {
+                emit_u32(code, aarch64.enc_add_imm_x(31, 31, step))
+            }
+            rem -= step
+        }
+    }
+}
+
+pure fn emit_sp_load_x(inout code Bytes, rt aarch64.Reg5, byte_off Int) {
+    let slot = byte_off / 8
+    if byte_off >= 0 && (byte_off % 8) == 0 && slot <= 4095 {
+        emit_u32(code, aarch64.enc_ldr_x(rt, 31, slot))
+    } else {
+        // Zero-scratch-clobber large SP load: compute sp + byte_off directly in rt!
+        emit_mov_imm64(code, rt, byte_off)
+        emit_u32(code, aarch64.enc_add_sp_uxtx(rt, rt))
+        emit_u32(code, aarch64.enc_ldr_x(rt, rt, 0))
+    }
+}
+
+pure fn emit_sp_store_x(inout code Bytes, rt aarch64.Reg5, byte_off Int) {
+    let slot = byte_off / 8
+    if byte_off >= 0 && (byte_off % 8) == 0 && slot <= 4095 {
+        emit_u32(code, aarch64.enc_str_x(rt, 31, slot))
+    } else {
+        // Zero-scratch-clobber large SP store: temporarily preserve addr_r on stack.
+        let addr_r = if rt == 16 { 17 } else { 16 }
+        emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+        emit_u32(code, aarch64.enc_str_x(addr_r, 31, 0))
+        emit_mov_imm64(code, addr_r, byte_off + 16)
+        emit_u32(code, aarch64.enc_add_sp_uxtx(addr_r, addr_r))
+        emit_u32(code, aarch64.enc_str_x(rt, addr_r, 0))
+        emit_u32(code, aarch64.enc_ldr_x(addr_r, 31, 0))
+        emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+    }
+}
+
+pure fn emit_sp_load_d(inout code Bytes, dt aarch64.Reg5, byte_off Int) {
+    let slot = byte_off / 8
+    if byte_off >= 0 && (byte_off % 8) == 0 && slot <= 4095 {
+        emit_u32(code, aarch64.enc_ldr_d(dt, 31, slot))
+    } else {
+        emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+        emit_u32(code, aarch64.enc_str_x(16, 31, 0))
+        emit_mov_imm64(code, 16, byte_off + 16)
+        emit_u32(code, aarch64.enc_add_sp_uxtx(16, 16))
+        emit_u32(code, aarch64.enc_ldr_d(dt, 16, 0))
+        emit_u32(code, aarch64.enc_ldr_x(16, 31, 0))
+        emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+    }
+}
+
+pure fn emit_sp_store_d(inout code Bytes, dt aarch64.Reg5, byte_off Int) {
+    let slot = byte_off / 8
+    if byte_off >= 0 && (byte_off % 8) == 0 && slot <= 4095 {
+        emit_u32(code, aarch64.enc_str_d(dt, 31, slot))
+    } else {
+        emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+        emit_u32(code, aarch64.enc_str_x(16, 31, 0))
+        emit_mov_imm64(code, 16, byte_off + 16)
+        emit_u32(code, aarch64.enc_add_sp_uxtx(16, 16))
+        emit_u32(code, aarch64.enc_str_d(dt, 16, 0))
+        emit_u32(code, aarch64.enc_ldr_x(16, 31, 0))
+        emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+    }
+}
+
+pure fn emit_sp_load_sized(inout code Bytes, rt aarch64.Reg5, byte_off Int, bw Int, is_fp Bool) {
+    if is_fp {
+        if bw == 16 {
+            emit_sp_load_q(code, rt, byte_off)
+        } else if bw == 4 {
+            let slot4 = byte_off / 4
+            if byte_off >= 0 && (byte_off % 4) == 0 && slot4 <= 4095 {
+                emit_u32(code, aarch64.enc_ldr_s(rt, 31, slot4))
+            } else {
+                emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+                emit_u32(code, aarch64.enc_str_x(16, 31, 0))
+                emit_mov_imm64(code, 16, byte_off + 16)
+                emit_u32(code, aarch64.enc_add_sp_uxtx(16, 16))
+                emit_u32(code, aarch64.enc_ldr_s(rt, 16, 0))
+                emit_u32(code, aarch64.enc_ldr_x(16, 31, 0))
+                emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+            }
+        } else {
+            emit_sp_load_d(code, rt, byte_off)
+        }
+        return
+    }
+    if bw == 4 {
+        let slot4 = byte_off / 4
+        if byte_off >= 0 && (byte_off % 4) == 0 && slot4 <= 4095 {
+            emit_u32(code, aarch64.enc_ldr_w(rt, 31, slot4))
+        } else {
+            emit_mov_imm64(code, rt, byte_off)
+            emit_u32(code, aarch64.enc_add_sp_uxtx(rt, rt))
+            emit_u32(code, aarch64.enc_ldr_w(rt, rt, 0))
+        }
+    } else if bw == 2 {
+        let slot2 = byte_off / 2
+        if byte_off >= 0 && (byte_off % 2) == 0 && slot2 <= 4095 {
+            emit_u32(code, aarch64.enc_ldrh_w(rt, 31, slot2))
+        } else {
+            emit_mov_imm64(code, rt, byte_off)
+            emit_u32(code, aarch64.enc_add_sp_uxtx(rt, rt))
+            emit_u32(code, aarch64.enc_ldrh_w(rt, rt, 0))
+        }
+    } else if bw == 1 {
+        if byte_off >= 0 && byte_off <= 4095 {
+            emit_u32(code, aarch64.enc_ldrb_w(rt, 31, byte_off))
+        } else {
+            emit_mov_imm64(code, rt, byte_off)
+            emit_u32(code, aarch64.enc_add_sp_uxtx(rt, rt))
+            emit_u32(code, aarch64.enc_ldrb_w(rt, rt, 0))
+        }
+    } else {
+        emit_sp_load_x(code, rt, byte_off)
+    }
+}
+
+pure fn emit_sp_store_sized(inout code Bytes, rt aarch64.Reg5, byte_off Int, bw Int, is_fp Bool) {
+    if is_fp {
+        if bw == 16 {
+            emit_sp_store_q(code, rt, byte_off)
+        } else if bw == 4 {
+            let slot4 = byte_off / 4
+            if byte_off >= 0 && (byte_off % 4) == 0 && slot4 <= 4095 {
+                emit_u32(code, aarch64.enc_str_s(rt, 31, slot4))
+            } else {
+                emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+                emit_u32(code, aarch64.enc_str_x(16, 31, 0))
+                emit_mov_imm64(code, 16, byte_off + 16)
+                emit_u32(code, aarch64.enc_add_sp_uxtx(16, 16))
+                emit_u32(code, aarch64.enc_str_s(rt, 16, 0))
+                emit_u32(code, aarch64.enc_ldr_x(16, 31, 0))
+                emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+            }
+        } else {
+            emit_sp_store_d(code, rt, byte_off)
+        }
+        return
+    }
+    if bw == 4 {
+        let slot4 = byte_off / 4
+        if byte_off >= 0 && (byte_off % 4) == 0 && slot4 <= 4095 {
+            emit_u32(code, aarch64.enc_str_w(rt, 31, slot4))
+        } else {
+            let addr_r = if rt == 16 { 17 } else { 16 }
+            emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+            emit_u32(code, aarch64.enc_str_x(addr_r, 31, 0))
+            emit_mov_imm64(code, addr_r, byte_off + 16)
+            emit_u32(code, aarch64.enc_add_sp_uxtx(addr_r, addr_r))
+            emit_u32(code, aarch64.enc_str_w(rt, addr_r, 0))
+            emit_u32(code, aarch64.enc_ldr_x(addr_r, 31, 0))
+            emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+        }
+    } else if bw == 2 {
+        let slot2 = byte_off / 2
+        if byte_off >= 0 && (byte_off % 2) == 0 && slot2 <= 4095 {
+            emit_u32(code, aarch64.enc_strh_w(rt, 31, slot2))
+        } else {
+            let addr_r = if rt == 16 { 17 } else { 16 }
+            emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+            emit_u32(code, aarch64.enc_str_x(addr_r, 31, 0))
+            emit_mov_imm64(code, addr_r, byte_off + 16)
+            emit_u32(code, aarch64.enc_add_sp_uxtx(addr_r, addr_r))
+            emit_u32(code, aarch64.enc_strh_w(rt, addr_r, 0))
+            emit_u32(code, aarch64.enc_ldr_x(addr_r, 31, 0))
+            emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+        }
+    } else if bw == 1 {
+        if byte_off >= 0 && byte_off <= 4095 {
+            emit_u32(code, aarch64.enc_strb_w(rt, 31, byte_off))
+        } else {
+            let addr_r = if rt == 16 { 17 } else { 16 }
+            emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+            emit_u32(code, aarch64.enc_str_x(addr_r, 31, 0))
+            emit_mov_imm64(code, addr_r, byte_off + 16)
+            emit_u32(code, aarch64.enc_add_sp_uxtx(addr_r, addr_r))
+            emit_u32(code, aarch64.enc_strb_w(rt, addr_r, 0))
+            emit_u32(code, aarch64.enc_ldr_x(addr_r, 31, 0))
+            emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+        }
+    } else {
+        emit_sp_store_x(code, rt, byte_off)
+    }
+}
+
+pure fn emit_sp_addr(inout code Bytes, rd aarch64.Reg5, byte_off Int) {
+    if byte_off >= 0 && byte_off <= 4095 {
+        emit_u32(code, aarch64.enc_add_imm_x(rd, 31, byte_off))
+    } else {
+        emit_mov_imm64(code, rd, byte_off)
+        emit_u32(code, aarch64.enc_add_sp_uxtx(rd, rd))
+    }
+}
+
+pure fn a64_op_preserves_nzcv(op Int) Bool {
+    match op {
+        target.M_NOP
+            | target.M_MOV_IMM
+            | target.M_COPY
+            | target.M_SPILL
+            | target.M_RELOAD
+            | target.M_SLOT_ADDR
+            | target.M_ADD
+            | target.M_SUB
+            | target.M_ADD_IMM
+            | target.M_SUB_IMM
+            | target.M_ALU_SHIFT
+            | target.M_ADD_SHL
+            | target.M_MUL
+            | target.M_MADD
+            | target.M_NEG
+            | target.M_AND
+            | target.M_OR
+            | target.M_XOR
+            | target.M_SHL
+            | target.M_LSHR
+            | target.M_ASHR
+            | target.M_UBFX
+            | target.M_ZEXT
+            | target.M_SEXT
+            | target.M_TRUNC
+            | target.M_LOAD
+            | target.M_STORE
+            | target.M_LOAD_IDX
+            | target.M_STORE_IDX
+            | target.M_FADD
+            | target.M_FSUB
+            | target.M_FMUL
+            | target.M_FDIV
+            | target.M_FMADD
+            | target.M_FNEG
+            | target.M_SITOFP
+            | target.M_FPTOSI
+            | target.M_FEXT
+            | target.M_FTRUNC => true
+        _ => false
+    }
+}
+
+pure fn a64_cset_reg_dead_after_selects(f mir.MirFunc, st Int, ic Int, start_k Int, c_reg Int) Bool {
+    // True iff `c_reg` is ONLY consumed as `M_SELECT.aux0` while NZCV stays intact, and is then
+    // unconditionally overwritten later in the same block before any other read, call, or exit!
+    if c_reg < 0 || c_reg >= 31 || c_reg == 16 || c_reg == 17 {
+        return false
+    }
+    var saw_select = false
+    var nzcv_live = true
+    var j = start_k
+    while j < ic {
+        let ins = f.insts[st + j]
+        let iop = ins.op as Int
+        let id = ins.dst as Int
+        let s0 = ins.src0 as Int
+        let s1 = ins.src1 as Int
+        let ia0 = ins.aux0 as Int
+        if iop == target.M_SELECT {
+            if id >= target.FPR_REG_BASE && (ins.aux1 as Int) == 128 {
+                return false
+            }
+            if s0 == c_reg || s1 == c_reg {
+                return false
+            }
+            if ia0 == c_reg {
+                if !nzcv_live {
+                    return false
+                }
+                saw_select = true
+            } else {
+                // Another `M_SELECT` clobbers NZCV via `CMP rc2, #0`; only ok if `c_reg` won't be read again!
+                if !saw_select {
+                    return false
+                }
+                nzcv_live = false
+            }
+            if id == c_reg {
+                return saw_select
+            }
+            j += 1
+            continue
+        }
+        // Any call/tailcall/ret/branch/switch/pool-arg op may read `c_reg` via arg_pool or exit the block.
+        if iop == target.M_CALL || iop == target.M_CALL_INDIRECT || iop == target.M_TAILCALL
+            || iop == target.M_RET || iop == target.M_JMP || iop == target.M_BR_NZ
+            || iop == target.M_CMP_BR || iop == target.M_CMP_IMM_BR || iop == target.M_SWITCH
+            || iop == target.M_TRAP || iop == target.M_INTRIN3 || iop == target.M_ATOMIC_CAS
+            || iop == mir.M_STACK_ARG_OUT
+        {
+            return false
+        }
+        // Any other op reading `c_reg` disqualifies eliding `cset`!
+        let reads_c = s0 == c_reg
+            || s1 == c_reg
+            || (mir.mir_has_aux0_vreg(iop) && ia0 == c_reg)
+        if reads_c {
+            return false
+        }
+        // An unconditional write to `c_reg` kills `c_reg`!
+        if id == c_reg {
+            return saw_select
+        }
+        if !a64_op_preserves_nzcv(iop) {
+            if !saw_select {
+                return false
+            }
+            nzcv_live = false
+        }
+        j += 1
+    }
+    false
+}
+
+pure fn is_true_leaf(f mir.MirFunc) Bool {
+    if f.local_stack_bytes != 0 || f.spill_slot_count != 0
+        || f.out_arg_bytes != 0 || len(f.used_callee_regs) != 0
+    {
+        return false
+    }
+    var i = 0
+    while i < len(f.insts) {
+        let op = f.insts[i].op as Int
+        match op {
+            target.M_CALL | target.M_CALL_INDIRECT | target.M_TAILCALL
+                | mir.M_STACK_ARG_IN | mir.M_STACK_ARG_OUT
+                | target.M_SLOT_ADDR | target.M_SPILL | target.M_RELOAD
+                | target.M_V128_SPLAT_I32..=target.M_V128_EXTRACT_I32 => return false
+            _ => {}
+        }
+        i += 1
+    }
+    true
+}
+
+record ShrinkWrapInfo {
+    active Bool,
+    copy_count Int,
+    cmp_arg_reg Int,
+    cmp_imm Int,
+    slow_pred Int,
+    fast_kind Int, // 1=void ret, 2=const imm_idx ret, 3=arg reg ret
+    fast_val Int,
+    fast_bb Int,
+    slow_bb Int,
+    skip_fast_bb Bool,
+}
+
+pure fn bb_has_incoming_edge(f mir.MirFunc, target_bb Int, min_src_bb Int) Bool {
+    var bi = min_src_bb
+    while bi < len(f.blocks) {
+        let blk = f.blocks[bi]
+        let b_st = blk.inst_start as Int
+        let b_cnt = blk.inst_count as Int
+        if b_cnt > 0 {
+            let term = f.insts[b_st + b_cnt - 1]
+            let top = term.op as Int
+            match top {
+                target.M_JMP => {
+                    if (term.aux0 as Int) == target_bb { return true }
+                }
+                target.M_BR_NZ => {
+                    if (term.aux0 as Int) == target_bb || (term.aux1 as Int) == target_bb {
+                        return true
+                    }
+                }
+                target.M_CMP_BR | target.M_CMP_IMM_BR => {
+                    if mir.cmp_br_bb(term.aux0 as Int) == target_bb
+                        || mir.cmp_br_bb(term.aux1 as Int) == target_bb
+                    {
+                        return true
+                    }
+                }
+                target.M_SWITCH => {
+                    let p0 = term.aux0 as Int
+                    let nc = term.aux1 as Int
+                    if (f.arg_pool[p0] as Int) == target_bb { return true }
+                    var si = 0
+                    while si < nc {
+                        if (f.arg_pool[p0 + 2 + si * 2] as Int) == target_bb { return true }
+                        si += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+        bi += 1
+    }
+    false
+}
+
+pure fn check_fast_ret_bb(
+    f mir.MirFunc,
+    cand_bb Int,
+    copy_dsts List[Int32],
+    copy_srcs List[Int32]
+) (Int, Int) {
+    let blk = f.blocks[cand_bb]
+    let st = blk.inst_start as Int
+    let ic = blk.inst_count as Int
+    if ic == 1 {
+        let r0 = f.insts[st]
+        if (r0.op as Int) == target.M_RET && (r0.aux1 as Int) == 0 {
+            return (1, 0)
+        }
+        return (0, 0)
+    }
+    if ic == 2 {
+        let i0 = f.insts[st]
+        let i1 = f.insts[st + 1]
+        if (i1.op as Int) != target.M_RET || (i1.aux1 as Int) != 1 {
+            return (0, 0)
+        }
+        let op0 = i0.op as Int
+        let d0 = i0.dst as Int
+        if d0 != 0 {
+            return (0, 0)
+        }
+        if op0 == target.M_MOV_IMM {
+            let imm_idx = i0.aux0 as Int
+            if imm_idx >= 0 && imm_idx < len(f.imms) {
+                return (2, imm_idx)
+            }
+        } else if op0 == target.M_COPY {
+            let s0 = i0.src0 as Int
+            var ci = 0
+            while ci < len(copy_dsts) {
+                if (copy_dsts[ci] as Int) == s0 {
+                    return (3, copy_srcs[ci] as Int)
+                }
+                ci += 1
+            }
+        }
+    }
+    (0, 0)
+}
+
+pure fn detect_entry_shrink_wrap(f mir.MirFunc, leaf Bool) ShrinkWrapInfo {
+    let none = ShrinkWrapInfo {
+        active = false, copy_count = 0, cmp_arg_reg = 0, cmp_imm = 0,
+        slow_pred = 0, fast_kind = 0, fast_val = 0, fast_bb = -1, slow_bb = -1, skip_fast_bb = false,
+    }
+    if leaf || len(f.blocks) < 3 {
+        return none
+    }
+    if bb_has_incoming_edge(f, 0, 0) {
+        return none
+    }
+    let b0 = f.blocks[0]
+    let st0 = b0.inst_start as Int
+    let ic0 = b0.inst_count as Int
+    if ic0 < 2 || ic0 > 9 {
+        return none
+    }
+    let term = f.insts[st0 + ic0 - 1]
+    if (term.op as Int) != target.M_CMP_IMM_BR {
+        return none
+    }
+    var copy_dsts List[Int32] = []
+    var copy_srcs List[Int32] = []
+    var k = 0
+    while k < ic0 - 1 {
+        let ci = f.insts[st0 + k]
+        if (ci.op as Int) != target.M_COPY {
+            return none
+        }
+        let d = ci.dst as Int
+        let s = ci.src0 as Int
+        if d < 8 || d > 28 || s < 0 || s > 7 {
+            return none
+        }
+        var dj = 0
+        while dj < len(copy_dsts) {
+            if (copy_dsts[dj] as Int) == d { return none }
+            dj += 1
+        }
+        copy_dsts.push(d as Int32)
+        copy_srcs.push(s as Int32)
+        k += 1
+    }
+    let cmp_rn = term.src0 as Int
+    var cmp_arg = -1
+    var ci = 0
+    while ci < len(copy_dsts) {
+        if (copy_dsts[ci] as Int) == cmp_rn {
+            cmp_arg = copy_srcs[ci] as Int
+        }
+        ci += 1
+    }
+    if cmp_arg < 0 {
+        return none
+    }
+    let t_bb = mir.cmp_br_bb(term.aux0 as Int)
+    let pred = mir.cmp_br_meta(term.aux0 as Int)
+    let f_bb = mir.cmp_br_bb(term.aux1 as Int)
+    let imm_raw = mir.cmp_imm_val(term.aux1 as Int)
+    if imm_raw < 0 || imm_raw > 4095 {
+        return none
+    }
+    if t_bb <= 0 || t_bb >= len(f.blocks) || f_bb <= 0 || f_bb >= len(f.blocks) || t_bb == f_bb {
+        return none
+    }
+    let (tk, tv) = check_fast_ret_bb(f, t_bb, copy_dsts, copy_srcs)
+    if tk != 0 {
+        let skip = !bb_has_incoming_edge(f, t_bb, 1)
+        return ShrinkWrapInfo {
+            active = true, copy_count = ic0 - 1, cmp_arg_reg = cmp_arg, cmp_imm = imm_raw,
+            slow_pred = mir.invert_icmp_pred(pred), fast_kind = tk, fast_val = tv,
+            fast_bb = t_bb, slow_bb = f_bb, skip_fast_bb = skip,
+        }
+    }
+    let (fk, fv) = check_fast_ret_bb(f, f_bb, copy_dsts, copy_srcs)
+    if fk != 0 {
+        let skip = !bb_has_incoming_edge(f, f_bb, 1)
+        return ShrinkWrapInfo {
+            active = true, copy_count = ic0 - 1, cmp_arg_reg = cmp_arg, cmp_imm = imm_raw,
+            slow_pred = pred, fast_kind = fk, fast_val = fv,
+            fast_bb = f_bb, slow_bb = t_bb, skip_fast_bb = skip,
+        }
+    }
+    none
+}
+
+pure fn a64_is_dest_foldable_op(op Int) Bool {
+    match op {
+        target.M_MOV_IMM | target.M_ADD | target.M_SUB | target.M_MUL
+            | target.M_AND | target.M_OR | target.M_XOR
+            | target.M_SHL | target.M_LSHR | target.M_ASHR
+            | target.M_ADD_IMM | target.M_SUB_IMM | target.M_ADD_OVF_IMM | target.M_SUB_OVF_IMM
+            | target.M_ADD_OVF | target.M_SUB_OVF | target.M_MUL_OVF
+            | target.M_ADD_SHL | target.M_SUB_SHL
+            | target.M_SHL_IMM | target.M_LSHR_IMM | target.M_ASHR_IMM
+            | target.M_AND_IMM | target.M_UBFX | target.M_ALU_SHIFT
+            | target.M_NEG | target.M_NEG_OVF | target.M_ICMP_SET
+            | target.M_LOAD | target.M_LOAD_IDX | target.M_SEXT | target.M_ZEXT
+            | target.M_TRUNC | target.M_SLOT_ADDR => true
+        _ => false
+    }
+}
+
+pure fn a64_is_src_foldable_op(op Int) Bool {
+    match op {
+        target.M_ADD | target.M_SUB | target.M_MUL
+            | target.M_AND | target.M_OR | target.M_XOR
+            | target.M_SHL | target.M_LSHR | target.M_ASHR
+            | target.M_ADD_IMM | target.M_SUB_IMM | target.M_ADD_OVF_IMM | target.M_SUB_OVF_IMM
+            | target.M_ADD_OVF | target.M_SUB_OVF | target.M_MUL_OVF
+            | target.M_ADD_SHL | target.M_SUB_SHL
+            | target.M_SHL_IMM | target.M_LSHR_IMM | target.M_ASHR_IMM
+            | target.M_AND_IMM | target.M_UBFX | target.M_ALU_SHIFT
+            | target.M_NEG | target.M_NEG_OVF | target.M_ICMP_SET
+            | target.M_LOAD | target.M_STORE | target.M_LOAD_IDX
+            | target.M_SEXT | target.M_ZEXT | target.M_TRUNC => true
+        _ => false
+    }
+}
+
+pure fn a64_caller_gpr_dead_before_abi_end(
+    f mir.MirFunc,
+    st Int,
+    ic Int,
+    from_k Int,
+    reg Int
+) Bool {
+    if reg < 8 || reg > 15 {
+        return false
+    }
+    var j = from_k
+    while j < ic {
+        let ins = f.insts[st + j]
+        let iop = ins.op as Int
+        match iop {
+            target.M_CALL | target.M_TAILCALL | target.M_RET => return true
+            target.M_CALL_INDIRECT => return (ins.src1 as Int) != reg
+            target.M_COPY => {
+                if (ins.src0 as Int) == reg { return false }
+                if (ins.dst as Int) == reg { return true }
+            }
+            mir.M_STACK_ARG_OUT => {
+                if (ins.src0 as Int) == reg { return false }
+            }
+            target.M_MOV_IMM | target.M_RELOAD => {
+                if (ins.dst as Int) == reg { return true }
+            }
+            _ => return false
+        }
+        j += 1
+    }
+    false
+}
+
+pure fn emit_prologue(inout code Bytes, f mir.MirFunc, is_win_arm64 Bool) {
+    let fsz = f.frame_size
+    let base = f.out_arg_bytes
+    if (f.cc == ir.CC_WIN64 || is_win_arm64) && fsz >= 4096 {
+        emit_a64_win64_stack_probe(code, fsz)
+    }
+    if base == 0 && fsz >= 16 && fsz <= 504 && (fsz % 16) == 0 {
+        let neg_slots = -(fsz / 8)
+        emit_u32(code, aarch64.enc_stp_pre_x(29, 30, 31, neg_slots))
+    } else {
+        emit_sp_adjust(code, fsz, true)
+        if base >= 0 && base <= 504 && (base % 8) == 0 {
+            emit_u32(code, aarch64.enc_stp_off_x(29, 30, 31, base / 8))
+        } else {
+            emit_sp_store_x(code, 29, base)
+            emit_sp_store_x(code, 30, base + 8)
+        }
+    }
+    // Save used callee-saved regs (paired STP for consecutive GPRs, single STR for odd/FPR)
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let raw0 = f.used_callee_regs[c] as Int
+        let off = base + 16 + c * 8
+        if c + 1 < len(f.used_callee_regs)
+            && raw0 < target.FPR_REG_BASE
+            && (f.used_callee_regs[c + 1] as Int) < target.FPR_REG_BASE
+            && raw0 != (f.used_callee_regs[c + 1] as Int)
+            && off >= 0 && off <= 504 && (off % 8) == 0
+        {
+            let raw1 = f.used_callee_regs[c + 1] as Int
+            emit_u32(code, aarch64.enc_stp_off_x(clamp_reg5(raw0), clamp_reg5(raw1), 31, off / 8))
+            c += 2
+        } else {
+            if raw0 >= target.FPR_REG_BASE {
+                emit_sp_store_d(code, clamp_reg5(raw0 - target.FPR_REG_BASE), off)
+            } else {
+                emit_sp_store_x(code, clamp_reg5(raw0), off)
+            }
+            c += 1
+        }
+    }
+}
+
+pure fn emit_epilogue(inout code Bytes, f mir.MirFunc) {
+    let fsz = f.frame_size
+    let base = f.out_arg_bytes
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let raw0 = f.used_callee_regs[c] as Int
+        let off = base + 16 + c * 8
+        if c + 1 < len(f.used_callee_regs)
+            && raw0 < target.FPR_REG_BASE
+            && (f.used_callee_regs[c + 1] as Int) < target.FPR_REG_BASE
+            && raw0 != (f.used_callee_regs[c + 1] as Int)
+            && off >= 0 && off <= 504 && (off % 8) == 0
+        {
+            let raw1 = f.used_callee_regs[c + 1] as Int
+            emit_u32(code, aarch64.enc_ldp_off_x(clamp_reg5(raw0), clamp_reg5(raw1), 31, off / 8))
+            c += 2
+        } else {
+            if raw0 >= target.FPR_REG_BASE {
+                emit_sp_load_d(code, clamp_reg5(raw0 - target.FPR_REG_BASE), off)
+            } else {
+                emit_sp_load_x(code, clamp_reg5(raw0), off)
+            }
+            c += 1
+        }
+    }
+    if base == 0 && fsz >= 16 && fsz <= 504 && (fsz % 16) == 0 {
+        emit_u32(code, aarch64.enc_ldp_post_x(29, 30, 31, fsz / 8))
+    } else {
+        if base >= 0 && base <= 504 && (base % 8) == 0 {
+            emit_u32(code, aarch64.enc_ldp_off_x(29, 30, 31, base / 8))
+        } else {
+            emit_sp_load_x(code, 29, base)
+            emit_sp_load_x(code, 30, base + 8)
+        }
+        emit_sp_adjust(code, fsz, false)
+    }
+}
+
+// Native AArch64 Direct FP Register Emitter — ZERO GPR FMOV shuttles!
+pure fn emit_a64_fp_op(
+    inout code Bytes,
+    op Int,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rm aarch64.Reg5,
+    a0 Int,
+    a1 Int
+) {
+    match op {
+        target.M_FADD | target.M_FSUB | target.M_FMUL | target.M_FDIV => {
+            let is64 = a0 == 64
+            let fop = match op {
+                target.M_FADD => aarch64.enc_fadd_fp(rd, rn, rm, is64)
+                target.M_FSUB => aarch64.enc_fsub_fp(rd, rn, rm, is64)
+                target.M_FMUL => aarch64.enc_fmul_fp(rd, rn, rm, is64)
+                _ => aarch64.enc_fdiv_fp(rd, rn, rm, is64)
+            }
+            emit_u32(code, fop)
+        }
+        target.M_FNEG => {
+            emit_u32(code, aarch64.enc_fneg_fp(rd, rn, a0 == 64))
+        }
+        target.M_FCMP_SET => {
+            emit_u32(code, aarch64.enc_fcmp_fp(rn, rm, a1 == 64))
+            if a0 == ir.FCMP_ONE {
+                // Ordered Not-Equal: NE (Z==0) && VC (V==0, exclude NaN where NZCV=0011)
+                emit_u32(code, aarch64.enc_cset_x(rd, 1))
+                emit_u32(code, aarch64.enc_csel_x(rd, rd, 31, 7))
+            } else {
+                emit_u32(code, aarch64.enc_cset_x(rd, aarch64.fcmp_to_arm_cond(a0)))
+            }
+        }
+        target.M_SITOFP => {
+            let is64 = a1 == 64
+            if a0 <= 32 {
+                emit_u32(code, aarch64.enc_sxtw_x(16, rn))
+                emit_u32(code, aarch64.enc_scvtf_x_fp(rd, 16, is64))
+            } else {
+                emit_u32(code, aarch64.enc_scvtf_x_fp(rd, rn, is64))
+            }
+        }
+        target.M_FPTOSI => {
+            emit_u32(code, aarch64.enc_fcvtzs_x_fp(rd, rn, a0 == 64))
+        }
+        target.M_FEXT => {
+            emit_u32(code, aarch64.enc_fcvt_s_to_d(rd, rn))
+        }
+        target.M_FTRUNC => {
+            emit_u32(code, aarch64.enc_fcvt_d_to_s(rd, rn))
+        }
+        _ => {}
+    }
+}
+
+pure fn emit_sp_store_q(inout code Bytes, rt aarch64.Reg5, byte_off Int) {
+    if byte_off >= 0 && byte_off <= 65520 && (byte_off % 16) == 0 {
+        emit_u32(code, aarch64.enc_str_q(rt, 31, byte_off / 16))
+    } else {
+        emit_sp_addr(code, 17, byte_off)
+        emit_u32(code, aarch64.enc_str_q(rt, 17, 0))
+    }
+}
+
+pure fn emit_sp_load_q(inout code Bytes, rt aarch64.Reg5, byte_off Int) {
+    if byte_off >= 0 && byte_off <= 65520 && (byte_off % 16) == 0 {
+        emit_u32(code, aarch64.enc_ldr_q(rt, 31, byte_off / 16))
+    } else {
+        emit_sp_addr(code, 17, byte_off)
+        emit_u32(code, aarch64.enc_ldr_q(rt, 17, 0))
+    }
+}
+
+pure fn emit_a64_win64_stack_probe(inout code Bytes, frame_size Int) {
+    if frame_size < 4096 { return }
+    // Zero-CRT 4KB guard-page stack probe using scratch x16/x17 (zero arg/callee clobber!)
+    emit_u32(code, aarch64.enc_add_imm_x(16, 31, 0))
+    emit_mov_imm64(code, 17, frame_size)
+    // loop: sub x16, x16, #4096; ldr xzr, [x16]; subs x17, x17, #4096; b.hi loop (-12)
+    emit_u32(code, 0xd1400610u32)
+    emit_u32(code, 0xf940021fu32)
+    emit_u32(code, 0xf1400631u32)
+    emit_u32(code, 0x54ffffa8u32)
+}
+
+// (`emit_a64_v128_op` now lives in native REG_CLASS_VEC sibling `simd_a64.taut`!)

@@ -1,0 +1,905 @@
+// backend/codegen/regalloc_liveness.taut — ABI constraints, CFG bitset liveness, hole borrowing & intervals
+
+import ir
+import target
+import backend.mir
+import guard
+
+const CALL_CROSS_NORMAL Int = 1
+const CALL_CROSS_PMOST  Int = 2
+const CALL_CROSS_PALL   Int = 4
+
+pure fn contains_i32(xs List[Int32], val Int) Bool {
+    var i = 0
+    while i < len(xs) {
+        if (xs[i] as Int) == val {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn is_fp_or_vec_class(cls Int) Bool {
+    cls == target.REG_CLASS_FPR || cls == target.REG_CLASS_VEC
+}
+
+pure fn is_arg_or_ret_reg(abi target.AbiSpec, r Int) Bool {
+    if r >= target.FPR_REG_BASE {
+        let fr = r - target.FPR_REG_BASE
+        contains_i32(abi.fp_arg_regs, fr) || contains_i32(abi.fp_ret_regs, fr)
+    } else {
+        contains_i32(abi.arg_regs, r) || contains_i32(abi.ret_regs, r)
+    }
+}
+
+pure fn is_callee_saved(abi target.AbiSpec, r Int) Bool {
+    if r >= target.FPR_REG_BASE {
+        contains_i32(abi.fp_callee_saved_regs, r - target.FPR_REG_BASE)
+    } else {
+        contains_i32(abi.callee_saved_regs, r)
+    }
+}
+
+pure fn is_callee_saved_for_class(abi target.AbiSpec, r Int, cls Int) Bool {
+    if cls == target.REG_CLASS_VEC {
+        r >= target.FPR_REG_BASE && contains_i32(abi.vec_callee_saved_regs, r - target.FPR_REG_BASE)
+    } else if cls == target.REG_CLASS_FPR {
+        r >= target.FPR_REG_BASE && contains_i32(abi.fp_callee_saved_regs, r - target.FPR_REG_BASE)
+    } else {
+        r < target.FPR_REG_BASE && contains_i32(abi.callee_saved_regs, r)
+    }
+}
+
+pure fn fixed_reg_conflicts(
+    r Int,
+    vs Int,
+    ve Int,
+    f_reg List[Int32],
+    f_s List[Int32],
+    f_e List[Int32]
+) Bool {
+    var i = 0
+    let n = len(f_reg)
+    while i < n {
+        if (f_reg[i] as Int) == r {
+            let fs = f_s[i] as Int
+            let fe = f_e[i] as Int
+            if !(ve < fs || vs > fe) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn fn_returns_ctx_reg(mf mir.MirFunc, abi target.AbiSpec, r Int) Bool {
+    var ri = 0
+    while ri < len(mf.ret_attrs) {
+        let at = mf.ret_attrs[ri] as Int
+        if (at & ir.PATTR_HAS_CTX) != 0 {
+            let slot = ir.attr_ctx_slot(at)
+            if slot >= 0 && slot < len(abi.ctx_regs) && (abi.ctx_regs[slot] as Int) == r {
+                return true
+            }
+        }
+        ri += 1
+    }
+    false
+}
+
+pure fn fn_must_preserve_reg(mf mir.MirFunc, abi target.AbiSpec, r Int) Bool {
+    if r < 0 { return false }
+    if fn_returns_ctx_reg(mf, abi, r) { return false }
+    if r < target.FPR_REG_BASE && target.abi_is_reserved_reg(abi, r) { return false }
+    let pmost = (mf.sym_flags & ir.SYM_PRESERVE_MOST) != 0
+    let pall = (mf.sym_flags & ir.SYM_PRESERVE_ALL) != 0
+    if r >= target.FPR_REG_BASE {
+        let fr = r - target.FPR_REG_BASE
+        if pall {
+            return !contains_i32(abi.fp_ret_regs, fr)
+        }
+        return contains_i32(abi.fp_callee_saved_regs, fr)
+    }
+    if pmost || pall {
+        return contains_i32(abi.callee_saved_regs, r) || contains_i32(abi.preserve_most_saved_regs, r)
+    }
+    contains_i32(abi.callee_saved_regs, r)
+}
+
+pure fn is_reg_safe_for_call_mask(abi target.AbiSpec, r Int, cls Int, cmask Int) Bool {
+    if cmask == 0 {
+        return true
+    }
+    if (cmask & CALL_CROSS_NORMAL) != 0 {
+        return is_callee_saved_for_class(abi, r, cls)
+    }
+    if (cmask & CALL_CROSS_PMOST) != 0 {
+        if cls == target.REG_CLASS_GPR {
+            return r < target.FPR_REG_BASE
+                && (contains_i32(abi.callee_saved_regs, r) || contains_i32(abi.preserve_most_saved_regs, r))
+        }
+        return is_callee_saved_for_class(abi, r, cls)
+    }
+    // Only crosses `preserve(all)` calls
+    if cls == target.REG_CLASS_GPR {
+        return r < target.FPR_REG_BASE
+            && (contains_i32(abi.callee_saved_regs, r) || contains_i32(abi.preserve_most_saved_regs, r))
+    }
+    r >= target.FPR_REG_BASE && !contains_i32(abi.fp_ret_regs, r - target.FPR_REG_BASE)
+}
+
+pure fn filter_out_i32(xs List[Int32], rm List[Int32]) List[Int32] {
+    var out List[Int32] = []
+    var i = 0
+    while i < len(xs) {
+        if !contains_i32(rm, xs[i] as Int) {
+            out.push(xs[i])
+        }
+        i += 1
+    }
+    out
+}
+
+pure fn apply_pinned_regs_pack(p target.TargetPack, pinned_count Int) Result[target.TargetPack, Text] {
+    if pinned_count <= 0 {
+        return Ok(p)
+    }
+    if pinned_count > len(p.abi.pinned_regs) {
+        return Err(
+            f"regalloc: module requests pinned_regs {pinned_count}, but target '{p.name}' only supports {len(p.abi.pinned_regs)}"
+        )
+    }
+    var pin_set List[Int32] = []
+    var pi = 0
+    while pi < pinned_count {
+        pin_set.push(p.abi.pinned_regs[pi])
+        pi += 1
+    }
+    var new_res List[Int32] = []
+    var ri = 0
+    while ri < len(p.abi.reserved_regs) {
+        new_res.push(p.abi.reserved_regs[ri])
+        ri += 1
+    }
+    pi = 0
+    while pi < len(pin_set) {
+        if !contains_i32(new_res, pin_set[pi] as Int) {
+            new_res.push(pin_set[pi])
+        }
+        pi += 1
+    }
+    let a = p.abi
+    let new_abi = target.AbiSpec {
+        phys_reg_count = a.phys_reg_count,
+        sp_reg = a.sp_reg,
+        fp_reg = a.fp_reg,
+        lr_reg = a.lr_reg,
+        zero_reg = a.zero_reg,
+        scratch0_reg = a.scratch0_reg,
+        scratch1_reg = a.scratch1_reg,
+        stack_align = a.stack_align,
+        callee_pops_stack = a.callee_pops_stack,
+        caller_shadow_bytes = a.caller_shadow_bytes,
+        arg_regs = a.arg_regs,
+        ret_regs = a.ret_regs,
+        alloc_regs = filter_out_i32(a.alloc_regs, pin_set),
+        callee_saved_regs = filter_out_i32(a.callee_saved_regs, pin_set),
+        reserved_regs = new_res,
+        ctx_regs = a.ctx_regs,
+        pinned_regs = a.pinned_regs,
+        preserve_most_saved_regs = filter_out_i32(a.preserve_most_saved_regs, pin_set),
+        fp_phys_reg_count = a.fp_phys_reg_count,
+        fp_scratch0_reg = a.fp_scratch0_reg,
+        fp_scratch1_reg = a.fp_scratch1_reg,
+        fp_arg_regs = a.fp_arg_regs,
+        fp_ret_regs = a.fp_ret_regs,
+        fp_alloc_regs = a.fp_alloc_regs,
+        fp_callee_saved_regs = a.fp_callee_saved_regs,
+        vec_callee_saved_regs = a.vec_callee_saved_regs,
+    }
+    Ok(target.TargetPack {
+            name = p.name,
+            arch_id = p.arch_id,
+            caps = p.caps,
+            abi = new_abi,
+            isel_rules = p.isel_rules,
+            encodings = p.encodings,
+            cisc_encodings = p.cisc_encodings,
+    })
+}
+
+pure fn pop_free_nonconflicting(
+    inout pool List[Int32],
+    want_reg Int,
+    vs Int,
+    ve Int,
+    f_reg List[Int32],
+    f_s List[Int32],
+    f_e List[Int32],
+    vcls Int,
+    cmask Int,
+    abi target.AbiSpec
+) Int {
+    if len(pool) == 0 {
+        return -1
+    }
+    var pick_idx = -1
+    if want_reg >= 0 {
+        var hi = 0
+        while hi < len(pool) {
+            let cand = pool[hi] as Int
+            if cand == want_reg
+                && is_reg_safe_for_call_mask(abi, cand, vcls, cmask)
+                && !fixed_reg_conflicts(cand, vs, ve, f_reg, f_s, f_e)
+            {
+                pick_idx = hi
+                hi = len(pool)
+            } else {
+                hi += 1
+            }
+        }
+    }
+    if pick_idx < 0 {
+        var hi = 0
+        while hi < len(pool) {
+            let cand = pool[hi] as Int
+            if is_reg_safe_for_call_mask(abi, cand, vcls, cmask)
+                && !fixed_reg_conflicts(cand, vs, ve, f_reg, f_s, f_e)
+            {
+                pick_idx = hi
+                hi = len(pool)
+            } else {
+                hi += 1
+            }
+        }
+    }
+    if pick_idx < 0 {
+        return -1
+    }
+    let chosen = pool[pick_idx] as Int
+    var fi = pick_idx
+    while fi + 1 < len(pool) {
+        pool[fi] = pool[fi + 1]
+        fi += 1
+    }
+    discard pool.pop()
+    chosen
+}
+
+// Callee-saved pool allocator: ALWAYS prefer already-dirtied `used_callee` registers first
+// (avoiding FIFO round-robin dirtying of all `x19..x28`!) before touching any fresh callee-saved reg.
+pure fn pop_callee_nonconflicting(
+    inout pool List[Int32],
+    used_callee List[Int32],
+    only_used Bool,
+    want_reg Int,
+    vs Int,
+    ve Int,
+    f_reg List[Int32],
+    f_s List[Int32],
+    f_e List[Int32],
+    vcls Int,
+    cmask Int,
+    abi target.AbiSpec
+) Int {
+    if len(pool) == 0 {
+        return -1
+    }
+    var pick_idx = -1
+    if want_reg >= 0 && (!only_used || contains_i32(used_callee, want_reg)) {
+        var hi = 0
+        while hi < len(pool) {
+            let cand = pool[hi] as Int
+            if cand == want_reg
+                && is_reg_safe_for_call_mask(abi, cand, vcls, cmask)
+                && !fixed_reg_conflicts(cand, vs, ve, f_reg, f_s, f_e)
+            {
+                pick_idx = hi
+                hi = len(pool)
+            } else {
+                hi += 1
+            }
+        }
+    }
+    if pick_idx < 0 && len(used_callee) > 0 {
+        var hi = 0
+        while hi < len(pool) {
+            let cand = pool[hi] as Int
+            if contains_i32(used_callee, cand)
+                && is_reg_safe_for_call_mask(abi, cand, vcls, cmask)
+                && !fixed_reg_conflicts(cand, vs, ve, f_reg, f_s, f_e)
+            {
+                pick_idx = hi
+                hi = len(pool)
+            } else {
+                hi += 1
+            }
+        }
+    }
+    if pick_idx < 0 && !only_used {
+        var hi = 0
+        while hi < len(pool) {
+            let cand = pool[hi] as Int
+            if is_reg_safe_for_call_mask(abi, cand, vcls, cmask)
+                && !fixed_reg_conflicts(cand, vs, ve, f_reg, f_s, f_e)
+            {
+                pick_idx = hi
+                hi = len(pool)
+            } else {
+                hi += 1
+            }
+        }
+    }
+    if pick_idx < 0 {
+        return -1
+    }
+    let chosen = pool[pick_idx] as Int
+    var fi = pick_idx
+    while fi + 1 < len(pool) {
+        pool[fi] = pool[fi + 1]
+        fi += 1
+    }
+    discard pool.pop()
+    chosen
+}
+
+pure fn scratch_for(mf mir.MirFunc, v Int, has_fp Bool, gpr_s Int, fpr_s Int) Int {
+    if has_fp && v >= 0 && is_fp_or_vec_class(mf.get_vreg_class(v)) {
+        fpr_s
+    } else {
+        gpr_s
+    }
+}
+
+pure fn alloc_spill_slot(
+    cls Int,
+    word_bytes Int,
+    inout spill_count Int,
+    inout cur_spill_bytes Int,
+    inout slot_off List[Int32],
+    inout slot_sz List[Int32]
+) Int {
+    let sz = if cls == target.REG_CLASS_VEC { 16 } else { word_bytes }
+    let off = align_up(cur_spill_bytes, sz)
+    let id = spill_count
+    spill_count += 1
+    cur_spill_bytes = off + sz
+    slot_off.push(off as Int32)
+    slot_sz.push(sz as Int32)
+    id
+}
+
+pure fn align_up(v Int, align Int) Int {
+    if align <= 1 { return v }
+    let rem = v % align
+    if rem == 0 { v } else { v + (align - rem) }
+}
+
+pure fn update_interval(inout start List[Int32], inout end List[Int32], v Int, pos Int) {
+    if v < 0 || v >= len(start) {
+        return
+    }
+    if (start[v] as Int) == -1 || pos < (start[v] as Int) {
+        start[v] = pos as Int32
+    }
+    if pos > (end[v] as Int) {
+        end[v] = pos as Int32
+    }
+}
+
+pure fn bitset_has(bs List[Int], b Int, words Int, v Int) Bool {
+    if words <= 0 || b < 0 || v < 0 {
+        return false
+    }
+    let w = b * words + (v / 62)
+    if w < 0 || w >= len(bs) {
+        return false
+    }
+    let sh = v % 62
+    (bs[w] & (1 << sh)) != 0
+}
+
+pure fn bitset_record_use(inout b_use List[Int], b_def List[Int], base Int, v Int, nv Int) {
+    if v < 0 || v >= nv {
+        return
+    }
+    let w = base + (v / 62)
+    if w < 0 || w >= len(b_use) || w >= len(b_def) {
+        return
+    }
+    let bit = 1 << (v % 62)
+    if (b_def[w] & bit) == 0 {
+        b_use[w] = b_use[w] | bit
+    }
+}
+
+pure fn bitset_record_def(inout b_def List[Int], base Int, v Int, nv Int) {
+    if v < 0 || v >= nv {
+        return
+    }
+    let w = base + (v / 62)
+    if w < 0 || w >= len(b_def) {
+        return
+    }
+    b_def[w] = b_def[w] | (1 << (v % 62))
+}
+
+pure fn mir_inst_reads_vreg(mf mir.MirFunc, ins mir.MirInst, v Int) Bool {
+    if v < 0 {
+        return false
+    }
+    let op = ins.op as Int
+    let s0 = ins.src0 as Int
+    let s1 = ins.src1 as Int
+    let a0 = ins.aux0 as Int
+    let a1 = ins.aux1 as Int
+    if op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_TAILCALL {
+        if op == target.M_CALL_INDIRECT && s1 == v {
+            return true
+        }
+        var ci = 0
+        while ci < s0 {
+            if (mf.arg_pool[a1 + ci] as Int) == v {
+                return true
+            }
+            ci += 1
+        }
+        return false
+    }
+    if op == target.M_RET {
+        var ri = 0
+        while ri < a1 {
+            if (mf.arg_pool[a0 + ri] as Int) == v {
+                return true
+            }
+            ri += 1
+        }
+        return false
+    }
+    if mir.mir_has_aux0_vreg(op) {
+        return s0 == v || s1 == v || a0 == v
+    }
+    if mir.mir_reads_no_vregs(op) {
+        return false
+    }
+    s0 == v || s1 == v
+}
+
+pure fn mir_inst_writes_vreg(ins mir.MirInst, v Int) Bool {
+    if v < 0 {
+        return false
+    }
+    let op = ins.op as Int
+    (mir.mir_has_dst(op) || op == target.M_CALL || op == target.M_CALL_INDIRECT) && (ins.dst as Int) == v
+}
+
+record LiveInfo {
+    iv_start   List[Int32]
+    iv_end     List[Int32]
+    call_sites List[Int32]
+    use_weight List[Int32]
+    live_in    List[Int]
+    live_out   List[Int]
+    b_use      List[Int]
+    b_def      List[Int]
+    inst_blk   List[Int32]
+    words      Int
+}
+
+pure fn vreg_live_after_pos_in_blk(
+    mf mir.MirFunc,
+    v Int,
+    cb Int,
+    pos Int,
+    live_out List[Int],
+    words Int
+) Bool {
+    if v < 0 || cb < 0 || cb >= len(mf.blocks) || words <= 0 {
+        return true
+    }
+    let w_idx = cb * words + (v / 62)
+    var live = (live_out[w_idx] & (1 << (v % 62))) != 0
+    let blk = mf.blocks[cb]
+    let b_end = (blk.inst_start as Int) + (blk.inst_count as Int)
+    var p = b_end - 1
+    while p > pos {
+        let ins = mf.insts[p]
+        if mir_inst_writes_vreg(ins, v) {
+            live = false
+        }
+        if mir_inst_reads_vreg(mf, ins, v) {
+            live = true
+        }
+        p -= 1
+    }
+    live
+}
+
+pure fn vreg_dead_in_block(
+    v Int,
+    blk Int,
+    live_in List[Int],
+    live_out List[Int],
+    b_use List[Int],
+    b_def List[Int],
+    words Int
+) Bool {
+    if v < 0 || blk < 0 || words <= 0 {
+        return false
+    }
+    let idx = blk * words + (v / 62)
+    let bit = 1 << (v % 62)
+    ((live_in[idx] | live_out[idx] | b_use[idx] | b_def[idx]) & bit) == 0
+}
+
+pure fn reg_has_multiple_active(active_vregs List[Int32], vreg_reg List[Int32], reg Int) Bool {
+    var cnt = 0
+    var i = 0
+    while i < len(active_vregs) {
+        if (vreg_reg[active_vregs[i] as Int] as Int) == reg {
+            cnt += 1
+            if cnt >= 2 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// Sound Exact-CFG Lifetime-Hole Borrow Search:
+// For a single-block local vreg `cv` in `b_cv` (with `cv` NOT in `live_out[b_cv]`), check if an
+// active register `cand_r` is 100% dead throughout `b_cv` for EVERY active vreg currently holding
+// `cand_r` AND every such holder outlives `ce` (so pool ownership stays 1:1 conserved!).
+pure fn find_lifetime_hole_reg(
+    mf mir.MirFunc,
+    abi target.AbiSpec,
+    active_vregs List[Int32],
+    vreg_reg List[Int32],
+    iv_end List[Int32],
+    used_callee List[Int32],
+    live_in List[Int],
+    live_out List[Int],
+    b_use List[Int],
+    b_def List[Int],
+    words Int,
+    b_cv Int,
+    cs Int,
+    ce Int,
+    is_fp Bool,
+    vcls Int,
+    cm Int,
+    want_reg Int,
+    prefer_non_preserved Bool,
+    fixed_occ_reg List[Int32],
+    fixed_occ_s List[Int32],
+    fixed_occ_e List[Int32]
+) Int {
+    var best_r = -1
+    var i = 0
+    while i < len(active_vregs) {
+        let av = active_vregs[i] as Int
+        let cand = vreg_reg[av] as Int
+        if cand >= 0 && (cand >= target.FPR_REG_BASE) == is_fp {
+            let must_pres = fn_must_preserve_reg(mf, abi, cand)
+            let pres_ok = if prefer_non_preserved {
+                !must_pres
+            } else {
+                !must_pres || contains_i32(used_callee, cand)
+            }
+            if pres_ok
+                && is_reg_safe_for_call_mask(abi, cand, vcls, cm)
+                && !fixed_reg_conflicts(cand, cs, ce, fixed_occ_reg, fixed_occ_s, fixed_occ_e)
+            {
+                var all_dead = true
+                var j = 0
+                while j < len(active_vregs) && all_dead {
+                    let av2 = active_vregs[j] as Int
+                    if (vreg_reg[av2] as Int) == cand {
+                        if (iv_end[av2] as Int) <= ce
+                            || !vreg_dead_in_block(av2, b_cv, live_in, live_out, b_use, b_def, words)
+                        {
+                            all_dead = false
+                        }
+                    }
+                    j += 1
+                }
+                if all_dead {
+                    if cand == want_reg {
+                        return cand
+                    }
+                    if best_r < 0 {
+                        best_r = cand
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    best_r
+}
+
+// Compute exact CFG backward dataflow liveness (`live_in`, `live_out`) using compact 62-bit word
+// bitsets, yielding tight live intervals `[iv_start[v], iv_end[v]]` with ZERO false loop-body
+// temporary bloat, plus call sites, loop-weighted use frequencies, and exact per-block bitsets!
+pure fn compute_live_intervals(mf mir.MirFunc) LiveInfo {
+    let nv = mf.vreg_count
+    let ni = len(mf.insts)
+    var iv_start = List.filled(nv, -1i32)
+    var iv_end = List.filled(nv, -1i32)
+    var call_sites List[Int32] = []
+    var use_weight = List.filled(nv, 0i32)
+
+    // Pre-scan blocks to compute loop nesting depth (`loop_depth[b]`) from backward edges `t <= b`
+    let nb = len(mf.blocks)
+    var loop_depth = List.filled(nb, 0i32)
+    var lb = 0
+    while lb < nb {
+        let blk = mf.blocks[lb]
+        let b_st = blk.inst_start as Int
+        let b_cnt = blk.inst_count as Int
+        if b_cnt > 0 {
+            let term = mf.insts[b_st + b_cnt - 1]
+            let top = term.op as Int
+            var back_t = -1
+            if top == target.M_JMP && (term.aux0 as Int) <= lb {
+                back_t = term.aux0 as Int
+            } else if top == target.M_BR_NZ {
+                let t1 = term.aux0 as Int
+                let t2 = term.aux1 as Int
+                if t1 <= lb && (back_t == -1 || t1 < back_t) { back_t = t1 }
+                if t2 <= lb && (back_t == -1 || t2 < back_t) { back_t = t2 }
+            } else if top == target.M_CMP_BR || top == target.M_CMP_IMM_BR {
+                let t1 = mir.cmp_br_bb(term.aux0 as Int)
+                let t2 = mir.cmp_br_bb(term.aux1 as Int)
+                if t1 <= lb && (back_t == -1 || t1 < back_t) { back_t = t1 }
+                if t2 <= lb && (back_t == -1 || t2 < back_t) { back_t = t2 }
+            } else if top == target.M_SWITCH {
+                let p0 = term.aux0 as Int
+                let nc = term.aux1 as Int
+                let tdef = mf.arg_pool[p0] as Int
+                if tdef <= lb && (back_t == -1 || tdef < back_t) { back_t = tdef }
+                var si = 0
+                while si < nc {
+                    let tc = mf.arg_pool[p0 + 2 + si * 2] as Int
+                    if tc <= lb && (back_t == -1 || tc < back_t) { back_t = tc }
+                    si += 1
+                }
+            }
+            if back_t >= 0 && back_t <= lb {
+                var kb = back_t
+                while kb <= lb {
+                    let cur_d = loop_depth[kb] as Int
+                    if cur_d < 4 {
+                        loop_depth[kb] = (cur_d + 1) as Int32
+                    }
+                    kb += 1
+                }
+            }
+        }
+        lb += 1
+    }
+
+    let words = if nv > 0 { (nv + 61) / 62 } else { 1 }
+    var b_use = List.filled(nb * words, 0)
+    var b_def = List.filled(nb * words, 0)
+    var live_in = List.filled(nb * words, 0)
+    var live_out = List.filled(nb * words, 0)
+    var inst_blk = List.filled(ni, 0i32)
+
+    // Pass 1: per-block upward-exposed `b_use` / `b_def`, instruction-level intervals & call sites
+    var b = 0
+    while b < nb {
+        let blk = mf.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let base = b * words
+        let w = match loop_depth[b] as Int {
+            0 => 1
+            1 => 10
+            2 => 100
+            3 => 1000
+            _ => 10000
+        }
+        var k = 0
+        while k < ic {
+            let i = st + k
+            inst_blk[i] = b as Int32
+            let inst = mf.insts[i]
+            let op = inst.op as Int
+            let dst = inst.dst as Int
+            let s0 = inst.src0 as Int
+            let s1 = inst.src1 as Int
+            let a0 = inst.aux0 as Int
+            let a1 = inst.aux1 as Int
+
+            if op == target.M_CALL || op == target.M_CALL_INDIRECT {
+                call_sites.push(i as Int32)
+                if op == target.M_CALL_INDIRECT {
+                    bitset_record_use(b_use, b_def, base, s1, nv)
+                    update_interval(iv_start, iv_end, s1, i)
+                    if s1 >= 0 && s1 < nv { use_weight[s1] = ((use_weight[s1] as Int) + w) as Int32 }
+                }
+                var ci = 0
+                while ci < s0 {
+                    let v = mf.arg_pool[a1 + ci] as Int
+                    bitset_record_use(b_use, b_def, base, v, nv)
+                    update_interval(iv_start, iv_end, v, i)
+                    if v >= 0 && v < nv { use_weight[v] = ((use_weight[v] as Int) + w) as Int32 }
+                    ci += 1
+                }
+                bitset_record_def(b_def, base, dst, nv)
+                update_interval(iv_start, iv_end, dst, i)
+                if dst >= 0 && dst < nv { use_weight[dst] = ((use_weight[dst] as Int) + w) as Int32 }
+            } else if op == target.M_TAILCALL {
+                var ci = 0
+                while ci < s0 {
+                    let v = mf.arg_pool[a1 + ci] as Int
+                    bitset_record_use(b_use, b_def, base, v, nv)
+                    update_interval(iv_start, iv_end, v, i)
+                    if v >= 0 && v < nv { use_weight[v] = ((use_weight[v] as Int) + w) as Int32 }
+                    ci += 1
+                }
+            } else if op == target.M_RET {
+                var ri = 0
+                while ri < a1 {
+                    let v = mf.arg_pool[a0 + ri] as Int
+                    bitset_record_use(b_use, b_def, base, v, nv)
+                    update_interval(iv_start, iv_end, v, i)
+                    if v >= 0 && v < nv { use_weight[v] = ((use_weight[v] as Int) + w) as Int32 }
+                    ri += 1
+                }
+            } else if mir.mir_has_aux0_vreg(op) {
+                bitset_record_use(b_use, b_def, base, s0, nv)
+                bitset_record_use(b_use, b_def, base, s1, nv)
+                bitset_record_use(b_use, b_def, base, a0, nv)
+                update_interval(iv_start, iv_end, s0, i)
+                update_interval(iv_start, iv_end, s1, i)
+                update_interval(iv_start, iv_end, a0, i)
+                if s0 >= 0 && s0 < nv { use_weight[s0] = ((use_weight[s0] as Int) + w) as Int32 }
+                if s1 >= 0 && s1 < nv { use_weight[s1] = ((use_weight[s1] as Int) + w) as Int32 }
+                if a0 >= 0 && a0 < nv { use_weight[a0] = ((use_weight[a0] as Int) + w) as Int32 }
+                if mir.mir_has_dst(op) {
+                    bitset_record_def(b_def, base, dst, nv)
+                    update_interval(iv_start, iv_end, dst, i)
+                    if dst >= 0 && dst < nv { use_weight[dst] = ((use_weight[dst] as Int) + w) as Int32 }
+                }
+            } else {
+                if !mir.mir_reads_no_vregs(op) {
+                    bitset_record_use(b_use, b_def, base, s0, nv)
+                    bitset_record_use(b_use, b_def, base, s1, nv)
+                    update_interval(iv_start, iv_end, s0, i)
+                    update_interval(iv_start, iv_end, s1, i)
+                    if s0 >= 0 && s0 < nv { use_weight[s0] = ((use_weight[s0] as Int) + w) as Int32 }
+                    if s1 >= 0 && s1 < nv { use_weight[s1] = ((use_weight[s1] as Int) + w) as Int32 }
+                }
+                if mir.mir_has_dst(op) {
+                    bitset_record_def(b_def, base, dst, nv)
+                    update_interval(iv_start, iv_end, dst, i)
+                    if dst >= 0 && dst < nv { use_weight[dst] = ((use_weight[dst] as Int) + w) as Int32 }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Pass 2: exact backward CFG liveness fixed-point (`live_in = use | (live_out & ~def)`)
+    var changed = true
+    var round = 0
+    while changed && round < nb * 2 + 4 {
+        changed = false
+        var bi = nb - 1
+        while bi >= 0 {
+            let blk = mf.blocks[bi]
+            let b_st = blk.inst_start as Int
+            let b_cnt = blk.inst_count as Int
+            let base = bi * words
+            if b_cnt > 0 {
+                let term = mf.insts[b_st + b_cnt - 1]
+                let top = term.op as Int
+                var succs List[Int32] = []
+                if top == target.M_JMP {
+                    succs.push(term.aux0)
+                } else if top == target.M_BR_NZ {
+                    succs.push(term.aux0)
+                    succs.push(term.aux1)
+                } else if top == target.M_CMP_BR || top == target.M_CMP_IMM_BR {
+                    succs.push(mir.cmp_br_bb(term.aux0 as Int) as Int32)
+                    succs.push(mir.cmp_br_bb(term.aux1 as Int) as Int32)
+                } else if top == target.M_SWITCH {
+                    let p0 = term.aux0 as Int
+                    let nc = term.aux1 as Int
+                    succs.push(mf.arg_pool[p0])
+                    var si = 0
+                    while si < nc {
+                        succs.push(mf.arg_pool[p0 + 2 + si * 2])
+                        si += 1
+                    }
+                }
+                var si = 0
+                while si < len(succs) {
+                    let sb = succs[si] as Int
+                    if sb >= 0 && sb < nb {
+                        let sbase = sb * words
+                        var wi = 0
+                        while wi < words {
+                            live_out[base + wi] = live_out[base + wi] | live_in[sbase + wi]
+                            wi += 1
+                        }
+                    }
+                    si += 1
+                }
+            }
+            var wi = 0
+            while wi < words {
+                let new_in = b_use[base + wi] | (live_out[base + wi] & (~b_def[base + wi]))
+                if new_in != live_in[base + wi] {
+                    live_in[base + wi] = new_in
+                    changed = true
+                }
+                wi += 1
+            }
+            bi -= 1
+        }
+        round += 1
+    }
+
+    // Pass 3: expand intervals cleanly to exact block boundaries (`b_st` for `live_in`, `b_end` for `live_out`)
+    b = 0
+    while b < nb {
+        let blk = mf.blocks[b]
+        let b_st = blk.inst_start as Int
+        let b_cnt = blk.inst_count as Int
+        if b_cnt > 0 {
+            let b_end = b_st + b_cnt - 1
+            let base = b * words
+            var wi = 0
+            while wi < words {
+                let m_in = live_in[base + wi]
+                if m_in != 0 {
+                    var bit = 0
+                    while bit < 62 && (m_in >> bit) != 0 {
+                        if ((m_in >> bit) & 1) != 0 {
+                            let v = wi * 62 + bit
+                            if v < nv {
+                                update_interval(iv_start, iv_end, v, b_st)
+                            }
+                        }
+                        bit += 1
+                    }
+                }
+                let m_out = live_out[base + wi]
+                if m_out != 0 {
+                    var bit = 0
+                    while bit < 62 && (m_out >> bit) != 0 {
+                        if ((m_out >> bit) & 1) != 0 {
+                            let v = wi * 62 + bit
+                            if v < nv {
+                                update_interval(iv_start, iv_end, v, b_end)
+                            }
+                        }
+                        bit += 1
+                    }
+                }
+                wi += 1
+            }
+        }
+        b += 1
+    }
+
+    LiveInfo {
+        iv_start = iv_start,
+        iv_end = iv_end,
+        call_sites = call_sites,
+        use_weight = use_weight,
+        live_in = live_in,
+        live_out = live_out,
+        b_use = b_use,
+        b_def = b_def,
+        inst_blk = inst_blk,
+        words = words,
+    }
+}

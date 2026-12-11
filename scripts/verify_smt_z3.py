@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""scripts/verify_smt_z3.py — Unbounded 64-Bit Z3 SMT-LIB2 Proof Replayer for Kova Track B+
+"""scripts/verify_smt_z3.py — 64-Bit Z3 SMT-LIB2 Proof Replayer (Track B+ & Multi-Block Alive2 TV)
 
-Exports all 64-bit `QF_BV` proof obligations via `kova verify-rules --emit-smt <dir>`,
-invokes `z3` on every `.smt2` file, and verifies:
-  - Positive theorems (`01_*` .. `04_*`): Z3 returns exact `unsat` (PROVED for all 2^64 inputs!)
-  - Negative soundness control (`05_neg_ctrl_*`): Z3 returns exact `sat` (counterexample found!)
+Verifies two layers live with Z3:
+  1. Track B+ (13 standalone .smt2 suites covering 50+ 64-bit rules + 3 negative controls)
+  2. Live Alive2-Style Multi-Block + Symbolic Memory Translation Validation (`kova opt` -> `kova verify-equiv`):
+     - Multi-block diamond `br` -> `select` if-conversion (`unsat`)
+     - Multi-block `stack_slot`/`store`/`load` -> `mem2reg` SSA promotion (`unsat`)
+     - Caller-visible pointer `load`/`store` forwarding (`QF_ABV` heap array, `unsat`)
+     - Multi-block dominating guard + `vrp` branch pruning / `.ovf` elision (`unsat`)
+     - Negative Control: corrupted caller pointer store MUST be refuted (`sat`)!
 """
 
 import os
@@ -14,6 +18,100 @@ import sys
 import tempfile
 
 
+LIVE_TV_CASES = [
+    (
+        "tv_01_diamond_ifcvt",
+        "diamond",
+        "-O2",
+        """module "tv_diamond"
+fn @diamond(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %c, i64 %a, i64 %b):
+    %z = const.i64 0
+    %cond = icmp.sgt %c, %z
+    br %cond, then_b(), else_b()
+then_b():
+    %c1 = const.i64 1
+    %r1 = add.wrap.i64 %a, %c1
+    jmp merge(%r1)
+else_b():
+    %c2 = const.i64 2
+    %r2 = add.wrap.i64 %b, %c2
+    jmp merge(%r2)
+merge(i64 %res):
+    ret %res
+}
+""",
+    ),
+    (
+        "tv_02_mem2reg_stack_slot",
+        "slot_acc",
+        "-O2",
+        """module "tv_mem2reg"
+fn @slot_acc(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %y):
+    %s = stack_slot.noescape.ptr<as0> 8, align 8
+    store %s, %x
+    %v = load.i64 %s
+    %r = add.wrap.i64 %v, %y
+    store %s, %r
+    %out = load.i64 %s
+    ret %out
+}
+""",
+    ),
+    (
+        "tv_03_heap_load_forwarding",
+        "heap_fwd",
+        "-O2",
+        """module "tv_heap"
+fn @heap_fwd(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %v):
+    store %p, %v
+    %a = load.i64 %p
+    %b = add.wrap.i64 %a, %v
+    ret %b
+}
+""",
+    ),
+    (
+        "tv_04_vrp_ovf_elision",
+        "guarded_inc",
+        "-O2",
+        """module "tv_vrp"
+fn @guarded_inc(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %lo = const.i64 0
+    %hi = const.i64 100
+    %c1 = icmp.sge %x, %lo
+    br %c1, chk_hi(), ret_zero()
+chk_hi():
+    %c2 = icmp.sle %x, %hi
+    br %c2, body(), ret_zero()
+body():
+    %one = const.i64 1
+    %y = add.ovf.i64 %x, %one
+    ret %y
+ret_zero():
+    %z = const.i64 0
+    ret %z
+}
+""",
+    ),
+]
+
+
+def run_z3(z3: str, path: str, expect_sat: bool) -> str:
+    zproc = subprocess.run([z3, "-smt2", path], capture_output=True, text=True, timeout=30)
+    verdict = zproc.stdout.strip().splitlines()[0] if zproc.stdout.strip() else ""
+    expected = "sat" if expect_sat else "unsat"
+    if zproc.returncode != 0 or verdict != expected:
+        raise RuntimeError(
+            f"FAIL {os.path.basename(path)}: expected `{expected}`, got `{verdict}` (rc={zproc.returncode})\n"
+            f"{zproc.stderr}"
+        )
+    return verdict
+
+
 def main() -> int:
     kova = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/.local/bin/kova")
     z3 = shutil.which("z3")
@@ -21,32 +119,89 @@ def main() -> int:
         print("ERR: `z3` not found on PATH", file=sys.stderr)
         return 1
 
+    total = 0
     with tempfile.TemporaryDirectory(prefix="kova_smt_") as tmp:
+        # Part 1: Track B+ 64-bit rule obligations
         proc = subprocess.run([kova, "verify-rules", "--emit-smt", tmp], capture_output=True, text=True)
         if proc.returncode != 0:
             print(proc.stderr or proc.stdout, file=sys.stderr)
             return proc.returncode
 
         files = sorted(f for f in os.listdir(tmp) if f.endswith(".smt2"))
-        if not files:
-            print("ERR: no .smt2 obligations exported", file=sys.stderr)
+        if len(files) < 10:
+            print(f"ERR: expected >= 10 .smt2 obligations, got {len(files)}", file=sys.stderr)
             return 1
 
         for fn in files:
             path = os.path.join(tmp, fn)
             expect_sat = "neg_ctrl" in fn
-            zproc = subprocess.run([z3, "-smt2", path], capture_output=True, text=True, timeout=30)
-            verdict = zproc.stdout.strip().splitlines()[0] if zproc.stdout.strip() else ""
-            expected = "sat" if expect_sat else "unsat"
-            if zproc.returncode != 0 or verdict != expected:
-                print(f"FAIL {fn}: expected `{expected}`, got `{verdict}` (rc={zproc.returncode})", file=sys.stderr)
-                if zproc.stderr:
-                    print(zproc.stderr, file=sys.stderr)
-                return 2
+            run_z3(z3, path, expect_sat)
             tag = "NEG-CTRL REFUTED (sat)" if expect_sat else "PROVED 2^64 (unsat)"
-            print(f"  [Z3 64-bit] {fn:<38} -> {tag}")
+            print(f"  [Z3 64-bit] {fn:<40} -> {tag}")
+            total += 1
 
-    print(f"Z3 64-BIT SMT REPLAY PASS: {len(files)}/{len(files)} obligations verified!")
+        # Part 2: Live multi-block + symbolic memory Alive2 translation validation
+        for name, fn_name, opt_flag, kir_src in LIVE_TV_CASES:
+            b_path = os.path.join(tmp, f"{name}_before.kir")
+            a_path = os.path.join(tmp, f"{name}_after.kir")
+            smt_path = os.path.join(tmp, f"{name}.smt2")
+            with open(b_path, "w", encoding="utf-8") as f:
+                f.write(kir_src)
+            opt_p = subprocess.run([kova, "opt", b_path, opt_flag], capture_output=True, text=True)
+            if opt_p.returncode != 0:
+                print(f"FAIL kova opt {name}:\n{opt_p.stderr}", file=sys.stderr)
+                return 2
+            # Strip trailing summary comment lines starting with `;`? `kova opt` emits valid KIR + stats comment
+            with open(a_path, "w", encoding="utf-8") as f:
+                f.write(opt_p.stdout)
+            eq_p = subprocess.run(
+                [kova, "verify-equiv", b_path, a_path, "--fn", fn_name, "--out", smt_path],
+                capture_output=True,
+                text=True,
+            )
+            if eq_p.returncode != 0:
+                print(f"FAIL verify-equiv {name}:\n{eq_p.stderr or eq_p.stdout}", file=sys.stderr)
+                return 2
+            run_z3(z3, smt_path, expect_sat=False)
+            print(f"  [Alive2 TV] {name:<40} -> PROVED 2^64 (unsat)")
+            total += 1
+
+        # Part 3: Live Alive2 Negative Control (corrupted caller heap store MUST return `sat`!)
+        bad_b = os.path.join(tmp, "tv_neg_before.kir")
+        bad_a = os.path.join(tmp, "tv_neg_after.kir")
+        bad_smt = os.path.join(tmp, "tv_neg_heap.smt2")
+        with open(bad_b, "w", encoding="utf-8") as f:
+            f.write(
+                """module "tv_neg"
+fn @write_ptr(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %v):
+    store %p, %v
+    ret %v
+}
+"""
+            )
+        with open(bad_a, "w", encoding="utf-8") as f:
+            f.write(
+                """module "tv_neg"
+fn @write_ptr(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %v):
+    ret %v
+}
+"""
+            )
+        eq_bad = subprocess.run(
+            [kova, "verify-equiv", bad_b, bad_a, "--fn", "write_ptr", "--out", bad_smt],
+            capture_output=True,
+            text=True,
+        )
+        if eq_bad.returncode != 0:
+            print(f"FAIL verify-equiv neg ctrl:\n{eq_bad.stderr or eq_bad.stdout}", file=sys.stderr)
+            return 2
+        run_z3(z3, bad_smt, expect_sat=True)
+        print(f"  [Alive2 TV] {'tv_05_neg_ctrl_dropped_heap_store':<40} -> NEG-CTRL REFUTED (sat)")
+        total += 1
+
+    print(f"Z3 64-BIT SMT + LIVE ALIVE2 TV REPLAY PASS: {total}/{total} obligations verified!")
     return 0
 
 

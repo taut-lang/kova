@@ -21,7 +21,9 @@ MODULES = [
     ("target/riscv64/riscv64.taut", 294),
     ("target/xtensa/xtensa.taut", 144),
     ("target/x86_64/x86_64.taut", 25),
+    ("target/arm32/arm32.taut", 75),
     ("verify/rule_prover.taut", 720),
+    ("ir/abstract_proofs.taut", 10),
 ]
 
 ALLOWED_AXIOMS = {
@@ -49,17 +51,14 @@ def audit_axioms(lean_bin: str, spec_path: str, module_name: str, theorems: list
     if proc.returncode != 0:
         raise RuntimeError(f"lean axiom audit failed:\n{proc.stdout}\n{proc.stderr}")
     checked = 0
-    for line in proc.stdout.splitlines():
-        if "does not depend on any axioms" in line:
-            checked += 1
-            continue
-        m = re.match(r"^'([^']+)' depends on axioms: \[([^\]]*)\]", line.strip())
-        if m:
-            checked += 1
-            axs = [a.strip() for a in m.group(2).split(",") if a.strip()]
-            bad = [a for a in axs if a not in ALLOWED_AXIOMS]
-            if bad:
-                raise RuntimeError(f"theorem {m.group(1)} uses disallowed axiom(s): {bad}")
+    for m in re.finditer(r"^'([^']+)' does not depend on any axioms", proc.stdout, flags=re.M):
+        checked += 1
+    for m in re.finditer(r"^'([^']+)' depends on axioms:\s*\[([^\]]*)\]", proc.stdout, flags=re.M | re.S):
+        checked += 1
+        axs = [a.strip() for a in m.group(2).split(",") if a.strip()]
+        bad = [a for a in axs if a not in ALLOWED_AXIOMS]
+        if bad:
+            raise RuntimeError(f"theorem {m.group(1)} uses disallowed axiom(s): {bad}")
     return checked
 
 
