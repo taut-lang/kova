@@ -8,9 +8,11 @@ import target
 import target.aarch64
 import target.x86_64
 import backend.codegen
+import backend.link
 import backend.mir
 import backend.obj
 import backend.pipeline
+import backend.runtime
 import mod_coro
 import mod_gc
 
@@ -199,7 +201,7 @@ fn test_phaseE_dwarf_local_vars_macho_compact_unwind_and_seh() {
         em_a64.code.len(),
         3,
         ["x"],
-        [obj.LocalVarDebug { name = "local0", fbreg_off = -16 }]
+        [obj.LocalVarDebug { name = "local0", fbreg_off = -16, reg_num = -1 }]
     )
     let Ok(vdw) = dwu.seal(em_a64.code.len()) else { panic("seal dwarf failed") }
     assert bytes_contains_ascii(vdw.debug_info, "local0")
@@ -853,4 +855,199 @@ fn test_v133_invariant_checker_sdiv_pow2_ptr_reassoc_cfg_ra_tailinline_and_umaxv
         assert uo[0].bits == want && uj[0] == want
         i += 1
     }
+}
+
+@test
+fn test_stage3_4_5_unroll_idioms_sanitizers_thinlto_and_unwind() {
+    // 1. Stage 3: Loop Idiom Recognition (`memset` loop -> `intrin.memset`)
+    let src_memset = """
+        module "idiom_memset"
+        fn @zero_buf(ptr<as0>, i64) -> (i64) cc(c) {
+        entry(ptr<as0> %dst, i64 %n):
+            %z = const.i64 0
+            %zb = const.i8 0
+            jmp hdr(%z)
+        hdr(i64 %i):
+            %c = icmp.slt.i1 %i, %n
+            br %c, body(), exit()
+        body():
+            %p = ptr_add.ptr<as0> %dst, %i
+            store %p, %zb, align 1
+            %one = const.i64 1
+            %i2 = add.wrap.i64 %i, %one
+            jmp hdr(%i2)
+        exit():
+            ret %n
+        }
+    """
+    let Ok(m_ms) = ir.parse_module(src_memset) else { panic("parse memset failed") }
+    let (ok_ms, f_ms) = opt.recognize_loop_idioms_func(m_ms.funcs[0])
+    assert ok_ms && len(f_ms.blocks) == 3
+
+    // 2. Stage 4: Production `.eh_frame` CFI + `DW_TAG_inlined_subroutine` + WinARM64 SEH `.pdata`
+    var dw_u = obj.UnsealedDwarfUnit.new("demo.kir", false)
+    dw_u.add_func_full(
+        "caller",
+        0,
+        64,
+        10,
+        ["x"],
+        [obj.LocalVarDebug { name = "tmp", fbreg_off = -8, reg_num = 3 }]
+    )
+    dw_u.add_inlined_site(0, "helper_inl", 12, 16, 14)
+    let Ok(v_dw) = dw_u.seal(64) else { panic("seal dwarf failed") }
+    assert v_dw.eh_frame.len() >= 48 && v_dw.debug_info.len() >= 40
+
+    // 3. Stage 5a: IR-Level Universal Sanitizers (UBSan + ASan + SanCov)
+    let src_san = """
+        module "san_demo"
+        fn @div_and_load(ptr<as0>, i64, i64) -> (i64) cc(c) {
+        entry(ptr<as0> %p, i64 %a, i64 %b):
+            %v = load.i64 %p, align 8
+            %q = sdiv.i64 %a, %b
+            %s = add.nsw.i64 %v, %q
+            ret %s
+        }
+    """
+    let Ok(m_san) = ir.parse_module(src_san) else { panic("parse san failed") }
+    let Ok(san_mask) = opt.parse_sanitize_flags("ubsan,asan,cov") else { panic("parse san flags failed") }
+    let Ok((m_inst, sstats)) = opt.instrument_module_sanitizers(m_san, san_mask) else {
+        panic("instrument_module_sanitizers failed")
+    }
+    assert sstats.ubsan_checks >= 2 // div-by-zero assert + nsw->ovf upgrade
+    assert sstats.asan_checks == 1  // OP_LOAD hook
+    assert sstats.cov_guards == 1   // block-entry guard
+    // Verify UBSan traps on division by zero in KIR oracle!
+    let Ok((m_ub, _)) = opt.instrument_module_sanitizers(m_san, opt.SAN_UBSAN) else { panic("ubsan failed") }
+    let ir.InterpOutcome.Trapped(_) = ir.eval_func(m_ub, "div_and_load", [0, 10, 0], 500) else {
+        panic("expected UBSan trap on div-by-zero")
+    }
+
+    // 4. Stage 5b: ThinLTO Summary-Indexed Cross-Module LTO (Import + Cross-Module Inline + DSE)
+    let src_mod_a = """
+        module "mod_a"
+        extern fn @fast_double(i64) -> (i64) cc(c)
+        fn @entry_main(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            %r = call.i64 @fast_double(%x)
+            ret %r
+        }
+        fn @unused_dead(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            ret %x
+        }
+    """
+    let src_mod_b = """
+        module "mod_b"
+        fn @fast_double(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            %r = add.wrap.i64 %x, %x
+            ret %r
+        }
+    """
+    let Ok(ma) = ir.parse_module(src_mod_a) else { panic("parse mod_a failed") }
+    let Ok(mb) = ir.parse_module(src_mod_b) else { panic("parse mod_b failed") }
+    let tlto = match link.thinlto_link_modules([ma, mb], "aarch64", ["entry_main"], true, 48) {
+        Ok(r) => r
+        Err(e) => panic(f"thinlto_link_modules failed: {e}")
+    }
+    assert tlto.imported_callees == 1
+    assert tlto.inlined_cross_mod >= 1
+    assert tlto.dead_stripped >= 1
+    assert tlto.link_result.object_bytes.len() > 64
+}
+
+@test
+fn test_stage6_f16_bf16_i128_and_compiler_rt_all_targets() {
+    // 1. Build verified bare-metal `compiler-rt` module (32-bit core + 64-bit i128 pair extensions)
+    let Ok(rt64) = runtime.build_compiler_rt_module(true) else { panic("build compiler_rt 64 failed") }
+    let Ok(rt32) = runtime.build_compiler_rt_module(false) else { panic("build compiler_rt 32 failed") }
+    assert len(rt64.funcs) == 15
+    assert len(rt32.funcs) == 10
+
+    // 2. Verify IEEE-754 BF16 <-> F32 (including ±0, 1.0, tie-to-even, ±Inf, NaN quietening) in KIR Oracle!
+    let ir.InterpOutcome.Returned(bf_1) = ir.eval_func(rt64, "__kova_bf16_to_f32", [0x3f80], 500) else {
+        panic("bf16_to_f32 1.0 failed")
+    }
+    assert bf_1[0].bits == 0x3f800000
+    // RNE tie-to-even: 0x3f808000 (even LSB -> 0x3f80), 0x3f818000 (odd LSB -> 0x3f82)
+    let ir.InterpOutcome.Returned(bf_tie_even) = ir.eval_func(rt64, "__kova_f32_to_bf16", [0x3f808000], 500) else {
+        panic("f32_to_bf16 tie even failed")
+    }
+    assert bf_tie_even[0].bits == 0x3f80
+    let ir.InterpOutcome.Returned(bf_tie_odd) = ir.eval_func(rt64, "__kova_f32_to_bf16", [0x3f818000], 500) else {
+        panic("f32_to_bf16 tie odd failed")
+    }
+    assert bf_tie_odd[0].bits == 0x3f82
+    // Signaling NaN quietening: 0x7f800001 -> quiet NaN 0x7fc0 (never collapses to +Inf!)
+    let ir.InterpOutcome.Returned(bf_snan) = ir.eval_func(rt64, "__kova_f32_to_bf16", [0x7f800001], 500) else {
+        panic("f32_to_bf16 snan failed")
+    }
+    assert bf_snan[0].bits == 0x7fc0
+
+    // 3. Verify IEEE-754 F16 (binary16) <-> F32 across normals, subnormals, ±0, ±Inf, NaN, overflow-to-Inf!
+    // 1.5f16 = 0x3e00 <-> 0x3fc00000; smallest subnormal 0x0001 <-> 0x33800000 (2^-24); -0.0 = 0x8000 <-> 0x80000000
+    let ir.InterpOutcome.Returned(f16_15) = ir.eval_func(rt64, "__kova_f16_to_f32", [0x3e00], 500) else {
+        panic("f16_to_f32 1.5 failed")
+    }
+    assert f16_15[0].bits == 0x3fc00000
+    let ir.InterpOutcome.Returned(f16_sub) = ir.eval_func(rt64, "__kova_f16_to_f32", [0x0001], 500) else {
+        panic("f16_to_f32 smallest subnormal failed")
+    }
+    assert f16_sub[0].bits == 0x33800000
+    let ir.InterpOutcome.Returned(f16_sub_rt) = ir.eval_func(rt64, "__kova_f32_to_f16", [0x33800000], 500) else {
+        panic("f32_to_f16 smallest subnormal roundtrip failed")
+    }
+    assert f16_sub_rt[0].bits == 0x0001
+    // Largest subnormal 0x03ff <-> 0x387fc000; max finite 65504.0 = 0x7bff <-> 0x477fe000
+    let ir.InterpOutcome.Returned(f16_lsub) = ir.eval_func(rt64, "__kova_f16_to_f32", [0x03ff], 500) else {
+        panic("f16_to_f32 largest subnormal failed")
+    }
+    assert f16_lsub[0].bits == 0x387fc000
+    let ir.InterpOutcome.Returned(f16_lsub_rt) = ir.eval_func(rt64, "__kova_f32_to_f16", [0x387fc000], 500) else {
+        panic("f32_to_f16 largest subnormal roundtrip failed")
+    }
+    assert f16_lsub_rt[0].bits == 0x03ff
+    // 65520.0 (0x477ff000) rounds to +Inf (0x7c00) under RNE!
+    let ir.InterpOutcome.Returned(f16_ovf) = ir.eval_func(rt64, "__kova_f32_to_f16", [0x477ff000], 500) else {
+        panic("f32_to_f16 overflow to Inf failed")
+    }
+    assert f16_ovf[0].bits == 0x7c00
+
+    // 4. Verify 128-bit integer pair arithmetic (`__kova_add128`, `__kova_sub128`, `__kova_mul128`, `__kova_shl128`)
+    // (-1, 0) + (1, 0) = (0, 1) (carry across 64-bit boundary!)
+    let ir.InterpOutcome.Returned(add128_r) = ir.eval_func(rt64, "__kova_add128", [-1, 0, 1, 0], 500) else {
+        panic("add128 failed")
+    }
+    assert add128_r[0].bits == 0 && add128_r[1].bits == 1
+    // (0, 1) - (1, 0) = (-1, 0) (borrow across 64-bit boundary!)
+    let ir.InterpOutcome.Returned(sub128_r) = ir.eval_func(rt64, "__kova_sub128", [0, 1, 1, 0], 500) else {
+        panic("sub128 failed")
+    }
+    assert sub128_r[0].bits == -1 && sub128_r[1].bits == 0
+    // (1 << 40) * (1 << 40) = (0, 1 << 16)
+    let p40 = 1 << 40
+    let ir.InterpOutcome.Returned(mul128_r) = ir.eval_func(rt64, "__kova_mul128", [p40, 0, p40, 0], 500) else {
+        panic("mul128 failed")
+    }
+    assert mul128_r[0].bits == 0 && mul128_r[1].bits == 65536
+    // Software restoring division `__udivsi3(100000, 37) == 2702` & `__divsi3(-100000, 37) == -2702`
+    let ir.InterpOutcome.Returned(udiv_r) = ir.eval_func(rt32, "__udivsi3", [100000, 37], 2000) else {
+        panic("__udivsi3 failed")
+    }
+    assert udiv_r[0].bits == 2702
+    let ir.InterpOutcome.Returned(sdiv_r) = ir.eval_func(rt32, "__divsi3", [-100000, 37], 2000) else {
+        panic("__divsi3 failed")
+    }
+    assert (sdiv_r[0].bits << 32) >> 32 == -2702
+
+    // 5. Compile bare-metal `compiler-rt` cleanly across ALL 5 native ISAs (aarch64, x86_64, riscv64, riscv32, arm32)!
+    let Ok(rt_a64) = link.link_modules([rt64], "aarch64", true, false) else { panic("compiler-rt aarch64 failed") }
+    let Ok(rt_x64) = link.link_modules([rt64], "x86_64-linux", true, false) else { panic("compiler-rt x86_64 failed") }
+    let Ok(rt_rv64) = link.link_modules([rt64], "riscv64", true, false) else { panic("compiler-rt riscv64 failed") }
+    let Ok(rt_rv32) = link.link_modules([rt32], "riscv32", true, false) else { panic("compiler-rt riscv32 failed") }
+    let Ok(rt_arm32) = link.link_modules([rt32], "arm32", true, false) else { panic("compiler-rt arm32 failed") }
+    assert rt_a64.total_symbols == 15 && rt_x64.total_symbols == 15 && rt_rv64.total_symbols == 15
+    assert rt_rv32.total_symbols == 10 && rt_arm32.total_symbols == 10
+    assert rt_arm32.object_bytes.len() > 200
 }

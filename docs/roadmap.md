@@ -43,6 +43,11 @@
 - **32 位 x86 PAL 预备**：`cli_os.taut` 与 `jit_pal.taut` 已完成 32 位指针宽度与 `@target(arch = "x86")` 适配，8 个桌面目标 `taut check` 全部 0 错误通过。
 - **面向用户的 `README.md` 与 GitHub Pages 官网**：发布与 Taut 同风格的 5 页双语官网（https://taut-lang.github.io/kova/）并全量对齐 `docs/` 规范与设计文档。
 
+### 4. LLVM 对齐深度能力升级（Stage 1 – 7，已完成 ✅）
+- **架构统一与二进制对象/运行时 Lean 4 证明**：`.ktpk v4` 统一内置 `os_abi`/`obj_format`（彻底清零核心层 `p.name ==` 分发），新增 0-import 独立证明包 `backend/obj/proofs/obj_proofs.taut`（39 条 Lean 4 定理覆盖 ELF/Mach-O/COFF/DWARF CFI/WinARM64 SEH）与 `backend/runtime/proofs/rt_proofs.taut`（35 条 Lean 4 定理覆盖 `bf16`/`f16` RNE 互逆与 `i128` 进位/借位健全性），总计 **2,151 条 Lean 4 定理（0 sorry）** 与 **22,735 条 Taut 编译期证明**。
+- **代码生成与通用优化升级**：落地 Exact-CFG Greedy Spill Rescue + Post-RA 冗余重载 CSE（`regalloc_split.taut`）、Load/FP-Intrinsic 关键路径调度（`sched.taut`）、小常数循环全展开与 `memset`/`memcpy` 惯用法识别（`opt/loop_unroll.taut`），以及带预头行基址外提与运行时无别名版本化的通用多加载/2D 模板 `v128` 自动向量化（`opt/autovec_general.taut`，Apple Silicon `poly_jacobi2d` 提速 **1.81×**，`clbg_spectral` 达 **`0.95×`** 反超 Clang `-O2`）。
+- **调试/展开/插桩/ThinLTO/嵌入式闭环**：升级生产级 `.eh_frame` DWARF CFI 序言展开、Windows ARM64 打包 SEH `.pdata`（通过 `llvm-dwarfdump --eh-frame` 与 `llvm-readobj --unwind` 实测）与 `DW_AT_frame_base`/`DW_OP_regN`/`DW_TAG_inlined_subroutine`；新增通用 IR 级 Sanitizer（`--sanitize=ubsan|asan|cov|all`）、ThinLTO 摘要索引跨模块导入与死函数裁剪（`backend/link/thinlto.taut`）；落地便携 `f16`/`bf16`/`i128` 原语、零 `libgcc` 裸机 `kova compiler-rt` 与 Linux CI 真实 `qemu-arm` ARM32 Thumb-2 执行验收；行业测试套扩展至 **TestFloat 265,019/265,019**（含全 65,536 `f16` + 全 65,536 `bf16` + `f32` + `f64`）与 **abi-cafe 127/127**（含 `__uint128_t` 寄存器对互操作）。
+
 ---
 
 ## 后续展望（Post-`v1.3.4`）

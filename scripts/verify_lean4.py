@@ -24,6 +24,8 @@ MODULES = [
     ("target/arm32/arm32.taut", 75),
     ("verify/rule_prover.taut", 720),
     ("ir/abstract_proofs.taut", 10),
+    ("backend/obj/proofs/obj_proofs.taut", 39),
+    ("backend/runtime/proofs/rt_proofs.taut", 35),
 ]
 
 ALLOWED_AXIOMS = {

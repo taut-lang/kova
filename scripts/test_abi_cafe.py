@@ -66,6 +66,7 @@ def main() -> int:
         "#include <math.h>",
         "",
         "typedef struct { int8_t a; int32_t b; int64_t c; double d; } AbiStruct;",
+        "typedef struct { uint64_t lo; uint64_t hi; } U128Pair;",
         "",
         "int64_t c_helper_mix(int64_t a, int64_t b, int64_t c, int64_t d) {",
         "    return (a * 3LL) ^ (b * 5LL) + (c * 7LL) - (d * 11LL);",
@@ -233,6 +234,45 @@ entry(i64 %x, i64 %y, i64 %z):
 }
 """)
     c_main.append("    { int64_t got = kova_call_varargs(100, 200, 345); if (got != 645LL) { fprintf(stderr, \"FAIL varargs: %lld\\n\", (long long)got); return 6; } passed++; }")
+
+    # Family 7: 128-bit integer pair ABI interop (`U128Pair` register pair `(x0,x1)`/`(rax,rdx)` vs Clang `__uint128_t`!)
+    c_decls.append("extern U128Pair kova_add128(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi);")
+    c_decls.append("extern U128Pair kova_mul128(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi);")
+    kir_lines.append("""fn @kova_add128(i64, i64, i64, i64) -> (i64, i64) cc(c) {
+entry(i64 %a_lo, i64 %a_hi, i64 %b_lo, i64 %b_hi):
+    %lo = add.wrap.i64 %a_lo, %b_lo
+    %c = intrin.add128_carry.i64 %a_lo, %b_lo
+    %hi0 = add.wrap.i64 %a_hi, %b_hi
+    %hi = add.wrap.i64 %hi0, %c
+    ret %lo, %hi
+}
+
+fn @kova_mul128(i64, i64, i64, i64) -> (i64, i64) cc(c) {
+entry(i64 %a_lo, i64 %a_hi, i64 %b_lo, i64 %b_hi):
+    %lo = mul.wrap.i64 %a_lo, %b_lo
+    %hi_ll = intrin.umulh.i64 %a_lo, %b_lo
+    %c1 = mul.wrap.i64 %a_lo, %b_hi
+    %c2 = mul.wrap.i64 %a_hi, %b_lo
+    %hi0 = add.wrap.i64 %hi_ll, %c1
+    %hi = add.wrap.i64 %hi0, %c2
+    ret %lo, %hi
+}
+""")
+    for idx in range(12):
+        a_lo = rng.getrandbits(64)
+        a_hi = rng.getrandbits(64)
+        b_lo = rng.getrandbits(64)
+        b_hi = rng.getrandbits(64)
+        c_main.append(
+            f"    {{ __uint128_t ua = (((__uint128_t){a_hi}ULL) << 64) | {a_lo}ULL; "
+            f"__uint128_t ub = (((__uint128_t){b_hi}ULL) << 64) | {b_lo}ULL; "
+            f"__uint128_t esum = ua + ub; __uint128_t emul = ua * ub; "
+            f"U128Pair gs = kova_add128({a_lo}ULL, {a_hi}ULL, {b_lo}ULL, {b_hi}ULL); "
+            f"if (gs.lo != (uint64_t)esum || gs.hi != (uint64_t)(esum >> 64)) {{ fprintf(stderr, \"FAIL add128_{idx}\\n\"); return 7; }} "
+            f"U128Pair gm = kova_mul128({a_lo}ULL, {a_hi}ULL, {b_lo}ULL, {b_hi}ULL); "
+            f"if (gm.lo != (uint64_t)emul || gm.hi != (uint64_t)(emul >> 64)) {{ fprintf(stderr, \"FAIL mul128_{idx}\\n\"); return 8; }} "
+            f"passed += 2; }}"
+        )
 
     c_main.append('    printf("ABI-CAFE PASS: %d/%d cross-compiler C-ABI cases verified (Clang <-> Kova)!\\n", passed, passed);')
     c_main.append("    return 0;")

@@ -1,0 +1,784 @@
+// opt/autovec_general.taut — Layer 2: General Multi-Load / 2D Stencil Counted Inner-Loop Auto-Vectorizer
+// Extends Kova's `v128` auto-vectorizer from single-loop 2-load kernels to ARBITRARY nested inner loops
+// (e.g. 2D 5-point Jacobi stencils `b[i*N+j] = (a[i*N+j] + a[i*N+j-1] + a[i*N+j+1] + a[(i-1)*N+j] + a[(i+1)*N+j]) * w`,
+//  SAXPY, dot/stencil/affine maps) with:
+//   - Recursive affine stride-1 pointer analysis (`base + (inv + iv + const_delta) * elem_bytes`)
+//   - Recursive vectorizable DAG widening (loads, binary ops, invariant scalar splats hoisted to preheader)
+//   - Automatic sound runtime non-overlap alias versioning when static `noalias` is absent
+//   - Zero block renumbering: appends `(vec_hdr, vec_body)` and retains original `(hdr, body)` as the
+//     exact scalar remainder & overlap fallback loop!
+
+import ir
+import guard
+
+record AffinePtrInfo {
+    ok       Bool
+    base_v   Int // invariant base ptr ValId
+    inv_v    Int // invariant base element-index ValId (-1 if 0)
+    delta    Int // constant element offset (e.g. -1, 0, +1)
+}
+
+// Match an element index expression affine in `iv` with stride +1: `inv_v + iv + delta`
+pure fn avg_match_affine_idx(f ir.KirFunc, v Int, iv Int, hdr_st Int, b_st Int, b_end Int, depth Int) (Bool, Int, Int) {
+    if depth > 4 || v < 0 || v >= len(f.insts) {
+        return (false, -1, 0)
+    }
+    if v == iv {
+        return (true, -1, 0)
+    }
+    if v < b_st || v >= b_end {
+        return (false, -1, 0)
+    }
+    let ins = f.insts[v]
+    let op = ir.inst_op(ins)
+    if (ir.inst_flags(ins) & ir.FLAG_OVF) != 0 {
+        return (false, -1, 0)
+    }
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+    if op == ir.OP_ADD {
+        // Case 1: `x + const` or `const + x`
+        let (c1_ok, c1) = lu_const_val(f, a1)
+        if c1_ok {
+            let (ok, inv, d) = avg_match_affine_idx(f, a0, iv, hdr_st, b_st, b_end, depth + 1)
+            if ok { return (true, inv, d + c1) }
+        }
+        let (c0_ok, c0) = lu_const_val(f, a0)
+        if c0_ok {
+            let (ok, inv, d) = avg_match_affine_idx(f, a1, iv, hdr_st, b_st, b_end, depth + 1)
+            if ok { return (true, inv, d + c0) }
+        }
+        // Case 2: `inv + iv` or `iv + inv` where `inv` is defined strictly outside `{hdr, body}`
+        if a1 == iv && a0 >= 0 && a0 < hdr_st {
+            return (true, a0, 0)
+        }
+        if a0 == iv && a1 >= 0 && a1 < hdr_st {
+            return (true, a1, 0)
+        }
+        // Case 3: `inv + (iv + const)`
+        if a0 >= 0 && a0 < hdr_st {
+            let (ok, sub_inv, d) = avg_match_affine_idx(f, a1, iv, hdr_st, b_st, b_end, depth + 1)
+            if ok && sub_inv < 0 { return (true, a0, d) }
+        }
+        if a1 >= 0 && a1 < hdr_st {
+            let (ok, sub_inv, d) = avg_match_affine_idx(f, a0, iv, hdr_st, b_st, b_end, depth + 1)
+            if ok && sub_inv < 0 { return (true, a1, d) }
+        }
+    } else if op == ir.OP_SUB {
+        let (c1_ok, c1) = lu_const_val(f, a1)
+        if c1_ok {
+            let (ok, inv, d) = avg_match_affine_idx(f, a0, iv, hdr_st, b_st, b_end, depth + 1)
+            if ok { return (true, inv, d - c1) }
+        }
+    }
+    (false, -1, 0)
+}
+
+// Match `ptr_add(base, shl(affine_idx, log2))` or `ptr_add(base, mul(affine_idx, elem_bytes))`
+pure fn avg_match_affine_ptr(
+    f ir.KirFunc,
+    ptr_v Int,
+    iv Int,
+    hdr_st Int,
+    b_st Int,
+    b_end Int,
+    elem_bytes Int
+) AffinePtrInfo {
+    let fail = AffinePtrInfo { ok = false, base_v = -1, inv_v = -1, delta = 0 }
+    if ptr_v < b_st || ptr_v >= b_end { return fail }
+    let ins = f.insts[ptr_v]
+    if ir.inst_op(ins) != ir.OP_PTR_ADD { return fail }
+    let base = ins.arg0 as Int
+    let off = ins.arg1 as Int
+    if off < 0 || off >= len(f.insts) { return fail }
+    // Peel constant byte displacement: `ptr_add(inner_ptr, const_bytes)` where `const_bytes % elem_bytes == 0`!
+    let (cb_ok, cb_val) = lu_const_val(f, off)
+    if cb_ok && elem_bytes > 0 && (cb_val % elem_bytes) == 0 && base >= b_st && base < b_end {
+        let inner = avg_match_affine_ptr(f, base, iv, hdr_st, b_st, b_end, elem_bytes)
+        if inner.ok {
+            return AffinePtrInfo {
+                ok = true,
+                base_v = inner.base_v,
+                inv_v = inner.inv_v,
+                delta = inner.delta + (cb_val / elem_bytes),
+            }
+        }
+    }
+    if off < b_st || off >= b_end { return fail }
+    let oins = f.insts[off]
+    let oop = ir.inst_op(oins)
+    if (ir.inst_flags(oins) & ir.FLAG_OVF) != 0 { return fail }
+    let log2 = if elem_bytes == 4 { 2 } else if elem_bytes == 8 { 3 } else { -1 }
+    var idx_v = -1
+    if oop == ir.OP_SHL {
+        let (ck, cv) = lu_const_val(f, oins.arg1 as Int)
+        if log2 > 0 && ck && cv == log2 {
+            idx_v = oins.arg0 as Int
+        }
+    } else if oop == ir.OP_MUL {
+        let (c1k, c1v) = lu_const_val(f, oins.arg1 as Int)
+        let (c0k, c0v) = lu_const_val(f, oins.arg0 as Int)
+        if c1k && c1v == elem_bytes { idx_v = oins.arg0 as Int }
+        else if c0k && c0v == elem_bytes { idx_v = oins.arg1 as Int }
+    }
+    if idx_v < 0 { return fail }
+    let (ok, inv_v, delta) = avg_match_affine_idx(f, idx_v, iv, hdr_st, b_st, b_end, 0)
+    if !ok { return fail }
+    if base >= 0 && base < hdr_st {
+        return AffinePtrInfo { ok = true, base_v = base, inv_v = inv_v, delta = delta }
+    }
+    // Also handle nested `ptr_add(ptr_add(root_base, shl/mul(row_inv, eb)), shl/mul(iv+d, eb))`
+    if base >= b_st && base < b_end && inv_v < 0 && ir.inst_op(f.insts[base]) == ir.OP_PTR_ADD {
+        let b2 = f.insts[base].arg0 as Int
+        let o2 = f.insts[base].arg1 as Int
+        if b2 >= 0 && b2 < hdr_st && o2 >= b_st && o2 < b_end {
+            let o2i = f.insts[o2]
+            let o2op = ir.inst_op(o2i)
+            var inv2 = -1
+            if o2op == ir.OP_SHL && log2 > 0 {
+                let (ck, cv) = lu_const_val(f, o2i.arg1 as Int)
+                if ck && cv == log2 && (o2i.arg0 as Int) >= 0 && (o2i.arg0 as Int) < hdr_st {
+                    inv2 = o2i.arg0 as Int
+                }
+            } else if o2op == ir.OP_MUL {
+                let (c1k, c1v) = lu_const_val(f, o2i.arg1 as Int)
+                let (c0k, c0v) = lu_const_val(f, o2i.arg0 as Int)
+                if c1k && c1v == elem_bytes && (o2i.arg0 as Int) >= 0 && (o2i.arg0 as Int) < hdr_st {
+                    inv2 = o2i.arg0 as Int
+                } else if c0k && c0v == elem_bytes && (o2i.arg1 as Int) >= 0 && (o2i.arg1 as Int) < hdr_st {
+                    inv2 = o2i.arg1 as Int
+                }
+            }
+            if inv2 >= 0 {
+                return AffinePtrInfo { ok = true, base_v = b2, inv_v = inv2, delta = delta }
+            }
+        }
+    }
+    fail
+}
+
+pure fn avg_map_op(op Int, flags Int, ty Int) (Bool, Bool, Int) {
+    if (flags & ir.FLAG_OVF) != 0 { return (false, false, 0) }
+    if ty == ir.TY_F64 {
+        match op {
+            ir.OP_FADD => (true, false, ir.INTRIN_V128_ADD_F64)
+            ir.OP_FSUB => (true, false, ir.INTRIN_V128_SUB_F64)
+            ir.OP_FMUL => (true, false, ir.INTRIN_V128_MUL_F64)
+            _ => (false, false, 0)
+        }
+    } else if ty == ir.TY_F32 {
+        match op {
+            ir.OP_FADD => (true, true, ir.OP_V128_ADD_F32)
+            ir.OP_FMUL => (true, false, ir.INTRIN_V128_MUL_F32)
+            _ => (false, false, 0)
+        }
+    } else if ty == ir.TY_I32 {
+        match op {
+            ir.OP_ADD => (true, true, ir.OP_V128_ADD_I32)
+            ir.OP_MUL => (true, true, ir.OP_V128_MUL_I32)
+            ir.OP_SUB => (true, false, ir.INTRIN_V128_SUB_I32)
+            ir.OP_AND => (true, false, ir.INTRIN_V128_AND)
+            ir.OP_OR => (true, false, ir.INTRIN_V128_OR)
+            ir.OP_XOR => (true, false, ir.INTRIN_V128_XOR)
+            _ => (false, false, 0)
+        }
+    } else if ty == ir.TY_I64 {
+        match op {
+            ir.OP_ADD => (true, false, ir.INTRIN_V128_ADD_I64)
+            ir.OP_AND => (true, false, ir.INTRIN_V128_AND)
+            ir.OP_OR => (true, false, ir.INTRIN_V128_OR)
+            ir.OP_XOR => (true, false, ir.INTRIN_V128_XOR)
+            _ => (false, false, 0)
+        }
+    } else {
+        (false, false, 0)
+    }
+}
+
+pure fn avg_can_splat_ty(ty Int) Bool {
+    ty == ir.TY_F64 || ty == ir.TY_I32
+}
+
+// Recursively check that expression `v` inside `body_bb` is 100% vectorizable,
+// collecting all referenced affine loads and loop-invariant scalar splat operands!
+pure fn avg_check_expr_dag(
+    f ir.KirFunc,
+    v Int,
+    elem_ty Int,
+    elem_bytes Int,
+    iv Int,
+    hdr_st Int,
+    b_st Int,
+    b_end Int,
+    depth Int,
+    inout load_ids List[Int32],
+    inout splat_ids List[Int32]
+) Bool {
+    if depth > 16 || v < 0 || v >= len(f.insts) { return false }
+    if ir.inst_ty(f.insts[v]) != elem_ty { return false }
+    if v < hdr_st {
+        // Loop-invariant scalar operand -> splat once in preheader!
+        if !avg_can_splat_ty(elem_ty) { return false }
+        var seen = false
+        var i = 0
+        while i < len(splat_ids) {
+            if (splat_ids[i] as Int) == v { seen = true }
+            i += 1
+        }
+        if !seen { splat_ids.push(v as Int32) }
+        return true
+    }
+    if v < b_st || v >= b_end { return false }
+    let ins = f.insts[v]
+    let op = ir.inst_op(ins)
+    if op == ir.OP_LOAD {
+        let pinfo = avg_match_affine_ptr(f, ins.arg0 as Int, iv, hdr_st, b_st, b_end, elem_bytes)
+        if !pinfo.ok { return false }
+        var seen = false
+        var i = 0
+        while i < len(load_ids) {
+            if (load_ids[i] as Int) == v { seen = true }
+            i += 1
+        }
+        if !seen { load_ids.push(v as Int32) }
+        return true
+    }
+    let (op_ok, _, _) = avg_map_op(op, ir.inst_flags(ins), elem_ty)
+    if !op_ok { return false }
+    avg_check_expr_dag(f, ins.arg0 as Int, elem_ty, elem_bytes, iv, hdr_st, b_st, b_end, depth + 1, load_ids, splat_ids)
+        && avg_check_expr_dag(
+        f,
+        ins.arg1 as Int,
+        elem_ty,
+        elem_bytes,
+        iv,
+        hdr_st,
+        b_st,
+        b_end,
+        depth + 1,
+        load_ids,
+        splat_ids
+    )
+}
+
+// Emit address calculation for `AffinePtrInfo` at a given `idx_val` (`init`, `lim`, or `v_iv`).
+// Keeps `base + ((inv + idx) << log2)` separate from constant `delta * elem_bytes` so AEGraph CSEs
+// identical `(base, inv, idx)` base pointers across stencil taps (`j`, `j-1`, `j+1`)!
+pure fn avg_emit_affine_addr(
+    inout out ir.KirFunc,
+    ptr_ty Int,
+    base_v Int,
+    inv_v Int,
+    delta Int,
+    idx_val Int,
+    elem_bytes Int
+) Int {
+    var cur = idx_val
+    if inv_v >= 0 {
+        cur = out.emit(ir.make_inst(ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, inv_v, cur))
+    }
+    let log2 = if elem_bytes == 8 { 3 } else { 2 }
+    let c_sh = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(log2), 0))
+    let boff = out.emit(ir.make_inst(ir.OP_SHL, ir.FLAG_WRAP, ir.TY_I64, 0, cur, c_sh))
+    let pty = ptr_ty & 65535
+    let p0 = out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, pty, 0, base_v, boff))
+    if delta != 0 {
+        let cd = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(delta * elem_bytes), 0))
+        return out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, pty, 0, p0, cd))
+    }
+    p0
+}
+
+// Recursively emit widened `v128` expression DAG inside `vec_body`
+pure fn avg_emit_vec_expr(
+    f ir.KirFunc,
+    inout out ir.KirFunc,
+    v Int,
+    elem_ty Int,
+    elem_bytes Int,
+    iv Int,
+    hdr_st Int,
+    b_st Int,
+    b_end Int,
+    v_iv Int,
+    c_eb Int,
+    remap List[Int32],
+    splat_keys List[Int32],
+    splat_vals List[Int32],
+    inout vmap List[Int32]
+) Int {
+    if v >= 0 && v < len(vmap) && (vmap[v] as Int) >= 0 {
+        return vmap[v] as Int
+    }
+    if v < hdr_st {
+        var i = 0
+        while i < len(splat_keys) {
+            if (splat_keys[i] as Int) == v { return splat_vals[i] as Int }
+            i += 1
+        }
+        return -1
+    }
+    let ins = f.insts[v]
+    let op = ir.inst_op(ins)
+    if op == ir.OP_LOAD {
+        let pinfo = avg_match_affine_ptr(f, ins.arg0 as Int, iv, hdr_st, b_st, b_end, elem_bytes)
+        let r_base = lu_remap_v(remap, pinfo.base_v)
+        let r_inv = if pinfo.inv_v >= 0 { lu_remap_v(remap, pinfo.inv_v) } else { -1 }
+        let pty = ir.inst_ty(f.insts[pinfo.base_v])
+        let vptr = avg_emit_affine_addr(out, pty, r_base, r_inv, pinfo.delta, v_iv, elem_bytes)
+        let vld = out.emit(ir.make_inst(
+                ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_LOAD, out.push_args([vptr as Int32]), 1
+        ))
+        vmap[v] = vld as Int32
+        return vld
+    }
+    let vl = avg_emit_vec_expr(
+        f, out, ins.arg0 as Int, elem_ty, elem_bytes, iv, hdr_st, b_st, b_end, v_iv, c_eb, remap, splat_keys, splat_vals, vmap
+    )
+    let vr = avg_emit_vec_expr(
+        f, out, ins.arg1 as Int, elem_ty, elem_bytes, iv, hdr_st, b_st, b_end, v_iv, c_eb, remap, splat_keys, splat_vals, vmap
+    )
+    let (_, is_core, vop_id) = avg_map_op(op, ir.inst_flags(ins), elem_ty)
+    let vop_u16 = vop_id & 65535
+    let res = if is_core {
+        out.emit(ir.make_inst(vop_u16, ir.FLAG_NONE, ir.TY_V128, 0, vl, vr))
+    } else {
+        out.emit(ir.make_inst(
+                ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, vop_u16, out.push_args([vl as Int32, vr as Int32]), 2
+        ))
+    }
+    vmap[v] = res as Int32
+    res
+}
+
+// Vectorize one general multi-load / 2D stencil counted inner loop in any function!
+pure fn autovec_one_general_loop(f ir.KirFunc, inout stats AutoVecStats) (Bool, ir.KirFunc) {
+    let nb = len(f.blocks)
+    if f.is_extern || nb < 4 || nb > 64 {
+        return (false, f)
+    }
+    // Skip if function already contains `v128_load` (avoid re-vectorizing scalar remainder loop!)
+    var vi_chk = 0
+    while vi_chk < len(f.insts) {
+        if ir.inst_op(f.insts[vi_chk]) == ir.OP_INTRIN && ir.inst_extra(f.insts[vi_chk]) == ir.INTRIN_V128_LOAD {
+            return (false, f)
+        }
+        vi_chk += 1
+    }
+
+    let (pcnt, p0, p1) = lu_count_preds(f)
+    var pick_pre = -1
+    var pick_hdr = -1
+    var pick_body = -1
+    var pick_exit = -1
+    var pick_init = -1
+    var pick_lim = -1
+    var pick_store = -1
+    var pick_elem_ty = -1
+    var pick_elem_bytes = 0
+    var pick_vl = 0
+    var pick_dst_info = AffinePtrInfo { ok = false, base_v = -1, inv_v = -1, delta = 0 }
+    var pick_loads List[Int32] = []
+    var pick_splats List[Int32] = []
+
+    var h = 1
+    while h < nb && pick_hdr < 0 {
+        let hblk = f.blocks[h]
+        let h_st = hblk.inst_start as Int
+        let h_ic = hblk.inst_count as Int
+        let h_pc = hblk.param_count as Int
+        if (pcnt[h] as Int) == 2 && h_pc == 1 && h_ic >= 2 && ir.inst_ty(f.insts[h_st]) == ir.TY_I64 {
+            let h_term = f.insts[h_st + h_ic - 1]
+            if ir.inst_op(h_term) == ir.OP_BR {
+                let bp = h_term.arg1 as Int
+                let t_bb = f.arg_pool[bp] as Int
+                let t_cn = f.arg_pool[bp + 2] as Int
+                let f_bb = f.arg_pool[bp + 3] as Int
+                let f_cn = f.arg_pool[bp + 5] as Int
+                if t_cn == 0 && f_cn == 0 && t_bb >= 0 && t_bb < nb && f_bb >= 0 && f_bb < nb
+                    && t_bb != h && f_bb != h && t_bb != f_bb && (pcnt[t_bb] as Int) == 1
+                {
+                    let pred_a = p0[h] as Int
+                    let pred_b = p1[h] as Int
+                    let pre_bb = if pred_a == t_bb { pred_b } else if pred_b == t_bb { pred_a } else { -1 }
+                    if pre_bb >= 0 && pre_bb < h {
+                        let pre_blk = f.blocks[pre_bb]
+                        let pre_term = f.insts[(pre_blk.inst_start as Int) + (pre_blk.inst_count as Int) - 1]
+                        let bblk = f.blocks[t_bb]
+                        let b_st = bblk.inst_start as Int
+                        let b_ic = bblk.inst_count as Int
+                        let b_end = b_st + b_ic
+                        if (bblk.param_count as Int) == 0 && b_ic >= 4
+                            && ir.inst_op(pre_term) == ir.OP_JMP && ir.inst_extra(pre_term) == h
+                            && (pre_term.arg1 as Int) == 1
+                        {
+                            let b_term = f.insts[b_end - 1]
+                            let cmp_v = h_term.arg0 as Int
+                            if ir.inst_op(b_term) == ir.OP_JMP && ir.inst_extra(b_term) == h
+                                && (b_term.arg1 as Int) == 1
+                                && cmp_v >= h_st + 1 && cmp_v < h_st + h_ic - 1
+                            {
+                                let cmp_ins = f.insts[cmp_v]
+                                let lim_v = cmp_ins.arg1 as Int
+                                let init_v = f.arg_pool[pre_term.arg0 as Int] as Int
+                                let next_iv = f.arg_pool[b_term.arg0 as Int] as Int
+                                if ir.inst_op(cmp_ins) == ir.OP_ICMP && ir.inst_extra(cmp_ins) == ir.ICMP_SLT
+                                    && (cmp_ins.arg0 as Int) == h_st
+                                    && lim_v >= 0 && lim_v < h_st && init_v >= 0 && init_v < h_st
+                                    && next_iv >= b_st && next_iv < b_end - 1
+                                {
+                                    let inc_ins = f.insts[next_iv]
+                                    let (s0k, s0v) = lu_const_val(f, inc_ins.arg1 as Int)
+                                    let (s1k, s1v) = lu_const_val(f, inc_ins.arg0 as Int)
+                                    let step1 = ir.inst_op(inc_ins) == ir.OP_ADD
+                                        && (ir.inst_flags(inc_ins) & ir.FLAG_OVF) == 0
+                                        && (((inc_ins.arg0 as Int) == h_st && s0k && s0v == 1)
+                                        || ((inc_ins.arg1 as Int) == h_st && s1k && s1v == 1))
+                                    if step1 {
+                                        // Find unique OP_STORE and verify no side effects in body
+                                        var st_idx = -1
+                                        var st_cnt = 0
+                                        var bad_se = false
+                                        var k = 0
+                                        while k < b_ic - 1 {
+                                            let bop = ir.inst_op(f.insts[b_st + k])
+                                            if bop == ir.OP_STORE {
+                                                st_idx = b_st + k
+                                                st_cnt += 1
+                                            } else if bop == ir.OP_CALL || bop == ir.OP_CALL_INDIRECT
+                                                || bop == ir.OP_TRAP
+                                                || bop == ir.OP_INTRIN || bop == ir.OP_BARRIER || bop == ir.OP_TARGET_OP
+                                                || bop == ir.OP_ASSERT || bop == ir.OP_ASSUME
+                                                || (bop >= ir.OP_ATOMIC_LOAD && bop <= ir.OP_ATOMIC_CAS)
+                                            {
+                                                bad_se = true
+                                            }
+                                            k += 1
+                                        }
+                                        if !bad_se && st_cnt == 1 && st_idx >= 0 {
+                                            let st_ins = f.insts[st_idx]
+                                            let pdst_v = st_ins.arg0 as Int
+                                            let vres_v = st_ins.arg1 as Int
+                                            let ety = ir.inst_ty(f.insts[vres_v])
+                                            let eb = if ety == ir.TY_F64 || ety == ir.TY_I64 {
+                                                8
+                                            } else if ety == ir.TY_F32 || ety == ir.TY_I32 {
+                                                4
+                                            } else {
+                                                0
+                                            }
+                                            if eb > 0 && vres_v >= b_st && vres_v < b_end - 1 {
+                                                let dinfo = avg_match_affine_ptr(f, pdst_v, h_st, h_st, b_st, b_end, eb)
+                                                if dinfo.ok {
+                                                    var lds List[Int32] = []
+                                                    var spls List[Int32] = []
+                                                    if avg_check_expr_dag(f, vres_v, ety, eb, h_st, h_st, b_st, b_end, 0, lds, spls)
+                                                        && len(lds) >= 2
+                                                    {
+                                                        // Ensure no load aliases dst_base directly (same base pointer -> skip)
+                                                        var same_base = false
+                                                        var li = 0
+                                                        while li < len(lds) {
+                                                            let linfo = avg_match_affine_ptr(
+                                                                f, f.insts[lds[li] as Int].arg0 as Int, h_st, h_st, b_st, b_end, eb
+                                                            )
+                                                            if linfo.base_v == dinfo.base_v { same_base = true }
+                                                            li += 1
+                                                        }
+                                                        if !same_base {
+                                                            pick_pre = pre_bb
+                                                            pick_hdr = h
+                                                            pick_body = t_bb
+                                                            pick_exit = f_bb
+                                                            pick_init = init_v
+                                                            pick_lim = lim_v
+                                                            pick_store = st_idx
+                                                            pick_elem_ty = ety
+                                                            pick_elem_bytes = eb
+                                                            pick_vl = 16 / eb
+                                                            pick_dst_info = dinfo
+                                                            pick_loads = lds
+                                                            pick_splats = spls
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        h += 1
+    }
+
+    if pick_hdr < 0 {
+        return (false, f)
+    }
+
+    // Build transformed function keeping ALL original blocks 0..nb-1 at their exact IDs,
+    // appending `vec_hdr = nb` and `vec_body = nb + 1`!
+    let vec_hdr_bb = nb
+    let vec_body_bb = nb + 1
+    var bb_map List[Int32] = []
+    var b = 0
+    while b < nb {
+        bb_map.push(b as Int32)
+        b += 1
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(len(f.insts), -1i32)
+
+    // Saved preheader hoisted values for use in `vec_hdr` and `vec_body`
+    var v_lim_val = -1
+    var c_vl_val = -1
+    var c_eb_val = -1
+    var splat_vals List[Int32] = []
+    var hoisted_dst_base = -1
+    var hoisted_load_bases List[Int32] = []
+
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        var ptys List[Int32] = []
+        var pi = 0
+        while pi < pc {
+            ptys.push(ir.inst_ty(f.insts[st + pi]) as Int32)
+            pi += 1
+        }
+        let nbb = out.add_block(ptys)
+        let n_st = out.blocks[nbb].inst_start as Int
+        pi = 0
+        while pi < pc {
+            remap[st + pi] = (n_st + pi) as Int32
+            pi += 1
+        }
+
+        let copy_end = if b == pick_pre { ic - 1 } else { ic }
+        var k = pc
+        while k < copy_end {
+            let nid = opt_clone_inst(f, out, st + k, remap, bb_map)
+            remap[st + k] = nid as Int32
+            k += 1
+        }
+
+        if b == pick_pre {
+            // Emit hoisted constants, splats, overflow-safe `v_lim`, and runtime no-alias check!
+            let r_init = lu_remap_v(remap, pick_init)
+            let r_lim = lu_remap_v(remap, pick_lim)
+            c_vl_val = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(pick_vl), 0))
+            c_eb_val = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(pick_elem_bytes), 0))
+            let c_one = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(1), 0))
+            let init_m1 = out.emit(ir.make_inst(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, r_init, c_one))
+            let lim_m_vl = out.emit(ir.make_inst(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, r_lim, c_vl_val))
+            let span = out.emit(ir.make_inst(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, r_lim, r_init))
+            let has_trip = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SGE, span, c_vl_val))
+            v_lim_val = out.emit(ir.make_inst(
+                    ir.OP_SELECT, ir.FLAG_NONE, ir.TY_I64, 0,
+                    out.push_args([has_trip as Int32, lim_m_vl as Int32, init_m1 as Int32]), 3
+            ))
+
+            // Splat loop-invariant scalars once in `pre_bb`!
+            var si = 0
+            while si < len(pick_splats) {
+                let r_sv = lu_remap_v(remap, pick_splats[si] as Int)
+                let sp = if pick_elem_ty == ir.TY_F64 {
+                    out.emit(ir.make_inst(
+                            ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_SPLAT_F64,
+                            out.push_args([r_sv as Int32]), 1
+                    ))
+                } else {
+                    out.emit(ir.make_inst(ir.OP_V128_SPLAT_I32, ir.FLAG_NONE, ir.TY_V128, 0, r_sv, 0))
+                }
+                splat_vals.push(sp as Int32)
+                si += 1
+            }
+
+            // Hoist row-invariant base pointers `base + (inv << log2)` once into `pre_bb` so `vec_body`
+            // computes ONE shared `shl(v_iv, log2)` across all stencil taps!
+            let log2_eb = if pick_elem_bytes == 8 { 3 } else { 2 }
+            let c_sh_pre = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(log2_eb), 0))
+            let r_dbase0 = lu_remap_v(remap, pick_dst_info.base_v)
+            let dpty0 = ir.inst_ty(f.insts[pick_dst_info.base_v]) & 65535
+            hoisted_dst_base = if pick_dst_info.inv_v >= 0 {
+                let r_di = lu_remap_v(remap, pick_dst_info.inv_v)
+                let db_off = out.emit(ir.make_inst(ir.OP_SHL, ir.FLAG_WRAP, ir.TY_I64, 0, r_di, c_sh_pre))
+                out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, dpty0, 0, r_dbase0, db_off))
+            } else {
+                r_dbase0
+            }
+            let h_st_p = f.blocks[pick_hdr].inst_start as Int
+            let b_st_p = f.blocks[pick_body].inst_start as Int
+            let b_end_p = b_st_p + (f.blocks[pick_body].inst_count as Int)
+            var hli = 0
+            while hli < len(pick_loads) {
+                let linfo_p = avg_match_affine_ptr(
+                    f, f.insts[pick_loads[hli] as Int].arg0 as Int, h_st_p, h_st_p, b_st_p, b_end_p, pick_elem_bytes
+                )
+                let r_sb0 = lu_remap_v(remap, linfo_p.base_v)
+                let spty0 = ir.inst_ty(f.insts[linfo_p.base_v]) & 65535
+                let hb = if linfo_p.inv_v >= 0 {
+                    let r_si = lu_remap_v(remap, linfo_p.inv_v)
+                    let sb_off = out.emit(ir.make_inst(ir.OP_SHL, ir.FLAG_WRAP, ir.TY_I64, 0, r_si, c_sh_pre))
+                    out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, spty0, 0, r_sb0, sb_off))
+                } else {
+                    r_sb0
+                }
+                hoisted_load_bases.push(hb as Int32)
+                hli += 1
+            }
+
+            // Runtime non-overlap check for every load whose base isn't statically disjoint from `dst_base`!
+            let r_dbase = lu_remap_v(remap, pick_dst_info.base_v)
+            let r_dinv = if pick_dst_info.inv_v >= 0 { lu_remap_v(remap, pick_dst_info.inv_v) } else { -1 }
+            let dpty = ir.inst_ty(f.insts[pick_dst_info.base_v])
+            var alias_cond = -1
+            var dst_lo = -1
+            var dst_hi = -1
+            let h_st = f.blocks[pick_hdr].inst_start as Int
+            let b_st = f.blocks[pick_body].inst_start as Int
+            let b_end = b_st + (f.blocks[pick_body].inst_count as Int)
+            var li = 0
+            while li < len(pick_loads) {
+                let linfo = avg_match_affine_ptr(
+                    f, f.insts[pick_loads[li] as Int].arg0 as Int, h_st, h_st, b_st, b_end, pick_elem_bytes
+                )
+                if !av_ptrs_disjoint(f, pick_dst_info.base_v, linfo.base_v) {
+                    if dst_lo < 0 {
+                        dst_lo = avg_emit_affine_addr(
+                            out,
+                            dpty,
+                            r_dbase,
+                            r_dinv,
+                            pick_dst_info.delta,
+                            r_init,
+                            pick_elem_bytes
+                        )
+                        dst_hi = avg_emit_affine_addr(
+                            out,
+                            dpty,
+                            r_dbase,
+                            r_dinv,
+                            pick_dst_info.delta,
+                            r_lim,
+                            pick_elem_bytes
+                        )
+                    }
+                    let r_sbase = lu_remap_v(remap, linfo.base_v)
+                    let r_sinv = if linfo.inv_v >= 0 { lu_remap_v(remap, linfo.inv_v) } else { -1 }
+                    let spty = ir.inst_ty(f.insts[linfo.base_v])
+                    let src_lo = avg_emit_affine_addr(out, spty, r_sbase, r_sinv, linfo.delta, r_init, pick_elem_bytes)
+                    let src_hi = avg_emit_affine_addr(out, spty, r_sbase, r_sinv, linfo.delta, r_lim, pick_elem_bytes)
+                    let d_before_s = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, dst_hi, src_lo))
+                    let s_before_d = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, src_hi, dst_lo))
+                    let disj = out.emit(ir.make_inst(ir.OP_OR, ir.FLAG_NONE, ir.TY_I1, 0, d_before_s, s_before_d))
+                    alias_cond = if alias_cond < 0 {
+                        disj
+                    } else {
+                        out.emit(ir.make_inst(ir.OP_AND, ir.FLAG_NONE, ir.TY_I1, 0, alias_cond, disj))
+                    }
+                }
+                li += 1
+            }
+
+            let p_init = out.push_args([r_init as Int32])
+            if alias_cond >= 0 {
+                let p_fb = out.push_args([r_init as Int32])
+                let bp = out.push_args([
+                        vec_hdr_bb as Int32, p_init as Int32, 1i32,
+                        pick_hdr as Int32, p_fb as Int32, 1i32,
+                ])
+                discard out.emit(ir.make_inst(ir.OP_BR, ir.FLAG_NONE, ir.TY_VOID, 0, alias_cond, bp))
+            } else {
+                discard out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, vec_hdr_bb & 65535, p_init, 1))
+            }
+        }
+        b += 1
+    }
+
+    // Append `vec_hdr_bb`: `(i64 %v_iv): %vc = icmp.sle %v_iv, %v_lim; br %vc, vec_body(), pick_hdr(%v_iv)`
+    discard out.add_block([ir.TY_I64 as Int32])
+    let v_iv = out.blocks[vec_hdr_bb].inst_start as Int
+    let v_cmp = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SLE, v_iv, v_lim_val))
+    let p_to_sc = out.push_args([v_iv as Int32])
+    let bp_vh = out.push_args([
+            vec_body_bb as Int32, 0i32, 0i32,
+            pick_hdr as Int32, p_to_sc as Int32, 1i32,
+    ])
+    discard out.emit(ir.make_inst(ir.OP_BR, ir.FLAG_NONE, ir.TY_VOID, 0, v_cmp, bp_vh))
+
+    // Append `vec_body_bb`: widened v128 loads (sharing one `shl(v_iv, log2)`) + ops + store + `v_iv += VL`
+    discard out.add_block([])
+    let h_st = f.blocks[pick_hdr].inst_start as Int
+    let b_st = f.blocks[pick_body].inst_start as Int
+    let b_end = b_st + (f.blocks[pick_body].inst_count as Int)
+    let log2_b = if pick_elem_bytes == 8 { 3 } else { 2 }
+    let c_sh_b = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(log2_b), 0))
+    let shared_off = out.emit(ir.make_inst(ir.OP_SHL, ir.FLAG_WRAP, ir.TY_I64, 0, v_iv, c_sh_b))
+    var vmap = List.filled(len(f.insts), -1i32)
+    // Pre-emit all hoisted-base v128 loads sharing `shared_off`!
+    var vli = 0
+    while vli < len(pick_loads) {
+        let l_id = pick_loads[vli] as Int
+        let linfo = avg_match_affine_ptr(
+            f, f.insts[l_id].arg0 as Int, h_st, h_st, b_st, b_end, pick_elem_bytes
+        )
+        let spty = ir.inst_ty(f.insts[linfo.base_v]) & 65535
+        let p_base = out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, spty, 0, hoisted_load_bases[vli] as Int, shared_off))
+        let vptr = if linfo.delta != 0 {
+            let cd = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(linfo.delta * pick_elem_bytes), 0))
+            out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, spty, 0, p_base, cd))
+        } else {
+            p_base
+        }
+        let vld = out.emit(ir.make_inst(
+                ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_LOAD, out.push_args([vptr as Int32]), 1
+        ))
+        vmap[l_id] = vld as Int32
+        vli += 1
+    }
+    let vres_orig = f.insts[pick_store].arg1 as Int
+    let vres = avg_emit_vec_expr(
+        f, out, vres_orig, pick_elem_ty, pick_elem_bytes, h_st, h_st, b_st, b_end,
+        v_iv, c_eb_val, remap, pick_splats, splat_vals, vmap
+    )
+    let dpty = ir.inst_ty(f.insts[pick_dst_info.base_v]) & 65535
+    let vp_base = out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, dpty, 0, hoisted_dst_base, shared_off))
+    let v_pdst = if pick_dst_info.delta != 0 {
+        let cd = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(pick_dst_info.delta * pick_elem_bytes), 0))
+        out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, dpty, 0, vp_base, cd))
+    } else {
+        vp_base
+    }
+    discard out.emit(ir.make_inst(
+            ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_VOID, ir.INTRIN_V128_STORE,
+            out.push_args([v_pdst as Int32, vres as Int32]), 2
+    ))
+    let v_next = out.emit(ir.make_inst(ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, v_iv, c_vl_val))
+    discard out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, vec_hdr_bb & 65535, out.push_args([v_next as Int32]), 1))
+
+    var chk_m = ir.KirModule.new("avg_chk")
+    discard chk_m.add_func(out)
+    match ir.verify_module(chk_m) {
+        Ok(_) => {
+            stats.packs_vectorized += 1
+            stats.scalar_ops_saved += (len(pick_loads) + 1) * (pick_vl - 1)
+            (true, out)
+        }
+        Err(_) => (false, f)
+    }
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn autovec_general_loops_func(f ir.KirFunc, inout stats AutoVecStats) ir.KirFunc {
+    let (ok, out) = autovec_one_general_loop(f, stats)
+    if ok { out } else { f }
+}

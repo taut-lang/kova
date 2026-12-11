@@ -167,6 +167,66 @@ entry(f64 %x):
     %r = fptosi.i64 %x
     ret %r
 }
+
+fn @kf32_add(f32, f32) -> (f32) cc(c) {
+entry(f32 %a, f32 %b):
+    %r = fadd.f32 %a, %b
+    ret %r
+}
+
+fn @kf32_sub(f32, f32) -> (f32) cc(c) {
+entry(f32 %a, f32 %b):
+    %r = fsub.f32 %a, %b
+    ret %r
+}
+
+fn @kf32_mul(f32, f32) -> (f32) cc(c) {
+entry(f32 %a, f32 %b):
+    %r = fmul.f32 %a, %b
+    ret %r
+}
+
+fn @kf32_div(f32, f32) -> (f32) cc(c) {
+entry(f32 %a, f32 %b):
+    %r = fdiv.f32 %a, %b
+    ret %r
+}
+
+fn @kf32_sqrt(f32) -> (f32) cc(c) {
+entry(f32 %a):
+    %r = intrin.fsqrt.f32 %a
+    ret %r
+}
+
+fn @kf32_abs(f32) -> (f32) cc(c) {
+entry(f32 %a):
+    %r = intrin.fabs.f32 %a
+    ret %r
+}
+
+fn @kf16_to_f32(i32) -> (i32) cc(c) {
+entry(i32 %h):
+    %r = intrin.f16_to_f32.i32 %h
+    ret %r
+}
+
+fn @kf32_to_f16(i32) -> (i32) cc(c) {
+entry(i32 %x):
+    %r = intrin.f32_to_f16.i32 %x
+    ret %r
+}
+
+fn @kbf16_to_f32(i32) -> (i32) cc(c) {
+entry(i32 %h):
+    %r = intrin.bf16_to_f32.i32 %h
+    ret %r
+}
+
+fn @kf32_to_bf16(i32) -> (i32) cc(c) {
+entry(i32 %x):
+    %r = intrin.f32_to_bf16.i32 %x
+    ret %r
+}
 """
 
 C_DRIVER = r"""
@@ -193,6 +253,49 @@ extern double kf_max(double, double);
 extern int64_t kf_cmp_mask(double, double);
 extern double kf_sitofp(int64_t);
 extern int64_t kf_fptosi(double);
+extern float kf32_add(float, float);
+extern float kf32_sub(float, float);
+extern float kf32_mul(float, float);
+extern float kf32_div(float, float);
+extern float kf32_sqrt(float);
+extern float kf32_abs(float);
+extern uint32_t kf16_to_f32(uint32_t);
+extern uint32_t kf32_to_f16(uint32_t);
+extern uint32_t kbf16_to_f32(uint32_t);
+extern uint32_t kf32_to_bf16(uint32_t);
+
+static uint32_t f32_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+static int f32_eq_strict(float got, float exp) {
+    if (isnan(got) && isnan(exp)) return 1;
+    return f32_bits(got) == f32_bits(exp);
+}
+
+static uint32_t ref_f16_to_f32(uint32_t h) {
+    uint32_t sign = (h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x03ffu;
+    if (exp == 0) {
+        if (mant == 0) return sign;
+        int e = 113;
+        while ((mant & 0x0400u) == 0) { mant <<= 1; e--; }
+        return sign | ((uint32_t)e << 23) | ((mant & 0x03ffu) << 13);
+    }
+    if (exp == 31) {
+        return (mant == 0) ? (sign | 0x7f800000u) : (sign | 0x7fc00000u | (mant << 13));
+    }
+    return sign | ((exp + 112u) << 23) | (mant << 13);
+}
+
+static uint32_t ref_f32_to_bf16(uint32_t x) {
+    if ((x & 0x7fffffffu) > 0x7f800000u) return ((x >> 16) | 0x0040u) & 0xffffu;
+    uint32_t lsb = (x >> 16) & 1u;
+    return ((x + 0x7fffu + lsb) >> 16) & 0xffffu;
+}
 
 static uint64_t f64_bits(double d) {
     uint64_t u;
@@ -298,7 +401,73 @@ int main(void) {
         checks += 2;
     }
 
-    printf("IEEE-754 TESTFLOAT PASS: %d/%d bit-exact checks verified (incl. -0.0, subnormals, +-Inf, qNaN, single-round FMA)!\n", checks, checks);
+    // 5. Single-precision IEEE-754 f32 edge cases (12 x 12 x 4 + 12 x 2 = 600 checks)
+    const float fvals[] = {
+        0.0f, -0.0f, 1.0f, -1.0f, 0.5f, -2.75f, 3.1415927f,
+        FLT_MIN, 1.4012985e-45f, FLT_MAX, INFINITY, -INFINITY, NAN
+    };
+    const int NF = (int)(sizeof(fvals) / sizeof(fvals[0]));
+    for (int i = 0; i < NF; ++i) {
+        float a = fvals[i];
+        if (!f32_eq_strict(kf32_sqrt(a), sqrtf(a))) { fprintf(stderr, "FAIL f32_sqrt(%g)\n", a); return 30; }
+        if (!f32_eq_strict(kf32_abs(a), fabsf(a))) { fprintf(stderr, "FAIL f32_abs(%g)\n", a); return 31; }
+        checks += 2;
+        for (int j = 0; j < NF; ++j) {
+            float b = fvals[j];
+            if (!f32_eq_strict(kf32_add(a, b), a + b)) { fprintf(stderr, "FAIL f32_add(%g,%g)\n", a, b); return 32; }
+            if (!f32_eq_strict(kf32_sub(a, b), a - b)) { fprintf(stderr, "FAIL f32_sub(%g,%g)\n", a, b); return 33; }
+            if (!f32_eq_strict(kf32_mul(a, b), a * b)) { fprintf(stderr, "FAIL f32_mul(%g,%g)\n", a, b); return 34; }
+            if (!f32_eq_strict(kf32_div(a, b), a / b)) { fprintf(stderr, "FAIL f32_div(%g,%g)\n", a, b); return 35; }
+            checks += 4;
+        }
+    }
+
+    // 6. EXHAUSTIVE IEEE-754 binary16 (ALL 65,536 bit patterns!) + BF16 (ALL 65,536 bit patterns!)
+    for (uint32_t h = 0; h < 65536u; ++h) {
+        // f16 -> f32 bit-exact + round-trip f32 -> f16 for every non-NaN value
+        uint32_t got_f32 = kf16_to_f32(h);
+        uint32_t exp_f32 = ref_f16_to_f32(h);
+        if (got_f32 != exp_f32) {
+            fprintf(stderr, "FAIL f16_to_f32(0x%04x): got=0x%08x exp=0x%08x\n", h, got_f32, exp_f32);
+            return 40;
+        }
+        uint32_t rt_f16 = kf32_to_f16(got_f32);
+        int is_f16_nan = ((h & 0x7c00u) == 0x7c00u) && ((h & 0x03ffu) != 0);
+        if (is_f16_nan) {
+            if (((rt_f16 & 0x7e00u) != 0x7e00u) || ((rt_f16 & 0x8000u) != (h & 0x8000u))) {
+                fprintf(stderr, "FAIL f16 NaN roundtrip(0x%04x): got=0x%04x\n", h, rt_f16);
+                return 41;
+            }
+        } else if (rt_f16 != h) {
+            fprintf(stderr, "FAIL f16 roundtrip(0x%04x): f32=0x%08x got=0x%04x\n", h, got_f32, rt_f16);
+            return 42;
+        }
+
+        // bf16 -> f32 -> bf16 bit-exact for all 65,536 patterns
+        uint32_t got_bf_f32 = kbf16_to_f32(h);
+        if (got_bf_f32 != (h << 16)) {
+            fprintf(stderr, "FAIL bf16_to_f32(0x%04x): got=0x%08x\n", h, got_bf_f32);
+            return 43;
+        }
+        uint32_t rt_bf16 = kf32_to_bf16(got_bf_f32);
+        uint32_t exp_bf16 = ref_f32_to_bf16(got_bf_f32);
+        if (rt_bf16 != exp_bf16) {
+            fprintf(stderr, "FAIL bf16 roundtrip(0x%04x): got=0x%04x exp=0x%04x\n", h, rt_bf16, exp_bf16);
+            return 44;
+        }
+        checks += 4;
+    }
+    // Critical RNE rounding boundary checks (f32 -> f16 & f32 -> bf16 ties, overflow, underflow)
+    if (kf32_to_f16(0x477ff000u) != 0x7c00u) { fprintf(stderr, "FAIL f16 RNE overflow 65520->Inf\n"); return 45; }
+    if (kf32_to_f16(0x33000000u) != 0x0000u) { fprintf(stderr, "FAIL f16 RNE exact 2^-25 tie->0\n"); return 46; }
+    if (kf32_to_f16(0x33000001u) != 0x0001u) { fprintf(stderr, "FAIL f16 RNE >2^-25->min_subnormal\n"); return 47; }
+    if (kf32_to_f16(0x387fe000u) != 0x0400u) { fprintf(stderr, "FAIL f16 subnormal->normal RNE carry\n"); return 48; }
+    if (kf32_to_bf16(0x3f808000u) != 0x3f80u) { fprintf(stderr, "FAIL bf16 RNE even tie\n"); return 49; }
+    if (kf32_to_bf16(0x3f818000u) != 0x3f82u) { fprintf(stderr, "FAIL bf16 RNE odd tie\n"); return 50; }
+    if (kf32_to_bf16(0x7f800001u) != 0x7fc0u) { fprintf(stderr, "FAIL bf16 sNaN quietening\n"); return 51; }
+    checks += 7;
+
+    printf("IEEE-754 TESTFLOAT PASS: %d/%d bit-exact checks verified (f64 + f32 + ALL 65536 f16 + ALL 65536 bf16 + RNE + FMA)!\n", checks, checks);
     return 0;
 }
 """

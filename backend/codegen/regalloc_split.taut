@@ -1,0 +1,320 @@
+// backend/codegen/regalloc_split.taut — Layer 3B.2: Exact-CFG Greedy Spill Rescue & Post-RA Redundant Reload CSE
+// Two clean, bounded, 100% Track-C-Kildall-audited passes that close the gap between single-pass linear scan
+// and graph-coloring / live-range-splitting allocators:
+//   1. `rescue_spilled_vregs_exact_cfg`: rescues falsely-spilled vregs whose exact CFG live-block sets do NOT
+//      interfere with existing holders of a physical register (sorted hottest-loop-weight first!).
+//   2. `eliminate_redundant_reloads_post_ra`: eliminates back-to-back `M_RELOAD`s of an unchanged spill slot
+//      into the same physical/scratch register within a basic block (e.g. `dt` reloaded 3x in N-body integrate).
+
+import target
+import backend.mir
+
+pure fn vreg_blk_live_range(
+    mf mir.MirFunc,
+    b Int,
+    v Int,
+    live_in List[Int],
+    live_out List[Int],
+    words Int
+) (Int, Int) {
+    let blk = mf.blocks[b]
+    let st = blk.inst_start as Int
+    let ic = blk.inst_count as Int
+    let end_pos = st + ic - 1
+    var lo = if bitset_has(live_in, b, words, v) { st - 1 } else { 2147483647 }
+    var hi = if bitset_has(live_out, b, words, v) { end_pos + 1 } else { -1 }
+    if lo == st - 1 && hi == end_pos + 1 {
+        return (lo, hi)
+    }
+    var k = 0
+    while k < ic {
+        let p = st + k
+        let ins = mf.insts[p]
+        if mir_inst_reads_vreg(mf, ins, v) || mir_inst_writes_vreg(ins, v) {
+            if p < lo { lo = p }
+            if p > hi { hi = p }
+        }
+        k += 1
+    }
+    (lo, hi)
+}
+
+// Returns true iff `v1` and `v2` interfere in ANY basic block under exact CFG liveness bitsets.
+pure fn vregs_interfere_exact_cfg(
+    mf mir.MirFunc,
+    v1 Int,
+    v2 Int,
+    live_in List[Int],
+    live_out List[Int],
+    b_use List[Int],
+    b_def List[Int],
+    words Int,
+    v1_blocks List[Int32]
+) Bool {
+    var i = 0
+    while i < len(v1_blocks) {
+        let b = v1_blocks[i] as Int
+        if !vreg_dead_in_block(v2, b, live_in, live_out, b_use, b_def, words) {
+            let (lo1, hi1) = vreg_blk_live_range(mf, b, v1, live_in, live_out, words)
+            let (lo2, hi2) = vreg_blk_live_range(mf, b, v2, live_in, live_out, words)
+            if lo1 <= hi1 && lo2 <= hi2 && !(hi1 < lo2 || hi2 < lo1) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// Greedy Exact-CFG Spill Rescue:
+// Sorts spilled vregs by descending loop-weighted `use_weight` and rescues any vreg that fits
+// conflict-free into a matching-bank physical register across its exact live blocks.
+// Returns the number of rescued vregs.
+pure fn rescue_spilled_vregs_exact_cfg(
+    mf mir.MirFunc,
+    p target.TargetPack,
+    has_fp Bool,
+    iv_start List[Int32],
+    iv_end List[Int32],
+    use_weight List[Int32],
+    call_mask List[Int32],
+    live_in List[Int],
+    live_out List[Int],
+    b_use List[Int],
+    b_def List[Int],
+    words Int,
+    fixed_occ_reg List[Int32],
+    fixed_occ_s List[Int32],
+    fixed_occ_e List[Int32],
+    inout vreg_reg List[Int32],
+    inout vreg_slot List[Int32],
+    inout used_callee List[Int32]
+) Int {
+    let nv = mf.vreg_count
+    let nb = len(mf.blocks)
+    if nv <= 0 || nb <= 0 || nv > 2048 || nb > 256 {
+        return 0
+    }
+
+    // Collect spilled vregs
+    var spilled List[Int32] = []
+    var v = 0
+    while v < nv {
+        if (vreg_slot[v] as Int) >= 0 && (vreg_reg[v] as Int) < 0 && (iv_start[v] as Int) >= 0 {
+            spilled.push(v as Int32)
+        }
+        v += 1
+    }
+    let ns = len(spilled)
+    if ns == 0 {
+        return 0
+    }
+
+    // Insertion-sort spilled vregs by descending `use_weight` (hottest inner-loop spills rescued first!)
+    var si = 1
+    while si < ns {
+        let key = spilled[si]
+        let kw = use_weight[key as Int] as Int
+        var j = si - 1
+        while j >= 0 && (use_weight[spilled[j] as Int] as Int) < kw {
+            spilled[j + 1] = spilled[j]
+            j -= 1
+        }
+        spilled[j + 1] = key
+        si += 1
+    }
+
+    // Build per-bank candidate register list (caller-saved first, then callee-saved)
+    var gpr_cands List[Int32] = []
+    var ri = 0
+    while ri < len(p.abi.alloc_regs) {
+        let r = p.abi.alloc_regs[ri] as Int
+        if !fn_must_preserve_reg(mf, p.abi, r) { gpr_cands.push(r as Int32) }
+        ri += 1
+    }
+    ri = 0
+    while ri < len(p.abi.alloc_regs) {
+        let r = p.abi.alloc_regs[ri] as Int
+        if fn_must_preserve_reg(mf, p.abi, r) { gpr_cands.push(r as Int32) }
+        ri += 1
+    }
+
+    var fpr_cands List[Int32] = []
+    if has_fp {
+        ri = 0
+        while ri < len(p.abi.fp_alloc_regs) {
+            let r = target.FPR_REG_BASE + (p.abi.fp_alloc_regs[ri] as Int)
+            if !fn_must_preserve_reg(mf, p.abi, r) { fpr_cands.push(r as Int32) }
+            ri += 1
+        }
+        ri = 0
+        while ri < len(p.abi.fp_alloc_regs) {
+            let r = target.FPR_REG_BASE + (p.abi.fp_alloc_regs[ri] as Int)
+            if fn_must_preserve_reg(mf, p.abi, r) { fpr_cands.push(r as Int32) }
+            ri += 1
+        }
+    }
+
+    var rescued = 0
+    si = 0
+    while si < ns {
+        let sv = spilled[si] as Int
+        let vcls = mf.get_vreg_class(sv)
+        let is_fp = has_fp && is_fp_or_vec_class(vcls)
+        let cm = call_mask[sv] as Int
+        let cs = iv_start[sv] as Int
+        let ce = iv_end[sv] as Int
+        let sw = use_weight[sv] as Int
+
+        // Collect exact blocks where `sv` is live
+        var sv_blocks List[Int32] = []
+        var b = 0
+        while b < nb {
+            if !vreg_dead_in_block(sv, b, live_in, live_out, b_use, b_def, words) {
+                sv_blocks.push(b as Int32)
+            }
+            b += 1
+        }
+
+        let cands = if is_fp { fpr_cands } else { gpr_cands }
+        var found_reg = -1
+        // Pass 1: try caller-saved or already-dirtied callee-saved regs first;
+        // Pass 2: allow dirtying a fresh callee-saved reg only for loop-warm values (`sw >= 10`)!
+        var pass = 0
+        while pass < 2 && found_reg < 0 {
+            var ci = 0
+            while ci < len(cands) && found_reg < 0 {
+                let cand = cands[ci] as Int
+                let must_pres = fn_must_preserve_reg(mf, p.abi, cand)
+                let already_used = !must_pres || contains_i32(used_callee, cand)
+                let pass_ok = if pass == 0 { already_used } else { !already_used && sw >= 10 }
+                if pass_ok
+                    && is_reg_safe_for_call_mask(p.abi, cand, vcls, cm)
+                    && !fixed_reg_conflicts(cand, cs, ce, fixed_occ_reg, fixed_occ_s, fixed_occ_e)
+                {
+                    var conflict = false
+                    var u = 0
+                    while u < nv && !conflict {
+                        if u != sv && (vreg_reg[u] as Int) == cand {
+                            let us = iv_start[u] as Int
+                            let ue = iv_end[u] as Int
+                            // Fast bounding-box reject before exact per-block check
+                            if us >= 0 && !(ue < cs || us > ce) {
+                                if vregs_interfere_exact_cfg(
+                                    mf, sv, u, live_in, live_out, b_use, b_def, words, sv_blocks
+                                ) {
+                                    conflict = true
+                                }
+                            }
+                        }
+                        u += 1
+                    }
+                    if !conflict {
+                        found_reg = cand
+                    }
+                }
+                ci += 1
+            }
+            pass += 1
+        }
+
+        if found_reg >= 0 {
+            vreg_reg[sv] = found_reg as Int32
+            vreg_slot[sv] = -1i32
+            if fn_must_preserve_reg(mf, p.abi, found_reg) && !contains_i32(used_callee, found_reg) {
+                used_callee.push(found_reg as Int32)
+            }
+            rescued += 1
+        }
+        si += 1
+    }
+    rescued
+}
+
+// Post-RA Basic-Block Redundant Spill-Reload CSE:
+// Eliminates redundant `M_RELOAD rd, slot` when `rd` already holds the exact, unmodified value
+// of `slot` within the same basic block (and eliminates `M_RELOAD rn, slot` immediately following
+// `M_SPILL rn, slot`). 100% audited immediately afterward by Track-C Kildall symbolic value-flow!
+pure fn eliminate_redundant_reloads_post_ra(mf mir.MirFunc) mir.MirFunc {
+    if mf.is_extern || mf.spill_slot_count <= 0 || len(mf.blocks) == 0 {
+        return mf
+    }
+    var out = mir.MirFunc.new_like(mf)
+    out.vreg_count = mf.vreg_count
+    out.vreg_class = mf.vreg_class
+    out.local_stack_bytes = mf.local_stack_bytes
+    out.spill_slot_count = mf.spill_slot_count
+    out.spill_slot_off = mf.spill_slot_off
+    out.spill_slot_bytes = mf.spill_slot_bytes
+    out.spill_bytes = mf.spill_bytes
+    out.used_callee_regs = mf.used_callee_regs
+    out.out_arg_bytes = mf.out_arg_bytes
+    out.frame_size = mf.frame_size
+    out.imms = mf.imms
+    out.arg_pool = mf.arg_pool
+    out.is_allocated = mf.is_allocated
+
+    let nregs = 128
+    var b = 0
+    while b < len(mf.blocks) {
+        let blk = mf.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        discard out.add_block()
+
+        var held = List.filled(nregs, -1i32)
+        var k = 0
+        while k < ic {
+            let ins = mf.insts[st + k]
+            let op = ins.op as Int
+            let d = ins.dst as Int
+            let s0 = ins.src0 as Int
+            let a0 = ins.aux0 as Int
+
+            if op == target.M_RELOAD {
+                if d >= 0 && d < nregs && a0 >= 0 && (held[d] as Int) == a0 {
+                    // Exact redundant reload into the same physical register -> eliminate!
+                    k += 1
+                    continue
+                }
+                if d >= 0 && d < nregs {
+                    held[d] = a0 as Int32
+                }
+                out.emit(ins)
+            } else if op == target.M_SPILL {
+                // Slot `a0` was written -> invalidate any other reg caching old `a0`
+                var r = 0
+                while r < nregs {
+                    if (held[r] as Int) == a0 {
+                        held[r] = -1i32
+                    }
+                    r += 1
+                }
+                if s0 >= 0 && s0 < nregs && a0 >= 0 {
+                    held[s0] = a0 as Int32
+                }
+                out.emit(ins)
+            } else if op == target.M_CALL || op == target.M_CALL_INDIRECT {
+                var r = 0
+                while r < nregs {
+                    held[r] = -1i32
+                    r += 1
+                }
+                out.emit(ins)
+            } else if op == target.M_COPY {
+                if d >= 0 && d < nregs {
+                    held[d] = if s0 >= 0 && s0 < nregs { held[s0] } else { -1i32 }
+                }
+                out.emit(ins)
+            } else {
+                if d >= 0 && d < nregs {
+                    held[d] = -1i32
+                }
+                out.emit(ins)
+            }
+            k += 1
+        }
+        b += 1
+    }
+    out
+}

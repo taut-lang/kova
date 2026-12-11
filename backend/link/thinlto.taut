@@ -1,0 +1,467 @@
+// backend/link/thinlto.taut — Layer 4.5: ThinLTO Summary-Indexed Cross-Module LTO
+// Scalable alternative to monolithic whole-program IR merging:
+//   1. Phase 1 (O(|IR|) Summary Index): extracts compact `ModuleSummary` / `FuncSummary` per module
+//      (size, purity, call graph edges, structural SHA-256 content hash, import eligibility).
+//   2. Phase 2 (Global Analysis): builds global symbol index, computes cross-module hot-callee
+//      import lists (respecting `max_import_insts`) and whole-program dead-symbol stripping from roots!
+//   3. Phase 3 (Independent Per-Module Import + Optimize): materializes only imported callees into
+//      each module so standard `opt.inline` inlines across module boundaries, then links with ICF!
+
+import ir
+import opt
+import guard
+
+pub record FuncSummary {
+    mod_idx          Int
+    fn_idx           Int
+    name             Text
+    inst_count       Int
+    block_count      Int
+    is_extern        Bool
+    is_pure_readonly Bool
+    can_import       Bool // true if small leaf/self-contained def eligible for cross-module import
+    content_hash     Text
+    callees          List[Text]
+}
+
+pub record ModuleSummary {
+    mod_idx   Int
+    mod_name  Text
+    summaries List[FuncSummary]
+}
+
+pub record ImportEdge {
+    dst_mod Int
+    src_mod Int
+    src_fn  Int
+    fn_name Text
+}
+
+pub record ThinLtoPlan {
+    imports       List[ImportEdge]
+    live_symbols  List[Text]
+    dead_stripped Int
+}
+
+pub record ThinLtoResult {
+    modules_processed Int
+    total_funcs       Int
+    imported_callees  Int
+    dead_stripped     Int
+    inlined_cross_mod Int
+    link_result       LinkResult
+}
+
+pure fn str_list_contains(xs List[Text], s Text) Bool {
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == s { return true }
+        i += 1
+    }
+    false
+}
+
+// Phase 1: Extract compact ThinLTO summary from a single KIR module (no full AST retention!)
+pub pure fn build_module_summary(mod_idx Int, m ir.KirModule) ModuleSummary {
+    var sums List[FuncSummary] = []
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        var callees List[Text] = []
+        var has_data_ref = false
+        var has_indirect = false
+        var has_write = false
+        var ii = 0
+        while ii < len(f.insts) {
+            let ins = f.insts[ii]
+            let op = ir.inst_op(ins)
+            if op == ir.OP_CALL || op == ir.OP_TAILCALL {
+                let cid = ir.inst_extra(ins)
+                if cid >= 0 && cid < len(m.funcs) {
+                    let cn = m.funcs[cid].name
+                    if !str_list_contains(callees, cn) {
+                        callees.push(cn)
+                    }
+                }
+                if (ir.inst_flags(ins) & ir.FLAG_READONLY) == 0 {
+                    has_write = true
+                }
+            } else if op == ir.OP_SYM_ADDR {
+                has_data_ref = true
+            } else if op == ir.OP_CALL_INDIRECT {
+                has_indirect = true
+                has_write = true
+            } else if op == ir.OP_STORE || op == ir.OP_ATOMIC_STORE || op == ir.OP_ATOMIC_ADD
+                || op == ir.OP_ATOMIC_CAS || op == ir.OP_TARGET_OP {
+                has_write = true
+            } else if op == ir.OP_INTRIN && !ir.intrin_is_pure(ir.inst_extra(ins)) {
+                has_write = true
+            }
+            ii += 1
+        }
+        // Eligible for zero-dependency cross-module import when it is a defined function with no
+        // module-local data-blob refs and no outgoing calls (leaf/pure helpers) or only calls to externs.
+        let importable = !f.is_extern && !has_data_ref && !has_indirect && len(callees) == 0 && len(f.blocks) <= 8
+        let h = ir.func_content_hash_hex(f, false)
+        let h_short = if h.len() >= 16 { h.slice(0, 16) } else { h }
+        sums.push(FuncSummary {
+                mod_idx = mod_idx,
+                fn_idx = fi,
+                name = f.name,
+                inst_count = len(f.insts),
+                block_count = len(f.blocks),
+                is_extern = f.is_extern,
+                is_pure_readonly = !f.is_extern && !has_write,
+                can_import = importable,
+                content_hash = h_short,
+                callees = callees,
+        })
+        fi += 1
+    }
+    ModuleSummary {
+        mod_idx = mod_idx,
+        mod_name = m.name,
+        summaries = sums,
+    }
+}
+
+// Phase 2: Global ThinLTO Summary Index Analysis — computes cross-module imports + root-based reachability!
+pub pure fn compute_thinlto_plan(
+    mod_sums List[ModuleSummary],
+    root_syms List[Text],
+    max_import_insts Int
+) ThinLtoPlan {
+    // 1. Global definition index: name -> (mod_idx, fn_idx, inst_count, can_import)
+    var def_names List[Text] = []
+    var def_mod List[Int] = []
+    var def_fn List[Int] = []
+    var def_insts List[Int] = []
+    var def_imp List[Bool] = []
+    var mi = 0
+    while mi < len(mod_sums) {
+        let ms = mod_sums[mi]
+        var si = 0
+        while si < len(ms.summaries) {
+            let fs = ms.summaries[si]
+            if !fs.is_extern && !str_list_contains(def_names, fs.name) {
+                def_names.push(fs.name)
+                def_mod.push(fs.mod_idx)
+                def_fn.push(fs.fn_idx)
+                def_insts.push(fs.inst_count)
+                def_imp.push(fs.can_import)
+            }
+            si += 1
+        }
+        mi += 1
+    }
+
+    // 2. Whole-program reachability from `root_syms` (if non-empty)
+    var live List[Text] = []
+    var dead_cnt = 0
+    if len(root_syms) > 0 {
+        var ri = 0
+        while ri < len(root_syms) {
+            if !str_list_contains(live, root_syms[ri]) { live.push(root_syms[ri]) }
+            ri += 1
+        }
+        var qi = 0
+        while qi < len(live) {
+            let cur_nm = live[qi]
+            // Find defining summary for `cur_nm` and enqueue its callees
+            var m2 = 0
+            while m2 < len(mod_sums) {
+                var s2 = 0
+                while s2 < len(mod_sums[m2].summaries) {
+                    let fs = mod_sums[m2].summaries[s2]
+                    if !fs.is_extern && fs.name == cur_nm {
+                        var ci = 0
+                        while ci < len(fs.callees) {
+                            let cn = fs.callees[ci]
+                            if !str_list_contains(live, cn) { live.push(cn) }
+                            ci += 1
+                        }
+                    }
+                    s2 += 1
+                }
+                m2 += 1
+            }
+            qi += 1
+        }
+        var di = 0
+        while di < len(def_names) {
+            if !str_list_contains(live, def_names[di]) { dead_cnt += 1 }
+            di += 1
+        }
+    } else {
+        live = def_names
+    }
+
+    // 3. Cross-module import planning: for each module, import small leaf callees defined in OTHER modules
+    var imports List[ImportEdge] = []
+    mi = 0
+    while mi < len(mod_sums) {
+        let ms = mod_sums[mi]
+        var si = 0
+        while si < len(ms.summaries) {
+            let fs = ms.summaries[si]
+            if !fs.is_extern && str_list_contains(live, fs.name) {
+                var ci = 0
+                while ci < len(fs.callees) {
+                    let cname = fs.callees[ci]
+                    // Check if `cname` is extern in `ms` and defined + importable in another module!
+                    var is_ext_here = false
+                    var s_chk = 0
+                    while s_chk < len(ms.summaries) {
+                        if ms.summaries[s_chk].name == cname && ms.summaries[s_chk].is_extern {
+                            is_ext_here = true
+                        }
+                        s_chk += 1
+                    }
+                    if is_ext_here {
+                        var di = 0
+                        while di < len(def_names) {
+                            if def_names[di] == cname && def_mod[di] != mi && def_imp[di]
+                                && def_insts[di] <= max_import_insts
+                            {
+                                var dup = false
+                                var ei = 0
+                                while ei < len(imports) {
+                                    if imports[ei].dst_mod == mi && imports[ei].fn_name == cname { dup = true }
+                                    ei += 1
+                                }
+                                if !dup {
+                                    imports.push(ImportEdge {
+                                            dst_mod = mi,
+                                            src_mod = def_mod[di],
+                                            src_fn = def_fn[di],
+                                            fn_name = cname,
+                                    })
+                                }
+                            }
+                            di += 1
+                        }
+                    }
+                    ci += 1
+                }
+            }
+            si += 1
+        }
+        mi += 1
+    }
+
+    ThinLtoPlan {
+        imports = imports,
+        live_symbols = live,
+        dead_stripped = dead_cnt,
+    }
+}
+
+// Phase 3: Materialize planned cross-module imports into module `mod_idx` and run independent O2 inlining!
+// Imported copies are marked internal (`SYM_LOCAL`) after inlining so final linking has zero duplicate defs.
+pub pure fn materialize_thinlto_module(
+    mod_idx Int,
+    mods List[ir.KirModule],
+    plan ThinLtoPlan
+) Result[(ir.KirModule, Int), Text] {
+    let base = mods[mod_idx]
+    var imported_cnt = 0
+    var out = ir.KirModule.new_like(base)
+
+    var fi = 0
+    while fi < len(base.funcs) {
+        let f = base.funcs[fi]
+        var replaced = false
+        if f.is_extern {
+            var ei = 0
+            while ei < len(plan.imports) && !replaced {
+                let imp = plan.imports[ei]
+                if imp.dst_mod == mod_idx && imp.fn_name == f.name {
+                    let src_f = mods[imp.src_mod].funcs[imp.src_fn]
+                    // Construct fresh imported helper with local linkage so defining module keeps canonical symbol!
+                    // Keep exact function slot index `fi` so all caller `OP_CALL` indices remain valid!
+                    let copy_f = ir.KirFunc {
+                        name = f"__thinlto_imp_{mod_idx}_{f.name}",
+                        cc = src_f.cc,
+                        is_extern = false,
+                        param_tys = src_f.param_tys,
+                        ret_tys = src_f.ret_tys,
+                        consts = src_f.consts,
+                        arg_pool = src_f.arg_pool,
+                        blocks = src_f.blocks,
+                        insts = src_f.insts,
+                        fn_decl_line = src_f.fn_decl_line,
+                        src_lines = src_f.src_lines,
+                        sym_flags = ir.SYM_LINK_LOCAL,
+                        param_attrs = src_f.param_attrs,
+                        ret_attrs = src_f.ret_attrs,
+                        fixed_param_count = src_f.fixed_param_count,
+                    }
+                    discard out.add_func(copy_f)
+                    imported_cnt += 1
+                    replaced = true
+                }
+                ei += 1
+            }
+        }
+        if !replaced {
+            discard out.add_func(f)
+        }
+        fi += 1
+    }
+    match ir.verify_module(out) {
+        Ok(_) => Ok((out, imported_cnt))
+        Err(ve) => Err(f"thinlto materialize verify error in @{ve.fn_name}: {ve.message}")
+    }
+}
+
+// End-to-End ThinLTO Pipeline:
+//   Summary Index -> Global Plan (Imports + DSE) -> Independent Per-Module Materialize + Opt -> Link + ICF!
+@guard.ring0_pass
+pub pure fn thinlto_link_modules(
+    mods List[ir.KirModule],
+    target_name Text,
+    root_syms List[Text],
+    opt_O2 Bool,
+    max_import_insts Int
+) Result[ThinLtoResult, Text] {
+    if len(mods) == 0 {
+        return Err("thinlto: empty module list")
+    }
+    var sums List[ModuleSummary] = []
+    var total_f = 0
+    var i = 0
+    while i < len(mods) {
+        let ms = build_module_summary(i, mods[i])
+        total_f += len(ms.summaries)
+        sums.push(ms)
+        i += 1
+    }
+    let plan = compute_thinlto_plan(sums, root_syms, max_import_insts)
+
+    var opt_mods List[ir.KirModule] = []
+    var total_imp = 0
+    var total_inl = 0
+    i = 0
+    while i < len(mods) {
+        let (mat, imp_c) = materialize_thinlto_module(i, mods, plan)?
+        total_imp += imp_c
+        let (om, ost) = if opt_O2 {
+            opt.optimize_module(mat, false)?
+        } else {
+            (mat, opt.OptStats {
+                    before_insts = 0, after_insts = 0, folded_consts = 0, gvn_hits = 0,
+                    algebraic_rewrites = 0, strength_reduced = 0, dce_removed = 0, inlined_calls = 0,
+            })
+        }
+        total_inl += ost.inlined_calls
+        // Strip dead unreachable functions & fully-inlined local `__thinlto_imp_*` helpers with sound callee-id remapping!
+        var use_mod = om
+        if len(root_syms) > 0 && len(om.funcs) > 0 {
+            let nf = len(om.funcs)
+            var keep List[Bool] = []
+            var fi = 0
+            while fi < nf {
+                let fn_i = om.funcs[fi]
+                let is_live = fn_i.is_extern || str_list_contains(plan.live_symbols, fn_i.name)
+                keep.push(is_live)
+                fi += 1
+            }
+            // Transitively keep any function (including `__thinlto_imp_*`) still called by a kept function
+            var changed = true
+            while changed {
+                changed = false
+                fi = 0
+                while fi < nf {
+                    if keep[fi] && !om.funcs[fi].is_extern {
+                        let fn_i = om.funcs[fi]
+                        var ii = 0
+                        while ii < len(fn_i.insts) {
+                            let op = ir.inst_op(fn_i.insts[ii])
+                            if op == ir.OP_CALL || op == ir.OP_TAILCALL {
+                                let cid = ir.inst_extra(fn_i.insts[ii])
+                                if cid >= 0 && cid < nf && !keep[cid] {
+                                    keep[cid] = true
+                                    changed = true
+                                }
+                            }
+                            ii += 1
+                        }
+                    }
+                    fi += 1
+                }
+            }
+            var old_to_new List[Int] = []
+            var kept_cnt = 0
+            fi = 0
+            while fi < nf {
+                if keep[fi] {
+                    old_to_new.push(kept_cnt)
+                    kept_cnt += 1
+                } else {
+                    old_to_new.push(-1)
+                }
+                fi += 1
+            }
+            if kept_cnt > 0 && kept_cnt < nf {
+                var cleaned = ir.KirModule.new_like(om)
+                fi = 0
+                while fi < nf {
+                    if keep[fi] {
+                        let src_f = om.funcs[fi]
+                        var new_insts List[ir.InstData] = []
+                        var ii = 0
+                        while ii < len(src_f.insts) {
+                            let ins = src_f.insts[ii]
+                            let op = ir.inst_op(ins)
+                            if op == ir.OP_CALL || op == ir.OP_TAILCALL {
+                                let cid = ir.inst_extra(ins)
+                                let ncid_raw = if cid >= 0 && cid < nf { old_to_new[cid] } else { cid }
+                                let ncid = if ncid_raw >= 0 && ncid_raw < 65536 { ncid_raw } else { 0 }
+                                new_insts.push(ir.make_inst(
+                                        op, ir.inst_flags(ins), ir.inst_ty(ins), ncid, ins.arg0 as Int, ins.arg1 as Int
+                                ))
+                            } else {
+                                new_insts.push(ins)
+                            }
+                            ii += 1
+                        }
+                        discard cleaned.add_func(ir.KirFunc {
+                                name = src_f.name,
+                                cc = src_f.cc,
+                                is_extern = src_f.is_extern,
+                                param_tys = src_f.param_tys,
+                                ret_tys = src_f.ret_tys,
+                                consts = src_f.consts,
+                                arg_pool = src_f.arg_pool,
+                                blocks = src_f.blocks,
+                                insts = new_insts,
+                                fn_decl_line = src_f.fn_decl_line,
+                                src_lines = src_f.src_lines,
+                                sym_flags = src_f.sym_flags,
+                                param_attrs = src_f.param_attrs,
+                                ret_attrs = src_f.ret_attrs,
+                                fixed_param_count = src_f.fixed_param_count,
+                        })
+                    }
+                    fi += 1
+                }
+                match ir.verify_module(cleaned) {
+                    Ok(_) => { use_mod = cleaned }
+                    Err(_) => {}
+                }
+            }
+        }
+        opt_mods.push(use_mod)
+        i += 1
+    }
+
+    let lr = link_modules(opt_mods, target_name, opt_O2, false)?
+    Ok(ThinLtoResult {
+            modules_processed = len(mods),
+            total_funcs = total_f,
+            imported_callees = total_imp,
+            dead_stripped = plan.dead_stripped,
+            inlined_cross_mod = total_inl,
+            link_result = lr,
+    })
+}

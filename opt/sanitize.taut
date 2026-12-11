@@ -1,0 +1,263 @@
+// opt/sanitize.taut — Layer 2: Universal IR-Level Sanitizers & Edge-Coverage Instrumentation
+// Target-independent KIR-to-KIR instrumentation enabling ANY frontend targeting KIR to gain:
+//   - `--sanitize=ubsan`  : traps on signed/unsigned overflow (`nsw`/`nuw` -> `ovf`), div/rem-by-zero,
+//                           and out-of-range shifts (`sh >= bit_width`) with zero external runtime!
+//   - `--sanitize=asan`   : inserts `@__kova_asan_check_load(ptr, size)` / `@__kova_asan_check_store(ptr, size)`
+//                           around every memory access for shadow-memory / redzone detection!
+//   - `--sanitize=cov`    : inserts `@__sanitizer_cov_trace_pc_guard(guard_id)` at every basic block entry
+//                           for libFuzzer / AFL++ compatible coverage-guided fuzzing!
+
+import ir
+import guard
+
+pub const SAN_NONE  Int = 0
+pub const SAN_UBSAN Int = 1
+pub const SAN_ASAN  Int = 2
+pub const SAN_COV   Int = 4
+
+pub record SanitizeStats {
+    ubsan_checks Int
+    asan_checks  Int
+    cov_guards   Int
+}
+
+pub pure fn parse_sanitize_flags(spec Text) Result[Int, Text] {
+    if spec == "" || spec == "none" {
+        return Ok(SAN_NONE)
+    }
+    var mask = 0
+    let parts = spec.split(",")
+    var i = 0
+    while i < len(parts) {
+        let p = parts[i].trim()
+        match p {
+            "ubsan" | "undefined" => { mask = mask | SAN_UBSAN }
+            "asan" | "address" => { mask = mask | SAN_ASAN }
+            "cov" | "sancov" | "coverage" => { mask = mask | SAN_COV }
+            "all" => { mask = SAN_UBSAN | SAN_ASAN | SAN_COV }
+            "" => {}
+            _ => return Err(f"sanitize: unknown mode `{p}` (expected ubsan, asan, cov, or all)")
+        }
+        i += 1
+    }
+    Ok(mask)
+}
+
+pure fn san_find_or_add_extern(
+    inout m ir.KirModule,
+    name Text,
+    param_tys List[Int32],
+    ret_tys List[Int32]
+) Int {
+    let existing = m.find_func(name)
+    if existing >= 0 {
+        return existing
+    }
+    var ef = ir.KirFunc.new(name, ir.CC_C, param_tys, ret_tys)
+    ef.is_extern = true
+    m.add_func(ef)
+}
+
+pure fn san_is_runtime_hook(name Text) Bool {
+    name == "__kova_asan_check_load"
+        || name == "__kova_asan_check_store"
+        || name == "__sanitizer_cov_trace_pc_guard"
+}
+
+// Instrument a single function for ASan (`SAN_ASAN`), SanCov (`SAN_COV`), and UBSan (`SAN_UBSAN`).
+// Preserves SSA dominance & block numbering strictly (UBSan traps use inline `OP_ASSERT` so CFG stays minimal!).
+pure fn instrument_func_sanitizers(
+    f ir.KirFunc,
+    mask Int,
+    asan_load_fn Int,
+    asan_store_fn Int,
+    cov_fn Int,
+    inout next_guard_id Int,
+    inout stats SanitizeStats
+) ir.KirFunc {
+    if f.is_extern || len(f.blocks) == 0 || san_is_runtime_hook(f.name) {
+        return f
+    }
+    let do_ubsan = (mask & SAN_UBSAN) != 0
+    let do_asan = (mask & SAN_ASAN) != 0
+    let do_cov = (mask & SAN_COV) != 0
+
+    let nb = len(f.blocks)
+    var bb_map List[Int32] = []
+    var b = 0
+    while b < nb {
+        bb_map.push(b as Int32)
+        b += 1
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(len(f.insts), -1i32)
+
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        var ptys List[Int32] = []
+        var pi = 0
+        while pi < pc {
+            ptys.push(ir.inst_ty(f.insts[st + pi]) as Int32)
+            pi += 1
+        }
+        let nbb = out.add_block(ptys)
+        let n_st = out.blocks[nbb].inst_start as Int
+        pi = 0
+        while pi < pc {
+            remap[st + pi] = (n_st + pi) as Int32
+            pi += 1
+        }
+
+        // SanCov: insert `@__sanitizer_cov_trace_pc_guard(guard_id)` at block entry!
+        if do_cov && cov_fn >= 0 {
+            let gid = next_guard_id
+            next_guard_id += 1
+            let cg = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(gid), 0))
+            discard out.emit(ir.make_inst(
+                    ir.OP_CALL, ir.FLAG_NONE, ir.TY_VOID, cov_fn & 65535, out.push_args([cg as Int32]), 1
+            ))
+            stats.cov_guards += 1
+        }
+
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            let op = ir.inst_op(ins)
+            let fl = ir.inst_flags(ins)
+            let ty = ir.inst_ty(ins)
+            let ex = ir.inst_extra(ins)
+
+            // 1. UBSan checks before div/rem/shift & upgrade `nsw`/`nuw` arithmetic to trapping `FLAG_OVF`!
+            if do_ubsan {
+                if op == ir.OP_SDIV || op == ir.OP_UDIV || op == ir.OP_SREM || op == ir.OP_UREM {
+                    let r_rhs = lu_remap_v(remap, ins.arg1 as Int)
+                    let cz = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ty, 0, out.add_const(0), 0))
+                    let nz = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_NE, r_rhs, cz))
+                    discard out.emit(ir.make_inst(ir.OP_ASSERT, ir.FLAG_NONE, ir.TY_VOID, 0, nz, 0))
+                    stats.ubsan_checks += 1
+                } else if op == ir.OP_SHL || op == ir.OP_LSHR || op == ir.OP_ASHR {
+                    let r_sh = lu_remap_v(remap, ins.arg1 as Int)
+                    let bw = ir.int_bit_width(ty)
+                    let cbw = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ty, 0, out.add_const(bw), 0))
+                    let ok_sh = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULT, r_sh, cbw))
+                    discard out.emit(ir.make_inst(ir.OP_ASSERT, ir.FLAG_NONE, ir.TY_VOID, 0, ok_sh, 0))
+                    stats.ubsan_checks += 1
+                }
+            }
+
+            // 2. ASan memory access hooks before every `OP_LOAD` / `OP_STORE`
+            if do_asan {
+                if op == ir.OP_LOAD && asan_load_fn >= 0 {
+                    let r_ptr = lu_remap_v(remap, ins.arg0 as Int)
+                    let sz = ir.type_byte_size(ty)
+                    let csz = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(sz), 0))
+                    discard out.emit(ir.make_inst(
+                            ir.OP_CALL, ir.FLAG_NONE, ir.TY_VOID, asan_load_fn & 65535,
+                            out.push_args([r_ptr as Int32, csz as Int32]), 2
+                    ))
+                    stats.asan_checks += 1
+                } else if op == ir.OP_STORE && asan_store_fn >= 0 {
+                    let r_ptr = lu_remap_v(remap, ins.arg0 as Int)
+                    let vty = ir.inst_ty(f.insts[ins.arg1 as Int])
+                    let sz = ir.type_byte_size(vty)
+                    let csz = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(sz), 0))
+                    discard out.emit(ir.make_inst(
+                            ir.OP_CALL, ir.FLAG_NONE, ir.TY_VOID, asan_store_fn & 65535,
+                            out.push_args([r_ptr as Int32, csz as Int32]), 2
+                    ))
+                    stats.asan_checks += 1
+                }
+            }
+
+            // Emit instruction (upgrading `nsw`/`nuw` add/sub/mul to hardware-trapping `FLAG_OVF` under UBSan!)
+            if do_ubsan && (op == ir.OP_ADD || op == ir.OP_SUB || op == ir.OP_MUL)
+                && ((fl & ir.FLAG_NSW) != 0 || (fl & ir.FLAG_NUW) != 0) && (fl & ir.FLAG_OVF) == 0
+            {
+                let r0 = lu_remap_v(remap, ins.arg0 as Int)
+                let r1 = lu_remap_v(remap, ins.arg1 as Int)
+                let nfl = (fl | ir.FLAG_OVF) & 65535
+                let nid = out.emit(ir.make_inst(op, nfl, ty, ex, r0, r1))
+                remap[idx] = nid as Int32
+                stats.ubsan_checks += 1
+            } else {
+                let nid = opt_clone_inst(f, out, idx, remap, bb_map)
+                remap[idx] = nid as Int32
+            }
+            k += 1
+        }
+        b += 1
+    }
+    out
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn instrument_module_sanitizers(
+    m ir.KirModule,
+    mask Int
+) Result[(ir.KirModule, SanitizeStats), Text] {
+    var stats = SanitizeStats { ubsan_checks = 0, asan_checks = 0, cov_guards = 0 }
+    if mask == SAN_NONE {
+        return Ok((m, stats))
+    }
+    var work = m
+    var asan_load_fn = -1
+    var asan_store_fn = -1
+    var cov_fn = -1
+
+    // Lazily declare only the extern hooks actually needed by this module
+    if (mask & SAN_ASAN) != 0 {
+        var has_ld = false
+        var has_st = false
+        var fi = 0
+        while fi < len(work.funcs) {
+            let fn_i = work.funcs[fi]
+            if !fn_i.is_extern && !san_is_runtime_hook(fn_i.name) {
+                var ii = 0
+                while ii < len(fn_i.insts) {
+                    let op = ir.inst_op(fn_i.insts[ii])
+                    if op == ir.OP_LOAD { has_ld = true }
+                    if op == ir.OP_STORE { has_st = true }
+                    ii += 1
+                }
+            }
+            fi += 1
+        }
+        if has_ld {
+            asan_load_fn = san_find_or_add_extern(
+                work, "__kova_asan_check_load", [ir.TY_PTR_AS0 as Int32, ir.TY_I64 as Int32], []
+            )
+        }
+        if has_st {
+            asan_store_fn = san_find_or_add_extern(
+                work, "__kova_asan_check_store", [ir.TY_PTR_AS0 as Int32, ir.TY_I64 as Int32], []
+            )
+        }
+    }
+    if (mask & SAN_COV) != 0 {
+        cov_fn = san_find_or_add_extern(
+            work, "__sanitizer_cov_trace_pc_guard", [ir.TY_I64 as Int32], []
+        )
+    }
+
+    var out = ir.KirModule.new_like(work)
+    var next_gid = 1
+    var fi = 0
+    while fi < len(work.funcs) {
+        let nf = instrument_func_sanitizers(
+            work.funcs[fi], mask, asan_load_fn, asan_store_fn, cov_fn, next_gid, stats
+        )
+        discard out.add_func(nf)
+        fi += 1
+    }
+    match ir.verify_module(out) {
+        Ok(_) => Ok((out, stats))
+        Err(ve) => Err(f"sanitize post-verify error in @{ve.fn_name}: {ve.message}")
+    }
+}
