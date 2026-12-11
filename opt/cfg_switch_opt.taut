@@ -346,6 +346,505 @@ pure fn merge_chained_switches(f ir.KirFunc, inout stats CfgOptStats) ir.KirFunc
     out
 }
 
+// Compute BFS reachability from `bb0` in O(|blocks| + |edges|).
+pure fn sw_reachable_blocks(f ir.KirFunc) List[Bool] {
+    let nb = len(f.blocks)
+    var reach = List.filled(nb, false)
+    if nb <= 0 {
+        return reach
+    }
+    reach[0] = true
+    var q List[Int32] = [0i32]
+    var head = 0
+    while head < len(q) {
+        let b = q[head] as Int
+        head += 1
+        let blk = f.blocks[b]
+        let ic = blk.inst_count as Int
+        if ic > 0 {
+            let term = f.insts[(blk.inst_start as Int) + ic - 1]
+            let top = ir.inst_op(term)
+            if top == ir.OP_JMP {
+                let t = ir.inst_extra(term)
+                if t >= 0 && t < nb && !reach[t] {
+                    reach[t] = true
+                    q.push(t as Int32)
+                }
+            } else if top == ir.OP_BR {
+                let bp = term.arg1 as Int
+                let tb = f.arg_pool[bp] as Int
+                let fb = f.arg_pool[bp + 3] as Int
+                if tb >= 0 && tb < nb && !reach[tb] {
+                    reach[tb] = true
+                    q.push(tb as Int32)
+                }
+                if fb >= 0 && fb < nb && !reach[fb] {
+                    reach[fb] = true
+                    q.push(fb as Int32)
+                }
+            } else if top == ir.OP_SWITCH {
+                let sp = term.arg1 as Int
+                let nc = ir.inst_extra(term)
+                let db = f.arg_pool[sp] as Int
+                if db >= 0 && db < nb && !reach[db] {
+                    reach[db] = true
+                    q.push(db as Int32)
+                }
+                var si = 0
+                while si < nc {
+                    let cb = f.arg_pool[sp + 2 + si * 2] as Int
+                    if cb >= 0 && cb < nb && !reach[cb] {
+                        reach[cb] = true
+                        q.push(cb as Int32)
+                    }
+                    si += 1
+                }
+            }
+        }
+    }
+    reach
+}
+
+pure fn sw_slice_args(f ir.KirFunc, st Int, cn Int) List[Int32] {
+    var out List[Int32] = []
+    var i = 0
+    while i < cn {
+        out.push(f.arg_pool[st + i])
+        i += 1
+    }
+    out
+}
+
+pure fn sw_args_free_of_br_params(def_blk List[Int32], is_br_param List[Bool], args List[Int32]) Bool {
+    let ni = len(def_blk)
+    let nb = len(is_br_param)
+    var i = 0
+    while i < len(args) {
+        let v = args[i] as Int
+        if v >= 0 && v < ni {
+            let db = def_blk[v] as Int
+            if db >= 0 && db < nb && is_br_param[db] {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+// Transitively resolve `(target_bb, args)` through constant-argument branch-on-param blocks
+// (`bbJ(i1 %p): [local consts]; br %p, T(ta), F(fa)`), collapsing chained short-circuit `&&` / `||` jumps!
+pure fn sw_resolve_const_br_target(
+    f ir.KirFunc,
+    is_br_param List[Bool],
+    start_bb Int,
+    start_args List[Int32]
+) (Int, List[Int32], Bool) {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    var cur_bb = start_bb
+    var cur_args = start_args
+    var changed = false
+    var hops = 0
+    while hops < 16 && cur_bb > 0 && cur_bb < nb && is_br_param[cur_bb] && len(cur_args) == 1 {
+        let av = cur_args[0] as Int
+        if av < 0 || av >= ni || ir.inst_op(f.insts[av]) != ir.OP_CONST_INT {
+            break
+        }
+        let ci = f.insts[av].arg0 as Int
+        if ci < 0 || ci >= len(f.consts) {
+            break
+        }
+        let cv = f.consts[ci]
+        let jblk = f.blocks[cur_bb]
+        let jterm = f.insts[(jblk.inst_start as Int) + (jblk.inst_count as Int) - 1]
+        let bp = jterm.arg1 as Int
+        if cv != 0 {
+            cur_bb = f.arg_pool[bp] as Int
+            cur_args = sw_slice_args(f, f.arg_pool[bp + 1] as Int, f.arg_pool[bp + 2] as Int)
+        } else {
+            cur_bb = f.arg_pool[bp + 3] as Int
+            cur_args = sw_slice_args(f, f.arg_pool[bp + 4] as Int, f.arg_pool[bp + 5] as Int)
+        }
+        changed = true
+        hops += 1
+    }
+    (cur_bb, cur_args, changed)
+}
+
+// Thread short-circuit `&&` / `||` chains (`bbJ(i1 %p): [local consts]; br %p, T(ta), F(fa)`):
+//   - Rewrites `jmp bbJ(%v)` -> `br %v, T'(ta'), F'(fa')` (or direct `jmp` when `%v` is constant!)
+//   - Rewrites `br %c, bbJ(const), ...` -> direct target `T'` / `F'`!
+// Runs in-place on terminators with 0 value renumbering; SSA dominance is strictly preserved on reachable blocks.
+pure fn thread_branch_on_param(f ir.KirFunc, inout stats CfgOptStats) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb <= 2 || ni <= 2 {
+        return f
+    }
+
+    var cand_cnt = 0
+    var is_br_param = List.filled(nb, false)
+    var b = 1
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count as Int
+        if (blk.param_count as Int) == 1 && ic >= 2 && ic <= 6 {
+            let st = blk.inst_start as Int
+            var only_consts = true
+            var ck = 1
+            while ck < ic - 1 {
+                let cop = ir.inst_op(f.insts[st + ck])
+                if cop != ir.OP_CONST_INT && cop != ir.OP_CONST_FLOAT {
+                    only_consts = false
+                    ck = ic
+                } else {
+                    ck += 1
+                }
+            }
+            let term = f.insts[st + ic - 1]
+            if only_consts && ir.inst_op(term) == ir.OP_BR && (term.arg0 as Int) == st {
+                let bp = term.arg1 as Int
+                let tb = f.arg_pool[bp] as Int
+                let ts = f.arg_pool[bp + 1] as Int
+                let tc = f.arg_pool[bp + 2] as Int
+                let fb = f.arg_pool[bp + 3] as Int
+                let fs = f.arg_pool[bp + 4] as Int
+                let fc = f.arg_pool[bp + 5] as Int
+                if tb != b && fb != b {
+                    var self_ref = false
+                    var ai = 0
+                    while ai < tc {
+                        if (f.arg_pool[ts + ai] as Int) == st { self_ref = true }
+                        ai += 1
+                    }
+                    ai = 0
+                    while ai < fc {
+                        if (f.arg_pool[fs + ai] as Int) == st { self_ref = true }
+                        ai += 1
+                    }
+                    if !self_ref {
+                        is_br_param[b] = true
+                        cand_cnt += 1
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    if cand_cnt == 0 {
+        return f
+    }
+
+    let used_out = sw_compute_used_outside(f)
+    var def_blk = List.filled(ni, -1i32)
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        var k = 0
+        while k < ic {
+            def_blk[st + k] = b as Int32
+            k += 1
+        }
+        b += 1
+    }
+    cand_cnt = 0
+    b = 1
+    while b < nb {
+        if is_br_param[b] {
+            let blk = f.blocks[b]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+            var any_used = false
+            var k = 0
+            while k < ic - 1 {
+                if used_out[st + k] { any_used = true }
+                k += 1
+            }
+            if any_used {
+                is_br_param[b] = false
+            } else {
+                cand_cnt += 1
+            }
+        }
+        b += 1
+    }
+    if cand_cnt == 0 {
+        return f
+    }
+
+    let reach = sw_reachable_blocks(f)
+    var out = f
+    b = 0
+    while b < nb {
+        if reach[b] && !is_br_param[b] {
+            let blk = out.blocks[b]
+            let ic = blk.inst_count as Int
+            if ic > 0 {
+                let tidx = (blk.inst_start as Int) + ic - 1
+                let term = out.insts[tidx]
+                let top = ir.inst_op(term)
+                if top == ir.OP_JMP && (term.arg1 as Int) == 1 {
+                    let tgt = ir.inst_extra(term)
+                    if tgt > 0 && tgt < nb && is_br_param[tgt] {
+                        let av = out.arg_pool[term.arg0 as Int] as Int
+                        if av >= 0 && av < ni && ir.inst_op(out.insts[av]) == ir.OP_CONST_INT {
+                            let (dst_b, dst_a, ch) = sw_resolve_const_br_target(out, is_br_param, tgt, [av as Int32])
+                            if ch && sw_args_free_of_br_params(def_blk, is_br_param, dst_a) {
+                                let nst = out.push_args(dst_a)
+                                out.insts[tidx] = ir.make_inst(
+                                    ir.OP_JMP, ir.inst_flags(term), ir.TY_VOID, clamp_u16(dst_b), nst, len(dst_a)
+                                )
+                                stats.jumps_threaded += 1
+                            }
+                        } else {
+                            let jblk = out.blocks[tgt]
+                            let jterm = out.insts[(jblk.inst_start as Int) + (jblk.inst_count as Int) - 1]
+                            let jbp = jterm.arg1 as Int
+                            let tb0 = out.arg_pool[jbp] as Int
+                            let ta0 = sw_slice_args(out, out.arg_pool[jbp + 1] as Int, out.arg_pool[jbp + 2] as Int)
+                            let fb0 = out.arg_pool[jbp + 3] as Int
+                            let fa0 = sw_slice_args(out, out.arg_pool[jbp + 4] as Int, out.arg_pool[jbp + 5] as Int)
+                            let (tb1, ta1, _) = sw_resolve_const_br_target(out, is_br_param, tb0, ta0)
+                            let (fb1, fa1, _) = sw_resolve_const_br_target(out, is_br_param, fb0, fa0)
+                            if sw_args_free_of_br_params(def_blk, is_br_param, ta1)
+                                && sw_args_free_of_br_params(def_blk, is_br_param, fa1)
+                            {
+                                let nt_st = out.push_args(ta1)
+                                let nf_st = out.push_args(fa1)
+                                let nbp = out.push_args([
+                                        tb1 as Int32, nt_st as Int32, len(ta1) as Int32,
+                                        fb1 as Int32, nf_st as Int32, len(fa1) as Int32,
+                                ])
+                                out.insts[tidx] = ir.make_inst(ir.OP_BR, ir.inst_flags(jterm), ir.TY_VOID, 0, av, nbp)
+                                stats.jumps_threaded += 1
+                            }
+                        }
+                    }
+                } else if top == ir.OP_BR {
+                    let bp = term.arg1 as Int
+                    let tb0 = out.arg_pool[bp] as Int
+                    let ta0 = sw_slice_args(out, out.arg_pool[bp + 1] as Int, out.arg_pool[bp + 2] as Int)
+                    let fb0 = out.arg_pool[bp + 3] as Int
+                    let fa0 = sw_slice_args(out, out.arg_pool[bp + 4] as Int, out.arg_pool[bp + 5] as Int)
+                    let (tb1, ta1, ch_t) = sw_resolve_const_br_target(out, is_br_param, tb0, ta0)
+                    let (fb1, fa1, ch_f) = sw_resolve_const_br_target(out, is_br_param, fb0, fa0)
+                    if (ch_t || ch_f)
+                        && sw_args_free_of_br_params(def_blk, is_br_param, ta1)
+                        && sw_args_free_of_br_params(def_blk, is_br_param, fa1)
+                    {
+                        let nt_st = out.push_args(ta1)
+                        let nf_st = out.push_args(fa1)
+                        let nbp = out.push_args([
+                                tb1 as Int32, nt_st as Int32, len(ta1) as Int32,
+                                fb1 as Int32, nf_st as Int32, len(fa1) as Int32,
+                        ])
+                        out.insts[tidx] = ir.make_inst(
+                            ir.OP_BR, ir.inst_flags(term), ir.TY_VOID, 0, term.arg0 as Int, nbp
+                        )
+                        stats.jumps_threaded += 1
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    out
+}
+
+// Extract `(ok, scrut, key, is_eq)` when `val` is `icmp.eq/ne %scrut, const_int(key)` (`i64`, 32-bit key).
+pure fn sw_extract_head_eq_ne(f ir.KirFunc, val Int) (Bool, Int, Int, Bool) {
+    if val < 0 || val >= len(f.insts) {
+        return (false, -1, 0, true)
+    }
+    let ins = f.insts[val]
+    if ir.inst_op(ins) != ir.OP_ICMP {
+        return (false, -1, 0, true)
+    }
+    let pred = ir.inst_extra(ins)
+    if pred != ir.ICMP_EQ && pred != ir.ICMP_NE {
+        return (false, -1, 0, true)
+    }
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+    let is_eq = pred == ir.ICMP_EQ
+    if a0 >= 0 && a0 < len(f.insts) && a1 >= 0 && a1 < len(f.insts) {
+        if ir.inst_op(f.insts[a1]) == ir.OP_CONST_INT && ir.inst_ty(f.insts[a0]) == ir.TY_I64 {
+            let k = f.consts[f.insts[a1].arg0 as Int]
+            if k >= -2147483648 && k <= 2147483647 {
+                return (true, a0, k, is_eq)
+            }
+        } else if ir.inst_op(f.insts[a0]) == ir.OP_CONST_INT && ir.inst_ty(f.insts[a1]) == ir.TY_I64 {
+            let k = f.consts[f.insts[a0].arg0 as Int]
+            if k >= -2147483648 && k <= 2147483647 {
+                return (true, a1, k, is_eq)
+            }
+        }
+    }
+    (false, -1, 0, true)
+}
+
+// Synthesize an O(1) `OP_SWITCH` jump table from dense `>= 4`-arm `if-else-if` chains
+// comparing the same `i64` scrutinee against integer constants (`span <= 256 && span <= nc * 4`).
+pure fn synthesize_if_chain_switches(f ir.KirFunc, inout stats CfgOptStats) ir.KirFunc {
+    let nb = len(f.blocks)
+    if nb < 5 {
+        return f
+    }
+    let used_out = sw_compute_used_outside(f)
+    var out = f
+    var absorbed = List.filled(nb, false)
+    var b = 0
+    while b < nb {
+        if !absorbed[b] {
+            let blk = out.blocks[b]
+            let st = blk.inst_start as Int
+            let ic = blk.inst_count as Int
+            if ic > 0 {
+                let tidx = st + ic - 1
+                let term = out.insts[tidx]
+                if ir.inst_op(term) == ir.OP_BR {
+                    let bp = term.arg1 as Int
+                    let tb = out.arg_pool[bp] as Int
+                    let tcn = out.arg_pool[bp + 2] as Int
+                    let fb = out.arg_pool[bp + 3] as Int
+                    let fcn = out.arg_pool[bp + 5] as Int
+                    if tcn == 0 && fcn == 0 && tb >= 0 && tb < nb && fb >= 0 && fb < nb {
+                        let (ok0, scrut, k0, is_eq) = sw_extract_head_eq_ne(out, term.arg0 as Int)
+                        if ok0 {
+                            let case0_bb = if is_eq { tb } else { fb }
+                            var cur_def = if is_eq { fb } else { tb }
+                            var keys List[Int] = [k0]
+                            var targets List[Int32] = [case0_bb as Int32]
+                            var chain_bbs List[Int32] = []
+                            var best_n = 0
+                            var best_def = cur_def
+                            var best_chain_len = 0
+                            var min_v = k0
+                            var max_v = k0
+                            var steps = 0
+                            while steps < 32 && len(keys) < 256 && cur_def != b
+                                && sw_block_is_pure_local(out, cur_def, used_out) {
+                                var seen_cyc = false
+                                var cci = 0
+                                while cci < len(chain_bbs) {
+                                    if (chain_bbs[cci] as Int) == cur_def { seen_cyc = true }
+                                    cci += 1
+                                }
+                                if seen_cyc { break }
+                                let dblk = out.blocks[cur_def]
+                                let dterm = out.insts[(dblk.inst_start as Int) + (dblk.inst_count as Int) - 1]
+                                let dop = ir.inst_op(dterm)
+                                var next_def = -1
+                                if dop == ir.OP_SWITCH && (dterm.arg0 as Int) == scrut {
+                                    let dsp = dterm.arg1 as Int
+                                    let dnc = ir.inst_extra(dterm)
+                                    if len(keys) + dnc > 256 { break }
+                                    next_def = out.arg_pool[dsp] as Int
+                                    var di = 0
+                                    while di < dnc {
+                                        let kv = out.arg_pool[dsp + 1 + di * 2] as Int
+                                        let dtb = out.arg_pool[dsp + 2 + di * 2]
+                                        if !sw_has_case(keys, kv) {
+                                            keys.push(kv)
+                                            targets.push(dtb)
+                                            if kv < min_v { min_v = kv }
+                                            if kv > max_v { max_v = kv }
+                                        }
+                                        di += 1
+                                    }
+                                } else if dop == ir.OP_BR {
+                                    let dbp = dterm.arg1 as Int
+                                    let dtb = out.arg_pool[dbp] as Int
+                                    let dtcn = out.arg_pool[dbp + 2] as Int
+                                    let dfb = out.arg_pool[dbp + 3] as Int
+                                    let dfcn = out.arg_pool[dbp + 5] as Int
+                                    if dtcn != 0 || dfcn != 0 { break }
+                                    var eq_keys List[Int] = []
+                                    if sw_extract_eq_cases(out, dterm.arg0 as Int, scrut, 0, eq_keys)
+                                        && len(eq_keys) > 0 {
+                                        if len(keys) + len(eq_keys) > 256 { break }
+                                        var r_ok = true
+                                        var ri = 0
+                                        while ri < len(eq_keys) {
+                                            if eq_keys[ri] < -2147483648 || eq_keys[ri] > 2147483647 { r_ok = false }
+                                            ri += 1
+                                        }
+                                        if !r_ok { break }
+                                        var ei = 0
+                                        while ei < len(eq_keys) {
+                                            let kv = eq_keys[ei]
+                                            if !sw_has_case(keys, kv) {
+                                                keys.push(kv)
+                                                targets.push(dtb as Int32)
+                                                if kv < min_v { min_v = kv }
+                                                if kv > max_v { max_v = kv }
+                                            }
+                                            ei += 1
+                                        }
+                                        next_def = dfb
+                                    } else {
+                                        let (is_ne, ne_k) = sw_extract_ne_case(out, dterm.arg0 as Int, scrut)
+                                        if is_ne && ne_k >= -2147483648 && ne_k <= 2147483647 {
+                                            if !sw_has_case(keys, ne_k) {
+                                                keys.push(ne_k)
+                                                targets.push(dfb as Int32)
+                                                if ne_k < min_v { min_v = ne_k }
+                                                if ne_k > max_v { max_v = ne_k }
+                                            }
+                                            next_def = dtb
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                } else {
+                                    break
+                                }
+                                if next_def < 0 || next_def >= nb || (out.blocks[next_def].param_count as Int) != 0 {
+                                    break
+                                }
+                                chain_bbs.push(cur_def as Int32)
+                                cur_def = next_def
+                                steps += 1
+                                let nc_now = len(keys)
+                                let span_now = max_v - min_v + 1
+                                if nc_now >= 4 && span_now > 0 && span_now <= 256 && span_now <= nc_now * 4 {
+                                    best_n = nc_now
+                                    best_def = cur_def
+                                    best_chain_len = len(chain_bbs)
+                                }
+                            }
+                            if best_n >= 4 && (out.blocks[best_def].param_count as Int) == 0 {
+                                var new_pool List[Int32] = [best_def as Int32]
+                                var ki = 0
+                                while ki < best_n {
+                                    new_pool.push(keys[ki] as Int32)
+                                    new_pool.push(targets[ki])
+                                    ki += 1
+                                }
+                                let nsp = out.push_args(new_pool)
+                                out.insts[tidx] = ir.make_inst(
+                                    ir.OP_SWITCH, 0, ir.TY_VOID, clamp_u16(best_n), scrut, nsp
+                                )
+                                var ai = 0
+                                while ai < best_chain_len {
+                                    absorbed[chain_bbs[ai] as Int] = true
+                                    ai += 1
+                                }
+                                stats.jumps_threaded += best_chain_len
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    out
+}
+
 // Compute per-instruction exact use count across all instructions in `f`.
 pure fn sw_compute_use_counts(f ir.KirFunc) List[Int32] {
     let ni = len(f.insts)
@@ -409,8 +908,161 @@ pure fn sw_compute_use_counts(f ir.KirFunc) List[Int32] {
     uses
 }
 
-// Split `br.cold (or.i1 c1, c2), T(), F(f_args)` where `c1`, `c2` are pure single-use `OP_ICMP`s
-// in the same block into two direct fused compare-and-branch guards (`b -> mid -> F`).
+// Fold negated `TY_I1` branch conditions `br (xor.i1 c, 1), T(ta), F(fa)` -> `br c, F(fa), T(ta)`
+// (eliminating `cset + mov #1 + eor + cbz` in favor of direct fused `M_CMP_BR` or `cbnz`!).
+pure fn fold_negated_branches(f ir.KirFunc) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb == 0 || ni <= 2 {
+        return f
+    }
+    var out = f
+    var b = 0
+    while b < nb {
+        let blk = out.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        if ic > 0 {
+            let tidx = st + ic - 1
+            let term = out.insts[tidx]
+            if ir.inst_op(term) == ir.OP_BR {
+                let cv = term.arg0 as Int
+                if cv >= 0 && cv < ni && ir.inst_op(out.insts[cv]) == ir.OP_XOR
+                    && ir.inst_ty(out.insts[cv]) == ir.TY_I1
+                {
+                    let x0 = out.insts[cv].arg0 as Int
+                    let x1 = out.insts[cv].arg1 as Int
+                    var inner = -1
+                    if x1 >= 0 && x1 < ni && ir.inst_op(out.insts[x1]) == ir.OP_CONST_INT {
+                        let ci = out.insts[x1].arg0 as Int
+                        if ci >= 0 && ci < len(out.consts) && out.consts[ci] == 1
+                            && x0 >= 0 && x0 < ni && ir.inst_ty(out.insts[x0]) == ir.TY_I1
+                        {
+                            inner = x0
+                        }
+                    } else if x0 >= 0 && x0 < ni && ir.inst_op(out.insts[x0]) == ir.OP_CONST_INT {
+                        let ci = out.insts[x0].arg0 as Int
+                        if ci >= 0 && ci < len(out.consts) && out.consts[ci] == 1
+                            && x1 >= 0 && x1 < ni && ir.inst_ty(out.insts[x1]) == ir.TY_I1
+                        {
+                            inner = x1
+                        }
+                    }
+                    if inner >= 0 {
+                        let bp = term.arg1 as Int
+                        let t_bb = out.arg_pool[bp]
+                        let t_st = out.arg_pool[bp + 1]
+                        let t_cn = out.arg_pool[bp + 2]
+                        let f_bb = out.arg_pool[bp + 3]
+                        let f_st = out.arg_pool[bp + 4]
+                        let f_cn = out.arg_pool[bp + 5]
+                        let nbp = out.push_args([f_bb, f_st, f_cn, t_bb, t_st, t_cn])
+                        let new_flags = ir.inst_flags(term) & (~ir.FLAG_COLD)
+                        out.insts[tidx] = ir.make_inst(ir.OP_BR, new_flags, ir.TY_VOID, 0, inner, nbp)
+                    }
+                }
+            }
+        }
+        // Canonicalize `select.int (cond: i1), const 1, const 0` -> `zext.int cond` (eliminates mov #1/#0 + csel!)
+        var k = blk.param_count as Int
+        while k < ic - 1 {
+            let idx = st + k
+            let ins = out.insts[idx]
+            let ty = ir.inst_ty(ins)
+            if ir.inst_op(ins) == ir.OP_SELECT && (ins.arg1 as Int) == 3 && ir.is_int_type(ty) && ty != ir.TY_I1 {
+                let sp = ins.arg0 as Int
+                let vc = out.arg_pool[sp] as Int
+                let vt = out.arg_pool[sp + 1] as Int
+                let vf = out.arg_pool[sp + 2] as Int
+                if vc >= 0 && vc < ni && vt >= 0 && vt < ni && vf >= 0 && vf < ni
+                    && ir.inst_ty(out.insts[vc]) == ir.TY_I1
+                    && ir.inst_op(out.insts[vt]) == ir.OP_CONST_INT
+                    && ir.inst_op(out.insts[vf]) == ir.OP_CONST_INT
+                {
+                    let cop = ir.inst_op(out.insts[vc])
+                    let canonical_i1 = cop == ir.OP_ICMP || cop == ir.OP_FCMP
+                        || cop == ir.OP_AND || cop == ir.OP_OR || cop == ir.OP_XOR
+                        || (cop == ir.OP_PARAM && vc >= (out.blocks[0].inst_count as Int))
+                    let tv = out.consts[out.insts[vt].arg0 as Int]
+                    let fv = out.consts[out.insts[vf].arg0 as Int]
+                    if canonical_i1 && tv == 1 && fv == 0 {
+                        out.insts[idx] = ir.make_inst(ir.OP_ZEXT, 0, ty, 0, vc, 0)
+                    }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+    out
+}
+
+// Check whether block `bb` is a tiny side-effect-free fallback (e.g. OOB constant-0 return or trap),
+// suitable as the cold `T` arm when splitting `br (or.i1 c1, c2), T(), F(...)`.
+pure fn sw_is_cold_fallback_blk(f ir.KirFunc, bb Int) Bool {
+    if bb < 0 || bb >= len(f.blocks) {
+        return false
+    }
+    let blk = f.blocks[bb]
+    let st = blk.inst_start as Int
+    let ic = blk.inst_count as Int
+    let pc = blk.param_count as Int
+    if pc != 0 || ic <= 0 || ic > 3 {
+        return false
+    }
+    let top = ir.inst_op(f.insts[st + ic - 1])
+    if top != ir.OP_JMP && top != ir.OP_TRAP && top != ir.OP_UNREACHABLE && top != ir.OP_RET {
+        return false
+    }
+    var k = 0
+    while k < ic - 1 {
+        let op = ir.inst_op(f.insts[st + k])
+        if op != ir.OP_CONST_INT && op != ir.OP_CONST_FLOAT {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+// Detect the diamond bounds-checked fallback pattern `br cond, join(const), load_arm()`
+// where `load_arm` executes memory/compute ops and jumps straight to `join(...)`.
+pure fn sw_is_const_diamond_fallback(f ir.KirFunc, t_bb Int, t_st Int, t_cn Int, f_bb Int) Bool {
+    if t_cn != 1 || f_bb < 0 || f_bb >= len(f.blocks) || f_bb == t_bb {
+        return false
+    }
+    let arg_v = f.arg_pool[t_st] as Int
+    if arg_v < 0 || arg_v >= len(f.insts) {
+        return false
+    }
+    let aop = ir.inst_op(f.insts[arg_v])
+    if aop != ir.OP_CONST_INT && aop != ir.OP_CONST_FLOAT {
+        return false
+    }
+    let fblk = f.blocks[f_bb]
+    let fst = fblk.inst_start as Int
+    let fic = fblk.inst_count as Int
+    if fic <= 0 || fic > 12 || (fblk.param_count as Int) != 0 {
+        return false
+    }
+    let fterm = f.insts[fst + fic - 1]
+    if ir.inst_op(fterm) != ir.OP_JMP || ir.inst_extra(fterm) != t_bb {
+        return false
+    }
+    var k = 0
+    while k < fic - 1 {
+        let op = ir.inst_op(f.insts[fst + k])
+        if op == ir.OP_LOAD || op == ir.OP_STORE {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+// Split `br (or.i1 c1, c2), T(t_args), F(f_args)` (either `br.cold`, branching to a tiny
+// constant/trap fallback block `T`, or diamond bounds-checked `join(const)` vs `load_arm`)
+// where `c1`, `c2` are pure single-use `OP_ICMP`s in the same block into two fused compare-and-branch guards.
 pure fn split_guard_or_branches(f ir.KirFunc) ir.KirFunc {
     let nb = len(f.blocks)
     let ni = len(f.insts)
@@ -480,11 +1132,17 @@ pure fn split_guard_or_branches(f ir.KirFunc) ir.KirFunc {
         if ic >= pc + 4 {
             let tidx = st + ic - 1
             let term = f.insts[tidx]
-            if ir.inst_op(term) == ir.OP_BR && (ir.inst_flags(term) & ir.FLAG_COLD) != 0 {
+            if ir.inst_op(term) == ir.OP_BR {
                 let bp = term.arg1 as Int
+                let t_bb_id = f.arg_pool[bp] as Int
+                let t_st_id = f.arg_pool[bp + 1] as Int
                 let t_cn = f.arg_pool[bp + 2] as Int
+                let f_bb_id = f.arg_pool[bp + 3] as Int
+                let is_cold_or_fb = ((ir.inst_flags(term) & ir.FLAG_COLD) != 0 && t_cn == 0)
+                    || (t_cn == 0 && sw_is_cold_fallback_blk(f, t_bb_id))
+                    || sw_is_const_diamond_fallback(f, t_bb_id, t_st_id, t_cn, f_bb_id)
                 let or_v = term.arg0 as Int
-                if t_cn == 0
+                if is_cold_or_fb
                     && or_v >= st + pc
                     && or_v < tidx
                     && (uses[or_v] as Int) == 1
@@ -518,9 +1176,12 @@ pure fn split_guard_or_branches(f ir.KirFunc) ir.KirFunc {
     }
 
     // Map old block IDs -> new block IDs (inserting `mid_bb` immediately after each split block
-    // so the hot fallthrough path stays contiguous!)
+    // so the hot fallthrough path stays contiguous, and placing any `t_cn > 0` shared cold fallback
+    // block `fb_bb` at the very end of the function so BOTH guards fall through with 0 taken branches!).
     var bb_map = List.filled(nb, 0i32)
     var mid_bb = List.filled(nb, -1i32)
+    var fb_bb = List.filled(nb, -1i32)
+    var fb_owner List[Int32] = []
     var cur_new = 0
     b = 0
     while b < nb {
@@ -529,6 +1190,20 @@ pure fn split_guard_or_branches(f ir.KirFunc) ir.KirFunc {
         if (split_or[b] as Int) >= 0 {
             mid_bb[b] = cur_new as Int32
             cur_new += 1
+        }
+        b += 1
+    }
+    b = 0
+    while b < nb {
+        if (split_or[b] as Int) >= 0 {
+            let blk = f.blocks[b]
+            let tidx = (blk.inst_start as Int) + (blk.inst_count as Int) - 1
+            let bp = f.insts[tidx].arg1 as Int
+            if (f.arg_pool[bp + 2] as Int) > 0 {
+                fb_bb[b] = cur_new as Int32
+                fb_owner.push(b as Int32)
+                cur_new += 1
+            }
         }
         b += 1
     }
@@ -580,10 +1255,21 @@ pure fn split_guard_or_branches(f ir.KirFunc) ir.KirFunc {
             let tidx = st + ic - 1
             let term = f.insts[tidx]
             let bp = term.arg1 as Int
-            let t_bb = bb_map[f.arg_pool[bp] as Int] as Int
-            let f_bb = bb_map[f.arg_pool[bp + 3] as Int] as Int
+            let t_bb_old = f.arg_pool[bp] as Int
+            let t_st = f.arg_pool[bp + 1] as Int
+            let t_cn = f.arg_pool[bp + 2] as Int
+            let f_bb_old = f.arg_pool[bp + 3] as Int
+            let t_bb = bb_map[t_bb_old] as Int
+            let f_bb = bb_map[f_bb_old] as Int
             let f_st = f.arg_pool[bp + 4] as Int
             let f_cn = f.arg_pool[bp + 5] as Int
+            let mark_cold = (sw_is_cold_fallback_blk(f, t_bb_old) && !sw_is_cold_fallback_blk(f, f_bb_old))
+                || sw_is_const_diamond_fallback(f, t_bb_old, t_st, t_cn, f_bb_old)
+            let eff_br_flags = if mark_cold {
+                ir.inst_flags(term) | ir.FLAG_COLD
+            } else {
+                ir.inst_flags(term)
+            }
 
             // Emit all instructions in `b` except `sc1`, `sc2`, `sor`, and `term`
             var k = pc
@@ -594,14 +1280,15 @@ pure fn split_guard_or_branches(f ir.KirFunc) ir.KirFunc {
                 }
                 k += 1
             }
-            // Emit `sc1` immediately before `br.cold sc1, T(), mid_bb()` for guaranteed `M_CMP_BR` fusion!
+            let guard_t = if (fb_bb[b] as Int) >= 0 { fb_bb[b] as Int } else { t_bb }
+            // Emit `sc1` immediately before `br.cold sc1, guard_t(), mid_bb()` for guaranteed fallthrough `M_CMP_BR`!
             let rc1 = emit_remapped_inst(out, f, sc1, remap, nb, bb_map)
             remap[sc1] = rc1 as Int32
             let mb = mid_bb[b] as Int
-            let nbp1 = out.push_args([t_bb as Int32, 0i32, 0i32, mb as Int32, 0i32, 0i32])
-            discard out.emit(ir.make_inst(ir.OP_BR, ir.inst_flags(term), ir.TY_VOID, 0, rc1, nbp1))
+            let nbp1 = out.push_args([guard_t as Int32, 0i32, 0i32, mb as Int32, 0i32, 0i32])
+            discard out.emit(ir.make_inst(ir.OP_BR, eff_br_flags, ir.TY_VOID, 0, rc1, nbp1))
 
-            // Emit `mid_bb()`: `sc2` immediately followed by `br.cold sc2, T(), F(f_args)`!
+            // Emit `mid_bb()`: `sc2` immediately followed by `br.cold sc2, guard_t(), F(f_args)`!
             discard out.add_block([])
             let rc2 = emit_remapped_inst(out, f, sc2, remap, nb, bb_map)
             remap[sc2] = rc2 as Int32
@@ -612,10 +1299,31 @@ pure fn split_guard_or_branches(f ir.KirFunc) ir.KirFunc {
                 fi += 1
             }
             let nf_st = out.push_args(fa)
-            let nbp2 = out.push_args([t_bb as Int32, 0i32, 0i32, f_bb as Int32, nf_st as Int32, f_cn as Int32])
-            remap[tidx] = out.emit(ir.make_inst(ir.OP_BR, ir.inst_flags(term), ir.TY_VOID, 0, rc2, nbp2)) as Int32
+            let nbp2 = out.push_args([guard_t as Int32, 0i32, 0i32, f_bb as Int32, nf_st as Int32, f_cn as Int32])
+            remap[tidx] = out.emit(ir.make_inst(ir.OP_BR, eff_br_flags, ir.TY_VOID, 0, rc2, nbp2)) as Int32
         }
         b += 1
+    }
+    // Emit shared out-of-line cold fallback blocks (`fb_bb(): jmp t_bb(t_args)`) at end of function!
+    var fbi = 0
+    while fbi < len(fb_owner) {
+        let ob = fb_owner[fbi] as Int
+        let oblk = f.blocks[ob]
+        let tidx = (oblk.inst_start as Int) + (oblk.inst_count as Int) - 1
+        let bp = f.insts[tidx].arg1 as Int
+        let t_bb = bb_map[f.arg_pool[bp] as Int] as Int
+        let t_st = f.arg_pool[bp + 1] as Int
+        let t_cn = f.arg_pool[bp + 2] as Int
+        discard out.add_block([])
+        var ta List[Int32] = []
+        var ti = 0
+        while ti < t_cn {
+            ta.push(cfg_remap(remap, f.arg_pool[t_st + ti] as Int) as Int32)
+            ti += 1
+        }
+        let nt_st = out.push_args(ta)
+        discard out.emit(ir.make_inst(ir.OP_JMP, 0, ir.TY_VOID, clamp_u16(t_bb), nt_st, t_cn))
+        fbi += 1
     }
     out
 }
