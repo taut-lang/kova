@@ -206,6 +206,7 @@ record FusionPlan {
     icmp_imm_val   List[Int32] // 0..=4095 immediate for AArch64 immediate M_ICMP_SET
     icmp_imm_pred  List[Int32] // effective predicate for AArch64 immediate M_ICMP_SET
     sel_cmp_dead   List[Bool]  // true: single-use OP_ICMP feeding OP_SELECT (AArch64 CMP+CSEL fusion!)
+    cast_src       List[Int32] // >= 0: fused source ValId for `zext/sext(trunc.i{8,16,32}(x))`
 }
 
 pure fn isel_lshr64(v Int, s Int) Int {
@@ -393,6 +394,7 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
     var br_cmp_imm = List.filled(ni, -1i32)
     var br_cmp_lhs = List.filled(ni, -1i32)
     var br_cmp_pred = List.filled(ni, 0i32)
+    var cast_src = List.filled(ni, -1i32)
 
     // Pass 0: Intra-block 64-bit GPR bitcast-slot elimination (`store %bcast, ptr; load.i64 %bcast` -> `M_COPY`)
     // Eliminates zero-escape `ptr <-> i64` type-punning slots at MIR level (same 64-bit GPR register class!).
@@ -598,6 +600,7 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
     //   2b) `OP_PTR_ADD(base, shl(idx, k))` or `OP_PTR_ADD(base, idx)` -> `M_LOAD_IDX` / `M_STORE_IDX`
     //       (`LDR/STR [Xn, Xm, LSL #2/#3]` on AArch64; SIB `[base + idx*scale]` on x86_64!)
     let supports_idx_mem = arch == target.ARCH_AARCH64 || arch == target.ARCH_X86_64
+    var ptr_used_as_idx = List.filled(ni, false)
     i = 0
     while i < ni {
         let ins = f.insts[i]
@@ -615,25 +618,27 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                     mem_disp[i] = disp as Int32
                     inc_use(fused_uses, ptr_v)
                 } else if supports_idx_mem
-                    && (nbytes == 4 || nbytes == 8)
+                    && (nbytes == 1 || nbytes == 2 || nbytes == 4 || nbytes == 8)
                     && (ir.inst_flags(ins) & ir.FLAG_VOLATILE) == 0
                     && val_ty != ir.TY_V128
                     && (total_uses[ptr_v] as Int) == 1
                 {
                     let (ok_sh, sh) = match_single_use_shl(f, off_v, skip_inst, total_uses, 3)
                     let a64_ok = arch != target.ARCH_AARCH64
-                        || (sh == 0 || (nbytes == 4 && sh == 2) || (nbytes == 8 && sh == 3))
+                        || (sh == 0 || (nbytes == 2 && sh == 1) || (nbytes == 4 && sh == 2) || (nbytes == 8 && sh == 3))
                     if ok_sh && a64_ok {
                         mem_base[i] = pa.arg0
                         mem_idx[i] = f.insts[off_v].arg0
                         mem_scale[i] = sh as Int32
                         skip_inst[off_v] = true
+                        ptr_used_as_idx[ptr_v] = true
                         inc_use(fused_uses, ptr_v)
                         inc_use(fused_uses, f.insts[off_v].arg1 as Int)
                     } else if off_v >= 0 && off_v < ni && ir.inst_ty(f.insts[off_v]) == ir.TY_I64 {
                         mem_base[i] = pa.arg0
                         mem_idx[i] = off_v as Int32
                         mem_scale[i] = 0i32
+                        ptr_used_as_idx[ptr_v] = true
                         inc_use(fused_uses, ptr_v)
                     }
                 }
@@ -659,6 +664,7 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                         mem_base[i] = pa.arg0
                         mem_idx[i] = off_v as Int32
                         mem_scale[i] = 0i32
+                        ptr_used_as_idx[ptr_v] = true
                         inc_use(fused_uses, ptr_v)
                     }
                 }
@@ -667,7 +673,8 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
         i += 1
     }
 
-    // Mark 100%-fused `OP_PTR_ADD` instructions as skipped & credit their constant offset use!
+    // Mark 100%-fused `OP_PTR_ADD` instructions as skipped & credit their constant offset use
+    // ONLY when folded into an immediate displacement (never when kept alive as `mem_idx`)!
     i = 0
     while i < ni {
         let ins = f.insts[i]
@@ -676,10 +683,12 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
             && (fused_uses[i] as Int) == (total_uses[i] as Int)
         {
             skip_inst[i] = true
-            let off_v = ins.arg1 as Int
-            let (ok_c, _) = small_const_val(f, off_v)
-            if ok_c {
-                inc_use(fused_uses, off_v)
+            if !ptr_used_as_idx[i] {
+                let off_v = ins.arg1 as Int
+                let (ok_c, _) = small_const_val(f, off_v)
+                if ok_c {
+                    inc_use(fused_uses, off_v)
+                }
             }
         }
         i += 1
@@ -1038,6 +1047,33 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
         }
     }
 
+    // Pass 5b: Fuse `zext/sext(trunc.i{8,16,32}(x))` into a single width-extending instruction!
+    i = 0
+    while i < ni {
+        if !skip_inst[i] {
+            let ins = f.insts[i]
+            let op = ir.inst_op(ins)
+            if op == ir.OP_ZEXT || op == ir.OP_SEXT {
+                let a0 = ins.arg0 as Int
+                if a0 >= 0 && a0 < ni && !skip_inst[a0] && ir.inst_op(f.insts[a0]) == ir.OP_TRUNC {
+                    let tr_bw = ir.int_bit_width(ir.inst_ty(f.insts[a0]))
+                    let orig_v = f.insts[a0].arg0 as Int
+                    if (tr_bw == 8 || tr_bw == 16 || tr_bw == 32)
+                        && orig_v >= 0 && orig_v < ni
+                        && ir.int_bit_width(ir.inst_ty(f.insts[orig_v])) >= tr_bw
+                    {
+                        cast_src[i] = orig_v as Int32
+                        inc_use(fused_uses, a0)
+                        if (fused_uses[a0] as Int) == (total_uses[a0] as Int) {
+                            skip_inst[a0] = true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
     // Mark 100%-fused `OP_CONST_INT` instructions as skipped so zero dead MOVZ/MOV imm is emitted!
     i = 0
     while i < ni {
@@ -1072,5 +1108,6 @@ pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
         icmp_imm_val = icmp_imm_val,
         icmp_imm_pred = icmp_imm_pred,
         sel_cmp_dead = sel_cmp_dead,
+        cast_src = cast_src,
     }
 }

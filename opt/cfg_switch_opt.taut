@@ -1,0 +1,621 @@
+// opt/cfg_switch_opt.taut — Stage 1 CFG Switch Merging & Guard-OR Branch Splitting (Ring-0 Verified Pass)
+// Clean, target-neutral CFG canonicalizations executed as part of `cfg_opt_func_tuned`:
+//   1. `merge_chained_switches`: Collapses chained `switch %v, def, [...]` whose default target
+//      dispatches on the exact same scrutinee `%v` via `icmp.eq`/`or(icmp.eq)`/`icmp.ne`/`switch`
+//      into ONE unified dense jump table (e.g., interpreter bytecode dispatchers).
+//   2. `split_guard_or_branches`: Rewrites `br.cold (or.i1 c1, c2), T(), F(args)` where `c1`/`c2`
+//      are pure single-use `OP_ICMP`s into two direct compare-and-branch guards (`b -> mid -> F`),
+//      eliminating `cset + cset + orr + cbnz` across all architectures.
+
+import ir
+import guard
+
+pure fn sw_has_case(keys List[Int], k Int) Bool {
+    var i = 0
+    while i < len(keys) {
+        if keys[i] == k { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn sw_is_pure_disp_op(op Int) Bool {
+    op == ir.OP_CONST_INT || op == ir.OP_ICMP || op == ir.OP_OR
+}
+
+// Extract `(ok, cases)` if `val` is a pure OR-tree of `icmp.eq %scrut, const_int(C)` (depth <= 8).
+pure fn sw_extract_eq_cases(
+    f ir.KirFunc,
+    val Int,
+    scrut Int,
+    depth Int,
+    inout out_keys List[Int]
+) Bool {
+    if depth > 8 || val < 0 || val >= len(f.insts) {
+        return false
+    }
+    let ins = f.insts[val]
+    let op = ir.inst_op(ins)
+    if op == ir.OP_ICMP {
+        if ir.inst_extra(ins) != ir.ICMP_EQ {
+            return false
+        }
+        let a0 = ins.arg0 as Int
+        let a1 = ins.arg1 as Int
+        if a0 == scrut && a1 >= 0 && a1 < len(f.insts) && ir.inst_op(f.insts[a1]) == ir.OP_CONST_INT {
+            out_keys.push(f.consts[f.insts[a1].arg0 as Int])
+            return true
+        }
+        if a1 == scrut && a0 >= 0 && a0 < len(f.insts) && ir.inst_op(f.insts[a0]) == ir.OP_CONST_INT {
+            out_keys.push(f.consts[f.insts[a0].arg0 as Int])
+            return true
+        }
+        return false
+    }
+    if op == ir.OP_OR && ir.inst_ty(ins) == ir.TY_I1 {
+        let a0 = ins.arg0 as Int
+        let a1 = ins.arg1 as Int
+        return sw_extract_eq_cases(f, a0, scrut, depth + 1, out_keys)
+            && sw_extract_eq_cases(f, a1, scrut, depth + 1, out_keys)
+    }
+    false
+}
+
+// Extract `(ok, key)` if `val` is `icmp.ne %scrut, const_int(C)`.
+pure fn sw_extract_ne_case(f ir.KirFunc, val Int, scrut Int) (Bool, Int) {
+    if val < 0 || val >= len(f.insts) {
+        return (false, 0)
+    }
+    let ins = f.insts[val]
+    if ir.inst_op(ins) != ir.OP_ICMP || ir.inst_extra(ins) != ir.ICMP_NE {
+        return (false, 0)
+    }
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+    if a0 == scrut && a1 >= 0 && a1 < len(f.insts) && ir.inst_op(f.insts[a1]) == ir.OP_CONST_INT {
+        return (true, f.consts[f.insts[a1].arg0 as Int])
+    }
+    if a1 == scrut && a0 >= 0 && a0 < len(f.insts) && ir.inst_op(f.insts[a0]) == ir.OP_CONST_INT {
+        return (true, f.consts[f.insts[a0].arg0 as Int])
+    }
+    (false, 0)
+}
+
+// Compute per-instruction `used_outside[v]` flag in O(|insts|).
+pure fn sw_compute_used_outside(f ir.KirFunc) List[Bool] {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    var def_blk = List.filled(ni, -1i32)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        var k = 0
+        while k < ic {
+            def_blk[st + k] = b as Int32
+            k += 1
+        }
+        b += 1
+    }
+    var used_out = List.filled(ni, false)
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        var k = blk.param_count as Int
+        while k < ic {
+            let ins = f.insts[st + k]
+            let op = ir.inst_op(ins)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+            if ir.is_binary_val_op(op) || op == ir.OP_STORE || op == ir.OP_ATOMIC_STORE || op == ir.OP_ATOMIC_ADD {
+                if a0 >= 0 && a0 < ni && (def_blk[a0] as Int) != b { used_out[a0] = true }
+                if a1 >= 0 && a1 < ni && (def_blk[a1] as Int) != b { used_out[a1] = true }
+            } else if ir.is_unary_val_op(op) || op == ir.OP_LOAD || op == ir.OP_ATOMIC_LOAD
+                || op == ir.OP_RET_VAL || op == ir.OP_SWITCH
+            {
+                if a0 >= 0 && a0 < ni && (def_blk[a0] as Int) != b { used_out[a0] = true }
+            } else if op == ir.OP_JMP || ir.is_pool_args_op(op) {
+                var ai = 0
+                while ai < a1 {
+                    let v = f.arg_pool[a0 + ai] as Int
+                    if v >= 0 && v < ni && (def_blk[v] as Int) != b { used_out[v] = true }
+                    ai += 1
+                }
+            } else if op == ir.OP_CALL_INDIRECT {
+                if a0 >= 0 && a0 < ni && (def_blk[a0] as Int) != b { used_out[a0] = true }
+                let acn = ir.inst_extra(ins)
+                var ai = 0
+                while ai < acn {
+                    let v = f.arg_pool[a1 + ai] as Int
+                    if v >= 0 && v < ni && (def_blk[v] as Int) != b { used_out[v] = true }
+                    ai += 1
+                }
+            } else if op == ir.OP_ATOMIC_CAS {
+                if a0 >= 0 && a0 < ni && (def_blk[a0] as Int) != b { used_out[a0] = true }
+                let ve = f.arg_pool[a1] as Int
+                let vd = f.arg_pool[a1 + 1] as Int
+                if ve >= 0 && ve < ni && (def_blk[ve] as Int) != b { used_out[ve] = true }
+                if vd >= 0 && vd < ni && (def_blk[vd] as Int) != b { used_out[vd] = true }
+            } else if op == ir.OP_BR {
+                if a0 >= 0 && a0 < ni && (def_blk[a0] as Int) != b { used_out[a0] = true }
+                let t_st = f.arg_pool[a1 + 1] as Int
+                let t_cn = f.arg_pool[a1 + 2] as Int
+                let f_st = f.arg_pool[a1 + 4] as Int
+                let f_cn = f.arg_pool[a1 + 5] as Int
+                var ai = 0
+                while ai < t_cn {
+                    let v = f.arg_pool[t_st + ai] as Int
+                    if v >= 0 && v < ni && (def_blk[v] as Int) != b { used_out[v] = true }
+                    ai += 1
+                }
+                ai = 0
+                while ai < f_cn {
+                    let v = f.arg_pool[f_st + ai] as Int
+                    if v >= 0 && v < ni && (def_blk[v] as Int) != b { used_out[v] = true }
+                    ai += 1
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+    used_out
+}
+
+pure fn sw_block_is_pure_local(f ir.KirFunc, bb Int, used_out List[Bool]) Bool {
+    if bb <= 0 || bb >= len(f.blocks) {
+        return false
+    }
+    let blk = f.blocks[bb]
+    if (blk.param_count as Int) != 0 || (blk.inst_count as Int) <= 0 {
+        return false
+    }
+    let st = blk.inst_start as Int
+    let ic = blk.inst_count as Int
+    var k = 0
+    while k < ic - 1 {
+        let idx = st + k
+        if used_out[idx] || !sw_is_pure_disp_op(ir.inst_op(f.insts[idx])) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+// Merge chained `OP_SWITCH` default dispatches on the exact same scrutinee into one jump table.
+pure fn merge_chained_switches(f ir.KirFunc, inout stats CfgOptStats) ir.KirFunc {
+    let nb = len(f.blocks)
+    if nb <= 2 {
+        return f
+    }
+    // Quick check: does `f` contain any `OP_SWITCH`?
+    var has_sw = false
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count as Int
+        if ic > 0 && ir.inst_op(f.insts[(blk.inst_start as Int) + ic - 1]) == ir.OP_SWITCH {
+            has_sw = true
+            b = nb
+        } else {
+            b += 1
+        }
+    }
+    if !has_sw {
+        return f
+    }
+
+    let used_out = sw_compute_used_outside(f)
+    var out = f
+    var changed = false
+
+    b = 0
+    while b < nb {
+        let blk = out.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        if ic > 0 {
+            let tidx = st + ic - 1
+            let term = out.insts[tidx]
+            if ir.inst_op(term) == ir.OP_SWITCH {
+                let scrut = term.arg0 as Int
+                let sp = term.arg1 as Int
+                let nc = ir.inst_extra(term)
+                var cur_def = out.arg_pool[sp] as Int
+                var keys List[Int] = []
+                var targets List[Int32] = []
+                var ci = 0
+                while ci < nc {
+                    let cval = out.arg_pool[sp + 1 + ci * 2] as Int
+                    let tb = out.arg_pool[sp + 2 + ci * 2]
+                    keys.push(cval)
+                    targets.push(tb)
+                    ci += 1
+                }
+
+                var merged_any = false
+                var steps = 0
+                while steps < 32 && len(keys) < 256 && cur_def != b && sw_block_is_pure_local(out, cur_def, used_out) {
+                    let dblk = out.blocks[cur_def]
+                    let dterm = out.insts[(dblk.inst_start as Int) + (dblk.inst_count as Int) - 1]
+                    let dop = ir.inst_op(dterm)
+                    if dop == ir.OP_SWITCH && (dterm.arg0 as Int) == scrut {
+                        let dsp = dterm.arg1 as Int
+                        let dnc = ir.inst_extra(dterm)
+                        if len(keys) + dnc > 256 {
+                            break
+                        }
+                        let next_def = out.arg_pool[dsp] as Int
+                        var di = 0
+                        while di < dnc {
+                            let kv = out.arg_pool[dsp + 1 + di * 2] as Int
+                            let dtb = out.arg_pool[dsp + 2 + di * 2]
+                            if !sw_has_case(keys, kv) {
+                                keys.push(kv)
+                                targets.push(dtb)
+                            }
+                            di += 1
+                        }
+                        cur_def = next_def
+                        merged_any = true
+                        steps += 1
+                    } else if dop == ir.OP_BR {
+                        let dbp = dterm.arg1 as Int
+                        let dtb = out.arg_pool[dbp] as Int
+                        let dtcn = out.arg_pool[dbp + 2] as Int
+                        let dfb = out.arg_pool[dbp + 3] as Int
+                        let dfcn = out.arg_pool[dbp + 5] as Int
+                        if dtcn != 0 || dfcn != 0 {
+                            break
+                        }
+                        var eq_keys List[Int] = []
+                        if sw_extract_eq_cases(out, dterm.arg0 as Int, scrut, 0, eq_keys) && len(eq_keys) > 0 {
+                            if len(keys) + len(eq_keys) > 256 {
+                                break
+                            }
+                            var range_ok = true
+                            var rchk = 0
+                            while rchk < len(eq_keys) {
+                                if eq_keys[rchk] < -2147483648 || eq_keys[rchk] > 2147483647 {
+                                    range_ok = false
+                                }
+                                rchk += 1
+                            }
+                            if !range_ok {
+                                break
+                            }
+                            var ei = 0
+                            while ei < len(eq_keys) {
+                                if !sw_has_case(keys, eq_keys[ei]) {
+                                    keys.push(eq_keys[ei])
+                                    targets.push(dtb as Int32)
+                                }
+                                ei += 1
+                            }
+                            cur_def = dfb
+                            merged_any = true
+                            steps += 1
+                        } else {
+                            let (is_ne, ne_key) = sw_extract_ne_case(out, dterm.arg0 as Int, scrut)
+                            if is_ne && ne_key >= -2147483648 && ne_key <= 2147483647 {
+                                if !sw_has_case(keys, ne_key) {
+                                    keys.push(ne_key)
+                                    targets.push(dfb as Int32)
+                                }
+                                cur_def = dtb
+                                merged_any = true
+                                steps += 1
+                            } else {
+                                break
+                            }
+                        }
+                    } else {
+                        break
+                    }
+                }
+
+                if merged_any {
+                    var new_pool List[Int32] = [cur_def as Int32]
+                    var ki = 0
+                    while ki < len(keys) {
+                        new_pool.push(keys[ki] as Int32)
+                        new_pool.push(targets[ki])
+                        ki += 1
+                    }
+                    let nsp = out.push_args(new_pool)
+                    out.insts[tidx] = ir.make_inst(
+                        ir.OP_SWITCH,
+                        ir.inst_flags(term),
+                        ir.TY_VOID,
+                        clamp_u16(len(keys)),
+                        scrut,
+                        nsp
+                    )
+                    stats.jumps_threaded += steps
+                    changed = true
+                }
+            }
+        }
+        b += 1
+    }
+    discard changed
+    out
+}
+
+// Compute per-instruction exact use count across all instructions in `f`.
+pure fn sw_compute_use_counts(f ir.KirFunc) List[Int32] {
+    let ni = len(f.insts)
+    var uses = List.filled(ni, 0i32)
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        let op = ir.inst_op(ins)
+        let a0 = ins.arg0 as Int
+        let a1 = ins.arg1 as Int
+        if ir.is_binary_val_op(op) || op == ir.OP_STORE || op == ir.OP_ATOMIC_STORE || op == ir.OP_ATOMIC_ADD {
+            if a0 >= 0 && a0 < ni { uses[a0] = ((uses[a0] as Int) + 1) as Int32 }
+            if a1 >= 0 && a1 < ni { uses[a1] = ((uses[a1] as Int) + 1) as Int32 }
+        } else if ir.is_unary_val_op(op) || op == ir.OP_LOAD || op == ir.OP_ATOMIC_LOAD
+            || op == ir.OP_RET_VAL || op == ir.OP_SWITCH
+        {
+            if a0 >= 0 && a0 < ni { uses[a0] = ((uses[a0] as Int) + 1) as Int32 }
+        } else if op == ir.OP_JMP || ir.is_pool_args_op(op) {
+            var ai = 0
+            while ai < a1 {
+                let v = f.arg_pool[a0 + ai] as Int
+                if v >= 0 && v < ni { uses[v] = ((uses[v] as Int) + 1) as Int32 }
+                ai += 1
+            }
+        } else if op == ir.OP_CALL_INDIRECT {
+            if a0 >= 0 && a0 < ni { uses[a0] = ((uses[a0] as Int) + 1) as Int32 }
+            let acn = ir.inst_extra(ins)
+            var ai = 0
+            while ai < acn {
+                let v = f.arg_pool[a1 + ai] as Int
+                if v >= 0 && v < ni { uses[v] = ((uses[v] as Int) + 1) as Int32 }
+                ai += 1
+            }
+        } else if op == ir.OP_ATOMIC_CAS {
+            if a0 >= 0 && a0 < ni { uses[a0] = ((uses[a0] as Int) + 1) as Int32 }
+            let ve = f.arg_pool[a1] as Int
+            let vd = f.arg_pool[a1 + 1] as Int
+            if ve >= 0 && ve < ni { uses[ve] = ((uses[ve] as Int) + 1) as Int32 }
+            if vd >= 0 && vd < ni { uses[vd] = ((uses[vd] as Int) + 1) as Int32 }
+        } else if op == ir.OP_BR {
+            if a0 >= 0 && a0 < ni { uses[a0] = ((uses[a0] as Int) + 1) as Int32 }
+            let t_st = f.arg_pool[a1 + 1] as Int
+            let t_cn = f.arg_pool[a1 + 2] as Int
+            let f_st = f.arg_pool[a1 + 4] as Int
+            let f_cn = f.arg_pool[a1 + 5] as Int
+            var ai = 0
+            while ai < t_cn {
+                let v = f.arg_pool[t_st + ai] as Int
+                if v >= 0 && v < ni { uses[v] = ((uses[v] as Int) + 1) as Int32 }
+                ai += 1
+            }
+            ai = 0
+            while ai < f_cn {
+                let v = f.arg_pool[f_st + ai] as Int
+                if v >= 0 && v < ni { uses[v] = ((uses[v] as Int) + 1) as Int32 }
+                ai += 1
+            }
+        }
+        i += 1
+    }
+    uses
+}
+
+// Split `br.cold (or.i1 c1, c2), T(), F(f_args)` where `c1`, `c2` are pure single-use `OP_ICMP`s
+// in the same block into two direct fused compare-and-branch guards (`b -> mid -> F`).
+pure fn split_guard_or_branches(f ir.KirFunc) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb <= 1 || ni <= 4 {
+        return f
+    }
+
+    // Verify forward-order SSA (`def_idx < use_idx`) so single-pass remapping stays exact.
+    var chk_b = 0
+    while chk_b < nb {
+        let cb = f.blocks[chk_b]
+        let cst = cb.inst_start as Int
+        let cic = cb.inst_count as Int
+        var ck = cb.param_count as Int
+        while ck < cic {
+            let idx = cst + ck
+            let ins = f.insts[idx]
+            let op = ir.inst_op(ins)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+            if ir.is_binary_val_op(op) || op == ir.OP_STORE || op == ir.OP_ATOMIC_STORE || op == ir.OP_ATOMIC_ADD {
+                if a0 >= idx || a1 >= idx { return f }
+            } else if ir.is_unary_val_op(op) || op == ir.OP_LOAD || op == ir.OP_ATOMIC_LOAD
+                || op == ir.OP_RET_VAL || op == ir.OP_SWITCH
+            {
+                if a0 >= idx { return f }
+            } else if op == ir.OP_JMP || ir.is_pool_args_op(op) {
+                var ai = 0
+                while ai < a1 {
+                    if (f.arg_pool[a0 + ai] as Int) >= idx { return f }
+                    ai += 1
+                }
+            } else if op == ir.OP_BR {
+                if a0 >= idx { return f }
+                let t_st = f.arg_pool[a1 + 1] as Int
+                let t_cn = f.arg_pool[a1 + 2] as Int
+                let f_st = f.arg_pool[a1 + 4] as Int
+                let f_cn = f.arg_pool[a1 + 5] as Int
+                var ai = 0
+                while ai < t_cn {
+                    if (f.arg_pool[t_st + ai] as Int) >= idx { return f }
+                    ai += 1
+                }
+                ai = 0
+                while ai < f_cn {
+                    if (f.arg_pool[f_st + ai] as Int) >= idx { return f }
+                    ai += 1
+                }
+            }
+            ck += 1
+        }
+        chk_b += 1
+    }
+
+    let uses = sw_compute_use_counts(f)
+    var split_or = List.filled(nb, -1i32)
+    var split_c1 = List.filled(nb, -1i32)
+    var split_c2 = List.filled(nb, -1i32)
+    var any_split = false
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        if ic >= pc + 4 {
+            let tidx = st + ic - 1
+            let term = f.insts[tidx]
+            if ir.inst_op(term) == ir.OP_BR && (ir.inst_flags(term) & ir.FLAG_COLD) != 0 {
+                let bp = term.arg1 as Int
+                let t_cn = f.arg_pool[bp + 2] as Int
+                let or_v = term.arg0 as Int
+                if t_cn == 0
+                    && or_v >= st + pc
+                    && or_v < tidx
+                    && (uses[or_v] as Int) == 1
+                    && ir.inst_op(f.insts[or_v]) == ir.OP_OR
+                    && ir.inst_ty(f.insts[or_v]) == ir.TY_I1
+                {
+                    let c1 = f.insts[or_v].arg0 as Int
+                    let c2 = f.insts[or_v].arg1 as Int
+                    if c1 >= st + pc
+                        && c1 < tidx
+                        && c2 >= st + pc
+                        && c2 < tidx
+                        && c1 != c2
+                        && (uses[c1] as Int) == 1
+                        && (uses[c2] as Int) == 1
+                        && ir.inst_op(f.insts[c1]) == ir.OP_ICMP
+                        && ir.inst_op(f.insts[c2]) == ir.OP_ICMP
+                    {
+                        split_or[b] = or_v as Int32
+                        split_c1[b] = c1 as Int32
+                        split_c2[b] = c2 as Int32
+                        any_split = true
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    if !any_split {
+        return f
+    }
+
+    // Map old block IDs -> new block IDs (inserting `mid_bb` immediately after each split block
+    // so the hot fallthrough path stays contiguous!)
+    var bb_map = List.filled(nb, 0i32)
+    var mid_bb = List.filled(nb, -1i32)
+    var cur_new = 0
+    b = 0
+    while b < nb {
+        bb_map[b] = cur_new as Int32
+        cur_new += 1
+        if (split_or[b] as Int) >= 0 {
+            mid_bb[b] = cur_new as Int32
+            cur_new += 1
+        }
+        b += 1
+    }
+    if cur_new > 65535 {
+        return f
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        var ptys List[Int32] = []
+        var pi = 0
+        while pi < pc {
+            ptys.push(ir.inst_ty(f.insts[st + pi]) as Int32)
+            pi += 1
+        }
+        let new_b = out.add_block(ptys)
+        let nst = out.blocks[new_b].inst_start as Int
+        pi = 0
+        while pi < pc {
+            let old_pf = ir.inst_flags(f.insts[st + pi])
+            if old_pf != 0 {
+                let np = out.insts[nst + pi]
+                out.insts[nst + pi] = ir.make_inst(
+                    ir.OP_PARAM, old_pf, ir.inst_ty(np), ir.inst_extra(np), np.arg0 as Int, np.arg1 as Int
+                )
+            }
+            remap[st + pi] = (nst + pi) as Int32
+            pi += 1
+        }
+
+        let sor = split_or[b] as Int
+        if sor < 0 {
+            var k = pc
+            while k < ic {
+                remap[st + k] = emit_remapped_inst(out, f, st + k, remap, nb, bb_map) as Int32
+                k += 1
+            }
+        } else {
+            let sc1 = split_c1[b] as Int
+            let sc2 = split_c2[b] as Int
+            let tidx = st + ic - 1
+            let term = f.insts[tidx]
+            let bp = term.arg1 as Int
+            let t_bb = bb_map[f.arg_pool[bp] as Int] as Int
+            let f_bb = bb_map[f.arg_pool[bp + 3] as Int] as Int
+            let f_st = f.arg_pool[bp + 4] as Int
+            let f_cn = f.arg_pool[bp + 5] as Int
+
+            // Emit all instructions in `b` except `sc1`, `sc2`, `sor`, and `term`
+            var k = pc
+            while k < ic - 1 {
+                let idx = st + k
+                if idx != sc1 && idx != sc2 && idx != sor {
+                    remap[idx] = emit_remapped_inst(out, f, idx, remap, nb, bb_map) as Int32
+                }
+                k += 1
+            }
+            // Emit `sc1` immediately before `br.cold sc1, T(), mid_bb()` for guaranteed `M_CMP_BR` fusion!
+            let rc1 = emit_remapped_inst(out, f, sc1, remap, nb, bb_map)
+            remap[sc1] = rc1 as Int32
+            let mb = mid_bb[b] as Int
+            let nbp1 = out.push_args([t_bb as Int32, 0i32, 0i32, mb as Int32, 0i32, 0i32])
+            discard out.emit(ir.make_inst(ir.OP_BR, ir.inst_flags(term), ir.TY_VOID, 0, rc1, nbp1))
+
+            // Emit `mid_bb()`: `sc2` immediately followed by `br.cold sc2, T(), F(f_args)`!
+            discard out.add_block([])
+            let rc2 = emit_remapped_inst(out, f, sc2, remap, nb, bb_map)
+            remap[sc2] = rc2 as Int32
+            var fa List[Int32] = []
+            var fi = 0
+            while fi < f_cn {
+                fa.push(cfg_remap(remap, f.arg_pool[f_st + fi] as Int) as Int32)
+                fi += 1
+            }
+            let nf_st = out.push_args(fa)
+            let nbp2 = out.push_args([t_bb as Int32, 0i32, 0i32, f_bb as Int32, nf_st as Int32, f_cn as Int32])
+            remap[tidx] = out.emit(ir.make_inst(ir.OP_BR, ir.inst_flags(term), ir.TY_VOID, 0, rc2, nbp2)) as Int32
+        }
+        b += 1
+    }
+    out
+}
