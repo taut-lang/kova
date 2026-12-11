@@ -492,6 +492,7 @@ if (navDrawer) {
   const TEXT_ZH = {
     "Skip to content": "跳至正文",
     "Overview": "概览",
+    "Why Kova": "为什么做 Kova",
     "Guide": "入门指南",
     "KIR & Spec": "KIR 与规范",
     "Benchmarks": "性能与验证",
@@ -528,6 +529,7 @@ if (navDrawer) {
     "Evidence": "实测证据",
     "Ecosystem": "生态",
     "Spec": "规范",
+    "Thesis": "架构立论",
     "Design": "设计文档",
     "Roadmap": "路线图",
     "Dimension": "维度",
@@ -563,6 +565,11 @@ if (navDrawer) {
     "1. CLI Subcommands": "1. CLI 子命令总览",
     "2. libkova C-ABI Reference": "2. libkova C-ABI 接口参考",
     "3. Architecture Design Documents": "3. 架构设计文档与规范",
+    "1. Four Structural Problems in LLVM": "1. LLVM 的四大结构性死锁",
+    "2. Case Study: ESP32 / Xtensa Lock-Out": "2. 深度解剖：ESP32 / Xtensa 排异案例",
+    "3. Kova's Six First-Principles Tenets": "3. Kova 的六条第一性原理铁律",
+    "4. Positioning vs. LLVM / Cranelift / QBE": "4. 与 LLVM / Cranelift / QBE 定位对比",
+    "5. Three-Ring Scope & Honest Trade-Offs": "5. 三圈层边界与坦诚工程权衡",
     "macOS Universal": "macOS 通用版 (arm64+x64)",
     "Linux (x64 / ARM64)": "Linux (x64 / ARM64)",
     "Windows (x64 / ARM64)": "Windows (x64 / ARM64)",
@@ -616,6 +623,8 @@ if (navDrawer) {
           zhText = en.replace(/\s+Releases$/, " 发布");
         } else if (!zhText && /^1\.\s+Install Kova v\d+\.\d+\.\d+$/.test(en)) {
           zhText = en.replace(/^1\.\s+Install Kova\s+/, "1. 安装 Kova ");
+        } else if (!zhText && /^6\.\s+Measured Proof Points \(v\d+\.\d+\.\d+\)$/.test(en)) {
+          zhText = en.replace(/^6\.\s+Measured Proof Points\s+\((v\d+\.\d+\.\d+)\)$/, "6. 实测验证结果（$1）");
         }
         el.textContent = (lang === "zh" && zhText) ? zhText : en;
       });
