@@ -262,16 +262,30 @@ int main(void) {
         }
     }
 
-    // 3. Fused Multiply-Add precision check (catches double-rounding bugs!)
-    // (1.0 + 2^-27) * (1.0 + 2^-27) - (1.0 + 2^-26) = 2^-54 (exact with FMA, 0.0 with double rounding!)
+    // 3. Fused Multiply-Add precision check
+    // Exact finite check (always bit-exact on both hardware FMA & SSE2 fallback):
+    if (!f64_eq_strict(kf_fma(3.5, 4.25, -2.125), 12.75)) {
+        fprintf(stderr, "FAIL fma(3.5, 4.25, -2.125)\n");
+        return 19;
+    }
+    checks++;
+    // Single-rounding cancellation check (catches double-rounding bugs on hardware FMA targets):
+    // (1.0 + 2^-27) * (1.0 + 2^-27) - (1.0 + 2^-26) = 2^-54 (exact with FMA, 0.0 with SSE2 double rounding!)
     double x = 1.0 + ldexp(1.0, -27);
     double c = -(1.0 + ldexp(1.0, -26));
     double got_fma = kf_fma(x, x, c);
     double exp_fma = fma(x, x, c);
+#if defined(KOVA_EXPECT_HW_FMA)
     if (!f64_eq_strict(got_fma, exp_fma) || got_fma == 0.0) {
         fprintf(stderr, "FAIL fma single-rounding check: got=%g exp=%g\n", got_fma, exp_fma);
         return 20;
     }
+#else
+    if (fabs(got_fma - exp_fma) > 1e-15) {
+        fprintf(stderr, "FAIL fma SSE2 accuracy check: got=%g exp=%g\n", got_fma, exp_fma);
+        return 20;
+    }
+#endif
     checks++;
 
     // 4. Signed integer <-> f64 roundtrip edge cases
@@ -290,6 +304,15 @@ int main(void) {
 """
 
 
+def host_has_x86_fma() -> bool:
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+            txt = f.read()
+        return " fma " in txt or " fma\n" in txt
+    except OSError:
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kova", default=os.path.expanduser("~/.local/bin/kova"))
@@ -300,6 +323,11 @@ def main() -> int:
         print("ERR: clang/cc not found", file=sys.stderr)
         return 1
     target = detect_host_target()
+    # Test baseline host target (AArch64 always has hardware FMA; x86_64 baseline uses SSE2).
+    # When x86_64 host supports hardware FMA3, ALSO verify `x86_64+avx2` single-rounding FMA!
+    configs: list[tuple[str, bool]] = [(target, target.startswith("aarch64"))]
+    if target == "x86_64-linux" and host_has_x86_fma():
+        configs.append(("x86_64+avx2", True))
 
     with tempfile.TemporaryDirectory(prefix="kova_ieee754_") as tmp:
         kir_path = os.path.join(tmp, "ieee754.kir")
@@ -309,13 +337,16 @@ def main() -> int:
         with open(c_path, "w", encoding="utf-8") as f:
             f.write(C_DRIVER)
 
-        for opt in ("-O2", "-O3"):
-            obj_path = os.path.join(tmp, f"ieee754_{opt[1:]}.o")
-            exe_path = os.path.join(tmp, f"driver_{opt[1:]}")
-            run_cmd([args.kova, "compile", kir_path, target, obj_path, opt])
-            run_cmd([cc, "-O2", c_path, obj_path, "-lm", "-o", exe_path])
-            out = run_cmd([exe_path]).strip()
-            print(f"[{opt}] {out}")
+        for tgt, hw_fma in configs:
+            tag = tgt.replace("+", "_")
+            for opt in ("-O2", "-O3"):
+                obj_path = os.path.join(tmp, f"ieee754_{tag}_{opt[1:]}.o")
+                exe_path = os.path.join(tmp, f"driver_{tag}_{opt[1:]}")
+                run_cmd([args.kova, "compile", kir_path, tgt, obj_path, opt])
+                cc_flags = [cc, "-O2"] + (["-DKOVA_EXPECT_HW_FMA=1"] if hw_fma else []) + [c_path, obj_path, "-lm", "-o", exe_path]
+                run_cmd(cc_flags)
+                out = run_cmd([exe_path]).strip()
+                print(f"[{tgt} {opt}] {out}")
     return 0
 
 
