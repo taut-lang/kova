@@ -645,6 +645,15 @@ int main(void) {
 """
 
 
+def host_has_x86_fma() -> bool:
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+            txt = f.read()
+        return " fma " in txt or " fma\n" in txt
+    except OSError:
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kova", default=os.path.expanduser("~/.local/bin/kova"))
@@ -655,6 +664,11 @@ def main() -> int:
         print("ERR: clang/cc not found", file=sys.stderr)
         return 1
     target = detect_host_target()
+    cc_extra: list[str] = []
+    if target == "x86_64-linux" and host_has_x86_fma():
+        # Fair apples-to-apples hardware FMA3 on both Kova (`x86_64+avx2`) and Clang (`-mfma`)
+        target = "x86_64+avx2"
+        cc_extra = ["-mfma"]
 
     with tempfile.TemporaryDirectory(prefix="kova_bench_ind_") as tmp:
         kir_path = os.path.join(tmp, "bench.kir")
@@ -673,10 +687,10 @@ def main() -> int:
         kova_compile_ms = (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
-        run_cmd([cc, "-O2", "-c", cref_path, "-o", cobj_path])
+        run_cmd([cc, "-O2"] + cc_extra + ["-c", cref_path, "-o", cobj_path])
         clang_compile_ms = (time.perf_counter() - t0) * 1000.0
 
-        run_cmd([cc, "-O2", charn_path, cobj_path, kobj_path, "-lm", "-o", exe_path])
+        run_cmd([cc, "-O2"] + cc_extra + [charn_path, cobj_path, kobj_path, "-lm", "-o", exe_path])
         print(
             f"COMPILE ({target}): Kova -O3 = {kova_compile_ms:.1f}ms ({os.path.getsize(kobj_path)}B .o) "
             f"vs Clang/LLVM -O2 = {clang_compile_ms:.1f}ms ({os.path.getsize(cobj_path)}B .o) "
