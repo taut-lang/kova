@@ -45,9 +45,9 @@ cc -O2 -I"$ROOT/include" "$ROOT/examples/ffi_host/host_c.c" \
     -o "$TMP/host_c"
 "$TMP/host_c" "$TMP/out_c.o" "$TMP/out_c_bin"
 
-# Verify emitted Mach-O + DWARF v4 `.o` via Apple llvm-dwarfdump AND emitted signed exe!
+# Verify emitted Mach-O + DWARF v5 `.o` via Apple llvm-dwarfdump AND emitted signed exe!
 xcrun llvm-dwarfdump --verify "$TMP/out_c.o" >/dev/null
-echo "C host emitted DWARF v4 Mach-O .o PASS (llvm-dwarfdump --verify: 0 errors)"
+echo "C host emitted DWARF v5 Mach-O .o PASS (llvm-dwarfdump --verify: 0 errors)"
 chmod +x "$TMP/out_c_bin"
 codesign --verify -v "$TMP/out_c_bin" 2>&1
 EXE_OUT=$("$TMP/out_c_bin")

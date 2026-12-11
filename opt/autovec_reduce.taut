@@ -1,0 +1,497 @@
+// opt/autovec_reduce.taut — Layer 2: Counted Loop Reduction Auto-Vectorizer (`sum` / `dot` / `smin` / `smax`)
+// Vectorizes 2-param `(iv, acc)` counted loops with zero stores into `v128` vector accumulator loops
+// (`v128_load` + vector DAG + vector reduction op) + horizontal reduction epilogue (`v128_reduce_*`)
+// feeding directly into the original scalar loop for the `< VL` remainder!
+//   - `i32` sum / dot / smin / smax: 100% mathematically associative & bit-exact (always enabled)
+//   - `f64` sum / dot: gated strictly on `FLAG_FAST_FP` (`fadd.fast`) to preserve IEEE-754 strict mode
+//   - Zero block renumbering, zero alias checks needed (pure read-only body), fail-closed via `ir.verify_module`!
+
+import ir
+import guard
+
+const RED_NONE     Int = 0
+const RED_ADD_I32  Int = 1
+const RED_ADD_F64  Int = 2
+const RED_SMIN_I32 Int = 3
+const RED_SMAX_I32 Int = 4
+
+// Match reduction update `next_acc = op(acc_v, expr_v)` inside `body_bb`.
+// Returns `(red_kind, expr_v)`.
+pure fn avr_match_update(
+    f ir.KirFunc,
+    next_acc Int,
+    acc_v Int,
+    acc_ty Int,
+    b_st Int,
+    b_end Int
+) (Int, Int) {
+    if next_acc < b_st || next_acc >= b_end {
+        return (RED_NONE, -1)
+    }
+    let ins = f.insts[next_acc]
+    let op = ir.inst_op(ins)
+    let fl = ir.inst_flags(ins)
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+
+    if op == ir.OP_ADD && acc_ty == ir.TY_I32 && (fl & ir.FLAG_OVF) == 0 {
+        if a0 == acc_v && a1 != acc_v { return (RED_ADD_I32, a1) }
+        if a1 == acc_v && a0 != acc_v { return (RED_ADD_I32, a0) }
+    } else if op == ir.OP_FADD && acc_ty == ir.TY_F64 && (fl & ir.FLAG_FAST_FP) != 0 {
+        if a0 == acc_v && a1 != acc_v { return (RED_ADD_F64, a1) }
+        if a1 == acc_v && a0 != acc_v { return (RED_ADD_F64, a0) }
+    } else if op == ir.OP_SELECT && acc_ty == ir.TY_I32 && a1 == 3 && a0 >= 0 && a0 + 2 < len(f.arg_pool) {
+        let vc = f.arg_pool[a0] as Int
+        let vt = f.arg_pool[a0 + 1] as Int
+        let vf = f.arg_pool[a0 + 2] as Int
+        if vc >= b_st && vc < b_end && (vt == acc_v || vf == acc_v) && vt != vf {
+            let expr_v = if vt == acc_v { vf } else { vt }
+            let cins = f.insts[vc]
+            if ir.inst_op(cins) == ir.OP_ICMP {
+                let cl = cins.arg0 as Int
+                let cr = cins.arg1 as Int
+                let pr = ir.inst_extra(cins)
+                // Case A: `select(expr < acc, expr, acc)` or `select(acc > expr, expr, acc)` -> SMIN
+                if vt == expr_v && vf == acc_v {
+                    if (cl == expr_v && cr == acc_v && (pr == ir.ICMP_SLT || pr == ir.ICMP_SLE))
+                        || (cl == acc_v && cr == expr_v && (pr == ir.ICMP_SGT || pr == ir.ICMP_SGE))
+                    {
+                        return (RED_SMIN_I32, expr_v)
+                    }
+                    if (cl == expr_v && cr == acc_v && (pr == ir.ICMP_SGT || pr == ir.ICMP_SGE))
+                        || (cl == acc_v && cr == expr_v && (pr == ir.ICMP_SLT || pr == ir.ICMP_SLE))
+                    {
+                        return (RED_SMAX_I32, expr_v)
+                    }
+                }
+                // Case B: `select(acc < expr, acc, expr)` -> SMIN; `select(acc > expr, acc, expr)` -> SMAX
+                if vt == acc_v && vf == expr_v {
+                    if (cl == acc_v && cr == expr_v && (pr == ir.ICMP_SLT || pr == ir.ICMP_SLE))
+                        || (cl == expr_v && cr == acc_v && (pr == ir.ICMP_SGT || pr == ir.ICMP_SGE))
+                    {
+                        return (RED_SMIN_I32, expr_v)
+                    }
+                    if (cl == acc_v && cr == expr_v && (pr == ir.ICMP_SGT || pr == ir.ICMP_SGE))
+                        || (cl == expr_v && cr == acc_v && (pr == ir.ICMP_SLT || pr == ir.ICMP_SLE))
+                    {
+                        return (RED_SMAX_I32, expr_v)
+                    }
+                }
+            }
+        }
+    } else if op == ir.OP_INTRIN && acc_ty == ir.TY_I32 && a1 == 2 && a0 >= 0 && a0 + 1 < len(f.arg_pool) {
+        let ex = ir.inst_extra(ins)
+        if ex == ir.INTRIN_SMIN || ex == ir.INTRIN_SMAX {
+            let p0 = f.arg_pool[a0] as Int
+            let p1 = f.arg_pool[a0 + 1] as Int
+            let rk = if ex == ir.INTRIN_SMIN { RED_SMIN_I32 } else { RED_SMAX_I32 }
+            if p0 == acc_v && p1 != acc_v { return (rk, p1) }
+            if p1 == acc_v && p0 != acc_v { return (rk, p0) }
+        }
+    }
+    (RED_NONE, -1)
+}
+
+pure fn autovec_one_reduce_loop(f ir.KirFunc, inout stats AutoVecStats) (Bool, ir.KirFunc) {
+    let nb = len(f.blocks)
+    if f.is_extern || nb < 4 || nb > 64 {
+        return (false, f)
+    }
+    // Skip functions already vectorized
+    var chk = 0
+    while chk < len(f.insts) {
+        if ir.inst_op(f.insts[chk]) == ir.OP_INTRIN && ir.inst_extra(f.insts[chk]) == ir.INTRIN_V128_LOAD {
+            return (false, f)
+        }
+        chk += 1
+    }
+
+    let (pcnt, p0, p1) = lu_count_preds(f)
+    var pick_pre = -1
+    var pick_hdr = -1
+    var pick_body = -1
+    var pick_iv_slot = 0
+    var pick_init_iv = -1
+    var pick_init_acc = -1
+    var pick_lim = -1
+    var pick_red_kind = RED_NONE
+    var pick_expr = -1
+    var pick_elem_ty = -1
+    var pick_elem_bytes = 0
+    var pick_vl = 0
+    var pick_loads List[Int32] = []
+    var pick_splats List[Int32] = []
+
+    var h = 1
+    while h < nb && pick_hdr < 0 {
+        let hblk = f.blocks[h]
+        let h_st = hblk.inst_start as Int
+        let h_ic = hblk.inst_count as Int
+        let h_pc = hblk.param_count as Int
+        if (pcnt[h] as Int) == 2 && h_pc == 2 && h_ic >= 4 {
+            let h_term = f.insts[h_st + h_ic - 1]
+            if ir.inst_op(h_term) == ir.OP_BR {
+                let bp = h_term.arg1 as Int
+                let t_bb = f.arg_pool[bp] as Int
+                let t_cn = f.arg_pool[bp + 2] as Int
+                let f_bb = f.arg_pool[bp + 3] as Int
+                if t_cn == 0 && t_bb >= 0 && t_bb < nb && f_bb >= 0 && f_bb < nb
+                    && t_bb != h && f_bb != h && t_bb != f_bb && (pcnt[t_bb] as Int) == 1
+                {
+                    let pred_a = p0[h] as Int
+                    let pred_b = p1[h] as Int
+                    let pre_bb = if pred_a == t_bb { pred_b } else if pred_b == t_bb { pred_a } else { -1 }
+                    if pre_bb >= 0 && pre_bb < h {
+                        let pre_blk = f.blocks[pre_bb]
+                        let pre_term = f.insts[(pre_blk.inst_start as Int) + (pre_blk.inst_count as Int) - 1]
+                        let bblk = f.blocks[t_bb]
+                        let b_st = bblk.inst_start as Int
+                        let b_ic = bblk.inst_count as Int
+                        let b_end = b_st + b_ic
+                        if (bblk.param_count as Int) == 0 && b_ic >= 4
+                            && ir.inst_op(pre_term) == ir.OP_JMP && ir.inst_extra(pre_term) == h
+                            && (pre_term.arg1 as Int) == 2
+                        {
+                            let b_term = f.insts[b_end - 1]
+                            let cmp_v = h_term.arg0 as Int
+                            if ir.inst_op(b_term) == ir.OP_JMP && ir.inst_extra(b_term) == h
+                                && (b_term.arg1 as Int) == 2
+                                && cmp_v >= h_st + 2 && cmp_v < h_st + h_ic - 1
+                            {
+                                let cmp_ins = f.insts[cmp_v]
+                                let iv_cand = cmp_ins.arg0 as Int
+                                let lim_v = cmp_ins.arg1 as Int
+                                let iv_slot = if iv_cand == h_st {
+                                    0
+                                } else if iv_cand == h_st + 1 {
+                                    1
+                                } else {
+                                    -1
+                                }
+                                if iv_slot >= 0 && ir.inst_op(cmp_ins) == ir.OP_ICMP
+                                    && ir.inst_extra(cmp_ins) == ir.ICMP_SLT
+                                    && ir.inst_ty(f.insts[iv_cand]) == ir.TY_I64
+                                    && lim_v >= 0 && lim_v < h_st
+                                {
+                                    let acc_slot = 1 - iv_slot
+                                    let acc_v = h_st + acc_slot
+                                    let acc_ty = ir.inst_ty(f.insts[acc_v])
+                                    let init_iv = f.arg_pool[(pre_term.arg0 as Int) + iv_slot] as Int
+                                    let init_acc = f.arg_pool[(pre_term.arg0 as Int) + acc_slot] as Int
+                                    let next_iv = f.arg_pool[(b_term.arg0 as Int) + iv_slot] as Int
+                                    let next_acc = f.arg_pool[(b_term.arg0 as Int) + acc_slot] as Int
+                                    if (acc_ty == ir.TY_I32 || acc_ty == ir.TY_F64)
+                                        && init_iv >= 0 && init_iv < h_st
+                                        && init_acc >= 0 && init_acc < h_st
+                                        && next_iv >= b_st && next_iv < b_end - 1
+                                        && next_acc >= b_st && next_acc < b_end - 1
+                                    {
+                                        let inc_ins = f.insts[next_iv]
+                                        let (s0k, s0v) = lu_const_val(f, inc_ins.arg1 as Int)
+                                        let (s1k, s1v) = lu_const_val(f, inc_ins.arg0 as Int)
+                                        let step1 = ir.inst_op(inc_ins) == ir.OP_ADD
+                                            && (ir.inst_flags(inc_ins) & ir.FLAG_OVF) == 0
+                                            && (((inc_ins.arg0 as Int) == iv_cand && s0k && s0v == 1)
+                                            || ((inc_ins.arg1 as Int) == iv_cand && s1k && s1v == 1))
+                                        if step1 {
+                                            // Pure read-only loop body: ZERO stores, ZERO calls, ZERO traps!
+                                            var bad_se = false
+                                            var k = 0
+                                            while k < b_ic - 1 {
+                                                let bop = ir.inst_op(f.insts[b_st + k])
+                                                if bop == ir.OP_STORE || bop == ir.OP_CALL || bop == ir.OP_CALL_INDIRECT
+                                                    || bop == ir.OP_TRAP || bop == ir.OP_BARRIER || bop == ir.OP_TARGET_OP
+                                                    || bop == ir.OP_ASSERT || bop == ir.OP_ASSUME
+                                                    || (bop >= ir.OP_ATOMIC_LOAD && bop <= ir.OP_ATOMIC_CAS)
+                                                {
+                                                    bad_se = true
+                                                }
+                                                k += 1
+                                            }
+                                            if !bad_se {
+                                                let (rk, expr_v) = avr_match_update(f, next_acc, acc_v, acc_ty, b_st, b_end)
+                                                if rk != RED_NONE && expr_v >= b_st && expr_v < b_end - 1 {
+                                                    let eb = if acc_ty == ir.TY_F64 { 8 } else { 4 }
+                                                    var lds List[Int32] = []
+                                                    var spls List[Int32] = []
+                                                    if avg_check_expr_dag(f, expr_v, acc_ty, eb, iv_cand, h_st, b_st, b_end, 0, lds, spls)
+                                                        && len(lds) >= 1
+                                                    {
+                                                        pick_pre = pre_bb
+                                                        pick_hdr = h
+                                                        pick_body = t_bb
+                                                        pick_iv_slot = iv_slot
+                                                        pick_init_iv = init_iv
+                                                        pick_init_acc = init_acc
+                                                        pick_lim = lim_v
+                                                        pick_red_kind = rk
+                                                        pick_expr = expr_v
+                                                        pick_elem_ty = acc_ty
+                                                        pick_elem_bytes = eb
+                                                        pick_vl = 16 / eb
+                                                        pick_loads = lds
+                                                        pick_splats = spls
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        h += 1
+    }
+
+    if pick_hdr < 0 {
+        return (false, f)
+    }
+
+    // Keep ALL original blocks 0..nb-1 at their exact IDs; append `vec_hdr = nb`, `vec_body = nb+1`, `vec_epi = nb+2`!
+    let vec_hdr_bb = nb
+    let vec_body_bb = nb + 1
+    let vec_epi_bb = nb + 2
+    var bb_map List[Int32] = []
+    var b = 0
+    while b < nb {
+        bb_map.push(b as Int32)
+        b += 1
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(len(f.insts), -1i32)
+
+    var v_lim_val = -1
+    var c_vl_val = -1
+    var c_eb_val = -1
+    var r_init_acc_saved = -1
+    var splat_vals List[Int32] = []
+    var hoisted_load_bases List[Int32] = []
+
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        var ptys List[Int32] = []
+        var pi = 0
+        while pi < pc {
+            ptys.push(ir.inst_ty(f.insts[st + pi]) as Int32)
+            pi += 1
+        }
+        let nbb = out.add_block(ptys)
+        let n_st = out.blocks[nbb].inst_start as Int
+        pi = 0
+        while pi < pc {
+            remap[st + pi] = (n_st + pi) as Int32
+            pi += 1
+        }
+
+        let copy_end = if b == pick_pre { ic - 1 } else { ic }
+        var k = pc
+        while k < copy_end {
+            let nid = opt_clone_inst(f, out, st + k, remap, bb_map)
+            remap[st + k] = nid as Int32
+            k += 1
+        }
+
+        if b == pick_pre {
+            let r_init_iv = lu_remap_v(remap, pick_init_iv)
+            let r_init_acc = lu_remap_v(remap, pick_init_acc)
+            r_init_acc_saved = r_init_acc
+            let r_lim = lu_remap_v(remap, pick_lim)
+
+            c_vl_val = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(pick_vl), 0))
+            c_eb_val = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(pick_elem_bytes), 0))
+            let span = out.emit(ir.make_inst(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, r_lim, r_init_iv))
+            let has_trip = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SGE, span, c_vl_val))
+            v_lim_val = out.emit(ir.make_inst(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, r_lim, c_vl_val))
+
+            // Initialize vector accumulator in preheader:
+            //   sum/dot i32 -> splat(0i32), sum/dot f64 -> splat(0.0f64), smin/smax -> splat(init_acc)
+            let init_v_acc = if pick_red_kind == RED_ADD_I32 {
+                let z32 = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I32, 0, out.add_const(0), 0))
+                out.emit(ir.make_inst(ir.OP_V128_SPLAT_I32, ir.FLAG_NONE, ir.TY_V128, 0, z32, 0))
+            } else if pick_red_kind == RED_ADD_F64 {
+                let zf64 = out.emit(ir.make_inst(ir.OP_CONST_FLOAT, ir.FLAG_NONE, ir.TY_F64, 0, out.add_const(0), 0))
+                out.emit(ir.make_inst(
+                        ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_SPLAT_F64,
+                        out.push_args([zf64 as Int32]), 1
+                ))
+            } else {
+                out.emit(ir.make_inst(ir.OP_V128_SPLAT_I32, ir.FLAG_NONE, ir.TY_V128, 0, r_init_acc, 0))
+            }
+
+            // Splat loop-invariant scalars once in `pre_bb`
+            var si = 0
+            while si < len(pick_splats) {
+                let r_sv = lu_remap_v(remap, pick_splats[si] as Int)
+                let sp = if pick_elem_ty == ir.TY_F64 {
+                    out.emit(ir.make_inst(
+                            ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_SPLAT_F64,
+                            out.push_args([r_sv as Int32]), 1
+                    ))
+                } else {
+                    out.emit(ir.make_inst(ir.OP_V128_SPLAT_I32, ir.FLAG_NONE, ir.TY_V128, 0, r_sv, 0))
+                }
+                splat_vals.push(sp as Int32)
+                si += 1
+            }
+
+            // Hoist affine base pointers + constant tap deltas once into `pre_bb`
+            let log2_eb = if pick_elem_bytes == 8 { 3 } else { 2 }
+            let c_sh_pre = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(log2_eb), 0))
+            let h_st_p = f.blocks[pick_hdr].inst_start as Int
+            let iv_orig = h_st_p + pick_iv_slot
+            let b_st_p = f.blocks[pick_body].inst_start as Int
+            let b_end_p = b_st_p + (f.blocks[pick_body].inst_count as Int)
+            var hli = 0
+            while hli < len(pick_loads) {
+                let linfo_p = avg_match_affine_ptr(
+                    f, f.insts[pick_loads[hli] as Int].arg0 as Int, iv_orig, h_st_p, b_st_p, b_end_p, pick_elem_bytes
+                )
+                let r_sb0 = lu_remap_v(remap, linfo_p.base_v)
+                let spty0 = ir.inst_ty(f.insts[linfo_p.base_v]) & 65535
+                var hb = if linfo_p.inv_v >= 0 {
+                    let r_si = lu_remap_v(remap, linfo_p.inv_v)
+                    let sb_off = out.emit(ir.make_inst(ir.OP_SHL, ir.FLAG_WRAP, ir.TY_I64, 0, r_si, c_sh_pre))
+                    out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, spty0, 0, r_sb0, sb_off))
+                } else {
+                    r_sb0
+                }
+                if linfo_p.delta != 0 {
+                    let cd_l = out.emit(ir.make_inst(
+                            ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(linfo_p.delta * pick_elem_bytes), 0
+                    ))
+                    hb = out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, spty0, 0, hb, cd_l))
+                }
+                hoisted_load_bases.push(hb as Int32)
+                hli += 1
+            }
+
+            // Branch to `vec_hdr(init_iv, init_v_acc)` if `span >= VL`, else straight to scalar `hdr`!
+            let p_vec = out.push_args([r_init_iv as Int32, init_v_acc as Int32])
+            let p_sc = if pick_iv_slot == 0 {
+                out.push_args([r_init_iv as Int32, r_init_acc as Int32])
+            } else {
+                out.push_args([r_init_acc as Int32, r_init_iv as Int32])
+            }
+            let bp = out.push_args([
+                    vec_hdr_bb as Int32, p_vec as Int32, 2i32,
+                    pick_hdr as Int32, p_sc as Int32, 2i32,
+            ])
+            discard out.emit(ir.make_inst(ir.OP_BR, ir.FLAG_NONE, ir.TY_VOID, 0, has_trip, bp))
+        }
+        b += 1
+    }
+
+    // Append `vec_hdr_bb`: `(i64 %v_iv, v128 %v_acc)`
+    discard out.add_block([ir.TY_I64 as Int32, ir.TY_V128 as Int32])
+    let v_iv = out.blocks[vec_hdr_bb].inst_start as Int
+    let v_acc = v_iv + 1
+    let v_cmp = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SLE, v_iv, v_lim_val))
+    let bp_vh = out.push_args([
+            vec_body_bb as Int32, 0i32, 0i32,
+            vec_epi_bb as Int32, 0i32, 0i32,
+    ])
+    discard out.emit(ir.make_inst(ir.OP_BR, ir.FLAG_NONE, ir.TY_VOID, 0, v_cmp, bp_vh))
+
+    // Append `vec_body_bb`: widened v128 loads + expr DAG + vector reduction accumulate
+    discard out.add_block([])
+    let h_st = f.blocks[pick_hdr].inst_start as Int
+    let iv_orig = h_st + pick_iv_slot
+    let b_st = f.blocks[pick_body].inst_start as Int
+    let b_end = b_st + (f.blocks[pick_body].inst_count as Int)
+    let log2_b = if pick_elem_bytes == 8 { 3 } else { 2 }
+    let c_sh_b = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(log2_b), 0))
+    let shared_off = out.emit(ir.make_inst(ir.OP_SHL, ir.FLAG_WRAP, ir.TY_I64, 0, v_iv, c_sh_b))
+
+    var vmap = List.filled(len(f.insts), -1i32)
+    var vli = 0
+    while vli < len(pick_loads) {
+        let l_id = pick_loads[vli] as Int
+        let linfo = avg_match_affine_ptr(
+            f, f.insts[l_id].arg0 as Int, iv_orig, h_st, b_st, b_end, pick_elem_bytes
+        )
+        let spty = ir.inst_ty(f.insts[linfo.base_v]) & 65535
+        let vptr = out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, spty, 0, hoisted_load_bases[vli] as Int, shared_off))
+        let vld = out.emit(ir.make_inst(
+                ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_LOAD, out.push_args([vptr as Int32]), 1
+        ))
+        vmap[l_id] = vld as Int32
+        vli += 1
+    }
+    let vexpr = avg_emit_vec_expr(
+        f, out, pick_expr, pick_elem_ty, pick_elem_bytes, iv_orig, h_st, b_st, b_end,
+        v_iv, c_eb_val, remap, pick_splats, splat_vals, vmap
+    )
+    let v_next_acc = match pick_red_kind {
+        RED_ADD_I32 => out.emit(ir.make_inst(ir.OP_V128_ADD_I32, ir.FLAG_NONE, ir.TY_V128, 0, v_acc, vexpr))
+        RED_ADD_F64 => out.emit(ir.make_inst(
+                ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_ADD_F64,
+                out.push_args([v_acc as Int32, vexpr as Int32]), 2
+        ))
+        RED_SMIN_I32 => out.emit(ir.make_inst(
+                ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_SMIN_I32,
+                out.push_args([v_acc as Int32, vexpr as Int32]), 2
+        ))
+        _ => out.emit(ir.make_inst(
+                ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_SMAX_I32,
+                out.push_args([v_acc as Int32, vexpr as Int32]), 2
+        ))
+    }
+    let v_next_iv = out.emit(ir.make_inst(ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, v_iv, c_vl_val))
+    discard out.emit(ir.make_inst(
+            ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, vec_hdr_bb & 65535,
+            out.push_args([v_next_iv as Int32, v_next_acc as Int32]), 2
+    ))
+
+    // Append `vec_epi_bb`: horizontal reduction + merge with `init_acc`, then jump to scalar `hdr` for tail!
+    discard out.add_block([])
+    let red_iid = match pick_red_kind {
+        RED_ADD_I32 => ir.INTRIN_V128_REDUCE_ADD_I32
+        RED_ADD_F64 => ir.INTRIN_V128_REDUCE_ADD_F64
+        RED_SMIN_I32 => ir.INTRIN_V128_REDUCE_SMIN_I32
+        _ => ir.INTRIN_V128_REDUCE_SMAX_I32
+    }
+    let red_val = out.emit(ir.make_inst(
+            ir.OP_INTRIN, ir.FLAG_NONE, pick_elem_ty & 65535, red_iid & 65535,
+            out.push_args([v_acc as Int32]), 1
+    ))
+    let merged_acc = if pick_red_kind == RED_ADD_I32 {
+        out.emit(ir.make_inst(ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I32, 0, r_init_acc_saved, red_val))
+    } else if pick_red_kind == RED_ADD_F64 {
+        out.emit(ir.make_inst(ir.OP_FADD, ir.FLAG_FAST_FP, ir.TY_F64, 0, r_init_acc_saved, red_val))
+    } else {
+        // For smin/smax, `init_v_acc` was already initialized to `splat(init_acc)`!
+        red_val
+    }
+    let epi_args = if pick_iv_slot == 0 {
+        out.push_args([v_iv as Int32, merged_acc as Int32])
+    } else {
+        out.push_args([merged_acc as Int32, v_iv as Int32])
+    }
+    discard out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, pick_hdr & 65535, epi_args, 2))
+
+    var chk_m = ir.KirModule.new("avr_chk")
+    discard chk_m.add_func(out)
+    match ir.verify_module(chk_m) {
+        Ok(_) => {
+            stats.packs_vectorized += 1
+            stats.scalar_ops_saved += (len(pick_loads) + 1) * (pick_vl - 1)
+            (true, out)
+        }
+        Err(_) => (false, f)
+    }
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn autovec_reduce_loops_func(f ir.KirFunc, inout stats AutoVecStats) ir.KirFunc {
+    let (ok, out) = autovec_one_reduce_loop(f, stats)
+    if ok { out } else { f }
+}

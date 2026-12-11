@@ -31,6 +31,326 @@ pure fn cfg_remap(remap List[Int32], v Int) Int {
     }
 }
 
+pure fn cfg_is_pure_speculable_inst(f ir.KirFunc, idx Int) Bool {
+    let ins = f.insts[idx]
+    let op = ir.inst_op(ins)
+    let fl = ir.inst_flags(ins)
+    if (fl & ir.FLAG_OVF) != 0 { return false }
+    match op {
+        ir.OP_CONST_INT | ir.OP_CONST_FLOAT
+            | ir.OP_ADD | ir.OP_SUB | ir.OP_MUL | ir.OP_NEG
+            | ir.OP_AND | ir.OP_OR | ir.OP_XOR
+            | ir.OP_ICMP | ir.OP_FCMP | ir.OP_SELECT
+            | ir.OP_ZEXT | ir.OP_SEXT | ir.OP_TRUNC
+            | ir.OP_FADD | ir.OP_FSUB | ir.OP_FMUL | ir.OP_FNEG
+            | ir.OP_FEXT | ir.OP_FTRUNC | ir.OP_BITCAST
+            | ir.OP_PTR_ADD => true
+        ir.OP_SHL | ir.OP_LSHR | ir.OP_ASHR => {
+            let a1 = ins.arg1 as Int
+            if a1 >= 0 && a1 < len(f.insts) && ir.inst_op(f.insts[a1]) == ir.OP_CONST_INT {
+                let sh = f.consts[f.insts[a1].arg0 as Int]
+                let bw = ir.int_bit_width(ir.inst_ty(ins))
+                sh >= 0 && sh < bw
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+pure fn cfg_is_pure_arm(f ir.KirFunc, arm Int, pred_cnt List[Int32], max_insts Int) (Bool, Int, Int, Int) {
+    let nb = len(f.blocks)
+    if arm <= 0 || arm >= nb || (pred_cnt[arm] as Int) != 1 {
+        return (false, -1, 0, 0)
+    }
+    let blk = f.blocks[arm]
+    let st = blk.inst_start as Int
+    let ic = blk.inst_count as Int
+    let pc = blk.param_count as Int
+    if pc != 0 || ic < 2 || ic > max_insts + 1 {
+        return (false, -1, 0, 0)
+    }
+    let term = f.insts[st + ic - 1]
+    if ir.inst_op(term) != ir.OP_JMP {
+        return (false, -1, 0, 0)
+    }
+    let dst = ir.inst_extra(term)
+    if dst <= 0 || dst >= nb || dst == arm {
+        return (false, -1, 0, 0)
+    }
+    var k = 0
+    while k < ic - 1 {
+        if !cfg_is_pure_speculable_inst(f, st + k) {
+            return (false, -1, 0, 0)
+        }
+        k += 1
+    }
+    (true, dst, term.arg0 as Int, term.arg1 as Int)
+}
+
+// Sub-pass A0: Speculative Pure-Arm Diamond & Triangle If-Conversion!
+// Converts `br cond, T(), F()` (where T and/or F are small single-pred pure non-trapping blocks
+// of 1..5 ALU ops jumping to the same merge block M) into straight-line speculated ops + `OP_SELECT`!
+pure fn speculate_pure_diamonds(
+    f ir.KirFunc,
+    t OptTuning,
+    pgo PgoProfile,
+    inout stats CfgOptStats
+) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb <= 2 || t.ifcvt_max_params <= 0 {
+        return f
+    }
+
+    var pred_cnt = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count as Int
+        if ic > 0 {
+            let term = f.insts[(blk.inst_start as Int) + ic - 1]
+            let op = ir.inst_op(term)
+            if op == ir.OP_JMP {
+                let dst = ir.inst_extra(term)
+                if dst >= 0 && dst < nb { pred_cnt[dst] = ((pred_cnt[dst] as Int) + 1) as Int32 }
+            } else if op == ir.OP_BR {
+                let bp = term.arg1 as Int
+                let tb = f.arg_pool[bp] as Int
+                let fb = f.arg_pool[bp + 3] as Int
+                if tb >= 0 && tb < nb { pred_cnt[tb] = ((pred_cnt[tb] as Int) + 1) as Int32 }
+                if fb >= 0 && fb < nb { pred_cnt[fb] = ((pred_cnt[fb] as Int) + 1) as Int32 }
+            } else if op == ir.OP_SWITCH {
+                let sp = term.arg1 as Int
+                let nc = ir.inst_extra(term)
+                let df = f.arg_pool[sp] as Int
+                if df >= 0 && df < nb { pred_cnt[df] = ((pred_cnt[df] as Int) + 1) as Int32 }
+                var si = 0
+                while si < nc {
+                    let cb = f.arg_pool[sp + 2 + si * 2] as Int
+                    if cb >= 0 && cb < nb { pred_cnt[cb] = ((pred_cnt[cb] as Int) + 1) as Int32 }
+                    si += 1
+                }
+            }
+        }
+        b += 1
+    }
+
+    // Mark which blocks are speculated into their sole predecessor branch
+    var spec_mode = List.filled(nb, 0i32) // 0=none, 1=both arms, 2=true arm only (f_bb==M), 3=false arm only (t_bb==M)
+    var spec_merge = List.filled(nb, -1i32)
+    var dead_arm = List.filled(nb, false)
+    var any_spec = false
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count as Int
+        if ic > 0 && !dead_arm[b] {
+            let tidx = (blk.inst_start as Int) + ic - 1
+            let term = f.insts[tidx]
+            if ir.inst_op(term) == ir.OP_BR {
+                let flags = ir.inst_flags(term)
+                let is_biased = t.ifcvt_respect_bias
+                    && ((flags & (ir.FLAG_HOT | ir.FLAG_COLD)) != 0
+                    || pgo_branch_is_biased(pgo, f.name, b, t.pgo_bias_pct))
+                if !is_biased {
+                    let bp = term.arg1 as Int
+                    let tb = f.arg_pool[bp] as Int
+                    let t_st = f.arg_pool[bp + 1] as Int
+                    let t_cn = f.arg_pool[bp + 2] as Int
+                    let fb = f.arg_pool[bp + 3] as Int
+                    let f_st = f.arg_pool[bp + 4] as Int
+                    let f_cn = f.arg_pool[bp + 5] as Int
+                    if tb != fb && tb != b && fb != b {
+                        let (tok, tdst, tast, tacn) = if t_cn == 0
+                            && tb > b { cfg_is_pure_arm(f, tb, pred_cnt, 5) } else { (false, -1, 0, 0) }
+                        let (fok, fdst, fast, facn) = if f_cn == 0
+                            && fb > b { cfg_is_pure_arm(f, fb, pred_cnt, 5) } else { (false, -1, 0, 0) }
+                        if tok && fok && tdst == fdst && tdst != b && tdst != tb && tdst != fb
+                            && tacn == facn && tacn <= t.ifcvt_max_params
+                            && (pred_cnt[tdst] as Int) >= 2
+                        {
+                            // Verify merge param scalar types match
+                            var types_ok = true
+                            var sj = 0
+                            while sj < tacn && types_ok {
+                                let tv = f.arg_pool[tast + sj] as Int
+                                let fv = f.arg_pool[fast + sj] as Int
+                                if tv != fv {
+                                    let tty = ir.inst_ty(f.insts[tv])
+                                    if tty != ir.inst_ty(f.insts[fv]) || !is_select_scalar_ty(tty) { types_ok = false }
+                                }
+                                sj += 1
+                            }
+                            if types_ok {
+                                spec_mode[b] = 1i32
+                                spec_merge[b] = tdst as Int32
+                                dead_arm[tb] = true
+                                dead_arm[fb] = true
+                                any_spec = true
+                            }
+                        } else if tok && tdst == fb && tacn == f_cn && tacn <= t.ifcvt_max_params
+                            && (pred_cnt[fb] as Int) >= 2
+                        {
+                            var types_ok = true
+                            var sj = 0
+                            while sj < tacn && types_ok {
+                                let tv = f.arg_pool[tast + sj] as Int
+                                let fv = f.arg_pool[f_st + sj] as Int
+                                if tv != fv {
+                                    let tty = ir.inst_ty(f.insts[tv])
+                                    if tty != ir.inst_ty(f.insts[fv]) || !is_select_scalar_ty(tty) { types_ok = false }
+                                }
+                                sj += 1
+                            }
+                            if types_ok {
+                                spec_mode[b] = 2i32
+                                spec_merge[b] = fb as Int32
+                                dead_arm[tb] = true
+                                any_spec = true
+                            }
+                        } else if fok && fdst == tb && facn == t_cn && facn <= t.ifcvt_max_params
+                            && (pred_cnt[tb] as Int) >= 2
+                        {
+                            var types_ok = true
+                            var sj = 0
+                            while sj < facn && types_ok {
+                                let tv = f.arg_pool[t_st + sj] as Int
+                                let fv = f.arg_pool[fast + sj] as Int
+                                if tv != fv {
+                                    let tty = ir.inst_ty(f.insts[tv])
+                                    if tty != ir.inst_ty(f.insts[fv]) || !is_select_scalar_ty(tty) { types_ok = false }
+                                }
+                                sj += 1
+                            }
+                            if types_ok {
+                                spec_mode[b] = 3i32
+                                spec_merge[b] = tb as Int32
+                                dead_arm[fb] = true
+                                any_spec = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+
+    if !any_spec {
+        return f
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        var ptys List[Int32] = []
+        var pi = 0
+        while pi < pc {
+            ptys.push(ir.inst_ty(f.insts[st + pi]) as Int32)
+            pi += 1
+        }
+        discard out.add_block(ptys)
+        let nst = out.blocks[b].inst_start as Int
+        pi = 0
+        while pi < pc {
+            remap[st + pi] = (nst + pi) as Int32
+            pi += 1
+        }
+
+        if dead_arm[b] {
+            discard out.emit(ir.make_inst(ir.OP_UNREACHABLE, ir.FLAG_NONE, ir.TY_VOID, 0, 0, 0))
+            b += 1
+            continue
+        }
+        let lim = if (spec_mode[b] as Int) > 0 { ic - 1 } else { ic }
+        var k = pc
+        while k < lim {
+            let idx = st + k
+            remap[idx] = emit_remapped_inst(out, f, idx, remap, -1, []) as Int32
+            k += 1
+        }
+
+        let mode = spec_mode[b] as Int
+        if mode > 0 {
+            let tidx = st + ic - 1
+            let term = f.insts[tidx]
+            let rc = cfg_remap(remap, term.arg0 as Int)
+            let bp = term.arg1 as Int
+            let tb = f.arg_pool[bp] as Int
+            let t_st = f.arg_pool[bp + 1] as Int
+            let t_cn = f.arg_pool[bp + 2] as Int
+            let fb = f.arg_pool[bp + 3] as Int
+            let f_st = f.arg_pool[bp + 4] as Int
+            let f_cn = f.arg_pool[bp + 5] as Int
+            let m_bb = spec_merge[b] as Int
+
+            // Clone speculated arm(s) directly into `b`
+            var eff_t_st = t_st
+            var eff_t_cn = t_cn
+            var eff_f_st = f_st
+            var eff_f_cn = f_cn
+            if mode == 1 || mode == 2 {
+                let tblk = f.blocks[tb]
+                let tst = tblk.inst_start as Int
+                let tic = tblk.inst_count as Int
+                var tk = 0
+                while tk < tic - 1 {
+                    remap[tst + tk] = emit_remapped_inst(out, f, tst + tk, remap, -1, []) as Int32
+                    tk += 1
+                }
+                let tterm = f.insts[tst + tic - 1]
+                eff_t_st = tterm.arg0 as Int
+                eff_t_cn = tterm.arg1 as Int
+            }
+            if mode == 1 || mode == 3 {
+                let fblk = f.blocks[fb]
+                let fst = fblk.inst_start as Int
+                let fic = fblk.inst_count as Int
+                var fk = 0
+                while fk < fic - 1 {
+                    remap[fst + fk] = emit_remapped_inst(out, f, fst + fk, remap, -1, []) as Int32
+                    fk += 1
+                }
+                let fterm = f.insts[fst + fic - 1]
+                eff_f_st = fterm.arg0 as Int
+                eff_f_cn = fterm.arg1 as Int
+            }
+
+            var sel_args List[Int32] = []
+            var sj = 0
+            while sj < eff_t_cn {
+                let tv = f.arg_pool[eff_t_st + sj] as Int
+                let fv = f.arg_pool[eff_f_st + sj] as Int
+                let rtv = cfg_remap(remap, tv)
+                let rfv = cfg_remap(remap, fv)
+                if rtv == rfv {
+                    sel_args.push(rtv as Int32)
+                } else {
+                    let sty = ir.inst_ty(f.insts[tv])
+                    let sp = out.push_args([rc as Int32, rtv as Int32, rfv as Int32])
+                    let sv = out.emit(ir.make_inst(ir.OP_SELECT, ir.FLAG_NONE, sty, 0, sp, 3))
+                    sel_args.push(sv as Int32)
+                }
+                sj += 1
+            }
+            let np = out.push_args(sel_args)
+            remap[tidx] = out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, clamp_u16(m_bb), np, eff_t_cn)) as Int32
+            stats.diamonds_converted += 1
+        }
+        b += 1
+    }
+    out
+}
+
 // Sub-pass A + B: Thread single-pred empty jump trampolines & convert same-target `OP_BR` to `OP_SELECT`!
 pure fn thread_and_if_convert(
     f ir.KirFunc,
@@ -838,7 +1158,8 @@ pub pure fn cfg_opt_func_tuned(f ir.KirFunc, t OptTuning, pgo PgoProfile) (ir.Ki
     if f.is_extern || len(f.blocks) <= 1 {
         return (f, stats)
     }
-    let f1 = thread_and_if_convert(f, t, pgo, stats)
+    let f0 = speculate_pure_diamonds(f, t, pgo, stats)
+    let f1 = thread_and_if_convert(f0, t, pgo, stats)
     let f2 = prune_and_merge_blocks(f1, stats)
     let f3 = elim_single_pred_params_func(f2)
     (f3, stats)

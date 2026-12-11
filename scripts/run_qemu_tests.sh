@@ -405,10 +405,10 @@ fi
 echo "  PASS (wasmtime == node == Apple Silicon == 114!)"
 
 # -------------------------------------------------------------------------
-# 5. DWARF v4 Mach-O `.o` (`xcrun llvm-dwarfdump --verify`) + `ar` Archive Inspection
+# 5. DWARF v5 Mach-O `.o` (`xcrun llvm-dwarfdump --verify`) + `ar` Archive Inspection
 # -------------------------------------------------------------------------
 echo ""
-echo ">>> [5/6] DWARF v4 Mach-O .o Verification (llvm-dwarfdump --verify) + ar Archive Inspection"
+echo ">>> [5/6] DWARF v5 Mach-O .o Verification (llvm-dwarfdump --verify) + ar Archive Inspection"
 "$KOVA" compile "$TMP/apple_silicon_full.kir" aarch64 "$TMP/full_dw.o" -O2 --debug
 xcrun llvm-dwarfdump --verify "$TMP/full_dw.o"
 ar rcs "$TMP/full_lib.a" "$TMP/full_dw.o"
