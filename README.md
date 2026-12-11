@@ -274,6 +274,7 @@ Frontend (Taut / Tiny-C / Custom)
 ## Documentation & Specifications
 
 - **Website**: [taut-lang.github.io/kova](https://taut-lang.github.io/kova/) (bilingual EN / 中文)
+- **Docs Index**: [docs/README.md](docs/README.md) — organized guide to all specs, design docs, ADRs, and roadmap
 - **Normative Specs**:
   - [KIR v0.1 Specification](docs/spec/kir-v0.1.md)
   - [Target Contract v0.1 Specification](docs/spec/target-contract-v0.1.md)

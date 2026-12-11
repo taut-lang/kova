@@ -1,56 +1,50 @@
-# Kova Target Contract v0.1（`KISA` / `KABI` / `KISLE` / `.ktpk`）
+# Kova Target Contract v0.1（`KISA` / `KABI` / `KISLE` / `.ktpk v4`）
 
-> **版本**：`v0.1`（Phase 2 冻结基线）
-> **目标**：严格解耦 Kova 核心编译器与目标硬件架构，确保任意硬件（`aarch64`、`riscv32/64`、`xtensa-esp32`、`x86_64`、定制 NPU/MCU）均以**版本化、自包含数据表（`.ktpk`）**驱动同一套后端管线，无需修改核心代码。
+> **版本**：`v0.1`（对齐 `kova 1.3.4`，线缆契约版本 `KTPK_CONTRACT_VERSION = 4`）
+> **定义位置**：[target/pack.taut](../../target/pack.taut)
+> **目标**：将 Kova 优化器与目标硬件完全解耦，使 `aarch64`、`x86_64`、`riscv32/64gc`、`xtensa-esp32s3`、`wasm32` 及未来树外硬件均通过**版本化、可自检数据表（`.ktpk`）**驱动同一套后端管线。
 
 ---
 
-## 1. `.ktpk` 目标包二进制结构（Target Pack v1）
+## 1. `.ktpk v4` 目标包二进制结构
 
 - **Magic**：`0x4B50544B`（`"KTPK"` LE）
-- **Contract Version**：`u32 = 1`（语义化契约版本，不兼容时 Fail-Closed 拒绝加载）
-- **组成部分**：
-  1. `manifest`：目标名（如 `aarch64-macos`、`xtensa-esp32s3`）、指针位宽、字节序、指令最小对齐、代码字节尺寸。
-  2. `TargetCaps`（能力向量，驱动 Layer 2 Core Legalizer）：
-     - `legal_int_mask`：原生合法整数位宽位图（bit0=`i1`, bit1=`i8`, bit2=`i16`, bit3=`i32`, bit4=`i64`）
-     - `has_mul` / `has_sdiv` / `has_udiv` / `has_rem` / `has_ovf_flags` / `has_cmov` / `has_barrier`
-     - `iram_min_access_bytes` / `flash_readonly`（地址空间硬件约束）
-     - `literal_pool_dir`（0=无, 1=后向如 Xtensa `L32R`, 2=双向如 ARM Thumb）与 `literal_pool_max_range`
-     - `window_stride`（0=平坦寄存器机, 4/8/12=窗口寄存器步长如 Xtensa）
-  3. `AbiSpec`（驱动 Layer 0 `Kova-ABI` 与 Layer 3 寄存器分配/帧布局）：
-     - `arg_regs: List[Int32]`（按序整型参数寄存器列表，如 AArch64 `[x0..x7]`）
-     - `ret_regs: List[Int32]`（多值返回寄存器列表，如 AArch64 `[x0..x7]`）
-     - `alloc_regs: List[Int32]`（通用可分配物理寄存器池，按 caller-saved 优先）
-     - `callee_saved_regs: List[Int32]`（被调者保存寄存器池）
-     - `sp_reg`, `fp_reg`, `lr_reg`, `scratch0_reg`, `scratch1_reg`, `zero_reg`（`-1` 表示无零寄存器）
-     - `stack_align`（如 16 字节）、`callee_pops_stack`（支持 Windows `stdcall`）
-  4. `IselRuleTable`（驱动 Layer 3A 声明式 KISLE 选指引擎）：
-     - 每条规则 `(kir_op, flag_mask, pat_kind, imm_lo, imm_hi, priority, mir_op, cost_latency, cost_size)`；
-     - 选指器按 `priority` 降序确定性匹配，彻底消除手写 `switch/if` 选指代码。
-  5. `EncodingTable`（驱动 Layer 4 编码器与打包期无重叠/往返校验）：
-     - 每条机器指令声明 `(mir_op, byte_size, fixed_bits, rd_shift, rd_width, rn_shift, rn_width, rm_shift, rm_width, imm_shift, imm_width)`；
-     - 打包期自检 `verify_pack_encodings` 静态断言同一条指令内所有操作数位域与固定位图 **两两按位与为 0（零位域重叠）**！
+- **Contract Version**：`u32 = 4`（Fail-Closed 校验，不兼容版本拒绝加载）
+- **核心组成部分**：
+  1. **Manifest**：目标名、指针位宽、字节序（`ENDIAN_LITTLE` / `ENDIAN_BIG`）、最小指令对齐与代码尺寸。
+  2. **`TargetCaps`（128-bit 能力位掩码 `feat_lo` + `feat_hi`）**：
+     - 基础能力：`FEAT_MUL/SDIV/UDIV/REM/OVF_FLAGS/CMOV/BARRIER`、`FEAT_IN_ORDER`（驱动顺序核 Pre-RA 调度）
+     - SIMD 与扩展指令族：`FEAT_SIMD128`、`FEAT_LSE`、`FEAT_RVC`、`FEAT_ZBA/ZBB/ZBS/RVV`、`FEAT_FMA`、`FEAT_BMI1/BMI2`、`FEAT_SSE42/AVX2/AVX512`、`FEAT_AES/CLMUL/SHA256/CRC32/DOTPROD`、`FEAT_HWLOOP/DENSITY/MAC16/ESP_PIE`、`FEAT_FP16/BF16`、`FEAT_SVE`
+     - 非标准硬件约束：`iram_min_access_bytes`、`flash_readonly`、`literal_pool_dir`（如 Xtensa 后向 `L32R`）、`window_stride`（如 Xtensa 窗口步长 4/8/12）。
+  3. **`AbiSpec`（4 类统一寄存器空间）**：
+     - 寄存器编码空间：`GPR`（`0..63`）、`FPR / VEC`（`FPR_REG_BASE = 64..127`）、预留谓词寄存器（`PRED_REG_BASE = 128..159`）
+     - 角色池：`arg_regs`、`ret_regs`、`alloc_regs`、`callee_saved_regs`、`fp_alloc_regs`、`ctx_regs`（支持 `ctx(0..3)`）、`pinned_regs`、`reserved_regs`（如 Apple/Windows `x18`）
+     - 帧规则：`sp_reg`、`fp_reg`、`lr_reg`、`scratch0/1`、`zero_reg`、`stack_align`、`callee_pops_stack`。
+  4. **`IselRuleTable`（KISLE 声明式选指表）**：按优先级降序确定性匹配，叠加 Overlay 时逆序覆盖基础规则，零手写分叉。
+  5. **`EncodingTable` 与 `CiscEncDesc`（定长 + 变长指令编码表）**：
+     - 定长 RISC（AArch64 / RISC-V / Xtensa）：`InstEncodingDesc`（支持 `ENC_FMT_3REG/2REG/4REG/FP/VEC/CUSTOM`）+ `pack_bits[UInt32/UInt16]`；
+     - 变长 CISC（x86_64）：`CiscEncDesc` 声明式前缀/VEX/opcode/ModRM 表（覆盖 SSE4.2 / AVX2 / FMA3 / BMI2 / AES-NI / PCLMULQDQ / SHA-NI / CRC32C）。
 
 ---
 
-## 2. 统一 MIR 抽象操作码（Target-Neutral Virtual/Physical Machine IR）
+## 2. 统一 MIR（Target-Neutral Machine IR）
 
-MIR 在所有物理架构间共享同一套紧凑 20 字节平坦结构 `MirInst`，寄存器分配前操作数为虚拟寄存器（`vreg >= 0`），分配后全部收敛为目标物理寄存器编号（`preg >= 0`）或栈槽偏移：
+所有物理架构共用同一套紧凑平坦结构 `MirInst`（`@derive(FromRepr, Name) @ffi.repr(UInt8) MirOp`）：
 
-- `M_NOP`, `M_MOV_IMM`, `M_COPY`, `M_SPILL`, `M_RELOAD`
-- `M_ADD`, `M_ADD_IMM`, `M_ADD_OVF`, `M_SUB`, `M_SUB_IMM`, `M_SUB_OVF`, `M_MUL`, `M_MUL_OVF`, `M_SDIV`, `M_UDIV`, `M_NEG`, `M_NEG_OVF`
-- `M_AND`, `M_OR`, `M_XOR`, `M_SHL`, `M_LSHR`, `M_ASHR`
-- `M_ICMP_SET`（`cmp + cset`）, `M_SELECT`（`cmp + csel`）
-- `M_ZEXT`, `M_SEXT`, `M_TRUNC`
-- `M_SLOT_ADDR`（`fp + slot_offset`）, `M_LOAD`, `M_STORE`, `M_BARRIER`
-- `M_CALL`, `M_TAILCALL`, `M_JMP`, `M_BR_NZ`, `M_RET`, `M_TRAP`
+- **数据搬运与框架**：`M_NOP`、`M_MOV_IMM`、`M_COPY`、`M_SPILL`、`M_RELOAD`、`M_SLOT_ADDR`
+- **整数与融合算术**：`M_ADD/SUB/MUL/SDIV/UDIV/NEG`、`M_ADD_IMM/SUB_IMM`、`M_ADD_OVF/SUB_OVF/MUL_OVF/NEG_OVF`、`M_ADD_OVF_IMM/SUB_OVF_IMM`、`M_MADD`、`M_ADD_SHL/SUB_SHL`、`M_AND/OR/XOR/SHL/LSHR/ASHR`
+- **比较/条件与类型转换**：`M_ICMP_SET`、`M_SELECT`、`M_CMP_BR`、`M_ZEXT/SEXT/TRUNC`
+- **访存与原子**：`M_LOAD/STORE`、`M_LOAD_IDX/STORE_IDX`（基址+变址融合）、`M_BARRIER`、`M_ATOMIC_*`
+- **浮点、向量与原语**：`M_FADD/FSUB/FMUL/FDIV/FMADD/FCMP`、`M_VEC_*`、`M_INTRIN`、`M_TARGET_OP`
+- **控制流与调用**：`M_CALL`、`M_CALL_INDIRECT`、`M_TAILCALL`、`M_JMP`、`M_BR_NZ`、`M_SWITCH`、`M_RET`、`M_TRAP`
 
 ---
 
-## 3. 逐层形式化契约门禁（Phase 2 已落地校验点）
+## 3. 逐层形式化契约门禁（6 重防线）
 
-1. **Pack Self-Verification (`verify_target_pack`)**：验证寄存器集合无非法越界、scratch 寄存器不与参数/帧寄存器冲突、所有指令位域互不重叠。
-2. **Post-Legalize Legality Gate (`verify_legalized`)**：断言 LIR 输出中零残余目标非法操作（例如 AArch64 下零 `OP_SREM`/`OP_UREM`）。
-3. **Post-RA Symbolic Value-Flow Verifier (`verify_post_ra`)**：在寄存器分配后独立线性校验零未分配虚拟寄存器、所有物理寄存器与溢出槽偏移合法、且所有指令操作数满足物理定值-使用不变量。
-4. **Post-Emit Branch/Reloc Bounds Verifier**：发射机器码回填分支偏移时硬校验所有 `imm19`/`imm26` 精确落入目标位域无截断。
-5. **Differential Oracle (`KIR Reference Interpreter == Native AArch64 Execution`)**：同源程序在 Phase 1 黄金解释器与原生硬件上逐比特比对返回值与溢出 Trap 行为。
+1. **Pack Self-Verification (`verify_target_pack`)**：验证寄存器集合无越界/冲突、所有指令操作数位域两两无重叠（`0 bitfield overlaps`）。
+2. **Independent Lean 4 Encoder & Prover Audit (`scripts/verify_lean4.py`)**：全 5 架构编码器与规则证明器共 **`1,744 / 1,744`** 条定理经独立 Lean 4 内核机检通过（`0 sorry`）。
+3. **Post-Legalize Legality Gate (`verify_legalized`)**：断言 LIR 中零残余非法操作/位宽。
+4. **Post-RA Symbolic Value-Flow Verifier (`backend/codegen/post_ra_verify.taut`)**：独立 $O(N)$ Kildall 符号数据流检验物理寄存器、溢出槽与跨调用保存不变式。
+5. **Post-Emit Branch/Reloc Bounds Verifier**：硬校验分支/重定位偏移无静默截断，并验证动态加载 `--target-pack` 与内置后端 SHA-256 比特一致。
+6. **6-Engine Differential Conformance Kit (`kova tck`)**：同源程序在 KIR Golden Oracle、优化后 Oracle、原生 AArch64 `MAP_JIT` 与 x86_64/RV32/Xtensa 位级模拟器上逐比特一致。

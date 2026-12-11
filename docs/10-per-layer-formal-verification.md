@@ -39,9 +39,9 @@
 按照上述逐层验证体系落地后，整个 **Taut + Kova** 生态的最终剩余 TCB 将缩减到史无前例的极小集合：
 1. **零依赖 6-Theory Proof Kernel + Alethe 回放核**（不足 2,000 行，已有 Rust / Python / 纯 Taut 三路独立交叉审计）；
 2. **`.kisa` 中对物理硬件 ISA 的语义规格转录本身**（由 `kova-tck` 在真机 / QEMU / 官方 ISA 规范测试套上持续差分对齐）；
-3. **不足 300 行的底层 OS 系统胶水**（`MAP_JIT` / `mmap` / 系统调用边界）与物理硅片本身。
+3. **零行 C 胶水**：底层 OS 内存与参数适配已全部收口为 100% 纯 Taut `@target` PAL（[cli_os.taut](../cli_os.taut)、[backend/pipeline/jit_pal.taut](../backend/pipeline/jit_pal.taut)），其余仅剩 OS 系统调用边界与物理硅片本身。
 
-> **结论**：这让 Kova 成为一个在工程历史上极为独特的组合——**同时拥有 Cranelift/Zig 级的编译与链接速度、逼近 LLVM `-O2` 的运行性能、树外可插拔的任意硬件支持，以及 CompCert 级别的逐层形式化正确性防线！**
+> **当前 `v1.3.4` 实测基线**：`20,337` 条 Taut 编译期证明（`taint_reasons == []`）、`1,744 / 1,744` 条独立 **Lean 4** 编码器与证明器机检定理（`0 sorry`）、`15/15` 条 QF_BV 规则 + Z3 `5/5` `2⁶⁴` 定理、以及 `87/87` AOT / ASan+UBSan / `--backend kova` 零泄漏测试全部绿灯。
 
 ---
 
@@ -54,10 +54,10 @@
 | 档位 | 命令 / 模式 | 精确上限（100% 保障） | 明确边界（不承诺） |
 | :--- | :--- | :--- | :--- |
 | **档 0：`off`** | 默认 `kova compile` / `exe` | 100% SSA 结构/支配/类型闭合；100% 静态 ABI 契约（`CallConv × PreserveMode × ctx × varargs × pinned_regs`、`@repr(C)` 布局、`.ktpk` 位域无重叠）；`OP_ASSUME` 免费喂给优化器 | 不检查数据依赖型 UB（除零、溢出、动态越界） |
-| **档 1：`bugfind`** | `kova check --mode=bugfind`（推荐其他语言 CI 默认） | **零误报确定性缺陷猎手（Refutation Soundness）**：100% 捕获 `poison` 确定外泄、`mmio` 漏 `volatile`、`iram` 宽度违约、非法原子内存序、写只读段、`readonly`/`noescape` 标注自相矛盾；开启 `--smt` 时经 `QF_BV` 有界展开（$k$-BMC）为除零、`INT_MIN/-1`、移位越界、溢出、栈槽/全局越界与 `OP_ASSERT` 违约返回**可复现反例输入**；配合 `kova verify-equiv` 定位前端降级/Pass 语义回归 | 不证明全局“无 bug”；未标注循环不刷误报 |
+| **档 1：`bugfind`** | `kova check --mode=bugfind`（推荐其他语言 CI 默认） | **零误报确定性缺陷猎手（Refutation Soundness）**：100% 捕获 `poison` 确定外泄、`mmio` 漏 `volatile`、`iram` 宽度违约、非法原子内存序、写只读段、`readonly`/`noescape` 标注自相矛盾与 **Class 6c `load.invariant` 写别名矛盾**；开启 `--smt` 时经 `QF_BV` 有界展开（$k$-BMC）为除零、`INT_MIN/-1`、移位越界、溢出、栈槽/全局越界与 `OP_ASSERT` 违约返回**可复现反例输入**；配合 `kova verify-equiv` 定位前端降级/Pass 语义回归 | 不证明全局“无 bug”；未标注循环不刷误报 |
 | **档 2：`strict`** | `kova check --mode=strict`（Fail-Closed 健全性验证） | **全输入域（$2^{64}$）IR 级 Floyd-Hoare 验证 + 端到端编译保真**：100% 证明零算术/移位/溢出/除零/`poison` UB；100% 证明栈槽、静态全局区与带边界 `OP_ASSUME` 切片的内存安全与对齐；支持 `requires`/`ensures`/循环 `invariant`/可选 `decreases` 终止性与 Alethe/SMT 证书导出；结合 `verify-equiv` + Lean 4 编码证明 + `post_ra_verify` + `post_link_verify` 形成端到端近 CompCert 级保真链 | 严格守住 Ring-3 边界：不在 IR 层内建任意堆指针分离逻辑/Rust 借用检查、多线程任意交错死锁证明、无不变量复杂非仿射循环（不可判定）、以及大规模非线性浮点误差界 |
 
 ### 4.2 极简零膨胀架构实现
 1. **KIR 契约原语（16B `InstData` 零膨胀）**：仅增加 `OP_ASSUME`（前提/精化/入口 `requires`）与 `OP_ASSERT`（证明义务/出口 `ensures`/循环 `invariant`），通过现有 `op_flags` 标记位（`FLAG_PRECOND` / `FLAG_INVARIANT`）区分调用点/循环头角色；内联时被调函数入口 `OP_ASSERT` 自动转为调用点证明义务。
 2. **`OP_ASSERT` 运行时语义**：静态证明通过即 0 成本擦除；未证明时，`strict` 模式下编译失败，`bugfind`/`off` 模式默认擦除，显式传入 `--emit-assert-traps` 时降级为运行时 `trap`。
-3. **一份抽象域引擎服务双处**：支配树「区间 + Known-Bits + 差分约束 + 分支窄化」引擎（`verify/abstract.taut`）同时驱动 **Phase C 的 CVP/VRP 优化** 与 **`kova check` L0-Fast 验证**（毫秒级消化 70–85% 义务，余量按需交给 `verify/smt_export.taut` Z3 `QF_BV` 求解或给反例）。
+3. **一份抽象域引擎服务双处**：支配树「区间 + Known-Bits + NonNull + 分支窄化」引擎（[ir/abstract.taut](../ir/abstract.taut)）同时驱动 **Phase C 的 CVP/VRP 优化** 与 **`kova check` L0-Fast 验证**（毫秒级消化 70–85% 义务，余量按需交给 [verify/smt_export.taut](../verify/smt_export.taut) Z3 `QF_BV` 求解或给反例）。

@@ -340,27 +340,32 @@ document.querySelectorAll("pre > code").forEach((codeEl) => {
   codeEl.innerHTML = window.KovaHighlight.highlight(raw, lang);
 });
 
-/* Copy buttons */
+/* Helper for current language */
+function isZhLang() {
+  return Boolean(document.documentElement && document.documentElement.lang && document.documentElement.lang.startsWith("zh"));
+}
+
+/* Copy buttons (localized EN / 中文) */
 document.querySelectorAll("[data-copy]").forEach((button) => {
   const code = document.getElementById(button.dataset.copy);
   if (!code) return;
-  const label = button.textContent;
   let reset;
   button.hidden = false;
   button.addEventListener("click", async () => {
+    const zh = isZhLang();
     try {
       await navigator.clipboard.writeText(code.textContent);
-      button.textContent = "Copied";
+      button.textContent = zh ? "已复制" : "Copied";
     } catch {
       const sel = window.getSelection();
       const range = document.createRange();
       range.selectNodeContents(code);
       sel.removeAllRanges();
       sel.addRange(range);
-      button.textContent = "Selected";
+      button.textContent = zh ? "已选中" : "Selected";
     }
     clearTimeout(reset);
-    reset = setTimeout(() => { button.textContent = label; }, 1800);
+    reset = setTimeout(() => { button.textContent = isZhLang() ? "复制" : "Copy"; }, 1800);
   });
 });
 
@@ -431,7 +436,11 @@ document.querySelectorAll("[data-filter-root]").forEach((root) => {
       el.hidden = !visible;
       if (visible) shown += 1;
     });
-    if (counter) counter.textContent = `${shown} of ${items.length} shown`;
+    if (counter) {
+      counter.textContent = isZhLang()
+        ? `已显示 ${shown} / ${items.length} 项`
+        : `${shown} of ${items.length} shown`;
+    }
   }
 
   if (input) input.addEventListener("input", apply);
@@ -442,6 +451,7 @@ document.querySelectorAll("[data-filter-root]").forEach((root) => {
       apply();
     });
   });
+  document.addEventListener("kova:langchange", apply);
   apply();
 });
 
@@ -480,6 +490,7 @@ if (navDrawer) {
 /* Bilingual EN / 中文 toggle (default EN; matches Taut website pattern) */
 (function initLangToggle() {
   const TEXT_ZH = {
+    "Skip to content": "跳至正文",
     "Overview": "概览",
     "Guide": "入门指南",
     "KIR & Spec": "KIR 与规范",
@@ -489,12 +500,54 @@ if (navDrawer) {
     "Taut Lang": "Taut 语言",
     "GitHub Repository": "GitHub 仓库",
     "Menu": "菜单",
+    "Copy": "复制",
     "In this guide": "本页目录",
     "In this spec": "本页目录",
     "In this reference": "本页目录",
     "On this page": "本页目录",
     "Open source under the MIT License.": "基于 MIT 许可证开源。",
-    "1. Install Kova v1.3.4": "1. 安装 Kova v1.3.4",
+    "All": "全部",
+    "Core SSA": "核心 SSA",
+    "Memory & Atomic": "内存与原子",
+    "Memory": "内存",
+    "Tier-1 Intrin": "Tier-1 原语",
+    "SIMD & Crypto": "SIMD 与密码学",
+    "Verify / Escape": "验证与逃生舱",
+    "Build & Link": "构建与链接",
+    "Verify & Fuzz": "验证与模糊测试",
+    "Run / JIT / PGO": "运行 / JIT / PGO",
+    "Packs & Ring-2": "目标包与 Ring-2",
+    "IR & Inspect": "IR 与检查",
+    "Build": "构建",
+    "Verify": "验证",
+    "Exec": "运行",
+    "Packs": "目标包",
+    "Ring-2": "Ring-2",
+    "IR": "IR",
+    "Specification": "规范",
+    "Evidence": "实测证据",
+    "Ecosystem": "生态",
+    "Spec": "规范",
+    "Design": "设计文档",
+    "Roadmap": "路线图",
+    "Dimension": "维度",
+    "KIR Syntax": "KIR 语法",
+    "Behavior & Use Cases": "行为与适用场景",
+    "Operation": "操作",
+    "Category": "分类",
+    "Semantics & Target Lowering": "语义与目标降级",
+    "Target Profile": "目标配置",
+    "Binary Format": "二进制格式",
+    "Overlays & Hardware Features": "扩展叠加与硬件特性",
+    "Benchmark": "基准项目",
+    "Relative": "相对耗时",
+    "Cold Compile (LLVM / Kova)": "冷编译耗时（LLVM / Kova）",
+    "Binary Size (LLVM / Kova)": "产物体积（LLVM / Kova）",
+    "Verification Gate": "验证门禁",
+    "Scope & Command": "覆盖范围与命令",
+    "Measured Result": "实测结果",
+    "Command": "命令",
+    "Description": "说明",
     "2. First Native Executable (Zero cc/ld)": "2. 第一个原生可执行文件（零 cc/ld）",
     "3. Dynamic Executables & Shared Libraries": "3. 动态可执行文件与共享库",
     "4. 3-Tier Verification & Alive2 Proof": "4. 三档形式化验证与 Alive2 等价证明",
@@ -509,7 +562,16 @@ if (navDrawer) {
     "6. v1.0+ Wire-Format Stability Guarantees": "6. v1.0+ 线缆格式稳定承诺",
     "1. CLI Subcommands": "1. CLI 子命令总览",
     "2. libkova C-ABI Reference": "2. libkova C-ABI 接口参考",
-    "3. Architecture Design Documents": "3. 架构设计文档与规范"
+    "3. Architecture Design Documents": "3. 架构设计文档与规范",
+    "macOS Universal": "macOS 通用版 (arm64+x64)",
+    "Linux (x64 / ARM64)": "Linux (x64 / ARM64)",
+    "Windows (x64 / ARM64)": "Windows (x64 / ARM64)",
+    "Build from Source": "从源码构建",
+    "CLI Pipeline": "CLI 管线",
+    "C Host (kova.h)": "C 语言嵌入 (kova.h)",
+    "Rust (kova-sys)": "Rust (kova-sys)",
+    "Python 3 (ctypes)": "Python 3 (ctypes)",
+    "Tiny-C Frontend": "Tiny-C 前端示例"
   };
 
   function getStoredLang() {
@@ -526,25 +588,50 @@ if (navDrawer) {
     }
     try { window.localStorage.setItem("kova_lang", lang); } catch {}
 
-    document.querySelectorAll("[data-zh]").forEach((el) => {
+    const titleEl = document.querySelector("title[data-zh]");
+    if (titleEl) {
+      if (!titleEl.dataset.enText) titleEl.dataset.enText = titleEl.textContent;
+      document.title = lang === "zh" ? titleEl.dataset.zh : titleEl.dataset.enText;
+    }
+
+    document.querySelectorAll("[data-zh]:not(title)").forEach((el) => {
       if (!el.dataset.enHtml) el.dataset.enHtml = el.innerHTML;
       el.innerHTML = lang === "zh" ? el.dataset.zh : el.dataset.enHtml;
     });
 
+    document.querySelectorAll("[data-zh-placeholder]").forEach((el) => {
+      if (!el.dataset.enPlaceholder) el.dataset.enPlaceholder = el.getAttribute("placeholder") || "";
+      el.setAttribute("placeholder", lang === "zh" ? el.dataset.zhPlaceholder : el.dataset.enPlaceholder);
+    });
+
     document
-      .querySelectorAll(".nav-links a, .nav-drawer-list a, .footer-links a, .guide-aside nav a, .guide-aside h2, .site-footer span[data-i18n], h2:not([data-zh]), h3:not([data-zh])")
+      .querySelectorAll(".skip-link, .nav-toggle, .nav-links a, .nav-drawer-list a, .footer-links a, .guide-aside nav a, .guide-aside h2, .site-footer span[data-i18n], .copy-button, .chip, .link-kind, .tab-bar [role='tab']:not([data-zh]), thead th:not([data-zh]), tbody td[data-label='Category']:not([data-zh]), tbody td[data-en-label='Category']:not([data-zh]), h2:not([data-zh]), h3:not([data-zh])")
       .forEach((el) => {
+        if (el.hasAttribute("data-zh")) return;
         if (el.querySelector && el.querySelector("[data-zh], code, span.badge")) return;
         if (!el.dataset.enText) el.dataset.enText = el.textContent.replace(/\s+/g, " ").trim();
         const en = el.dataset.enText;
-        el.textContent = (lang === "zh" && TEXT_ZH[en]) ? TEXT_ZH[en] : en;
+        let zhText = TEXT_ZH[en];
+        if (!zhText && /^v\d+\.\d+\.\d+\s+Releases$/.test(en)) {
+          zhText = en.replace(/\s+Releases$/, " 发布");
+        } else if (!zhText && /^1\.\s+Install Kova v\d+\.\d+\.\d+$/.test(en)) {
+          zhText = en.replace(/^1\.\s+Install Kova\s+/, "1. 安装 Kova ");
+        }
+        el.textContent = (lang === "zh" && zhText) ? zhText : en;
       });
+
+    document.querySelectorAll("[data-zh-label]").forEach((el) => {
+      if (!el.dataset.enLabel) el.dataset.enLabel = el.getAttribute("data-label") || "";
+      el.setAttribute("data-label", lang === "zh" ? el.dataset.zhLabel : el.dataset.enLabel);
+    });
 
     document.querySelectorAll(".lang-toggle").forEach((btn) => {
       btn.textContent = lang === "zh" ? "EN" : "中文";
       btn.setAttribute("aria-label", lang === "zh" ? "Switch to English" : "切换到中文");
       btn.setAttribute("aria-pressed", String(lang === "zh"));
     });
+
+    document.dispatchEvent(new CustomEvent("kova:langchange", { detail: { lang } }));
   }
 
   function makeToggleBtn() {
@@ -553,7 +640,7 @@ if (navDrawer) {
     btn.className = "lang-toggle";
     btn.textContent = "中文";
     btn.addEventListener("click", () => {
-      const next = ((document.documentElement && document.documentElement.lang) || "").startsWith("zh") ? "en" : "zh";
+      const next = isZhLang() ? "en" : "zh";
       applyLang(next);
     });
     return btn;

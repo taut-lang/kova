@@ -65,7 +65,7 @@ Kova 并非盲目造轮子，而是站在前人肩膀上瞄准一个**当前完�
 | **IR 内存模型** | 堆指针链表 OOP（重） | 平坦 Arena + Block-Args（轻） | 紧凑静态池（极轻） | 极薄直通层 | **平坦 SoA Arena + Block-Args + 显式 AddrSpace** |
 | **ISel 架构** | 3 套混战 + TableGen + C++ | ISLE 声明式（很优秀） | 硬编码 C（仅 3 架构） | 硬编码模板（仅 2 架构） | **单一 KISLE 声明式 + 自动生成 DFA** |
 | **编译速度** | 慢（1x 基线） | 快（5~15x） | 极快（10~20x） | 极快（15~30x） | **分级：Tier 0 15~25x，Tier 2 5~8x** |
-| **峰值代码质量** | 100%（黄金标准） | ~80~88% | ~70~75% | ~LLVM `-O0` | **Tier 2 目标达到 LLVM `-O2` 的 92~96%（且 `-Oz` 强化）** |
+| **峰值代码质量** | 100%（黄金标准） | ~80~88% | ~70~75% | ~LLVM `-O0` | **Tier 2/3 实测达到 LLVM 22 `-O2` 的 `1.021×` geomean（接近打平，且 `-Oz` 与产物体积 `-55%`）** |
 | **C ABI 归属** | 散落在各前端 | 部分手写/靠调用方 | 仅内置简单 SysV | 依赖 LLVM IR 已降级 | **后端一等公民（`Kova-ABI` 声明式统一降级）** |
 | **MCU / 奇异硬件** | 极痛（ESP 7 年难进上游） | 不关注（聚焦 64 位现代 CPU） | 不支持 | 不支持 | **一等设计目标（窗口寄存器 / 字面量池 / Harvard / 硬件循环）** |
 | **树外插件扩展** | 无（必须 fork 编译） | 静态 Rust crate | 无 | 无 | **版本化 `.ktpk` + Overlay + 跨平台 Wasm Hook** |
@@ -108,7 +108,7 @@ Kova 并非盲目造轮子，而是站在前人肩膀上瞄准一个**当前完�
 Kova 由于函数 IR 具备紧凑规范二进制表示（`.kbc`）且无隐藏全局副作用，天然支持**函数级内容寻址缓存**：
 
 ```
-CacheKey = BLAKE3(
+CacheKey = SHA256(
     CanonicalKIR(fn),
     ResolvedCalleeSummaries(fn),
     TargetPackHash(target + overlays + cpu_features),

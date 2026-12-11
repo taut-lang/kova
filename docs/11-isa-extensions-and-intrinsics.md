@@ -74,7 +74,7 @@
 传统编译器把调用约定揉成单一枚举（如 LLVM `preserve_mostcc` 隐式绑定平台 C ABI），导致 `win64 + preserve_most`、`fast + preserve_most` 等组合无法表达。Kova 将调用与寄存器策略分解为 **四个严格正交的维度**：
 
 ### 3.1 维度一：参数 / 返回值 / 栈布局（`CallConv`）
-仅描述参数传递顺序、返回值通道、栈对齐与清理责任（[ir/types.taut](ir/types.taut)）：
+仅描述参数传递顺序、返回值通道、栈对齐与清理责任（[ir/types.taut](../ir/types.taut)）：
 - `cc(fast)` / `cc(c)` / `cc(sysv)` / `cc(win64)` / `cc(stdcall)` / `cc(tailcc)` / `cc(interrupt)`
 
 ### 3.2 维度二：正交寄存器保护级别（`PreserveMode`，存放在 `KirFunc.sym_flags` 2 bit）
@@ -172,7 +172,9 @@
 
 ---
 
-## 五、分阶段实施路线图（Phase 0 → Phase E，每轮完成后强制架构与编译性能 Review）
+## 五、分阶段实施路线图（Phase 0 → Phase E，✅ 已于 `v1.2.0–v1.3.4` 全部落地）
+
+> **实现状态**：以下 Phase 0–E 主线能力均已在 `v1.3.4` 中全部交付并通过全平台 CI、Lean 4（1,744/1,744）及 QEMU/硬件测试；完整里程碑与版本历史见 [roadmap.md](roadmap.md)。
 
 ### Phase 0：架构地基升级（前置重构，0 回归）
 1. **RA 升级（Fixed-Reg 干扰区间 + RegClass + 变宽 Spill）**（`backend/codegen/regalloc.taut`, `post_ra_verify.taut`, `backend/mir/mir.taut`）：

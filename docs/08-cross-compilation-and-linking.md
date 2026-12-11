@@ -47,7 +47,7 @@ kova build --target xtensa-esp32s3-bare     app.kir -o app.bin    # 树外 ESP32
    每个并发编译线程产出的机器码切片（`CodeChunk`）与重定位记录直接驻留内存交给 `kova-link`，无需写临时 `.o` 文件再二次解析。
 2. **函数级增量修补链接（Incremental Slot Patching）**：
    - 借鉴 Zig 增量链接与 Mold 并行重定位思想：开发期输出产物按函数槽位（带轻量 Padding）与可热更新 GOT/重定位表排布；
-   - 配合 BLAKE3 函数级缓存，修改 1 个函数时只重编该函数并原地覆盖对应字节与重定位项，端到端 `edit -> compile -> link -> run` 压进 **< 50 ms**。
+   - 配合 SHA-256 函数级内容寻址缓存，修改 1 个函数时只重编该函数并原地覆盖对应字节与重定位项，端到端 `edit -> compile -> link -> run` 压进 **< 50 ms**。
 3. **默认激进体积裁剪（GC-Sections + ICF）**：
    - 按单个函数与单个只读常量（`.rodata`）粒度构建可达性图，未引用的运行时符号、死函数与未启用子系统（如 Taut 单线程程序中的 M:N 调度器与 `pthread`）自动裁净至 **0 字节**；
    - 结合函数级内容哈希实现跨模块同构代码折叠（ICF），保障桌面 30 KB 级产物、MCU 64 KB Flash 与 < 80 KB Wasm 体积。
@@ -68,14 +68,14 @@ kova build --target xtensa-esp32s3-bare     app.kir -o app.bin    # 树外 ESP32
 Kova 采用**单一便携 KIR 源 + 按需即时编译缓存**：
 - Kova 核心自带一份极精简的 **`kova-builtins.kbc`**（用标准便携 KIR 编写并经形式化/差分验证的软浮点 IEEE-754、`i64/i128` 算术、`memcpy`/`memset`/`memmove` 实现）。
 - 当 Layer 2 Core Legalizer 发现当前 Target Pack（例如无 FPU 且无硬件除法的 `cortex-m0`、`riscv32i` 或 `xtensa-esp8266`）需要 `__divsi3` 或 `__addsf3` 时：
-  - Kova 直接从 `kova-builtins.kbc` 拉出对应函数，用当前 Target Pack 即时编译（并进入 BLAKE3 全局缓存），经 `kova-link` 内存直通并入最终产物！
+  - Kova 直接从 `kova-builtins.kbc` 拉出对应函数，用当前 Target Pack 即时编译（并进入 SHA-256 全局缓存），经 `kova-link` 内存直通并入最终产物！
 - **结果**：任何新发明的芯片或树外 `.ktpk`，**从诞生第一秒起就自动拥有 100% 完整的 `i64`/`i128`/软浮点/内存操作跨平台编译能力，零外部 `compiler-rt` 依赖**！
 
 ---
 
 ## 四、跨平台链接外部 C 代码时的清晰边界
 
-现实世界中，部分前端（包括当前阶段通过薄 C11 runtime 封装 OS/Net/Sync 的 Taut）在交叉编译时仍可能携带少量 C11 源文件或链接第三方静态 C 库：
+现实世界中，部分前端在交叉编译时仍可能携带少量 C11 源文件或链接第三方静态 C 库（注：Kova 本体在 `v1.3.4` 已实现 100% 纯 Taut 零 C 胶水）：
 
 1. **链接预编译第三方 `.a`/`.lib`/`.so`/`.dylib`**：`kova-link` 原生支持按目标格式解析并参与链接。
 2. **源码级薄 C 运行时（如 `taut-rt-src/c/`）的跨平台演进路径**：

@@ -1,103 +1,27 @@
-# 05. 关键架构决策议题（ADRs & Open Questions）
+# 05. 关键架构决策记录（ADRs）
 
-本文记录 Kova 的核心架构决策状态：**已敲定项**标记为 `[DECIDED]`，**待进一步拍板项**标记为 `[OPEN]`，供持续对齐与迭代冻结。
-
----
-
-## 已敲定基础架构决策（Confirmed Baseline）
-
-- **[DECIDED] 项目命名**：**`Kova`**（目录 `/Users/lijie/source/cpunion/kova`，CLI `kova`，文本 IR `.kir`，二进制 IR `.kbc`，目标包 `.ktpk`）。
-- **[DECIDED] 一号标杆用户与宿主实现语言（Phase 0.5 探针 4/4 全绿通过！）**：以 **`taut-lang/taut`** 作为 Kova 一号标杆用户（双前端 CI 防过拟合）；宿主实现正式定型为 **Pinned `taut 0.4.0`（Pure SoA `List[Int32]`/`UInt32`/`Bytes` Arena）+ 极薄系统 C shim**，完整实测数据见 [09-phase0.5-spike-report.md](09-phase0.5-spike-report.md)。
-- **[DECIDED] 双向 FFI 与声明式 C-ABI 桥接 Pass（`kova-abi-bridge`）**：Layer 0 除原生 C ABI 降级外，内置双向 C-ABI 桥接合成 Pass，允许语言内部保持极速私有 ABI，在导入/导出/C 回调边界自动合成零样板 Thunk + 可选边界钩子，并单源生成 `.h` 与结构化 ABI 元数据。
-- **[DECIDED] 拒绝 `llvm.coro.*` 黑盒协程拆分反模式**：无栈协程状态机降级留在前端/语言 MIR（天然精确 GC 友好、RC 平衡可证、调度头完全灵活）；Kova Core 通过保证 `tailcall` + SROA 帧消除 + `hot/cold` 跳转表 + 循环回边轻量抢占/安全点轮询提供极致底座；Ring 2 `kova-mod-coro` 仅聚焦精确 GC 兼容的有栈切换与定界延续原语。
-- **[DECIDED] 内置高速增量链接器与零配置跨平台编译体系（`kova-link` + `.ktpk` × `.kplat` + `kova-builtins.kbc`）**：Kova 从 Day 1 即为通用交叉编译器——内存直通免 `.o` 落盘、函数级增量修补、默认 GC-Sections/ICF、KB 级 OS/板级符号桩（Linux glibc 版本桩 / Windows `.def` / macOS `.tbd` + 内置 ad-hoc 签名 / MCU 声明式内存表）与按需即时编译的便携 `kova-builtins.kbc`（消灭 `compiler-rt` 依赖），详见 [08-cross-compilation-and-linking.md](08-cross-compilation-and-linking.md)。
+> **状态**：全部 8 项核心架构决策均已拍板定型（`[DECIDED]`）并在 `kova 1.3.4` 中全栈落地验证。
 
 ---
 
-## Decision 1 [OPEN]：外部前端冷启动与双前端防腐策略
+## 基础架构决策总览
 
-- 已确认 **Taut** 为一号主干接入前端；为防止 Kova 向 Taut 隐性过拟合，第二条验证通道如何选择？
-  - **选项 A（推荐）**：同时维护一个极简 **独立 C 子集 / 原始 KIR 测试前端**（用来验证 `Kova-ABI` 与 `kova-abi-bridge` 对纯 C 生态的独立完备性），在 Phase 4 后再按需补轻量 `llvm2kir` 子集导入器借力外部基准。
-  - **选项 B**：在早期就同步投入 `llvm2kir` 导入器（注意：LLVM IR 已丢失原始 C ABI，仍需单独的 C/KIR 测试测 Layer 0）。
-
----
-
-## Decision 2 [DECIDED]：宿主实现语言
-
-> **已通过真机实测正式定型**：**Pinned `taut 0.4.0` + 极薄跨平台系统 C shim**（~65 行 `MAP_JIT` 内存页胶水），核心热数组采用 **Pure SoA（`List[Int32]` / `List[UInt32]` / `Bytes`）** 确保精确 16B/inst、零单指令堆分配、100% L0 边界消除与 8 核 7.81× 扩展。详见 [09-phase0.5-spike-report.md](09-phase0.5-spike-report.md)。
-
----
-
-## Decision 3：峰值性能 vs 编译速度的目标甜点（Perf / Speed Trade-off）
-
-- **选项 A（务实甜点，推荐）**：
-  - Tier 0 (`-O0`)：**15x~25x 快于 LLVM `-O2`**，用于日常开发与 JIT；
-  - Tier 2 (`-O2`)：**5x~8x 快于 LLVM `-O2`**，代码执行性能达到 LLVM `-O2` 的 **92%~96%**，代码体积（`-Oz`）力争**优于或持平 LLVM `-Oz`**；
-  - **刻意放弃**最重、ROI 最低的 5% 极端优化（如超复杂 Polyhedral 循环嵌套重组、数百条启发式特化自动向量化），把 80% 架构复杂度直接砍掉。
-- **选项 B（追求极致峰值对标 LLVM `-O3`）**：
-  构建全套重型循环优化与自动向量化器，工程周期和代码体量会上升一个数量级。
-
-> **初步建议**：**选项 A**。对 95% 的系统编程、嵌入式与开发工作流而言，“快 8 倍构建 + 95% 峰值性能 + 极致代码尺寸”是压倒性的综合体验优势；且未来如有需求，Tier 3 仍可渐进加码。
+| ADR | 决策主题 | 最终结论（`[DECIDED]`） | 落地与验收证据（`v1.3.4`） |
+| :---: | :--- | :--- | :--- |
+| **ADR-00** | **项目命名与产物格式** | **`Kova`**（CLI `kova`、文本 IR `.kir`、二进制 IR `.kbc`、目标包 `.ktpk`、共享/静态库 `libkova`） | 线缆格式与 ABI v700 已冻结于 [docs/spec/v1.0-stability.md](spec/v1.0-stability.md) |
+| **ADR-01** | **宿主实现语言（零 C 胶水）** | **100% 纯 Taut 实现**（`taut >= 0.5.0`），核心指令数组采用 16B 平坦 `List[InstData]`；连 `MAP_JIT` 与 CLI OS 适配均用 `@target(os/arch)` 纯 Taut PAL 完成，**0 行 C 胶水** | `20,337` 条 Taut 编译期证明（`taint=0`）；Stage-1 自举编译 `1,427` 函数产出 `1.71 MB` |
+| **ADR-02** | **双前端防腐策略** | 以 **`taut-lang/taut`** 为一号标杆前端，同时维护独立非 Taut 的 **Tiny-C 前端**（`examples/tiny_c_frontend/tinyc_kova.py`）与纯 KIR/C/Rust/Python 测试矩阵，严防 Taut-isms 侵入内核 | CI 同时验证 Tiny-C 端到端原生编译（`2.24 ms`）与 C/Rust/Python `libkova` 宿主 |
+| **ADR-03** | **峰值性能 vs 编译速度甜点** | 采用 **4 阶段单调管线 + 集中 `OptTuning` + `.kpgo`**，不做重型 Polyhedral 嵌套重组，以极简架构达成 **LLVM `-O2` 级运行性能 + 数倍冷编译提速** | Apple Silicon 5 基准几何均值 **`1.021×` LLVM `-O2`**，冷编译快 **`1.7×–12.5×`**，自编译体积 **-55%** |
+| **ADR-04** | **Target Pack 逃生钩子与扩展** | 声明式 `.ktpk v4`（128-bit `feat_lo/feat_hi` + KISLE + `CiscEncDesc`）覆盖 95% 架构逻辑；其余走有界 Gas `hooks.wasm` 与 Tier-4 `OP_TARGET_OP` / `@target_dispatch` | 6 大内置架构 + 动态 `--target-pack` 与内置后端 SHA-256 比特一致；`1,744/1,744` Lean 4 编码器证明 |
+| **ADR-05** | **反偏见异构验证组合** | 早期即同步引入 **AArch64 + Xtensa ESP32-S3（窗口寄存器/后向 `L32R`/硬件循环/Harvard）+ RISC-V 32/64GC（16-bit RVC/Overlay）** 并行压测，随后补齐 x86_64 与 Wasm32 | 6/6 真机与 QEMU（RV32/RV64C/Xtensa）+ Wasmtime + DWARF v4 实测全绿 |
+| **ADR-06** | **零外部工具链内置链接器（`kova-link`）** | 内置内存直通静态/动态链接器、`.kplat` 符号桩与纯 KIR `kova-builtins.kbc`，直接产出可执行文件（含 macOS ad-hoc `codesign`）与 `--shared` 共享库（`.dylib`/`.so`/`.dll`） | 5 平台 CI 原生实跑静态/动态可执行与共享库，零 `cc`/`ld` 依赖 |
+| **ADR-07** | **三圈层边界与 Ring-2 优先级** | 严守 Ring 1 核心边界，绝不做第二个 MLIR；将 Wasm、SIMT GPU、精确 GC 安全点栈图、通用多挂起点无栈协程隔离为按需零侵入 Ring-2 模块 | `mod_wasm`、`mod_simt`（WGSL/MSL/SPIR-V 1.3/CUDA PTX）、`mod_gc`（`KSM0`）、`mod_coro` 全部独立验收通过 |
+| **ADR-08** | **正交 ABI 与跨语言形式化服务** | 将 ABI 拆为 `CallConv × PreserveMode(most/all) × ctx(0..3) × pinned_regs` 四个正交维度，并开放三档 `kova check`（`off/bugfind/strict`）与 Alive2 风格 `kova verify-equiv` | 7 类 UB（含 Class 6c `load.invariant` 别名矛盾）与 Z3 `QF_BV` 等价证明已全面上线 |
 
 ---
 
-## Decision 4：Target Pack 逃生钩子（Escape Hatch）机制
+## 演进原则备忘
 
-声明式 `.kisa`/`.kabi`/`.kisle` 能覆盖 90%~95% 的架构逻辑，剩下的 5%~10%（硅片勘误、极奇异 VLIW 打包、特化调度）如何加载？
-
-- **选项 A（纯声明式 + Wasm Component 沙箱，Tier-1 可选原生静态内联）**：
-  第三方树外包 100% 跨平台、安全隔离、无 ABI 碎片；官方 Tier-1 目标（`aarch64`/`x86_64`/`riscv64`）编译期直接链接同一套 Trait 实现，零沙箱开销。
-- **选项 B（稳定 C ABI 动态库 `.so`/`.dylib`/`.dll`）**：
-  零运行开销，但硬件厂商必须为 macOS/Linux/Windows × x64/arm64 交叉编译并分发 6 份宿主机插件二进制。
-- **选项 C（纯声明式 + 内置脚本 DSL，禁止二进制插件）**：
-  最简单安全，但遇到极端硬件奇异性（如某种未预料到的硬件勘误）时可能被表达力卡死。
-
-> **初步建议**：**选项 A**。它是目前唯一能同时兼顾「厂商发一个包全平台通吃」和「不被表达力卡死」的现代方案。
-
----
-
-## Decision 5：前端接入与生态冷启动策略
-
-Kova 本身是后端/中端基础设施，需要前端来验证和产生真实价值：
-
-- **选项 A**：内置一个极简 C 子集前端（或对接已有小型语言前端，如你正在做的自研语言项目）做垂直端到端闭环；
-- **选项 B**：优先做一个 **LLVM IR 子集 -> KIR 导入器（`kova-import-llvm`）**，立刻就能用 Clang/rustc 编译真实 C/Rust 代码跑 benchmark 和硬件烧录验证；
-- **选项 C**：同时做「极简类 C 测试前端（用来测 `Kova-ABI`，因为 LLVM IR 已经把 ABI 降级毁掉了！）」+「`llvm2kir`（用来跑大型性能基准）」。
-
-> **初步建议**：**选项 C**。注意一个微妙但关键的事实：**如果只测 `llvm2kir`，就测不到 Kova 最核心的优势之一（`Kova-ABI`）**，因为 LLVM IR 里的 ABI 已经被 Clang 提前降级破坏了。所以至少需要一个小前端或 `KIR+ABI` 高层测试语言来直连 Layer 0。
-
----
-
-## Decision 6：MVP 阶段首批验证架构组合（Anti-Bias Triad）
-
-经验教训：如果前期只做 `x86_64` 或只做 `aarch64`，隐性假设会在半年内固化到整个代码库里，之后再加嵌入式架构就会重演 LLVM 的惨剧。
-
-> **初步建议：从 Phase 2~3 就强制采用「反偏见铁三角（Anti-Bias Triad）」并行验证**：
-> 1. **`aarch64`**（现代 64-bit 正交 RISC，且在当前 macOS 本机可直接编译、运行、测真实基准性能与系统 C ABI）；
-> 2. **`xtensa-esp32`**（32-bit 嵌入式极限压测：窗口寄存器、负偏移 `L32R` 字面量池、16/24-bit 密度指令、Harvard IRAM 约束、硬件循环）；
-> 3. **`riscv32/64` + 扩展 Overlay**（验证模块化 ISA 扩展叠加机制：`rv32i` + `m` + `c` + 自定义厂商扩展）。
-
-问题：是否认可这个三架构组合作为 MVP 验证集？是否需要把 `x86_64` 提前到首批，还是放在 Phase 4？
-
----
-
-## Decision 7：Ring 2 正交可选组件的建设优先级（结合近五年新语言调研）
-
-依据 [06-language-landscape-and-boundaries.md](06-language-landscape-and-boundaries.md)，Kova 严格把高阶范式支撑隔离为 5 个零侵入的 Ring 2 可选模块。在 Ring 1（Core MVP）跑通后，你最希望优先孵化哪 1~2 个 Ring 2 模块？
-
-- **`kova-mod-comptime`**：把 KIR 解释器 + Tier-0 JIT 暴露为可嵌入库，直接服务 Zig/Mojo 风格 `comptime` 与 AI Agent 极速执行/验证闭环（研发边际成本最低，因为解释器本就是 `kova-tck` 必需品）。
-- **`kova-mod-wasm`**：面向 MoonBit/Roc/AI Agent 沙箱的一等 Wasm 后端管线（结构化控制流 + TailCall + 可选 WasmGC）。
-- **`kova-mod-gc`**：一等精确 GC Safepoint / StackMap 发射（服务托管型现代语言）。
-- **`kova-mod-coro`**：无栈状态机拆分 + 跨架构栈切换 / 代数效应延续原语（服务 Koka/Rust/Zig async/Actor）。
-- **`kova-mod-simt`**：SIMT 收敛分析 + 异步 DMA/多级片上内存 + GPU/NPU Target Pack（服务 AI 算子与异构加速器）。
-
-> **初步建议**：Phase 1~3 紧盯 **Ring 1 Core（含 `kova-link` 内置高速链接）+ `kova-mod-comptime`（顺带零成本产出）**；若以 **Taut 作为一号标杆用户**，Phase 4 优先解锁 **`kova-mod-wasm` + `kova-mod-simt`（共享统一 CFG Structurizer，一次性接管 Wasm32/64 与 Metal/CUDA/SPIR-V/WGSL/ROCm GPU 底层发射）**！
-
----
-
-## Decision 8 [OPEN]：下一步立刻推进的动作
-
-- [x] 项目命名（`Kova`）、宿主路线（Taut + Phase 0.5 Spike）、C-ABI Bridge、`kova-link` 与协程边界已定型。
-- **待你拍板下一步先后顺序**：
-  1. **路线 A（规格先行）**：先把 `KIR v0.1`、`KISA/KABI/KISLE v0.1` 与 `Target Contract v0.1` 写到精确可实现级别，再跑 Phase 0.5 Taut 探针；
-  2. **路线 B（探针先行，推荐）**：先立刻跑 **Phase 0.5 的 4 项 Taut Host Readiness Spike**（用真实编译器/基准结果验证底盘零盲区），同时顺手沉淀 `KIR v0.1` 内存结构体与规范！
+- **保持单一管线**：绝不裂变多套 ISel 框架；新硬件扩展优先以 `.ktpk v4` 能力位与编码表接入。
+- **严守包 DAG**：持续由 CI 守卫 `0` 循环依赖、`0` `opt → target` 泄漏、`0` Ring-1 → Ring-2 上行依赖。
+- **历史记录查阅**：早期 Phase 0.5 宿主可行性原始探针数据留存于 [09-phase0.5-spike-report.md](09-phase0.5-spike-report.md)，完整里程碑演进见 [roadmap.md](roadmap.md)。

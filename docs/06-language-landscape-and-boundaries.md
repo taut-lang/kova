@@ -145,7 +145,7 @@ flowchart TB
 | **2** | **多值返回 & 冷热分支提示（`hot`/`cold`）** | Rust/Zig `Result`、Odin `(v, ok)`、Verse `fallible`、Lean 4/Roc/Swift RC 快慢路径 | KIR 函数天然支持返回多标量元组；分支指令自带 2-bit 概率提示，直接驱动冷段拆分（Cold Splitting）与 I-Cache 优化 |
 | **3** | **干净的别名域 / 非逃逸 / 效应标注** | Rust、Hylo (MVS)、Austral、Vale、Roc、Lean 4、Mojo | 替代 LLVM 混乱的几十个脆弱属性：仅保留显式 `alias_scope`、`noescape` 栈槽与正交效应集 `effect(pure/read/write/alloc/sync)`，可被 SMT 精确建模 |
 | **4** | **低精度浮点槽位（`f16`/`bf16`）& 作用域屏障** | Mojo、Triton、TileLang、Slang、AscendC、ESP32-S3 PIE / 边缘 AI | 纳入标准类型位宽表，无硬件支持时由 Core Legalizer 自动升降级；`barrier(scope)` 对 CPU 退化为常规内存栅栏，对 GPU/NPU 精准映射 Warp/Block 同步 |
-| **5** | **函数级内容去重（天然克制单态化爆炸）** | Rust、Zig、Mojo、C++ 泛型重度语言 + AI Agent 高频迭代 | 直接复用 Kova 内置的 BLAKE3 函数级内容寻址缓存！泛型单态化产生的大量同构函数（如 `Vec<*A>` 与 `Vec<*B>`）在规范化 KIR 层即哈希命中，**编译一次、全局复用** |
+| **5** | **函数级内容去重（天然克制单态化爆炸）** | Rust、Zig、Mojo、C++ 泛型重度语言 + AI Agent 高频迭代 | 直接复用 Kova 内置的 SHA-256 函数级内容寻址缓存！泛型单态化产生的大量同构函数（如 `Vec<*A>` 与 `Vec<*B>`）在规范化 KIR 层即哈希命中，**编译一次、全局复用** |
 | **6** | **同源可嵌入解释器 + Tier-0 JIT** | Zig (`comptime`)、Mojo 参数化编译期计算、AI Agent 极速沙箱校验 | 本就是 `kova-tck` 与 Tier-0 必需组件，只需以无全局状态库 API 暴露，前端即可零重复开发获得与后端语义 100% 一致的 `comptime` 引擎 |
 
 ---

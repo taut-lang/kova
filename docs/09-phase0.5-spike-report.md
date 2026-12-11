@@ -1,8 +1,10 @@
-# 09. Phase 0.5 宿主就绪度探针实测报告（Taut Host Readiness Spike）
+# 09. Phase 0.5 宿主就绪度探针实测报告（历史里程碑档案）
 
-- **测试日期**：2026-12-09（已基于 `taut-lang/taut` `4bb4475` PR #164/#165/#166 全部 7 项落地能力完成二次复测）
+> **档案说明**：本文为 Phase 0.5（2026-12-09）选型探针的原始实测记录，留存供历史溯源。探针中提到的 `linear record + inout self` 边界问题已在 Taut PR #178 中彻底修复，早期 65 行 C `MAP_JIT` 胶水也已由 100% 纯 Taut `@target` PAL（[backend/pipeline/jit_pal.taut](../backend/pipeline/jit_pal.taut)）完全取代。当前最新基线请见 [README.md](../README.md) 与 [roadmap.md](roadmap.md)。
+
+- **测试日期**：2026-12-09（基于 `taut-lang/taut` `4bb4475` PR #164/#165/#166 二次复测）
 - **测试环境**：macOS `arm64`（Apple Silicon, 16 cores），`Apple clang 21.0.0`，`rustc 1.100.0`
-- **Pinned Taut 版本**：`taut 0.4.0`（`/Users/lijie/.local/bin/taut`，含 `D-19`–`D-21`）
+- **当时 Pinned Taut 版本**：`taut 0.4.0`（含 `D-19`–`D-21`）
 - **复现命令**：`bash spikes/host-readiness/run_all.sh`
 
 ---
