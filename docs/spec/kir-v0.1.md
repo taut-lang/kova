@@ -113,7 +113,7 @@ pub record InstData {
 | | `44` / `45` | `barrier` / `sym_addr` | `scope(0..4)` / `sym_idx, is_fn` | 作用域内存屏障与全局数据/函数地址 |
 | **调用/多值** | `50..52` | `call` / `ret_val` / `call_indirect` | `ret0_ty\|retk_ty` / `arg_pool` | 直接调用、多值提取、函数指针间接调用 |
 | **终结指令** | `60..66` | `jmp` / `br` / `switch` / `tailcall` / `ret` / `trap` / `unreachable` | `void` / `arg_pool` | 块参数跳转、热/冷提示、跳转表、保证 O(1) 栈尾调用与多值返回 |
-| **浮点** | `70..79` | `fadd/fsub/fmul/fdiv/fneg/fcmp/sitofp/fptosi/fext/ftrunc` | `f32\|f64\|i1` / `fcmp_pred` | IEEE-754 标量算术、有序比较与互转 |
+| **浮点** | `70..79`, `85..87` | `fadd/fsub/fmul/fdiv/fneg/fcmp/sitofp/fptosi/fext/ftrunc` + `uitofp/fptoui/bitcast` | `f32\|f64\|i1` / `fcmp_pred` | IEEE-754 标量算术、有序比较、单次舍入有/无符号互转与零开销等宽位重解释 |
 | **SIMD** | `80..84` | `v128_splat_i32/add_i32/mul_i32/add_f32/extract_i32` | `v128\|i32` / `lane` | 128-bit 向量运算（NEON / SSE2 / Wasm128） |
 | **原子访存** | `90..93` | `atomic_load/store/add/cas` | `i32\|i64, MemOrder(0..4)` | `relaxed..seq_cst` C11 内存序原子操作 |
 | **原语与契约** | `96` | `intrin` | `ret_ty, IntrinId` / `arg_start` / `arg_cnt` | **Tier-1 便携语义原语**（位操作/饱和/高半乘/IEEE-754/块内存/SIMD 与密码学） |

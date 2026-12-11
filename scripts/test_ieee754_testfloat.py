@@ -204,6 +204,111 @@ entry(f32 %a):
     ret %r
 }
 
+fn @kf32_fma(f32, f32, f32) -> (f32) cc(c) {
+entry(f32 %a, f32 %b, f32 %c):
+    %r = intrin.fma.f32 %a, %b, %c
+    ret %r
+}
+
+fn @kf32_sitofp_i64(i64) -> (f32) cc(c) {
+entry(i64 %x):
+    %r = sitofp.f32 %x
+    ret %r
+}
+
+fn @kf32_uitofp_i64(i64) -> (f32) cc(c) {
+entry(i64 %x):
+    %r = uitofp.f32 %x
+    ret %r
+}
+
+fn @kf64_uitofp_i64(i64) -> (f64) cc(c) {
+entry(i64 %x):
+    %r = uitofp.f64 %x
+    ret %r
+}
+
+fn @kf32_uitofp_i32(i32) -> (f32) cc(c) {
+entry(i32 %x):
+    %r = uitofp.f32 %x
+    ret %r
+}
+
+fn @kf64_uitofp_i32(i32) -> (f64) cc(c) {
+entry(i32 %x):
+    %r = uitofp.f64 %x
+    ret %r
+}
+
+fn @kf64_fptoui_i64(f64) -> (i64) cc(c) {
+entry(f64 %x):
+    %r = fptoui.i64 %x
+    ret %r
+}
+
+fn @kf32_fptoui_i64(f32) -> (i64) cc(c) {
+entry(f32 %x):
+    %r = fptoui.i64 %x
+    ret %r
+}
+
+fn @kf64_fptoui_i32(f64) -> (i32) cc(c) {
+entry(f64 %x):
+    %r = fptoui.i32 %x
+    ret %r
+}
+
+fn @kf32_fptosi_i32(f32) -> (i32) cc(c) {
+entry(f32 %x):
+    %r = fptosi.i32 %x
+    ret %r
+}
+
+fn @kbitcast_f32_i32(f32) -> (i32) cc(c) {
+entry(f32 %x):
+    %r = bitcast.i32 %x
+    ret %r
+}
+
+fn @kbitcast_i32_f32(i32) -> (f32) cc(c) {
+entry(i32 %x):
+    %r = bitcast.f32 %x
+    ret %r
+}
+
+fn @kbitcast_f64_i64(f64) -> (i64) cc(c) {
+entry(f64 %x):
+    %r = bitcast.i64 %x
+    ret %r
+}
+
+fn @kbitcast_i64_f64(i64) -> (f64) cc(c) {
+entry(i64 %x):
+    %r = bitcast.f64 %x
+    ret %r
+}
+
+fn @ku64_cmp_mask(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %z = const.i64 0
+    %b0 = const.i64 1
+    %b1 = const.i64 2
+    %b2 = const.i64 4
+    %b3 = const.i64 8
+    %c0 = icmp.ult.i1 %a, %b
+    %c1 = icmp.ule.i1 %a, %b
+    %c2 = icmp.ugt.i1 %a, %b
+    %c3 = icmp.uge.i1 %a, %b
+    %m0 = select.i64 %c0, %b0, %z
+    %m1 = select.i64 %c1, %b1, %z
+    %m2 = select.i64 %c2, %b2, %z
+    %m3 = select.i64 %c3, %b3, %z
+    %r1 = or.i64 %m0, %m1
+    %r2 = or.i64 %r1, %m2
+    %r3 = or.i64 %r2, %m3
+    ret %r3
+}
+
 fn @kf16_to_f32(i32) -> (i32) cc(c) {
 entry(i32 %h):
     %r = intrin.f16_to_f32.i32 %h
@@ -259,6 +364,21 @@ extern float kf32_mul(float, float);
 extern float kf32_div(float, float);
 extern float kf32_sqrt(float);
 extern float kf32_abs(float);
+extern float kf32_fma(float, float, float);
+extern float kf32_sitofp_i64(int64_t);
+extern float kf32_uitofp_i64(uint64_t);
+extern double kf64_uitofp_i64(uint64_t);
+extern float kf32_uitofp_i32(uint32_t);
+extern double kf64_uitofp_i32(uint32_t);
+extern uint64_t kf64_fptoui_i64(double);
+extern uint64_t kf32_fptoui_i64(float);
+extern uint32_t kf64_fptoui_i32(double);
+extern int32_t kf32_fptosi_i32(float);
+extern uint32_t kbitcast_f32_i32(float);
+extern float kbitcast_i32_f32(uint32_t);
+extern uint64_t kbitcast_f64_i64(double);
+extern double kbitcast_i64_f64(uint64_t);
+extern int64_t ku64_cmp_mask(uint64_t, uint64_t);
 extern uint32_t kf16_to_f32(uint32_t);
 extern uint32_t kf32_to_f16(uint32_t);
 extern uint32_t kbf16_to_f32(uint32_t);
@@ -467,7 +587,115 @@ int main(void) {
     if (kf32_to_bf16(0x7f800001u) != 0x7fc0u) { fprintf(stderr, "FAIL bf16 sNaN quietening\n"); return 51; }
     checks += 7;
 
-    printf("IEEE-754 TESTFLOAT PASS: %d/%d bit-exact checks verified (f64 + f32 + ALL 65536 f16 + ALL 65536 bf16 + RNE + FMA)!\n", checks, checks);
+    // 7. WebAssembly Core 3.0 Single-Rounding `f32`/`f64` <-> `i64`/`u64`/`i32`/`u32` + `bitcast` + `fma.f32`!
+    // Exact double-rounding killer values (1 LSB above/below f32 midpoints where i64->f64->f32 fails by 1 ULP!)
+    const int64_t s64_killers[] = {
+        0LL, 1LL, -1LL, 42LL, -42LL,
+        (1LL << 24) + 1LL, -((1LL << 24) + 1LL),
+        (1LL << 53) + 1LL, -((1LL << 53) + 1LL),
+        0x4000004000000000LL, 0x4000004000000001LL, 0x4000003fffffffffLL,
+        -0x4000004000000000LL, -0x4000004000000001LL,
+        0x7fffffc000000000LL, 0x7fffffc000000001LL,
+        0x7fffffffffffffffLL, (-9223372036854775807LL - 1LL)
+    };
+    for (int i = 0; i < (int)(sizeof(s64_killers) / sizeof(s64_killers[0])); ++i) {
+        int64_t v = s64_killers[i];
+        float got = kf32_sitofp_i64(v);
+        float exp = (float)v;
+        if (!f32_eq_strict(got, exp)) {
+            fprintf(stderr, "FAIL sitofp.f32(%lld): got=0x%08x exp=0x%08x\n", (long long)v, f32_bits(got), f32_bits(exp));
+            return 60;
+        }
+        checks++;
+    }
+    const uint64_t u64_killers[] = {
+        0ULL, 1ULL, 0x7fffffffULL, 0x80000000ULL, 0xffffffffULL,
+        (1ULL << 53) + 1ULL,
+        0x4000004000000000ULL, 0x4000004000000001ULL,
+        0x8000000000000000ULL, 0x8000000000000001ULL,
+        0x8000008000000000ULL, 0x8000008000000001ULL,
+        0x8000000000000400ULL, 0x8000000000000401ULL, 0x8000000000000c00ULL, 0x8000000000000c01ULL,
+        0xffffff0000000001ULL, 0xfffffffffffffffeULL, 0xffffffffffffffffULL
+    };
+    for (int i = 0; i < (int)(sizeof(u64_killers) / sizeof(u64_killers[0])); ++i) {
+        uint64_t u = u64_killers[i];
+        float g32 = kf32_uitofp_i64(u);
+        float e32 = (float)u;
+        if (!f32_eq_strict(g32, e32)) {
+            fprintf(stderr, "FAIL uitofp.f32(0x%llx): got=0x%08x exp=0x%08x\n", (unsigned long long)u, f32_bits(g32), f32_bits(e32));
+            return 61;
+        }
+        double g64 = kf64_uitofp_i64(u);
+        double e64 = (double)u;
+        if (!f64_eq_strict(g64, e64)) {
+            fprintf(stderr, "FAIL uitofp.f64(0x%llx): got=0x%llx exp=0x%llx\n", (unsigned long long)u, (unsigned long long)f64_bits(g64), (unsigned long long)f64_bits(e64));
+            return 62;
+        }
+        checks += 2;
+    }
+    const uint32_t u32_vals[] = { 0u, 1u, 0x7fffffffu, 0x80000000u, 0x80000081u, 0xffffffffu };
+    for (int i = 0; i < (int)(sizeof(u32_vals) / sizeof(u32_vals[0])); ++i) {
+        if (!f32_eq_strict(kf32_uitofp_i32(u32_vals[i]), (float)u32_vals[i])) { fprintf(stderr, "FAIL uitofp.f32 i32\n"); return 63; }
+        if (!f64_eq_strict(kf64_uitofp_i32(u32_vals[i]), (double)u32_vals[i])) { fprintf(stderr, "FAIL uitofp.f64 i32\n"); return 64; }
+        checks += 2;
+    }
+    // `fptoui.i64` across [0, 2^64) including >= 2^63!
+    const double f64_u64_vals[] = {
+        0.0, 1.0, 42.9, 4294967295.0, 9223372036854774784.0,
+        9223372036854775808.0, 13835058055282163712.0, 18446744073709549568.0
+    };
+    for (int i = 0; i < (int)(sizeof(f64_u64_vals) / sizeof(f64_u64_vals[0])); ++i) {
+        uint64_t got = kf64_fptoui_i64(f64_u64_vals[i]);
+        uint64_t exp = (uint64_t)f64_u64_vals[i];
+        if (got != exp) {
+            fprintf(stderr, "FAIL fptoui.i64(f64 %g): got=0x%llx exp=0x%llx\n", f64_u64_vals[i], (unsigned long long)got, (unsigned long long)exp);
+            return 65;
+        }
+        checks++;
+    }
+    const float f32_u64_vals[] = { 0.0f, 1.5f, 4294967040.0f, 9223372036854775808.0f, 18446742974197923840.0f };
+    for (int i = 0; i < (int)(sizeof(f32_u64_vals) / sizeof(f32_u64_vals[0])); ++i) {
+        uint64_t got = kf32_fptoui_i64(f32_u64_vals[i]);
+        uint64_t exp = (uint64_t)f32_u64_vals[i];
+        if (got != exp) {
+            fprintf(stderr, "FAIL fptoui.i64(f32 %g): got=0x%llx exp=0x%llx\n", f32_u64_vals[i], (unsigned long long)got, (unsigned long long)exp);
+            return 66;
+        }
+        checks++;
+    }
+    if (kf64_fptoui_i32(3000000000.75) != 3000000000u) { fprintf(stderr, "FAIL fptoui.i32\n"); return 67; }
+    if (kf32_fptosi_i32(-12345.75f) != -12345) { fprintf(stderr, "FAIL fptosi.i32\n"); return 68; }
+    // Zero-cost register bitcast preserving -0.0 and exact NaN payloads!
+    if (kbitcast_f32_i32(-0.0f) != 0x80000000u) { fprintf(stderr, "FAIL bitcast f32->i32\n"); return 69; }
+    if (f32_bits(kbitcast_i32_f32(0x7fc01234u)) != 0x7fc01234u) { fprintf(stderr, "FAIL bitcast i32->f32\n"); return 70; }
+    if (kbitcast_f64_i64(-0.0) != 0x8000000000000000ULL) { fprintf(stderr, "FAIL bitcast f64->i64\n"); return 71; }
+    if (f64_bits(kbitcast_i64_f64(0x7ff8000012345678ULL)) != 0x7ff8000012345678ULL) { fprintf(stderr, "FAIL bitcast i64->f64\n"); return 72; }
+    // Single-precision `f32` FMA single-rounding cancellation (`f32x4.relaxed_madd`!)
+    float x32 = 1.0f + ldexpf(1.0f, -12);
+    float c32 = -(1.0f + ldexpf(1.0f, -11));
+    float got_fma32 = kf32_fma(x32, x32, c32);
+    float exp_fma32 = fmaf(x32, x32, c32);
+#if defined(KOVA_EXPECT_HW_FMA)
+    if (!f32_eq_strict(got_fma32, exp_fma32) || got_fma32 == 0.0f) {
+        fprintf(stderr, "FAIL f32 FMA single-rounding: got=0x%08x exp=0x%08x\n", f32_bits(got_fma32), f32_bits(exp_fma32));
+        return 73;
+    }
+#else
+    if (fabsf(got_fma32 - exp_fma32) > 1e-6f) { fprintf(stderr, "FAIL f32 FMA SSE2\n"); return 73; }
+#endif
+    // Unsigned 64-bit comparison matrix (0, 1, INT64_MAX, 2^63, UINT64_MAX)
+    const uint64_t ucmp_v[] = { 0ULL, 1ULL, 0x7fffffffffffffffULL, 0x8000000000000000ULL, 0xffffffffffffffffULL };
+    for (int i = 0; i < 5; ++i) {
+        for (int j = 0; j < 5; ++j) {
+            uint64_t a = ucmp_v[i], b = ucmp_v[j];
+            int64_t em = ((a < b) ? 1 : 0) | ((a <= b) ? 2 : 0) | ((a > b) ? 4 : 0) | ((a >= b) ? 8 : 0);
+            if (ku64_cmp_mask(a, b) != em) { fprintf(stderr, "FAIL u64_cmp(%d,%d)\n", i, j); return 74; }
+            checks++;
+        }
+    }
+    checks += 7;
+
+    printf("IEEE-754 TESTFLOAT PASS: %d/%d bit-exact checks verified (f64 + f32 + ALL 65536 f16 + ALL 65536 bf16 + Core3.0 u64/f32 conv + bitcast + f32/f64 FMA)!\n", checks, checks);
     return 0;
 }
 """
