@@ -119,7 +119,7 @@ if __name__ == "__main__":
     ver = kova.abi_version()
     packs = kova.verify_all_target_packs()
     rules = kova.verify_rules_count()
-    assert ver >= 1, f"unexpected ABI version {ver}"
+    assert ver >= 700, f"unexpected ABI version {ver}"
     assert packs >= 5, f"expected >= 5 verified target packs, got {packs}"
     assert rules >= 14, f"expected >= 14 proved Track-B rules, got {rules}"
 
