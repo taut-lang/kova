@@ -125,6 +125,28 @@ int main(int argc, char** argv) {
     assert(win_buf[0] == 0x64 && win_buf[1] == 0xAA); // COFF IMAGE_FILE_MACHINE_ARM64 (0xAA64)
     free(win_buf);
 
+    // Wave 5: target_id=11 (x86_64-macos Mach-O) & target_id=12 (arm32-thumb2 ELF32 EM_ARM=40)!
+    int64_t need_x64_mac = kova_compile_kbc_buf((const uint8_t*)KIR_MIX, (int64_t)mix_len, 11, 2, NULL, 0);
+    assert(need_x64_mac > 256);
+    uint8_t* x64_mac_buf = (uint8_t*)malloc((size_t)need_x64_mac);
+    assert(x64_mac_buf != NULL);
+    int64_t got_x64_mac = kova_compile_kbc_buf((const uint8_t*)KIR_MIX, (int64_t)mix_len, 11, 2, x64_mac_buf, need_x64_mac);
+    assert(got_x64_mac == need_x64_mac);
+    assert(rd_u32_le(x64_mac_buf) == 0xfeedfacfU);      // Mach-O 64-bit magic
+    assert(rd_u32_le(x64_mac_buf + 4) == 0x01000007U);  // CPU_TYPE_X86_64
+    free(x64_mac_buf);
+
+    int64_t need_arm32 = kova_compile_kbc_buf((const uint8_t*)KIR_MIX, (int64_t)mix_len, 12, 2, NULL, 0);
+    assert(need_arm32 > 128);
+    uint8_t* arm32_buf = (uint8_t*)malloc((size_t)need_arm32);
+    assert(arm32_buf != NULL);
+    int64_t got_arm32 = kova_compile_kbc_buf((const uint8_t*)KIR_MIX, (int64_t)mix_len, 12, 2, arm32_buf, need_arm32);
+    assert(got_arm32 == need_arm32);
+    assert(arm32_buf[0] == 0x7f && arm32_buf[1] == 'E' && arm32_buf[2] == 'L' && arm32_buf[3] == 'F');
+    assert(arm32_buf[4] == 1);                          // ELFCLASS32
+    assert((uint16_t)(arm32_buf[18] | (arm32_buf[19] << 8)) == 40U); // EM_ARM = 40
+    free(arm32_buf);
+
     // Wave 4: Pure in-memory Tier-2 JIT `kova_jit_compile_kbc_buf` (`opt_level = 5` fast single-fn -O2)
     // Parses `KJIT` v1 metadata table, copies raw machine code into executable W^X memory, and calls it directly!
     uint8_t jit_code[4096];
