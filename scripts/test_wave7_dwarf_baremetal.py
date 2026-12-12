@@ -16,9 +16,12 @@
 3. LLDB Pretty-Printer (`tools/lldb_taut.py --self-test`).
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -81,15 +84,48 @@ entry():
 """
 
 
-def find_tool(name: str) -> list[str]:
-    direct = shutil.which(name)
-    if direct:
-        return [direct]
+def find_tool(name: str, required: bool = True) -> list[str] | None:
+    xcode_only = os.environ.get("KOVA_SIMULATE_XCODE_ONLY") == "1"
+    if not xcode_only:
+        direct = shutil.which(name)
+        if direct:
+            return [direct]
+        for prefix in ("/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"):
+            cand = os.path.join(prefix, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return [cand]
     if sys.platform == "darwin":
         p = subprocess.run(["xcrun", "--find", name], capture_output=True, text=True)
         if p.returncode == 0 and p.stdout.strip():
             return [p.stdout.strip()]
-    raise RuntimeError(f"Required LLVM tool `{name}` not found on PATH or xcrun")
+    if required:
+        raise RuntimeError(f"Required LLVM tool `{name}` not found on PATH or xcrun")
+    return None
+
+
+def verify_elf64_gnu_retain(obj_path: str, must_secs: list[str]) -> None:
+    """Parse ELF64 section headers directly to assert EI_OSABI==GNU(3) and SHF_GNU_RETAIN(0x200000)."""
+    raw = open(obj_path, "rb").read()
+    assert raw[:4] == b"\x7fELF" and raw[4] == 2, f"{obj_path}: not ELF64"
+    assert raw[7] == 3, f"{obj_path}: expected EI_OSABI=ELFOSABI_GNU(3), got {raw[7]}"
+    e_shoff = struct.unpack_from("<Q", raw, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", raw, 58)
+    shstr_hdr = e_shoff + e_shstrndx * e_shentsize
+    shstr_off = struct.unpack_from("<Q", raw, shstr_hdr + 24)[0]
+    shstr_sz = struct.unpack_from("<Q", raw, shstr_hdr + 32)[0]
+    shstrtab = raw[shstr_off : shstr_off + shstr_sz]
+    found_flags: dict[str, int] = {}
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_name, _sh_type, sh_flags = struct.unpack_from("<IIQ", raw, off)
+        end = shstrtab.find(b"\x00", sh_name)
+        nm = shstrtab[sh_name : end if end >= 0 else len(shstrtab)].decode("utf-8", errors="replace")
+        found_flags[nm] = sh_flags
+    for sec in must_secs:
+        assert sec in found_flags, f"{obj_path}: missing section `{sec}` (got {list(found_flags)})"
+        assert (found_flags[sec] & 0x200000) != 0, (
+            f"{obj_path}: section `{sec}` missing SHF_GNU_RETAIN (0x200000), flags=0x{found_flags[sec]:x}"
+        )
 
 
 def run_cmd(cmd: list[str]) -> str:
@@ -108,7 +144,10 @@ def main() -> int:
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     dwarfdump = find_tool("llvm-dwarfdump")
     objdump = find_tool("llvm-objdump")
-    readobj = find_tool("llvm-readobj")
+    readobj = find_tool("llvm-readobj", required=False)
+    otool = find_tool("otool", required=False)
+    nm_tool = find_tool("nm", required=False)
+    assert dwarfdump is not None and objdump is not None
 
     # 1. Self-test tools/lldb_taut.py
     run_cmd([sys.executable, os.path.join(repo_root, "tools", "lldb_taut.py"), "--self-test"])
@@ -156,9 +195,18 @@ def main() -> int:
         # 3. Bare-metal Mach-O ARM64: custom sections, S_ATTR_NO_DEAD_STRIP, zero-prologue naked + asm_word
         bm_macho = os.path.join(tmp, "bm_a64.macho.o")
         run_cmd([kova, "compile", bm_a64_kir, "aarch64", bm_macho, "-O2"])
-        ro_m = run_cmd(readobj + ["--sections", "--symbols", bm_macho])
-        for tok in ["__text_boot", "__rodata_vec", "NoDeadStrip", "_boot_entry", "_vectors"]:
-            assert tok in ro_m, f"[macho-a64] missing `{tok}` in llvm-readobj:\n{ro_m}"
+        if readobj is not None:
+            ro_m = run_cmd(readobj + ["--sections", "--symbols", bm_macho])
+            for tok in ["__text_boot", "__rodata_vec", "NoDeadStrip", "_boot_entry", "_vectors"]:
+                assert tok in ro_m, f"[macho-a64] missing `{tok}` in llvm-readobj:\n{ro_m}"
+        else:
+            assert otool is not None and nm_tool is not None, "Need llvm-readobj or Xcode otool+nm"
+            ot_m = run_cmd(otool + ["-l", bm_macho])
+            nm_m = run_cmd(nm_tool + ["-m", bm_macho])
+            for tok in ["__text_boot", "__rodata_vec", "0x90000400", "0x10000000"]:
+                assert tok in ot_m, f"[macho-a64] missing `{tok}` in otool -l:\n{ot_m}"
+            for tok in ["(__TEXT,__text_boot)", "(__TEXT,__rodata_vec)", "[no dead strip]", "_boot_entry", "_vectors"]:
+                assert tok in nm_m, f"[macho-a64] missing `{tok}` in nm -m:\n{nm_m}"
         dis_m = run_cmd(objdump + ["-d", "--section=__text_boot", bm_macho])
         assert "nop" in dis_m and "yield" in dis_m and "ret" in dis_m, f"[macho-a64] bad naked disasm:\n{dis_m}"
         assert "stp" not in dis_m and "ldp" not in dis_m, f"[macho-a64] unexpected prologue/epilogue:\n{dis_m}"
@@ -167,9 +215,15 @@ def main() -> int:
         # 4. Bare-metal ELF64 AArch64: `.text.boot`, `.rodata.vec`, `SHF_GNU_RETAIN`, naked nop+yield+ret
         bm_elf_a64 = os.path.join(tmp, "bm_a64.elf.o")
         run_cmd([kova, "compile", bm_a64_kir, "aarch64-linux", bm_elf_a64, "-O2"])
-        ro_e = run_cmd(readobj + ["--sections", "--symbols", bm_elf_a64])
-        for tok in [".text.boot", ".rodata.vec", "SHF_GNU_RETAIN", "boot_entry", "vectors"]:
-            assert tok in ro_e, f"[elf64-a64] missing `{tok}` in llvm-readobj:\n{ro_e}"
+        if readobj is not None:
+            ro_e = run_cmd(readobj + ["--sections", "--symbols", bm_elf_a64])
+            for tok in [".text.boot", ".rodata.vec", "SHF_GNU_RETAIN", "boot_entry", "vectors"]:
+                assert tok in ro_e, f"[elf64-a64] missing `{tok}` in llvm-readobj:\n{ro_e}"
+        else:
+            ht_e = run_cmd(objdump + ["-h", "-t", bm_elf_a64])
+            for tok in [".text.boot", ".rodata.vec", "boot_entry", "vectors"]:
+                assert tok in ht_e, f"[elf64-a64] missing `{tok}` in llvm-objdump -h -t:\n{ht_e}"
+        verify_elf64_gnu_retain(bm_elf_a64, [".text.boot", ".rodata.vec"])
         dis_e = run_cmd(objdump + ["-d", "--section=.text.boot", bm_elf_a64])
         assert "nop" in dis_e and "yield" in dis_e and "ret" in dis_e, f"[elf64-a64] bad naked disasm:\n{dis_e}"
         assert "stp" not in dis_e and "ldp" not in dis_e, f"[elf64-a64] unexpected prologue/epilogue:\n{dis_e}"
@@ -178,9 +232,15 @@ def main() -> int:
         # 5. Bare-metal ELF64 x86_64: `.text.boot`, `.rodata.vec`, `SHF_GNU_RETAIN`, 0-prologue `nop; retq`
         bm_elf_x64 = os.path.join(tmp, "bm_x64.elf.o")
         run_cmd([kova, "compile", bm_x64_kir, "x86_64-linux", bm_elf_x64, "-O2"])
-        ro_x = run_cmd(readobj + ["--sections", "--symbols", bm_elf_x64])
-        for tok in [".text.boot", ".rodata.vec", "SHF_GNU_RETAIN", "boot_entry", "vectors"]:
-            assert tok in ro_x, f"[elf64-x64] missing `{tok}` in llvm-readobj:\n{ro_x}"
+        if readobj is not None:
+            ro_x = run_cmd(readobj + ["--sections", "--symbols", bm_elf_x64])
+            for tok in [".text.boot", ".rodata.vec", "SHF_GNU_RETAIN", "boot_entry", "vectors"]:
+                assert tok in ro_x, f"[elf64-x64] missing `{tok}` in llvm-readobj:\n{ro_x}"
+        else:
+            ht_x = run_cmd(objdump + ["-h", "-t", bm_elf_x64])
+            for tok in [".text.boot", ".rodata.vec", "boot_entry", "vectors"]:
+                assert tok in ht_x, f"[elf64-x64] missing `{tok}` in llvm-objdump -h -t:\n{ht_x}"
+        verify_elf64_gnu_retain(bm_elf_x64, [".text.boot", ".rodata.vec"])
         dis_x = run_cmd(objdump + ["-d", "--section=.text.boot", bm_elf_x64])
         assert "nop" in dis_x and "ret" in dis_x, f"[elf64-x64] bad naked disasm:\n{dis_x}"
         assert "push" not in dis_x and "pop" not in dis_x, f"[elf64-x64] unexpected push/pop in naked fn:\n{dis_x}"
