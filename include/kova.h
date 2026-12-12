@@ -20,6 +20,8 @@ extern int64_t kova_build_exe_file(const uint8_t* src, int64_t target_id, int64_
 extern int64_t kova_build_exe_from_file(const uint8_t* in_path, int64_t target_id, int64_t opt_level, const uint8_t* entry_cstr, int64_t print_ret, const uint8_t* out_path);
 extern int64_t kova_jit_eval_2_i64(const uint8_t* src, const uint8_t* fn_name, int64_t a0, int64_t a1);
 extern int64_t kova_compile_smoke_code_bytes(int64_t target_id, int64_t opt_level);
+extern int64_t kova_compile_kbc_buf(const uint8_t* kbc_ptr, int64_t kbc_len, int64_t target_id, int64_t opt_level, uint8_t* out_buf, int64_t out_cap);
+extern int64_t kova_jit_compile_kbc_buf(const uint8_t* kbc_ptr, int64_t kbc_len, int64_t target_id, int64_t opt_level, uint8_t* out_code_buf, int64_t out_code_cap, uint8_t* out_meta_buf, int64_t out_meta_cap);
 
 #ifdef __cplusplus
 }

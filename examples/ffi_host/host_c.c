@@ -3,8 +3,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
 #include "kova.h"
+
+static uint32_t rd_u32_le(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 
 static uint64_t current_maxrss_bytes(void) {
     struct rusage ru;
@@ -95,6 +104,62 @@ int main(int argc, char** argv) {
 
     int64_t rv64_smoke = kova_compile_smoke_code_bytes(9, 2);
     assert(rv64_smoke >= 8);
+
+    // Wave 4: Pure in-memory `kova_compile_kbc_buf` (zero disk I/O!) for macOS ARM64 (1) & Windows ARM64 (10)
+    size_t mix_len = strlen(KIR_MIX);
+    int64_t need_a64 = kova_compile_kbc_buf((const uint8_t*)KIR_MIX, (int64_t)mix_len, 1, 2, NULL, 0);
+    assert(need_a64 > 256);
+    uint8_t* a64_buf = (uint8_t*)malloc((size_t)need_a64);
+    assert(a64_buf != NULL);
+    int64_t got_a64 = kova_compile_kbc_buf((const uint8_t*)KIR_MIX, (int64_t)mix_len, 1, 2, a64_buf, need_a64);
+    assert(got_a64 == need_a64);
+    assert(rd_u32_le(a64_buf) == 0xfeedfacfU); // Mach-O 64-bit magic
+    free(a64_buf);
+
+    int64_t need_win_a64 = kova_compile_kbc_buf((const uint8_t*)KIR_MIX, (int64_t)mix_len, 10, 2, NULL, 0);
+    assert(need_win_a64 >= 100);
+    uint8_t* win_buf = (uint8_t*)malloc((size_t)need_win_a64);
+    assert(win_buf != NULL);
+    int64_t got_win_a64 = kova_compile_kbc_buf((const uint8_t*)KIR_MIX, (int64_t)mix_len, 10, 2, win_buf, need_win_a64);
+    assert(got_win_a64 == need_win_a64);
+    assert(win_buf[0] == 0x64 && win_buf[1] == 0xAA); // COFF IMAGE_FILE_MACHINE_ARM64 (0xAA64)
+    free(win_buf);
+
+    // Wave 4: Pure in-memory Tier-2 JIT `kova_jit_compile_kbc_buf` (`opt_level = 5` fast single-fn -O2)
+    // Parses `KJIT` v1 metadata table, copies raw machine code into executable W^X memory, and calls it directly!
+    uint8_t jit_code[4096];
+    uint8_t jit_meta[4096];
+    int64_t jit_code_len = kova_jit_compile_kbc_buf(
+        (const uint8_t*)KIR_MIX, (int64_t)mix_len, 1, 5,
+        jit_code, (int64_t)sizeof(jit_code),
+        jit_meta, (int64_t)sizeof(jit_meta)
+    );
+    assert(jit_code_len > 0 && jit_code_len <= (int64_t)sizeof(jit_code));
+    assert(rd_u32_le(jit_meta + 0) == 0x54494A4BU); // "KJIT"
+    assert(rd_u32_le(jit_meta + 4) == 1U);          // version 1
+    uint32_t kjit_nf = rd_u32_le(jit_meta + 8);
+    uint32_t kjit_nr = rd_u32_le(jit_meta + 12);
+    assert(kjit_nf == 1U && kjit_nr == 0U);
+    uint32_t fn_name_off = rd_u32_le(jit_meta + 20);
+    uint32_t fn_name_len = rd_u32_le(jit_meta + 24);
+    uint32_t fn_code_off = rd_u32_le(jit_meta + 28);
+    uint32_t fn_code_sz = rd_u32_le(jit_meta + 32);
+    const char* fn_str = (const char*)(jit_meta + 20 + kjit_nf * 16 + kjit_nr * 24 + fn_name_off);
+    assert(fn_name_len == 3U && memcmp(fn_str, "mix", 3) == 0);
+    assert(fn_code_off + fn_code_sz <= (uint32_t)jit_code_len);
+#if defined(__APPLE__) && defined(__aarch64__)
+    void* jmem = mmap(NULL, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    assert(jmem != MAP_FAILED);
+    pthread_jit_write_protect_np(0);
+    memcpy(jmem, jit_code, (size_t)jit_code_len);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(jmem, (size_t)jit_code_len);
+    typedef int64_t (*MixFn)(int64_t, int64_t);
+    MixFn mix_fn = (MixFn)((uint8_t*)jmem + fn_code_off);
+    int64_t tier2_res = mix_fn(19, 100);
+    assert(tier2_res == 157); // 19 * 3 + 100
+    munmap(jmem, 16384);
+#endif
 
     // Multi-unit sequential in-process compilation: verify deterministic size & bounded steady-state RSS!
     char* multi_kir = build_multi_fn_kir(16);

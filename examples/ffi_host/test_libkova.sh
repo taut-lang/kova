@@ -54,7 +54,114 @@ EXE_OUT=$("$TMP/out_c_bin")
 echo "$EXE_OUT" | grep -q "42"
 echo "C host emitted zero-cc macOS exe PASS: $EXE_OUT"
 
-# 2. Compile & run Rust host linking against libkova.dylib!
+# 2. Native C-linked Wave 4 verification: returns_twice (setjmp/longjmp at -O0/-O2/-O3),
+#    multi-object weak DataBlob deduplication, and native atomic_xchg/and/or execution!
+cat > "$TMP/w4_sjlj.kir" <<'EOF'
+module "w4_sjlj"
+extern returns_twice fn @setjmp(ptr<as0>) -> (i32) cc(c)
+extern fn @c_trigger_longjmp(ptr<as0>) -> () cc(c)
+fn @kova_sjlj_test(i64) -> (i64) cc(c) {
+entry(i64 %init):
+    %env = stack_slot.ptr<as0> 256, align 16
+    %loc = stack_slot.ptr<as0> 8, align 8
+    store %loc, %init, align 8
+    %r = call.i32 @setjmp(%env)
+    %z = const.i32 0
+    %first = icmp.eq %r, %z
+    br %first, do_jump(), after_jump()
+do_jump():
+    %c677 = const.i64 677
+    %cur = load.i64 %loc, align 8
+    %upd = add.wrap.i64 %cur, %c677
+    store %loc, %upd, align 8
+    call.void @c_trigger_longjmp(%env)
+    %bad = const.i64 -1
+    ret %bad
+after_jump():
+    %fin = load.i64 %loc, align 8
+    ret %fin
+}
+EOF
+
+cat > "$TMP/w4_weak_a.kir" <<'EOF'
+module "w4_weak_a"
+weak data.mut @kova_shared_weak_glob = "\x2a\x00\x00\x00\x00\x00\x00\x00", align 8
+fn @weak_set_a(i64) -> (i64) cc(c) {
+entry(i64 %v):
+    %p = sym_addr.ptr<as0> @kova_shared_weak_glob
+    %old = atomic_xchg.seq_cst.i64 %p, %v
+    ret %old
+}
+EOF
+
+cat > "$TMP/w4_weak_b.kir" <<'EOF'
+module "w4_weak_b"
+weak data.mut @kova_shared_weak_glob = "\x2a\x00\x00\x00\x00\x00\x00\x00", align 8
+fn @weak_ops_b(i64, i64) -> (i64) cc(c) {
+entry(i64 %or_bits, i64 %and_mask):
+    %p = sym_addr.ptr<as0> @kova_shared_weak_glob
+    %o1 = atomic_or.acq_rel.i64 %p, %or_bits
+    %o2 = atomic_and.acq_rel.i64 %p, %and_mask
+    %fin = atomic_load.seq_cst.i64 %p
+    %s = add.wrap.i64 %o1, %o2
+    %res = add.wrap.i64 %s, %fin
+    ret %res
+}
+EOF
+
+cat > "$TMP/w4_native_driver.c" <<'EOF'
+#include <assert.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+
+void c_trigger_longjmp(void* env) {
+    longjmp(*(jmp_buf*)env, 1);
+}
+
+extern int64_t kova_sjlj_test(int64_t init);
+extern int64_t weak_set_a(int64_t v);
+extern int64_t weak_ops_b(int64_t or_bits, int64_t and_mask);
+
+int main(void) {
+    // 1. setjmp/longjmp returns_twice test: 100 + 677 = 777 MUST survive longjmp!
+    assert(kova_sjlj_test(100) == 777);
+    assert(kova_sjlj_test(1000) == 1677);
+
+    // 2. Multi-object weak DataBlob dedup + atomic_xchg/atomic_or/atomic_and!
+    // Initial value is 42; weak_set_a exchanges to 0x105 and returns old 42.
+    assert(weak_set_a(0x105) == 42);
+    // weak_ops_b reads the SAME coalesced global:
+    //   atomic_or(0x10) -> old=0x105, new=0x115
+    //   atomic_and(0xff) -> old=0x115, new=0x15
+    //   atomic_load -> 0x15; sum = 0x105 + 0x115 + 0x15 = 559
+    assert(weak_ops_b(0x10, 0xff) == (0x105 + 0x115 + 0x15));
+    printf("Wave 4 native driver PASS (setjmp/longjmp + multi-obj weak dedup + atomic_xchg/or/and)\n");
+    return 0;
+}
+EOF
+
+# Build helper CLI binary using libkova to test -O0, -O2, -O3 sjlj + weak dedup!
+cat > "$TMP/compile_o.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include "kova.h"
+int main(int argc, char** argv) {
+    if (argc < 5) return 2;
+    int64_t r = kova_compile_file((const uint8_t*)argv[1], atoll(argv[2]), atoll(argv[3]), (const uint8_t*)argv[4]);
+    return (r > 0) ? 0 : 1;
+}
+EOF
+cc -O2 -I"$ROOT/include" "$TMP/compile_o.c" -L"$TMP" -lkova -Wl,-rpath,"$TMP" -o "$TMP/compile_o"
+"$TMP/compile_o" "$TMP/w4_weak_a.kir" 1 2 "$TMP/w4_weak_a.o"
+"$TMP/compile_o" "$TMP/w4_weak_b.kir" 1 2 "$TMP/w4_weak_b.o"
+for OPT_LVL in 0 2 4; do
+    "$TMP/compile_o" "$TMP/w4_sjlj.kir" 1 "$OPT_LVL" "$TMP/w4_sjlj_O${OPT_LVL}.o"
+    cc -O2 "$TMP/w4_native_driver.c" "$TMP/w4_sjlj_O${OPT_LVL}.o" "$TMP/w4_weak_a.o" "$TMP/w4_weak_b.o" -o "$TMP/w4_drv_O${OPT_LVL}"
+    "$TMP/w4_drv_O${OPT_LVL}"
+done
+
+# 3. Compile & run Rust host linking against libkova.dylib!
 rustc -O "$ROOT/examples/ffi_host/host_rs.rs" \
     -L native="$TMP" -l dylib=kova -C link-arg=-Wl,-rpath,"$TMP" \
     -o "$TMP/host_rs"
