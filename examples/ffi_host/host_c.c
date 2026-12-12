@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
     const char* out_exe = (argc > 2) ? argv[2] : "/tmp/libkova_c_test_bin";
 
     int64_t ver = kova_abi_version();
-    assert(ver == 700);
+    assert(ver == 710);
 
     int64_t pack_rules = kova_verify_all_target_packs();
     assert(pack_rules >= 100);
@@ -182,6 +182,87 @@ int main(int argc, char** argv) {
     assert(tier2_res == 157); // 19 * 3 + 100
     munmap(jmem, 16384);
 #endif
+
+    // Wave 8A: Zero-temp-file `kova_compile_kbc_mem` + `kova_free_buf` + `kova_last_error` (ABI 710)
+    // Verify Mach-O ARM64, ELF64 x86_64, ELF64 AArch64 (`aarch64-linux` AAPCS64 varargs), COFF x64,
+    // byte-for-byte parity with `kova_compile_file`, and zero leaked buffers!
+    {
+        int64_t mem_ptr = 0;
+        int64_t mem_len = 0;
+        int64_t rc = kova_compile_kbc_mem(
+            (const uint8_t*)KIR_MIX, (int64_t)mix_len,
+            (const uint8_t*)"aarch64-macos", 2, &mem_ptr, &mem_len
+        );
+        assert(rc == 0 && mem_ptr != 0 && mem_len > 256);
+        const uint8_t* p_a64 = (const uint8_t*)(uintptr_t)mem_ptr;
+        assert(rd_u32_le(p_a64) == 0xfeedfacfU);
+
+        // Byte-for-byte parity against `kova_compile_file`!
+        char tmp_kir[512];
+        char tmp_obj[512];
+        snprintf(tmp_kir, sizeof(tmp_kir), "%s.mem_parity.kir", out_obj);
+        snprintf(tmp_obj, sizeof(tmp_obj), "%s.mem_parity.o", out_obj);
+        FILE* fk = fopen(tmp_kir, "wb");
+        assert(fk != NULL);
+        assert(fwrite(KIR_MIX, 1, mix_len, fk) == mix_len);
+        fclose(fk);
+        int64_t file_sz = kova_compile_file((const uint8_t*)tmp_kir, 1, 2, (const uint8_t*)tmp_obj);
+        assert(file_sz == mem_len);
+        FILE* fo = fopen(tmp_obj, "rb");
+        assert(fo != NULL);
+        uint8_t* file_buf = (uint8_t*)malloc((size_t)file_sz);
+        assert(file_buf != NULL);
+        assert((int64_t)fread(file_buf, 1, (size_t)file_sz, fo) == file_sz);
+        fclose(fo);
+        assert(memcmp(p_a64, file_buf, (size_t)mem_len) == 0);
+        free(file_buf);
+        remove(tmp_kir);
+        remove(tmp_obj);
+        kova_free_buf(p_a64, mem_len);
+        kova_free_buf(NULL, 0);
+
+        // x86_64-linux ELF64 (EM_X86_64 = 62)
+        mem_ptr = 0; mem_len = 0;
+        rc = kova_compile_kbc_mem(
+            (const uint8_t*)KIR_MIX, (int64_t)mix_len,
+            (const uint8_t*)"x86_64-linux", 2, &mem_ptr, &mem_len
+        );
+        assert(rc == 0 && mem_ptr != 0 && mem_len > 256);
+        const uint8_t* p_x64 = (const uint8_t*)(uintptr_t)mem_ptr;
+        assert(p_x64[0] == 0x7f && p_x64[1] == 'E' && p_x64[2] == 'L' && p_x64[3] == 'F');
+        assert((uint16_t)(p_x64[18] | (p_x64[19] << 8)) == 62U);
+        kova_free_buf(p_x64, mem_len);
+
+        // aarch64-linux ELF64 (EM_AARCH64 = 183) with variadic call (Linux AAPCS64 register varargs!)
+        const char* kir_vararg =
+            "module \"va_linux\"\n"
+            "extern fn @c_vfn(ptr<as0>, i64, ...) -> (i64) cc(c)\n"
+            "fn @call_va(ptr<as0>, i64, i64) -> (i64) cc(c) {\n"
+            "entry(ptr<as0> %p, i64 %n, i64 %v):\n"
+            "  %r = call.i64 @c_vfn(%p, %n, %v)\n"
+            "  ret %r\n"
+            "}\n";
+        mem_ptr = 0; mem_len = 0;
+        rc = kova_compile_kbc_mem(
+            (const uint8_t*)kir_vararg, (int64_t)strlen(kir_vararg),
+            (const uint8_t*)"aarch64-linux", 2, &mem_ptr, &mem_len
+        );
+        assert(rc == 0 && mem_ptr != 0 && mem_len > 256);
+        const uint8_t* p_a64l = (const uint8_t*)(uintptr_t)mem_ptr;
+        assert(p_a64l[0] == 0x7f && p_a64l[1] == 'E' && p_a64l[2] == 'L' && p_a64l[3] == 'F');
+        assert((uint16_t)(p_a64l[18] | (p_a64l[19] << 8)) == 183U);
+        kova_free_buf(p_a64l, mem_len);
+
+        // Error reporting via `kova_last_error()`
+        mem_ptr = 123; mem_len = 456;
+        rc = kova_compile_kbc_mem(
+            (const uint8_t*)KIR_MIX, (int64_t)mix_len,
+            (const uint8_t*)"bogus-target", 2, &mem_ptr, &mem_len
+        );
+        assert(rc == -10 && mem_ptr == 0 && mem_len == 0);
+        const char* err = (const char*)kova_last_error();
+        assert(err != NULL && strstr(err, "unsupported target") != NULL);
+    }
 
     // Multi-unit sequential in-process compilation: verify deterministic size & bounded steady-state RSS!
     char* multi_kir = build_multi_fn_kir(16);

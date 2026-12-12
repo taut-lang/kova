@@ -5,95 +5,7 @@ import target
 import backend.mir
 import guard
 
-// Emit cycle-safe parallel copies: `dsts[i] = srcs[i]` with zero temporaries for acyclic
-// assignments (standard parallel-move topological scheduler; breaks true cycles with 1 temp!).
-pure fn emit_parallel_copies(inout mf mir.MirFunc, dsts List[Int32], srcs List[Int32]) {
-    let n = len(dsts)
-    if n == 0 {
-        return
-    }
-    var rem_dst List[Int32] = []
-    var rem_src List[Int32] = []
-    var i = 0
-    while i < n {
-        if (dsts[i] as Int) != (srcs[i] as Int) {
-            rem_dst.push(dsts[i])
-            rem_src.push(srcs[i])
-        }
-        i += 1
-    }
-    let m = len(rem_dst)
-    if m == 0 {
-        return
-    }
-    var done = List.filled(m, false)
-    var left = m
-    var guard_iters = 0
-    let max_iters = m * 3 + 4
-    while left > 0 && guard_iters < max_iters {
-        guard_iters += 1
-        // 1. Find any copy whose destination is NOT read by any remaining copy (acyclic ready!)
-        var ready = -1
-        var ci = 0
-        while ci < m {
-            if !done[ci] {
-                let d = rem_dst[ci] as Int
-                var blocked = false
-                var cj = 0
-                while cj < m {
-                    if !done[cj] && (rem_src[cj] as Int) == d {
-                        blocked = true
-                        cj = m
-                    } else {
-                        cj += 1
-                    }
-                }
-                if !blocked {
-                    ready = ci
-                    ci = m
-                } else {
-                    ci += 1
-                }
-            } else {
-                ci += 1
-            }
-        }
-        if ready >= 0 {
-            let d = rem_dst[ready] as Int
-            let s = rem_src[ready] as Int
-            if d != s {
-                mf.emit(mir.make_mir(target.M_COPY, d, s, -1, 0, 0))
-            }
-            done[ready] = true
-            left -= 1
-        } else {
-            // 2. Pure cycle among remaining copies: break one cycle using a single fresh temp!
-            var pick = -1
-            var pi = 0
-            while pi < m {
-                if !done[pi] {
-                    pick = pi
-                    pi = m
-                } else {
-                    pi += 1
-                }
-            }
-            if pick < 0 {
-                break
-            }
-            let old_d = rem_dst[pick] as Int
-            let t = mf.alloc_vreg_class(mf.get_vreg_class(old_d))
-            mf.emit(mir.make_mir(target.M_COPY, t, old_d, -1, 0, 0))
-            var rj = 0
-            while rj < m {
-                if !done[rj] && (rem_src[rj] as Int) == old_d {
-                    rem_src[rj] = t as Int32
-                }
-                rj += 1
-            }
-        }
-    }
-}
+// (`emit_parallel_copies` lives in sibling `isel_helpers.taut`)
 
 // Check whether any ValId in `[lo, hi)` is referenced by any instruction outside block `skip_b`!
 pure fn range_used_outside_two_blocks(f ir.KirFunc, skip_b1 Int, skip_b2 Int, lo Int, hi Int) Bool {
@@ -207,6 +119,9 @@ record FusionPlan {
     icmp_imm_val   List[Int32] // 0..=4095 immediate for AArch64 immediate M_ICMP_SET
     icmp_imm_pred  List[Int32] // effective predicate for AArch64 immediate M_ICMP_SET
     sel_cmp_dead   List[Bool]  // true: single-use OP_ICMP feeding OP_SELECT (AArch64 CMP+CSEL fusion!)
+    sel_kind       List[Int32] // 0=csel, 1=csel(xzr,f), 2=csel(t,xzr), 3=csinc(t,t+1), 4=csinc(f+1,f), 5=cset, 6=cset_inv
+    sel_t          List[Int32] // rewritten true-val for OP_SELECT (-1 when unused)
+    sel_f          List[Int32] // rewritten false-val for OP_SELECT (-1 when unused)
     cast_src       List[Int32] // >= 0: fused source ValId for `zext/sext(trunc.i{8,16,32}(x))`
     cast_shift     List[Int32] // > 0: AArch64 UBFX/SBFX bitfield extract LSB (`zext/sext(trunc(lshr(x, k)))`)
 }
@@ -257,6 +172,36 @@ pure fn a64_encode_bitmask64(val Int) (Bool, Int, Int) {
     (true, immr, imms)
 }
 
+// Encode any 32-bit single-run contiguous (possibly wrap-around) non-trivial bitmask (`N = 0`)
+// into AArch64 logical-immediate `(ok, immr, imms)` for `AND Wd, Wn, #imm`.
+pure fn a64_encode_bitmask32(raw Int) (Bool, Int, Int) {
+    let u = raw & 4294967295
+    if u == 0 || u == 4294967295 {
+        return (false, 0, 0)
+    }
+    var lsb = -1
+    var ones = 0
+    var bi = 0
+    while bi < 32 {
+        let cur = (u >> bi) & 1
+        let prev = (u >> ((bi + 31) & 31)) & 1
+        if cur == 1 {
+            ones += 1
+            if prev == 0 {
+                if lsb >= 0 {
+                    return (false, 0, 0)
+                }
+                lsb = bi
+            }
+        }
+        bi += 1
+    }
+    if lsb < 0 || ones <= 0 || ones >= 32 {
+        return (false, 0, 0)
+    }
+    (true, (32 - lsb) & 31, ones - 1)
+}
+
 // Return width `w` (`1..=63`) iff `val == (1 << w) - 1`, else `-1`.
 pure fn a64_low_mask_width(val Int) Int {
     if val <= 0 {
@@ -296,14 +241,15 @@ pure fn match_single_use_shift_any(
     v Int,
     skip_inst List[Bool],
     total_uses List[Int32],
-    max_sh Int
+    max_sh Int,
+    req_ty Int
 ) (Bool, Int, Int) {
     if v < 0 || v >= len(f.insts) || skip_inst[v] || (total_uses[v] as Int) != 1 {
         return (false, 0, 0)
     }
     let sh_inst = f.insts[v]
     let sop = ir.inst_op(sh_inst)
-    if ir.inst_ty(sh_inst) != ir.TY_I64 {
+    if ir.inst_ty(sh_inst) != req_ty {
         return (false, 0, 0)
     }
     let sk = if sop == ir.OP_SHL {
@@ -358,7 +304,7 @@ pure fn signed_disp_val(f ir.KirFunc, v Int) (Bool, Int) {
     }
 }
 
-pure fn neg_small_const_val(f ir.KirFunc, v Int) (Bool, Int) {
+pure fn neg_small_const_val_for_ty(f ir.KirFunc, v Int, ty Int) (Bool, Int) {
     if v < 0 || v >= len(f.insts) {
         return (false, 0)
     }
@@ -366,12 +312,43 @@ pure fn neg_small_const_val(f ir.KirFunc, v Int) (Bool, Int) {
     if ir.inst_op(ins) != ir.OP_CONST_INT {
         return (false, 0)
     }
-    let val = f.consts[ins.arg0 as Int]
+    let raw = f.consts[ins.arg0 as Int]
+    let val = if ty == ir.TY_I32 && raw >= 2147483648 && raw <= 4294967295 {
+        raw - 4294967296
+    } else {
+        raw
+    }
     if val >= -2047 && val <= -1 {
         (true, 0 - val)
     } else {
         (false, 0)
     }
+}
+
+pure fn match_single_use_add1(
+    f ir.KirFunc,
+    cand Int,
+    base_v Int,
+    skip_inst List[Bool],
+    total_uses List[Int32]
+) (Bool, Int) {
+    if cand < 0 || cand >= len(f.insts) || skip_inst[cand] || (total_uses[cand] as Int) != 1 {
+        return (false, -1)
+    }
+    let ins = f.insts[cand]
+    if ir.inst_op(ins) != ir.OP_ADD || (ir.inst_flags(ins) & ir.FLAG_OVF) != 0 {
+        return (false, -1)
+    }
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+    if a0 == base_v {
+        let (ok, k) = small_const_val(f, a1)
+        if ok && k == 1 { return (true, a1) }
+    } else if a1 == base_v {
+        let (ok, k) = small_const_val(f, a0)
+        if ok && k == 1 { return (true, a0) }
+    }
+    (false, -1)
 }
 
 pure fn inc_use(inout uses List[Int32], v Int) {
@@ -655,6 +632,7 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
     //       (`LDR/STR [Xn, Xm, LSL #2/#3]` on AArch64; SIB `[base + idx*scale]` on x86_64!)
     let supports_idx_mem = arch == target.ARCH_AARCH64 || arch == target.ARCH_X86_64
     var ptr_used_as_idx = List.filled(ni, false)
+    var ptr_uxtw_zext = List.filled(ni, -1i32)
     i = 0
     while i < ni {
         let ins = f.insts[i]
@@ -755,6 +733,23 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                         ptr_used_as_idx[ptr_v] = true
                         inc_use(fused_uses, ptr_v)
                     }
+                } else if arch == target.ARCH_AARCH64
+                    && (nbytes == 1 || nbytes == 2 || nbytes == 4 || nbytes == 8)
+                    && val_ty != ir.TY_V128
+                    && (total_uses[ptr_v] as Int) > 1
+                    && (total_uses[ptr_v] as Int) <= 4
+                {
+                    let (ok_zx, zx_src) = match_zext_i32_to_i64(f, off_v, skip_inst)
+                    if ok_zx && !skip_inst[zx_src] {
+                        mem_base[i] = pa.arg0
+                        mem_idx[i] = zx_src as Int32
+                        mem_scale[i] = 0i32
+                        mem_uxtw[i] = true
+                        ptr_used_as_idx[ptr_v] = true
+                        ptr_uxtw_zext[ptr_v] = off_v as Int32
+                        inc_use(total_uses, zx_src)
+                        inc_use(fused_uses, ptr_v)
+                    }
                 }
             }
         } else if op == ir.OP_INTRIN {
@@ -850,6 +845,14 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                 if ok_c {
                     inc_use(fused_uses, off_v)
                 }
+            } else {
+                let uz = ptr_uxtw_zext[i] as Int
+                if uz >= 0 {
+                    inc_use(fused_uses, uz)
+                    if (total_uses[uz] as Int) > 0 && (fused_uses[uz] as Int) == (total_uses[uz] as Int) {
+                        skip_inst[uz] = true
+                    }
+                }
             }
         } else if iop == ir.OP_ZEXT
             && (total_uses[i] as Int) > 0
@@ -881,7 +884,7 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                     alu_imm_k[i] = k1 as Int32
                     inc_use(fused_uses, a1)
                 } else {
-                    let (ok_n1, nk1) = neg_small_const_val(f, a1)
+                    let (ok_n1, nk1) = neg_small_const_val_for_ty(f, a1, ty)
                     if ok_n1 {
                         alu_imm_op[i] = target.M_SUB_IMM as Int32
                         alu_imm_v[i] = a0 as Int32
@@ -895,7 +898,7 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                             alu_imm_k[i] = k0 as Int32
                             inc_use(fused_uses, a0)
                         } else {
-                            let (ok_n0, nk0) = neg_small_const_val(f, a0)
+                            let (ok_n0, nk0) = neg_small_const_val_for_ty(f, a0, ty)
                             if ok_n0 {
                                 alu_imm_op[i] = target.M_SUB_IMM as Int32
                                 alu_imm_v[i] = a1 as Int32
@@ -913,7 +916,7 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                     alu_imm_k[i] = k1 as Int32
                     inc_use(fused_uses, a1)
                 } else {
-                    let (ok_n1, nk1) = neg_small_const_val(f, a1)
+                    let (ok_n1, nk1) = neg_small_const_val_for_ty(f, a1, ty)
                     if ok_n1 {
                         alu_imm_op[i] = target.M_ADD_IMM as Int32
                         alu_imm_v[i] = a0 as Int32
@@ -950,37 +953,39 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
         i += 1
     }
 
-    // Pass 3.2 (AArch64): Bitfield Extract `M_UBFX` — `(x >>> lsb) & ((1 << w) - 1)` -> 1 instruction!
+    // Pass 3.2 (AArch64): Bitfield Extract `M_UBFX` — `(x >>> lsb) & ((1 << w) - 1)` (i32 & i64 -> 1 instruction!)
     if arch == target.ARCH_AARCH64 {
         i = 0
         while i < ni {
             if !skip_inst[i] && (alu_imm_op[i] as Int) == 0 {
                 let ins = f.insts[i]
-                if ir.inst_op(ins) == ir.OP_AND && ir.inst_ty(ins) == ir.TY_I64 {
+                let and_ty = ir.inst_ty(ins)
+                if ir.inst_op(ins) == ir.OP_AND && (and_ty == ir.TY_I64 || and_ty == ir.TY_I32) {
+                    let bw = if and_ty == ir.TY_I32 { 32 } else { 64 }
                     let a0 = ins.arg0 as Int
                     let a1 = ins.arg1 as Int
                     var val_v = -1
                     var mask_v = -1
                     if a1 >= 0 && a1 < ni && ir.inst_op(f.insts[a1]) == ir.OP_CONST_INT {
-                        val_v = a0
-                        mask_v = a1
+                        val_v = a0; mask_v = a1
                     } else if a0 >= 0 && a0 < ni && ir.inst_op(f.insts[a0]) == ir.OP_CONST_INT {
-                        val_v = a1
-                        mask_v = a0
+                        val_v = a1; mask_v = a0
                     }
                     if val_v >= 0 && !skip_inst[val_v] && (total_uses[val_v] as Int) == 1 {
-                        let w = a64_low_mask_width(f.consts[f.insts[mask_v].arg0 as Int])
+                        let raw_m = f.consts[f.insts[mask_v].arg0 as Int]
+                        let eff_m = if bw == 32 { raw_m & 4294967295 } else { raw_m }
+                        let w = a64_low_mask_width(eff_m)
                         let sh_ins = f.insts[val_v]
                         let sh_op = ir.inst_op(sh_ins)
-                        if w >= 1 && w <= 63
+                        if w >= 1 && w < bw
                             && (sh_op == ir.OP_LSHR || sh_op == ir.OP_ASHR)
-                            && ir.inst_ty(sh_ins) == ir.TY_I64
+                            && ir.inst_ty(sh_ins) == and_ty
                             && (sh_ins.arg0 as Int) >= 0
                             && (sh_ins.arg0 as Int) < ni
                             && !skip_inst[sh_ins.arg0 as Int]
                         {
                             let (ok_lsb, lsb) = small_const_val(f, sh_ins.arg1 as Int)
-                            if ok_lsb && lsb >= 1 && lsb <= 63 && lsb + w <= 64 {
+                            if ok_lsb && lsb >= 1 && lsb < bw && lsb + w <= bw {
                                 alu_imm_op[i] = target.M_UBFX as Int32
                                 alu_imm_v[i] = sh_ins.arg0
                                 alu_imm_k[i] = ((lsb << 8) | w) as Int32
@@ -998,10 +1003,10 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
     }
 
     // Pass 3.5: Multi-node shifted-ALU fusion!
-    //   - AArch64: `AND/OR/XOR/ADD/SUB/PTR_ADD(base, {SHL,LSR,ASR}(idx, 1..63))` -> `M_ALU_SHIFT` (1 insn!)
+    //   - AArch64: `AND/OR/XOR/ADD/SUB/PTR_ADD(base, {SHL,LSR,ASR}(idx, 1..bw-1))` -> `M_ALU_SHIFT` (i32 & i64!)
     //   - x86_64 : `ADD/PTR_ADD(base, SHL(idx, 1..3))` -> `M_ADD_SHL` (scaled LEA)
     if supports_shl_alu {
-        let max_sh = if arch == target.ARCH_AARCH64 { 63 } else { 3 }
+        let max_sh_64 = if arch == target.ARCH_AARCH64 { 63 } else { 3 }
         i = 0
         while i < ni {
             if !skip_inst[i] && (alu_imm_op[i] as Int) == 0 {
@@ -1013,7 +1018,9 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                 let a1 = ins.arg1 as Int
                 let no_ovf = (flags & ir.FLAG_OVF) == 0
                 let is_64 = ty == ir.TY_I64 || ir.is_ptr_type(ty)
-                if arch == target.ARCH_AARCH64 && no_ovf && is_64 {
+                if arch == target.ARCH_AARCH64 && no_ovf && (is_64 || ty == ir.TY_I32) {
+                    let sh_req_ty = if ty == ir.TY_I32 { ir.TY_I32 } else { ir.TY_I64 }
+                    let sh_lim = if ty == ir.TY_I32 { 31 } else { max_sh_64 }
                     let ak = match op {
                         ir.OP_AND => 0
                         ir.OP_OR => 1
@@ -1023,7 +1030,11 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                         _ => -1
                     }
                     if ak >= 0 {
-                        let (ok1, sk1, sh1) = match_single_use_shift_any(f, a1, skip_inst, total_uses, max_sh)
+                        let (
+                            ok1,
+                            sk1,
+                            sh1
+                        ) = match_single_use_shift_any(f, a1, skip_inst, total_uses, sh_lim, sh_req_ty)
                         if ok1 {
                             if ak == 3 && sk1 == 0 {
                                 shl_op[i] = target.M_ADD_SHL as Int32
@@ -1041,7 +1052,11 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                             inc_use(total_uses, f.insts[a1].arg0 as Int)
                             inc_use(fused_uses, f.insts[a1].arg1 as Int)
                         } else if ak != 4 {
-                            let (ok0, sk0, sh0) = match_single_use_shift_any(f, a0, skip_inst, total_uses, max_sh)
+                            let (
+                                ok0,
+                                sk0,
+                                sh0
+                            ) = match_single_use_shift_any(f, a0, skip_inst, total_uses, sh_lim, sh_req_ty)
                             if ok0 {
                                 if ak == 3 && sk0 == 0 {
                                     shl_op[i] = target.M_ADD_SHL as Int32
@@ -1057,11 +1072,39 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                                 inc_use(fused_uses, f.insts[a0].arg1 as Int)
                             }
                         }
+                        if op == ir.OP_PTR_ADD && (shl_op[i] as Int) == 0 {
+                            // AArch64 `ADD Xd, Xn, Wm, UXTW #0`: fuse `ptr_add(base, zext.i64(i32))` -> 1-cycle extended ADD!
+                            let (ok_z, zv) = match_zext_i32_to_i64(f, a1, skip_inst)
+                            if ok_z && (total_uses[a1] as Int) == 1 && !skip_inst[zv] {
+                                shl_op[i] = target.M_ADD_SHL as Int32
+                                shl_base[i] = a0 as Int32
+                                shl_idx[i] = zv as Int32
+                                shl_amt[i] = 256i32 // UXTW #0
+                                skip_inst[a1] = true
+                                inc_use(total_uses, zv)
+                                inc_use(fused_uses, a1)
+                            }
+                        } else if op == ir.OP_PTR_ADD
+                            && (shl_op[i] as Int) == target.M_ADD_SHL
+                            && (shl_amt[i] as Int) >= 1
+                            && (shl_amt[i] as Int) <= 4
+                        {
+                            // Upgrade `ptr_add(base, shl(zext.i64(i32), #1..4))` -> `ADD Xd, Xn, Wm, UXTW #1..4`!
+                            let cand_z = shl_idx[i] as Int
+                            let (ok_z, zv) = match_zext_i32_to_i64(f, cand_z, skip_inst)
+                            if ok_z && (total_uses[cand_z] as Int) == 1 && !skip_inst[zv] {
+                                shl_idx[i] = zv as Int32
+                                shl_amt[i] = ((shl_amt[i] as Int) | 256) as Int32
+                                skip_inst[cand_z] = true
+                                inc_use(total_uses, zv)
+                                inc_use(fused_uses, cand_z)
+                            }
+                        }
                     }
                 } else if no_ovf && (is_64 || (arch == target.ARCH_RISCV32 && ty == ir.TY_I32))
                     && (op == ir.OP_ADD || op == ir.OP_PTR_ADD)
                 {
-                    let (ok1, sh1) = match_single_use_shl(f, a1, skip_inst, total_uses, max_sh)
+                    let (ok1, sh1) = match_single_use_shl(f, a1, skip_inst, total_uses, max_sh_64)
                     if ok1 {
                         shl_op[i] = target.M_ADD_SHL as Int32
                         shl_base[i] = a0 as Int32
@@ -1071,7 +1114,7 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                         inc_use(total_uses, f.insts[a1].arg0 as Int)
                         inc_use(fused_uses, f.insts[a1].arg1 as Int)
                     } else {
-                        let (ok0, sh0) = match_single_use_shl(f, a0, skip_inst, total_uses, max_sh)
+                        let (ok0, sh0) = match_single_use_shl(f, a0, skip_inst, total_uses, max_sh_64)
                         if ok0 {
                             shl_op[i] = target.M_ADD_SHL as Int32
                             shl_base[i] = a1 as Int32
@@ -1088,19 +1131,22 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
         }
     }
 
-    // Pass 3.6 (AArch64): Standalone Immediate Shifts (`LSL`/`LSR`/`ASR #imm6`) & Logical Bitmask `AND #bitmask`!
+    // Pass 3.6 (AArch64 & x86_64): Standalone Immediate Shifts & Logical Bitmask `AND #imm` (both i32 & i64!)
     if arch == target.ARCH_AARCH64 || arch == target.ARCH_X86_64 {
         i = 0
         while i < ni {
             if !skip_inst[i] && (alu_imm_op[i] as Int) == 0 && (shl_op[i] as Int) == 0 {
                 let ins = f.insts[i]
                 let op = ir.inst_op(ins)
-                if ir.inst_ty(ins) == ir.TY_I64 {
+                let ity = ir.inst_ty(ins)
+                if ity == ir.TY_I64 || ity == ir.TY_I32 {
+                    let is32 = ity == ir.TY_I32
+                    let max_sh_imm = if is32 { 31 } else { 63 }
                     let a0 = ins.arg0 as Int
                     let a1 = ins.arg1 as Int
                     if op == ir.OP_SHL || op == ir.OP_LSHR || op == ir.OP_ASHR {
                         let (ok_s, sh) = small_const_val(f, a1)
-                        if ok_s && sh >= 0 && sh <= 63 {
+                        if ok_s && sh >= 0 && sh <= max_sh_imm {
                             alu_imm_op[i] = if op == ir.OP_SHL {
                                 target.M_SHL_IMM as Int32
                             } else if op == ir.OP_LSHR {
@@ -1113,40 +1159,39 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                             inc_use(fused_uses, a1)
                         }
                     } else if op == ir.OP_AND {
-                        if arch == target.ARCH_AARCH64 {
-                            if a1 >= 0 && a1 < ni && ir.inst_op(f.insts[a1]) == ir.OP_CONST_INT {
-                                let (ok_m, immr, imms) = a64_encode_bitmask64(f.consts[f.insts[a1].arg0 as Int])
+                        var v_arg = -1
+                        var c_arg = -1
+                        if a1 >= 0 && a1 < ni && ir.inst_op(f.insts[a1]) == ir.OP_CONST_INT {
+                            v_arg = a0; c_arg = a1
+                        } else if a0 >= 0 && a0 < ni && ir.inst_op(f.insts[a0]) == ir.OP_CONST_INT {
+                            v_arg = a1; c_arg = a0
+                        }
+                        if c_arg >= 0 {
+                            let cv = f.consts[f.insts[c_arg].arg0 as Int]
+                            if arch == target.ARCH_AARCH64 {
+                                let (ok_m, immr, imms) = if is32 {
+                                    a64_encode_bitmask32(cv)
+                                } else {
+                                    a64_encode_bitmask64(cv)
+                                }
                                 if ok_m {
                                     alu_imm_op[i] = target.M_AND_IMM as Int32
-                                    alu_imm_v[i] = a0 as Int32
+                                    alu_imm_v[i] = v_arg as Int32
                                     alu_imm_k[i] = ((immr << 8) | imms) as Int32
-                                    inc_use(fused_uses, a1)
+                                    inc_use(fused_uses, c_arg)
                                 }
-                            } else if a0 >= 0 && a0 < ni && ir.inst_op(f.insts[a0]) == ir.OP_CONST_INT {
-                                let (ok_m, immr, imms) = a64_encode_bitmask64(f.consts[f.insts[a0].arg0 as Int])
-                                if ok_m {
-                                    alu_imm_op[i] = target.M_AND_IMM as Int32
-                                    alu_imm_v[i] = a1 as Int32
-                                    alu_imm_k[i] = ((immr << 8) | imms) as Int32
-                                    inc_use(fused_uses, a0)
+                            } else {
+                                let cv_eff = if is32 {
+                                    let u32 = cv & 4294967295
+                                    if u32 >= 2147483648 { u32 - 4294967296 } else { u32 }
+                                } else {
+                                    cv
                                 }
-                            }
-                        } else {
-                            if a1 >= 0 && a1 < ni && ir.inst_op(f.insts[a1]) == ir.OP_CONST_INT {
-                                let cv = f.consts[f.insts[a1].arg0 as Int]
-                                if cv >= -2147483648 && cv <= 2147483647 {
+                                if cv_eff >= -2147483648 && cv_eff <= 2147483647 {
                                     alu_imm_op[i] = target.M_AND_IMM as Int32
-                                    alu_imm_v[i] = a0 as Int32
-                                    alu_imm_k[i] = cv as Int32
-                                    inc_use(fused_uses, a1)
-                                }
-                            } else if a0 >= 0 && a0 < ni && ir.inst_op(f.insts[a0]) == ir.OP_CONST_INT {
-                                let cv = f.consts[f.insts[a0].arg0 as Int]
-                                if cv >= -2147483648 && cv <= 2147483647 {
-                                    alu_imm_op[i] = target.M_AND_IMM as Int32
-                                    alu_imm_v[i] = a1 as Int32
-                                    alu_imm_k[i] = cv as Int32
-                                    inc_use(fused_uses, a0)
+                                    alu_imm_v[i] = v_arg as Int32
+                                    alu_imm_k[i] = cv_eff as Int32
+                                    inc_use(fused_uses, c_arg)
                                 }
                             }
                         }
@@ -1171,7 +1216,7 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
                     if bw == 32 || bw == 64 {
                         br_cmp_inst[i] = cond_v as Int32
                         skip_inst[cond_v] = true
-                        if (arch == target.ARCH_AARCH64 || arch == target.ARCH_X86_64) && bw == 64 {
+                        if (arch == target.ARCH_AARCH64 || arch == target.ARCH_X86_64) && (bw == 32 || bw == 64) {
                             let ca0 = cmp.arg0 as Int
                             let ca1 = cmp.arg1 as Int
                             let pred = ir.inst_extra(cmp)
@@ -1198,24 +1243,70 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
         i += 1
     }
 
-    // Pass 4b: Mark single-use `OP_ICMP` feeding `OP_SELECT` + fold AArch64 `OP_ICMP(x, imm12)`!
+    // Pass 4b: Mark single-use `OP_ICMP` feeding `OP_SELECT` + AArch64 `CSEL XZR`/`CSINC`/`CSET` + `OP_ICMP(x, imm12)`!
     var icmp_imm_lhs = List.filled(ni, -1i32)
     var icmp_imm_val = List.filled(ni, -1i32)
     var icmp_imm_pred = List.filled(ni, 0i32)
     var sel_cmp_dead = List.filled(ni, false)
+    var sel_kind = List.filled(ni, 0i32)
+    var sel_t = List.filled(ni, -1i32)
+    var sel_f = List.filled(ni, -1i32)
     if arch == target.ARCH_AARCH64 || arch == target.ARCH_X86_64 {
         i = 0
         while i < ni {
             let ins = f.insts[i]
             let iop = ir.inst_op(ins)
             if iop == ir.OP_SELECT && (ins.arg1 as Int) == 3 {
-                let cond_v = f.arg_pool[ins.arg0 as Int] as Int
+                let sp = ins.arg0 as Int
+                let cond_v = f.arg_pool[sp] as Int
+                let tv = f.arg_pool[sp + 1] as Int
+                let fv = f.arg_pool[sp + 2] as Int
                 if cond_v >= 0 && cond_v < ni
                     && !skip_inst[cond_v]
                     && (total_uses[cond_v] as Int) == 1
                     && ir.inst_op(f.insts[cond_v]) == ir.OP_ICMP
                 {
                     sel_cmp_dead[cond_v] = true
+                }
+                let sty = ir.inst_ty(ins)
+                if arch == target.ARCH_AARCH64 && (sty == ir.TY_I32 || sty == ir.TY_I64 || ir.is_ptr_type(sty)) {
+                    let (okt, kt) = small_const_val(f, tv)
+                    let (okf, kf) = small_const_val(f, fv)
+                    if okt && kt == 1 && okf && kf == 0 {
+                        sel_kind[i] = 5i32
+                        inc_use(fused_uses, tv); inc_use(fused_uses, fv)
+                    } else if okt && kt == 0 && okf && kf == 1 {
+                        sel_kind[i] = 6i32
+                        inc_use(fused_uses, tv); inc_use(fused_uses, fv)
+                    } else if okt && kt == 0 && !skip_inst[fv] {
+                        sel_kind[i] = 1i32
+                        sel_f[i] = fv as Int32
+                        inc_use(fused_uses, tv)
+                    } else if okf && kf == 0 && !skip_inst[tv] {
+                        sel_kind[i] = 2i32
+                        sel_t[i] = tv as Int32
+                        inc_use(fused_uses, fv)
+                    } else if !ir.is_ptr_type(sty) {
+                        let (ok_fp1, c1_f) = match_single_use_add1(f, fv, tv, skip_inst, total_uses)
+                        if ok_fp1 && !skip_inst[tv] {
+                            sel_kind[i] = 3i32
+                            sel_t[i] = tv as Int32
+                            skip_inst[fv] = true
+                            inc_use(fused_uses, fv)
+                            if (alu_imm_op[fv] as Int) == 0 { inc_use(fused_uses, c1_f) }
+                            inc_use(total_uses, tv)
+                        } else {
+                            let (ok_tp1, c1_t) = match_single_use_add1(f, tv, fv, skip_inst, total_uses)
+                            if ok_tp1 && !skip_inst[fv] {
+                                sel_kind[i] = 4i32
+                                sel_f[i] = fv as Int32
+                                skip_inst[tv] = true
+                                inc_use(fused_uses, tv)
+                                if (alu_imm_op[tv] as Int) == 0 { inc_use(fused_uses, c1_t) }
+                                inc_use(total_uses, fv)
+                            }
+                        }
+                    }
                 }
             } else if iop == ir.OP_ICMP && !skip_inst[i] {
                 let ca0 = ins.arg0 as Int
@@ -1343,6 +1434,9 @@ pub pure fn analyze_fusions(f ir.KirFunc, p target.TargetPack) FusionPlan {
         icmp_imm_val = icmp_imm_val,
         icmp_imm_pred = icmp_imm_pred,
         sel_cmp_dead = sel_cmp_dead,
+        sel_kind = sel_kind,
+        sel_t = sel_t,
+        sel_f = sel_f,
         cast_src = cast_src,
         cast_shift = cast_shift,
     }
@@ -1367,6 +1461,8 @@ pub pure fn verify_fusion_plan_sound(plan FusionPlan) Bool {
             if !check_ref_live(plan.skip_inst, plan.shl_idx[i] as Int) { return false }
             if !check_ref_live(plan.skip_inst, plan.br_cmp_lhs[i] as Int) { return false }
             if !check_ref_live(plan.skip_inst, plan.icmp_imm_lhs[i] as Int) { return false }
+            if !check_ref_live(plan.skip_inst, plan.sel_t[i] as Int) { return false }
+            if !check_ref_live(plan.skip_inst, plan.sel_f[i] as Int) { return false }
             if !check_ref_live(plan.skip_inst, plan.cast_src[i] as Int) { return false }
         }
         i += 1

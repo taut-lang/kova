@@ -68,6 +68,19 @@ class Kova:
         lib.kova_jit_eval_2_i64.restype = c_i64
         lib.kova_compile_smoke_code_bytes.argtypes = [c_i64, c_i64]
         lib.kova_compile_smoke_code_bytes.restype = c_i64
+        lib.kova_compile_kbc_mem.argtypes = [
+            ctypes.c_char_p,
+            c_i64,
+            c_str,
+            c_i64,
+            ctypes.POINTER(c_i64),
+            ctypes.POINTER(c_i64),
+        ]
+        lib.kova_compile_kbc_mem.restype = c_i64
+        lib.kova_free_buf.argtypes = [ctypes.c_void_p, c_i64]
+        lib.kova_free_buf.restype = None
+        lib.kova_last_error.argtypes = []
+        lib.kova_last_error.restype = c_str
 
     def abi_version(self) -> int:
         return int(self._lib.kova_abi_version())
@@ -113,13 +126,43 @@ class Kova:
             )
         )
 
+    def last_error(self) -> str:
+        raw = self._lib.kova_last_error()
+        return raw.decode("utf-8", errors="replace") if raw else ""
+
+    def compile_kbc_mem(
+        self, kbc_or_kir: bytes | str, target: str, opt_level: int = 2
+    ) -> bytes:
+        data = kbc_or_kir.encode("utf-8") if isinstance(kbc_or_kir, str) else bytes(kbc_or_kir)
+        out_ptr = ctypes.c_int64(0)
+        out_len = ctypes.c_int64(0)
+        rc = int(
+            self._lib.kova_compile_kbc_mem(
+                data,
+                len(data),
+                target.encode("utf-8"),
+                int(opt_level),
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"kova_compile_kbc_mem failed (rc={rc}): {self.last_error()}")
+        try:
+            if out_ptr.value == 0 or out_len.value < 0:
+                raise RuntimeError("kova_compile_kbc_mem returned null buffer")
+            return ctypes.string_at(out_ptr.value, out_len.value)
+        finally:
+            if out_ptr.value != 0:
+                self._lib.kova_free_buf(ctypes.c_void_p(out_ptr.value), out_len.value)
+
 
 if __name__ == "__main__":
     kova = Kova()
     ver = kova.abi_version()
     packs = kova.verify_all_target_packs()
     rules = kova.verify_rules_count()
-    assert ver >= 700, f"unexpected ABI version {ver}"
+    assert ver >= 710, f"unexpected ABI version {ver}"
     assert packs >= 5, f"expected >= 5 verified target packs, got {packs}"
     assert rules >= 14, f"expected >= 14 proved Track-B rules, got {rules}"
 
@@ -141,7 +184,25 @@ if __name__ == "__main__":
         rc = kova.compile_kir_file(kir, TARGET_RISCV64, 2, out_obj)
         assert rc >= 0 and out_obj.exists() and out_obj.stat().st_size > 128
 
+        # Wave 8A: zero-temp-file `compile_kbc_mem` + byte-for-byte parity with `compile_file`!
+        in_kir = Path(td) / "mac.kir"
+        in_kir.write_text(kir, encoding="utf-8")
+        out_a64 = Path(td) / "mac_a64.o"
+        rc_a64 = kova.compile_file(in_kir, 1, 2, out_a64)
+        assert rc_a64 > 256
+        mem_a64 = kova.compile_kbc_mem(kir, "aarch64-macos", 2)
+        assert mem_a64 == out_a64.read_bytes(), "compile_kbc_mem must match compile_file byte-for-byte!"
+
+        mem_a64_linux = kova.compile_kbc_mem(kir, "aarch64-linux", 2)
+        assert mem_a64_linux[:4] == b"\x7fELF" and int.from_bytes(mem_a64_linux[18:20], "little") == 183
+
+        try:
+            kova.compile_kbc_mem(kir, "bogus-target", 2)
+            raise AssertionError("expected bogus-target to raise")
+        except RuntimeError as exc:
+            assert "unsupported target" in str(exc)
+
     print(
         f"PYTHON libkova BINDING PASS: abi_v={ver}, packs={packs}, rules={rules}, "
-        f"MAP_JIT mac(7,11)={jit_val}, rv64.o OK!"
+        f"MAP_JIT mac(7,11)={jit_val}, compile_kbc_mem parity ({len(mem_a64)}B) OK!"
     )
