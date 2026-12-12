@@ -24,7 +24,7 @@ MODULES = [
     ("target/arm32/arm32.taut", 75),
     ("verify/rule_prover.taut", 720),
     ("ir/abstract_proofs.taut", 10),
-    ("opt/proofs/opt_proofs.taut", 49),
+    ("opt/proofs/opt_proofs.taut", 125),
     ("backend/obj/proofs/obj_proofs.taut", 65),
     ("backend/runtime/proofs/rt_proofs.taut", 35),
     ("mod_wasm/proofs/wasm_proofs.taut", 26),

@@ -210,6 +210,22 @@ entry(ptr<as0> %p, i8 %d8, i8 %m8, i16 %h16):
 }
 """,
     ),
+    (
+        "tv_12_volatile_load_store_preserve",
+        "vol_seq",
+        "-O2",
+        """module "tv_volatile"
+fn @vol_seq(ptr<as0>, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %a, i64 %b):
+    store.volatile %p, %a, align 8
+    store.volatile %p, %b, align 8
+    %x0 = load.volatile.i64 %p, align 8
+    %x1 = load.volatile.i64 %p, align 8
+    %s = add.wrap.i64 %x0, %x1
+    ret %s
+}
+""",
+    ),
 ]
 
 PAIR_TV_CASES = [
@@ -290,6 +306,48 @@ fn @rmw_drop(ptr<as0>, i64) -> (i64) cc(c) {
 entry(ptr<as0> %p, i64 %v):
     %old = atomic_load.seq_cst.i64 %p
     ret %old
+}
+""",
+    ),
+    (
+        "tv_13_neg_ctrl_volatile_cse_refuted",
+        "vol_cse",
+        True,
+        """module "tv_vol_cse_b"
+fn @vol_cse(ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %p):
+    %a = load.volatile.i64 %p, align 8
+    %b = load.volatile.i64 %p, align 8
+    %s = add.wrap.i64 %a, %b
+    ret %s
+}
+""",
+        """module "tv_vol_cse_a"
+fn @vol_cse(ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %p):
+    %a = load.volatile.i64 %p, align 8
+    %s = add.wrap.i64 %a, %a
+    ret %s
+}
+""",
+    ),
+    (
+        "tv_14_neg_ctrl_volatile_dse_refuted",
+        "vol_dse",
+        True,
+        """module "tv_vol_dse_b"
+fn @vol_dse(ptr<as0>, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %a, i64 %b):
+    store.volatile %p, %a, align 8
+    store.volatile %p, %b, align 8
+    ret %b
+}
+""",
+        """module "tv_vol_dse_a"
+fn @vol_dse(ptr<as0>, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %a, i64 %b):
+    store.volatile %p, %b, align 8
+    ret %b
 }
 """,
     ),
