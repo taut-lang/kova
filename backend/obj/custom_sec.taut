@@ -1,0 +1,538 @@
+// backend/obj/custom_sec.taut — Shared Custom Linker Section Partitioning & `SYM_USED` Retention Plan
+// Partitioning helper shared across ELF64 (`elf.taut`), Mach-O 64 (`macho.taut`), and PE-COFF (`coff.taut`):
+//   - Fast-path zero-copy when every function and data blob uses default sections.
+//   - When any function or data blob specifies `section "<name>"`, cleanly partitions payloads,
+//     remaps per-symbol offsets and relocations to their owning section, and tracks `SYM_USED`
+//     retention flags (`SHF_GNU_RETAIN` / `S_ATTR_NO_DEAD_STRIP` / COFF preserve).
+
+import ir
+import backend.mir
+
+pub const CSEC_TEXT   Int = 1 // executable code section (e.g. ".text.boot")
+pub const CSEC_RODATA Int = 2 // read-only data section (e.g. ".rodata.vec")
+pub const CSEC_DATA   Int = 3 // writable data / bss section (e.g. ".data.boot")
+pub const CSEC_TLS    Int = 4 // thread-local data section
+
+pub record CustomSec {
+    name     Text
+    kind     Int   // CSEC_*
+    bytes    Bytes
+    has_used Bool
+    align    Int
+}
+
+pub record CustomSecPlan {
+    has_custom       Bool
+    text_bytes       Bytes
+    text_has_used    Bool
+    ro_bytes         Bytes
+    ro_has_used      Bool
+    rw_bytes         Bytes // default `.data` bytes (default `.bss` zero count in `default_bss_sz`)
+    rw_has_used      Bool
+    default_bss_sz   Int
+    tls_bytes        Bytes
+    tls_has_used     Bool
+    csecs            List[CustomSec]
+    // Per-symbol placement: `*_csec[i] == -1` => default section; `>= 0` => `csecs[k]`
+    fn_csec          List[Int]
+    fn_off           List[Int]
+    fn_size          List[Int]
+    ro_csec          List[Int]
+    ro_off           List[Int]
+    rw_csec          List[Int]
+    rw_off           List[Int]
+    tls_csec         List[Int]
+    tls_off          List[Int]
+    // Remapped code relocations: owner csec (`-1` = default `.text`, `>= 0` = `csecs[k]`) + remapped byte_off
+    ext_reloc_csec   List[Int]
+    ext_reloc_off    List[Int]
+    data_reloc_csec  List[Int]
+    data_reloc_off   List[Int]
+    local_reloc_csec List[Int]
+    local_reloc_off  List[Int]
+    // Remapped data relocations
+    ro_reloc_csec    List[Int]
+    ro_reloc_off     List[Int]
+    rw_reloc_csec    List[Int]
+    rw_reloc_off     List[Int]
+}
+
+pure fn find_or_add_csec(inout csecs List[CustomSec], name Text, kind Int, align Int) Int {
+    var i = 0
+    while i < len(csecs) {
+        if csecs[i].name == name && csecs[i].kind == kind {
+            return i
+        }
+        i += 1
+    }
+    let idx = len(csecs)
+    csecs.push(CustomSec {
+            name = name,
+            kind = kind,
+            bytes = Bytes.new(0),
+            has_used = false,
+            align = align,
+    })
+    idx
+}
+
+pure fn csec_align_buf(inout buf Bytes, align Int) {
+    if align <= 1 { return }
+    while (buf.len() % align) != 0 {
+        buf.push(0u8)
+    }
+}
+
+pure fn find_owner_idx(offsets List[Int32], total_len Int, byte_off Int) Int {
+    let n = len(offsets)
+    var i = 0
+    while i < n {
+        let s = offsets[i] as Int
+        let e = if i + 1 < n { offsets[i + 1] as Int } else { total_len }
+        if byte_off >= s && byte_off < e {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+// Convert an ELF-style section name (e.g. `.text.boot`, `.rodata.vec`, or explicit `__SEG,__sect`)
+// into a valid 16-byte Mach-O `(segname, sectname)` pair.
+pub pure fn macho_split_section_name(raw_sec Text, kind Int) (Text, Text) {
+    let b = raw_sec.to_bytes()
+    var comma = -1
+    var i = 0
+    while i < b.len() {
+        if b[i] == 44u8 {
+            comma = i
+            break
+        }
+        i += 1
+    }
+    if comma > 0 && comma + 1 < b.len() {
+        let seg = raw_sec[0..comma]
+        let sect = raw_sec[comma + 1..b.len()]
+        return (seg, sect)
+    }
+    let def_seg = if kind == CSEC_TEXT || kind == CSEC_RODATA { "__TEXT" } else { "__DATA" }
+    var out = Bytes.new(16)
+    var start = 0
+    while start < b.len() && b[start] == 46u8 {
+        start += 1
+    }
+    let already_dunder = start + 1 < b.len() && b[start] == 95u8 && b[start + 1] == 95u8
+    if !already_dunder {
+        out.push(95u8)
+        out.push(95u8)
+    }
+    var k = start
+    while k < b.len() && out.len() < 16 {
+        let ch = b[k]
+        if ch == 46u8 || ch == 45u8 || ch == 47u8 {
+            out.push(95u8)
+        } else {
+            out.push(ch)
+        }
+        k += 1
+    }
+    (def_seg, out.to_text())
+}
+
+pub pure fn build_custom_sec_plan(
+    em mir.EmittedModule,
+    code_bytes Bytes,
+    local_br_relocs List[mir.CodeReloc]
+) CustomSecPlan {
+    let n_def = len(em.fn_names)
+    let n_ro = len(em.rodata_names)
+    let n_rw = len(em.rwdata_names)
+    let n_tls = len(em.tlsdata_names)
+
+    var has_custom = false
+    var i = 0
+    while i < n_def {
+        if mir.em_section_at(em.fn_sections, i).len() > 0 { has_custom = true }
+        i += 1
+    }
+    i = 0
+    while i < n_ro {
+        if mir.em_section_at(em.rodata_sections, i).len() > 0 { has_custom = true }
+        i += 1
+    }
+    i = 0
+    while i < n_rw {
+        if mir.em_section_at(em.rwdata_sections, i).len() > 0 { has_custom = true }
+        i += 1
+    }
+    i = 0
+    while i < n_tls {
+        if mir.em_section_at(em.tlsdata_sections, i).len() > 0 { has_custom = true }
+        i += 1
+    }
+
+    var text_has_used = false
+    var ro_has_used = false
+    var rw_has_used = false
+    var tls_has_used = false
+
+    // Fast path: 0 custom sections -> zero byte copying, exact original offsets!
+    if !has_custom {
+        var fn_csec = List.filled(n_def, -1)
+        var fn_off List[Int] = []
+        var fn_size List[Int] = []
+        i = 0
+        while i < n_def {
+            let fo = em.fn_offsets[i] as Int
+            let ne = if i + 1 < n_def { em.fn_offsets[i + 1] as Int } else { code_bytes.len() }
+            fn_off.push(fo)
+            fn_size.push(if ne > fo { ne - fo } else { 0 })
+            if (mir.em_fn_sym_flag(em, i) & ir.SYM_USED) != 0 { text_has_used = true }
+            i += 1
+        }
+        var ro_off List[Int] = []
+        i = 0
+        while i < n_ro {
+            ro_off.push(em.rodata_offsets[i] as Int)
+            if (mir.em_data_sym_flag(em.rodata_sym_flags, i) & ir.SYM_USED) != 0 { ro_has_used = true }
+            i += 1
+        }
+        var rw_off List[Int] = []
+        i = 0
+        while i < n_rw {
+            rw_off.push(em.rwdata_offsets[i] as Int)
+            if (mir.em_data_sym_flag(em.rwdata_sym_flags, i) & ir.SYM_USED) != 0 { rw_has_used = true }
+            i += 1
+        }
+        var tls_off List[Int] = []
+        i = 0
+        while i < n_tls {
+            tls_off.push(em.tlsdata_offsets[i] as Int)
+            if (mir.em_data_sym_flag(em.tlsdata_sym_flags, i) & ir.SYM_USED) != 0 { tls_has_used = true }
+            i += 1
+        }
+        var ext_rc = List.filled(len(em.relocs), -1)
+        var ext_ro List[Int] = []
+        i = 0
+        while i < len(em.relocs) {
+            ext_ro.push(em.relocs[i].byte_off as Int)
+            i += 1
+        }
+        var dr_rc = List.filled(len(em.data_relocs), -1)
+        var dr_ro List[Int] = []
+        i = 0
+        while i < len(em.data_relocs) {
+            dr_ro.push(em.data_relocs[i].byte_off as Int)
+            i += 1
+        }
+        var lr_rc = List.filled(len(local_br_relocs), -1)
+        var lr_ro List[Int] = []
+        i = 0
+        while i < len(local_br_relocs) {
+            lr_ro.push(local_br_relocs[i].byte_off as Int)
+            i += 1
+        }
+        var ro_rc = List.filled(len(em.rodata_relocs), -1)
+        var ro_ro List[Int] = []
+        i = 0
+        while i < len(em.rodata_relocs) {
+            ro_ro.push(em.rodata_relocs[i].offset)
+            i += 1
+        }
+        var rw_rc = List.filled(len(em.rwdata_relocs), -1)
+        var rw_ro List[Int] = []
+        i = 0
+        while i < len(em.rwdata_relocs) {
+            rw_ro.push(em.rwdata_relocs[i].offset)
+            i += 1
+        }
+        return CustomSecPlan {
+            has_custom = false,
+            text_bytes = code_bytes,
+            text_has_used = text_has_used,
+            ro_bytes = em.rodata,
+            ro_has_used = ro_has_used,
+            rw_bytes = em.rwdata,
+            rw_has_used = rw_has_used,
+            default_bss_sz = em.bss_size,
+            tls_bytes = em.tlsdata,
+            tls_has_used = tls_has_used,
+            csecs = [],
+            fn_csec = fn_csec,
+            fn_off = fn_off,
+            fn_size = fn_size,
+            ro_csec = List.filled(n_ro, -1),
+            ro_off = ro_off,
+            rw_csec = List.filled(n_rw, -1),
+            rw_off = rw_off,
+            tls_csec = List.filled(n_tls, -1),
+            tls_off = tls_off,
+            ext_reloc_csec = ext_rc,
+            ext_reloc_off = ext_ro,
+            data_reloc_csec = dr_rc,
+            data_reloc_off = dr_ro,
+            local_reloc_csec = lr_rc,
+            local_reloc_off = lr_ro,
+            ro_reloc_csec = ro_rc,
+            ro_reloc_off = ro_ro,
+            rw_reloc_csec = rw_rc,
+            rw_reloc_off = rw_ro,
+        }
+    }
+
+    // Slow path: module has >= 1 custom `section "..."` attribute -> partition payloads & remap relocs
+    var csecs List[CustomSec] = []
+    var text_bytes = Bytes.new(0)
+    var fn_csec List[Int] = []
+    var fn_off List[Int] = []
+    var fn_size List[Int] = []
+    i = 0
+    while i < n_def {
+        let fo = em.fn_offsets[i] as Int
+        let ne = if i + 1 < n_def { em.fn_offsets[i + 1] as Int } else { code_bytes.len() }
+        let fsz = if ne > fo { ne - fo } else { 0 }
+        let slice = if fsz > 0 { code_bytes[fo..fo + fsz] } else { Bytes.new(0) }
+        let sec = mir.em_section_at(em.fn_sections, i)
+        let is_used = (mir.em_fn_sym_flag(em, i) & ir.SYM_USED) != 0
+        if sec.len() == 0 {
+            csec_align_buf(text_bytes, 16)
+            fn_csec.push(-1)
+            fn_off.push(text_bytes.len())
+            fn_size.push(fsz)
+            text_bytes.append(slice)
+            if is_used { text_has_used = true }
+        } else {
+            let cid = find_or_add_csec(csecs, sec, CSEC_TEXT, 16)
+            var cs = csecs[cid]
+            csec_align_buf(cs.bytes, 16)
+            let off = cs.bytes.len()
+            cs.bytes.append(slice)
+            if is_used { cs.has_used = true }
+            csecs[cid] = cs
+            fn_csec.push(cid)
+            fn_off.push(off)
+            fn_size.push(fsz)
+        }
+        i += 1
+    }
+
+    var ro_bytes = Bytes.new(0)
+    var ro_csec List[Int] = []
+    var ro_off List[Int] = []
+    i = 0
+    while i < n_ro {
+        let bo = em.rodata_offsets[i] as Int
+        let ne = if i + 1 < n_ro { em.rodata_offsets[i + 1] as Int } else { em.rodata.len() }
+        let bsz = if ne > bo { ne - bo } else { 0 }
+        let slice = if bsz > 0 { em.rodata[bo..bo + bsz] } else { Bytes.new(0) }
+        let sec = mir.em_section_at(em.rodata_sections, i)
+        let is_used = (mir.em_data_sym_flag(em.rodata_sym_flags, i) & ir.SYM_USED) != 0
+        if sec.len() == 0 {
+            csec_align_buf(ro_bytes, 8)
+            ro_csec.push(-1)
+            ro_off.push(ro_bytes.len())
+            ro_bytes.append(slice)
+            if is_used { ro_has_used = true }
+        } else {
+            let cid = find_or_add_csec(csecs, sec, CSEC_RODATA, 8)
+            var cs = csecs[cid]
+            csec_align_buf(cs.bytes, 8)
+            let off = cs.bytes.len()
+            cs.bytes.append(slice)
+            if is_used { cs.has_used = true }
+            csecs[cid] = cs
+            ro_csec.push(cid)
+            ro_off.push(off)
+        }
+        i += 1
+    }
+
+    let rw_total_orig = em.rwdata.len() + em.bss_size
+    var rw_bytes = Bytes.new(0)
+    var default_bss_sz = 0
+    var rw_csec List[Int] = []
+    var rw_off List[Int] = []
+    i = 0
+    while i < n_rw {
+        let bo = em.rwdata_offsets[i] as Int
+        let ne = if i + 1 < n_rw { em.rwdata_offsets[i + 1] as Int } else { rw_total_orig }
+        let bsz = if ne > bo { ne - bo } else { 0 }
+        let is_bss = bo >= em.rwdata.len()
+        let sec = mir.em_section_at(em.rwdata_sections, i)
+        let is_used = (mir.em_data_sym_flag(em.rwdata_sym_flags, i) & ir.SYM_USED) != 0
+        if sec.len() == 0 {
+            if is_bss {
+                while ((rw_bytes.len() + default_bss_sz) % 8) != 0 { default_bss_sz += 1 }
+                rw_csec.push(-1)
+                rw_off.push(rw_bytes.len() + default_bss_sz)
+                default_bss_sz += bsz
+            } else {
+                csec_align_buf(rw_bytes, 8)
+                rw_csec.push(-1)
+                rw_off.push(rw_bytes.len())
+                if bsz > 0 { rw_bytes.append(em.rwdata[bo..bo + bsz]) }
+            }
+            if is_used { rw_has_used = true }
+        } else {
+            let cid = find_or_add_csec(csecs, sec, CSEC_DATA, 8)
+            var cs = csecs[cid]
+            csec_align_buf(cs.bytes, 8)
+            let off = cs.bytes.len()
+            if is_bss {
+                var zi = 0
+                while zi < bsz {
+                    cs.bytes.push(0u8)
+                    zi += 1
+                }
+            } else if bsz > 0 {
+                cs.bytes.append(em.rwdata[bo..bo + bsz])
+            }
+            if is_used { cs.has_used = true }
+            csecs[cid] = cs
+            rw_csec.push(cid)
+            rw_off.push(off)
+        }
+        i += 1
+    }
+
+    var tls_bytes = Bytes.new(0)
+    var tls_csec List[Int] = []
+    var tls_off List[Int] = []
+    i = 0
+    while i < n_tls {
+        let bo = em.tlsdata_offsets[i] as Int
+        let ne = if i + 1 < n_tls { em.tlsdata_offsets[i + 1] as Int } else { em.tlsdata.len() }
+        let bsz = if ne > bo { ne - bo } else { 0 }
+        let slice = if bsz > 0 { em.tlsdata[bo..bo + bsz] } else { Bytes.new(0) }
+        let sec = mir.em_section_at(em.tlsdata_sections, i)
+        let is_used = (mir.em_data_sym_flag(em.tlsdata_sym_flags, i) & ir.SYM_USED) != 0
+        if sec.len() == 0 {
+            csec_align_buf(tls_bytes, 8)
+            tls_csec.push(-1)
+            tls_off.push(tls_bytes.len())
+            tls_bytes.append(slice)
+            if is_used { tls_has_used = true }
+        } else {
+            let cid = find_or_add_csec(csecs, sec, CSEC_TLS, 8)
+            var cs = csecs[cid]
+            csec_align_buf(cs.bytes, 8)
+            let off = cs.bytes.len()
+            cs.bytes.append(slice)
+            if is_used { cs.has_used = true }
+            csecs[cid] = cs
+            tls_csec.push(cid)
+            tls_off.push(off)
+        }
+        i += 1
+    }
+
+    // Remap code relocations (`em.relocs`, `em.data_relocs`, `local_br_relocs`)
+    var ext_rc List[Int] = []
+    var ext_ro List[Int] = []
+    i = 0
+    while i < len(em.relocs) {
+        let bo = em.relocs[i].byte_off as Int
+        let own = find_owner_idx(em.fn_offsets, code_bytes.len(), bo)
+        if own >= 0 {
+            ext_rc.push(fn_csec[own])
+            ext_ro.push(fn_off[own] + (bo - (em.fn_offsets[own] as Int)))
+        } else {
+            ext_rc.push(-1)
+            ext_ro.push(bo)
+        }
+        i += 1
+    }
+    var dr_rc List[Int] = []
+    var dr_ro List[Int] = []
+    i = 0
+    while i < len(em.data_relocs) {
+        let bo = em.data_relocs[i].byte_off as Int
+        let own = find_owner_idx(em.fn_offsets, code_bytes.len(), bo)
+        if own >= 0 {
+            dr_rc.push(fn_csec[own])
+            dr_ro.push(fn_off[own] + (bo - (em.fn_offsets[own] as Int)))
+        } else {
+            dr_rc.push(-1)
+            dr_ro.push(bo)
+        }
+        i += 1
+    }
+    var lr_rc List[Int] = []
+    var lr_ro List[Int] = []
+    i = 0
+    while i < len(local_br_relocs) {
+        let bo = local_br_relocs[i].byte_off as Int
+        let own = find_owner_idx(em.fn_offsets, code_bytes.len(), bo)
+        if own >= 0 {
+            lr_rc.push(fn_csec[own])
+            lr_ro.push(fn_off[own] + (bo - (em.fn_offsets[own] as Int)))
+        } else {
+            lr_rc.push(-1)
+            lr_ro.push(bo)
+        }
+        i += 1
+    }
+    var ro_rc List[Int] = []
+    var ro_ro List[Int] = []
+    i = 0
+    while i < len(em.rodata_relocs) {
+        let bo = em.rodata_relocs[i].offset
+        let own = find_owner_idx(em.rodata_offsets, em.rodata.len(), bo)
+        if own >= 0 {
+            ro_rc.push(ro_csec[own])
+            ro_ro.push(ro_off[own] + (bo - (em.rodata_offsets[own] as Int)))
+        } else {
+            ro_rc.push(-1)
+            ro_ro.push(bo)
+        }
+        i += 1
+    }
+    var rw_rc List[Int] = []
+    var rw_ro List[Int] = []
+    i = 0
+    while i < len(em.rwdata_relocs) {
+        let bo = em.rwdata_relocs[i].offset
+        let own = find_owner_idx(em.rwdata_offsets, rw_total_orig, bo)
+        if own >= 0 {
+            rw_rc.push(rw_csec[own])
+            rw_ro.push(rw_off[own] + (bo - (em.rwdata_offsets[own] as Int)))
+        } else {
+            rw_rc.push(-1)
+            rw_ro.push(bo)
+        }
+        i += 1
+    }
+
+    CustomSecPlan {
+        has_custom = true,
+        text_bytes = text_bytes,
+        text_has_used = text_has_used,
+        ro_bytes = ro_bytes,
+        ro_has_used = ro_has_used,
+        rw_bytes = rw_bytes,
+        rw_has_used = rw_has_used,
+        default_bss_sz = default_bss_sz,
+        tls_bytes = tls_bytes,
+        tls_has_used = tls_has_used,
+        csecs = csecs,
+        fn_csec = fn_csec,
+        fn_off = fn_off,
+        fn_size = fn_size,
+        ro_csec = ro_csec,
+        ro_off = ro_off,
+        rw_csec = rw_csec,
+        rw_off = rw_off,
+        tls_csec = tls_csec,
+        tls_off = tls_off,
+        ext_reloc_csec = ext_rc,
+        ext_reloc_off = ext_ro,
+        data_reloc_csec = dr_rc,
+        data_reloc_off = dr_ro,
+        local_reloc_csec = lr_rc,
+        local_reloc_off = lr_ro,
+        ro_reloc_csec = ro_rc,
+        ro_reloc_off = ro_ro,
+        rw_reloc_csec = rw_rc,
+        rw_reloc_off = rw_ro,
+    }
+}
