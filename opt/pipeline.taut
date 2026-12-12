@@ -61,29 +61,39 @@ pure fn optimize_stage2_3_func_inplace(
     inout stats OptStats
 ) Result[ir.KirFunc, Text] {
     var cur_f = f
-    if t.enable_licm {
-        cur_f = hoist_loop_constants_func_tuned(cur_f, t.licm_max_nonconst)
+    if cur_f.is_extern {
+        return Ok(cur_f)
     }
-    if t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
-        let (ok_id, f_id) = recognize_loop_idioms_func(cur_f)
-        let (ok_fu, f_fu) = full_unroll_small_loops_func(f_id, 16, 160)
-        if ok_id || ok_fu {
-            let (cf_u, _) = cfg_opt_func_tuned(f_fu, t, pgo)
-            cur_f = ir_canonicalize_dom_order_func(cf_u)
+    // Zero-allocation O(nb) DAG guard: acyclic functions have ZERO natural loops, so skip all
+    // 7 loop/dominator-heavy passes immediately without computing dominator trees 7x!
+    let may_loop = len(cur_f.blocks) > 1 && ir_func_has_backward_edge(cur_f)
+    if may_loop {
+        if t.enable_licm {
+            cur_f = hoist_loop_constants_func_tuned(cur_f, t.licm_max_nonconst)
         }
-    }
-    if t.enable_autovec {
-        var lv_stats = AutoVecStats { packs_vectorized = 0, scalar_ops_saved = 0 }
-        let f1 = autovec_counted_loop_func(cur_f, lv_stats)
-        let f2 = autovec_general_loops_func(f1, lv_stats)
-        let f3 = autovec_reduce_loops_func(f2, lv_stats)
-        if lv_stats.packs_vectorized > 0 {
-            cur_f = f3
+        if t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
+            let (ok_id, f_id) = recognize_loop_idioms_func(cur_f)
+            let (ok_fu, f_fu) = full_unroll_small_loops_func(f_id, 16, 160)
+            if ok_id || ok_fu {
+                let (cf_u, _) = cfg_opt_func_tuned(f_fu, t, pgo)
+                cur_f = ir_canonicalize_dom_order_func(cf_u)
+            }
         }
-    }
-    if t.enable_loop_opt {
-        let (lf, _) = loop_opt_func_tuned(cur_f, t, pgo)
-        cur_f = elim_single_pred_params_func(lf)
+        if t.enable_autovec {
+            var lv_stats = AutoVecStats { packs_vectorized = 0, scalar_ops_saved = 0 }
+            let f1 = autovec_counted_loop_func(cur_f, lv_stats)
+            let f2 = autovec_general_loops_func(f1, lv_stats)
+            let f3 = autovec_reduce_loops_func(f2, lv_stats)
+            if lv_stats.packs_vectorized > 0 {
+                cur_f = f3
+            }
+        }
+        if t.enable_loop_opt {
+            let (lf, _) = loop_opt_func_tuned(cur_f, t, pgo)
+            cur_f = elim_single_pred_params_func(lf)
+        }
+    } else if t.enable_loop_opt && !t.enable_cfg_opt && len(cur_f.blocks) > 1 {
+        cur_f = elim_single_pred_params_func(cur_f)
     }
     if t.enable_autovec {
         let (vf, _) = autovec_func(cur_f)
@@ -92,24 +102,62 @@ pure fn optimize_stage2_3_func_inplace(
     optimize_func(cur_f, t.opt_size, stats)
 }
 
-@guard.ring0_pass
-@guard.opt_pass
-pub pure fn run_opt_pipeline_tuned_inplace(
+// Per-function Stage 1.5 (`TRE` -> `VRP` -> `cfg_opt` -> dominator preorder): 100% independent per fn!
+pub pure fn optimize_func_stage15(
+    f_in ir.KirFunc,
+    fi Int,
+    m ir.KirModule,
+    t OptTuning,
+    pgo PgoProfile
+) ir.KirFunc {
+    if f_in.is_extern {
+        return f_in
+    }
+    var tre_stats = TreStats { fns_converted = 0, calls_converted = 0 }
+    var vrp_stats = VrpStats { cmps_folded = 0, ovfs_elided = 0, divs_strengthened = 0, asserts_proved = 0 }
+    var f = tre_func(f_in, fi, tre_stats)
+    f = vrp_func(f, m, vrp_stats)
+    if t.enable_cfg_opt {
+        let (cf, _) = cfg_opt_func_tuned(f, t, pgo)
+        f = ir_canonicalize_dom_order_func(cf)
+    }
+    f
+}
+
+// Per-function Stage 2 + Stage 3 (`LICM` -> `loop_idioms/unroll` -> `autovec` -> `loop_opt` -> `AEGraph`)!
+pub pure fn optimize_func_stage23(
+    f ir.KirFunc,
+    t OptTuning,
+    pgo PgoProfile
+) Result[ir.KirFunc, Text] {
+    var stats = OptStats {
+        before_insts = 0, after_insts = 0, folded_consts = 0, gvn_hits = 0,
+        algebraic_rewrites = 0, strength_reduced = 0, dce_removed = 0, inlined_calls = 0,
+    }
+    optimize_stage2_3_func_inplace(f, t, pgo, stats)
+}
+
+// Stage 0 + Stage 1 interprocedural passes (`mem2reg` -> `infer_attrs` -> `mem_opt` -> `inline` -> post-inline).
+// Returns `(has_rt, inlined_calls)` so callers can run Stage 1.5 and Stage 2+3 sequentially OR in parallel!
+pub pure fn run_opt_stage0_1_inplace(
     inout cur ir.KirModule,
     t OptTuning,
     pgo PgoProfile
-) Result[OptStats, Text] {
+) Result[(List[Bool], Int), Text] {
     var inlined_calls = 0
-    var has_rt = List.filled(len(cur.funcs), false)
-    var rti = 0
-    while rti < len(cur.funcs) {
-        has_rt[rti] = func_calls_returns_twice(cur, cur.funcs[rti])
-        rti += 1
+    let nf = len(cur.funcs)
+    var has_rt = List.filled(nf, false)
+    if module_has_returns_twice_fn(cur) {
+        var rti = 0
+        while rti < nf {
+            has_rt[rti] = func_calls_returns_twice(cur, cur.funcs[rti])
+            rti += 1
+        }
     }
 
     // Stage 0 — SSA Canonicalization (`mem2reg` -> `infer_attrs` -> `mem_opt`), in-place per function
     if t.enable_mem2reg {
-        discard promote_module_tuned_inplace(cur, t.mem2reg_mut_cap_large, t.mem2reg_mut_cap_med)?
+        discard promote_module_subset_inplace(cur, t.mem2reg_mut_cap_large, t.mem2reg_mut_cap_med, [], has_rt)?
         if t.verify_each { discard check_stage_gate(cur, "Stage0:mem2reg")? }
     }
     discard infer_attrs_module_inplace(cur)
@@ -126,20 +174,19 @@ pub pure fn run_opt_pipeline_tuned_inplace(
 
     // Stage 1 — Interprocedural & CFG Canonicalization (`inline` -> post-inline `mem2reg`/SROA -> `cfg_opt`)
     if t.enable_inline {
-        let istats = inline_module_tuned_inplace(cur, t, pgo)?
+        let (istats, inlined_mask) = inline_module_tuned_tracked_inplace(cur, t, pgo)?
         inlined_calls = istats.inlined_calls
         if t.verify_each { discard check_stage_gate(cur, "Stage1:inline")? }
-        // Inlining small `inout` methods often un-escapes caller `stack_slot`s (e.g., `Rng` state);
-        // re-run lightweight SSA promotion + SROA immediately when any call was inlined!
         if inlined_calls > 0 && t.enable_mem2reg {
-            discard promote_module_tuned_inplace(cur, t.mem2reg_mut_cap_large, t.mem2reg_mut_cap_med)?
+            discard promote_module_subset_inplace(
+                cur, t.mem2reg_mut_cap_large, t.mem2reg_mut_cap_med, inlined_mask, has_rt
+            )?
             if t.verify_each { discard check_stage_gate(cur, "Stage1:post_inline_mem2reg")? }
         }
-        // Run post-inline `mem_opt` to forward newly exposed loads & eliminate dead field writebacks!
         if inlined_calls > 0 && t.enable_mem_opt {
             var mi = 0
             while mi < len(cur.funcs) {
-                if !has_rt[mi] {
+                if !has_rt[mi] && inlined_mask[mi] {
                     cur.funcs[mi] = optimize_mem_func(cur.funcs[mi])
                 }
                 mi += 1
@@ -147,6 +194,38 @@ pub pure fn run_opt_pipeline_tuned_inplace(
             if t.verify_each { discard check_stage_gate(cur, "Stage1:post_inline_mem_opt")? }
         }
     }
+    Ok((has_rt, inlined_calls))
+}
+
+// Stage 2 module-level CRC LUT idiom recognition (only mutates when a CRC bit-loop is recognized).
+pub pure fn run_crc_idioms_stage_inplace(
+    inout cur ir.KirModule,
+    has_rt List[Bool],
+    t OptTuning,
+    pgo PgoProfile
+) {
+    if t.enable_loop_opt && !t.opt_size {
+        if recognize_crc_idioms_module_inplace(cur) {
+            var ci = 0
+            while ci < len(cur.funcs) {
+                if !has_rt[ci] {
+                    let (cf_c, _) = cfg_opt_func_tuned(cur.funcs[ci], t, pgo)
+                    cur.funcs[ci] = cf_c
+                }
+                ci += 1
+            }
+        }
+    }
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn run_opt_pipeline_tuned_inplace(
+    inout cur ir.KirModule,
+    t OptTuning,
+    pgo PgoProfile
+) Result[OptStats, Text] {
+    let (has_rt, inlined_calls) = run_opt_stage0_1_inplace(cur, t, pgo)?
 
     // Stage 1.5 — Tail-Recursion-to-Loop (`TRE`) + Conditional Value Range Propagation (`VRP/CVP`) + `cfg_opt`
     var tre_stats = TreStats { fns_converted = 0, calls_converted = 0 }

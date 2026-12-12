@@ -14,6 +14,7 @@ import target
 import backend.mir
 import backend.pipeline
 import backend.obj
+import std.collections
 
 pub record LinkMapEntry {
     symbol_name    Text
@@ -311,14 +312,15 @@ pub pure fn verify_post_link(
 // Merges multiple `.kir`/`.kbc` modules, resolves cross-module `extern fn` declarations against
 // sibling module concrete definitions, merges `.rodata`/`.data`/`.bss`/`.tls` blobs, and runs the
 // full 4-stage `opt.run_opt_pipeline_tuned` (cross-module inlining, InferAttrs, VRP, TRE, AutoVec, AEGraph)!
-pub pure fn merge_kir_modules_lto(
-    mods List[ir.KirModule],
-    opt_o3 Bool
+// Pure O(nf) cross-module KIR merge (without running optimization yet; callers like `kova exe --lto`
+// can run `gc_unreachable_funcs` BEFORE optimizing once, preventing double-opt peak RSS!).
+pub pure fn merge_kir_modules_raw(
+    mods List[ir.KirModule]
 ) Result[(ir.KirModule, Int), Text] {
     if len(mods) == 0 {
         return Err("kova-lto: no input modules provided")
     }
-    // Pass 1: Collect all concrete definitions first, then remaining unresolved externs
+    var def_map = collections.Map[Text, Int].new()
     var def_names List[Text] = []
     var def_mod List[Int32] = []
     var def_fidx List[Int32] = []
@@ -333,9 +335,10 @@ pub pure fn merge_kir_modules_lto(
         while fi < len(m.funcs) {
             let f = m.funcs[fi]
             if !f.is_extern {
-                if lnk_find_text(def_names, f.name) >= 0 {
+                if def_map.has(f.name) {
                     return Err(f"kova-lto: duplicate strong symbol `@{f.name}`")
                 }
+                def_map.set(f.name, len(def_names))
                 def_names.push(f.name)
                 def_mod.push(mi as Int32)
                 def_fidx.push(fi as Int32)
@@ -345,6 +348,7 @@ pub pure fn merge_kir_modules_lto(
         mi += 1
     }
 
+    var all_map = def_map
     var ext_names List[Text] = []
     var ext_mod List[Int32] = []
     var ext_fidx List[Int32] = []
@@ -356,9 +360,10 @@ pub pure fn merge_kir_modules_lto(
         while fi < len(m.funcs) {
             let f = m.funcs[fi]
             if f.is_extern {
-                if lnk_find_text(def_names, f.name) >= 0 {
+                if def_map.has(f.name) {
                     resolved_externs += 1
-                } else if lnk_find_text(ext_names, f.name) < 0 {
+                } else if !all_map.has(f.name) {
+                    all_map.set(f.name, len(def_names) + len(ext_names))
                     ext_names.push(f.name)
                     ext_mod.push(mi as Int32)
                     ext_fidx.push(fi as Int32)
@@ -369,60 +374,52 @@ pub pure fn merge_kir_modules_lto(
         mi += 1
     }
 
-    // Build unified symbol index: `0..<n_defs` = concrete defs, `n_defs..<n_defs+n_exts` = external decls
-    var all_names List[Text] = []
-    var i = 0
-    while i < len(def_names) {
-        all_names.push(def_names[i])
-        i += 1
-    }
-    i = 0
-    while i < len(ext_names) {
-        all_names.push(ext_names[i])
-        i += 1
-    }
-
-    // Merge data blobs across all modules with per-module data-index offset!
+    // Precompute per-module callee remap table ONCE per module (O(nf) instead of O(nf^3)!)
+    var mod_fmaps List[List[Int32]] = []
     var merged = ir.KirModule.new("kova_lto")
     var data_base List[Int32] = []
     mi = 0
     while mi < len(mods) {
+        let src_m = mods[mi]
+        var fmap List[Int32] = []
+        var fj = 0
+        while fj < len(src_m.funcs) {
+            let mapped = match all_map.get(src_m.funcs[fj].name) {
+                Some(idx) => idx
+                None => -1
+            }
+            fmap.push(mapped as Int32)
+            fj += 1
+        }
+        mod_fmaps.push(fmap)
         data_base.push(len(merged.data_blobs) as Int32)
         var di = 0
-        while di < len(mods[mi].data_blobs) {
-            merged.data_blobs.push(mods[mi].data_blobs[di])
+        while di < len(src_m.data_blobs) {
+            merged.data_blobs.push(src_m.data_blobs[di])
             di += 1
         }
-        if mods[mi].pinned_reg_count > merged.pinned_reg_count {
-            merged.pinned_reg_count = mods[mi].pinned_reg_count
+        if src_m.pinned_reg_count > merged.pinned_reg_count {
+            merged.pinned_reg_count = src_m.pinned_reg_count
         }
         mi += 1
     }
 
-    // Helper: emit each concrete function with callee & data_blob indices remapped!
-    i = 0
+    var i = 0
     while i < len(def_names) {
         let m_i = def_mod[i] as Int
         let f_i = def_fidx[i] as Int
-        let src_m = mods[m_i]
-        let f = src_m.funcs[f_i]
-        var fmap List[Int32] = []
-        var fj = 0
-        while fj < len(src_m.funcs) {
-            fmap.push(lnk_find_text(all_names, src_m.funcs[fj].name) as Int32)
-            fj += 1
-        }
+        let f = mods[m_i].funcs[f_i]
         let d_off = data_base[m_i] as Int
-        var remapped = lnk_remap_callees(f, fmap)
+        var remapped = lnk_remap_callees(f, mod_fmaps[m_i])
         if d_off > 0 {
             var ninsts = remapped.insts
             var k = 0
             while k < len(ninsts) {
                 let ins = ninsts[k]
-                if ir.inst_op(ins) == ir.OP_SYM_ADDR && (ins.arg0 as Int) == 0 {
+                if ((ins.op_flags as Int) & 65535) == ir.OP_SYM_ADDR && (ins.arg0 as Int) == 0 {
                     ninsts[k] = ir.make_inst(
-                        ir.OP_SYM_ADDR, ir.inst_flags(ins), ir.inst_ty(ins),
-                        (ir.inst_extra(ins) + d_off) & 65535, 0, ins.arg1 as Int
+                        ir.OP_SYM_ADDR, ((ins.op_flags as Int) >> 16) & 65535, (ins.ty_extra as Int) & 65535,
+                        ((((ins.ty_extra as Int) >> 16) & 65535) + d_off) & 65535, 0, ins.arg1 as Int
                     )
                 }
                 k += 1
@@ -432,7 +429,6 @@ pub pure fn merge_kir_modules_lto(
         discard merged.add_func(remapped)
         i += 1
     }
-    // Append remaining unresolved externs
     i = 0
     while i < len(ext_names) {
         let m_i = ext_mod[i] as Int
@@ -440,7 +436,14 @@ pub pure fn merge_kir_modules_lto(
         discard merged.add_func(mods[m_i].funcs[f_i])
         i += 1
     }
+    Ok((merged, resolved_externs))
+}
 
+pub pure fn merge_kir_modules_lto(
+    mods List[ir.KirModule],
+    opt_o3 Bool
+) Result[(ir.KirModule, Int), Text] {
+    let (merged, resolved_externs) = merge_kir_modules_raw(mods)?
     let tuning = opt.default_tuning(false, opt_o3)
     let (opt_m, _) = opt.run_opt_pipeline_tuned(merged, tuning, opt.empty_pgo())?
     Ok((opt_m, resolved_externs))
