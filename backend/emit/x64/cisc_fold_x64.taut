@@ -1,0 +1,513 @@
+// backend/emit/x64/cisc_fold_x64.taut — x86_64 CISC Memory-Operand Folding & Exact 16-GPR Liveness
+// Folds single-use `M_LOAD` / `M_RELOAD` feeding adjacent ALU/CMP instructions into native x86_64
+// CISC reg-mem and mem-imm instructions:
+//   - `add/sub/and/or/xor r64/32, [base + disp]` (`0x03 / 0x2b / 0x23 / 0x0b / 0x33`)
+//   - `cmp r64/32, [base + disp]` (`0x3b`) and `cmp [base + disp], r64/32` (`0x39`)
+//   - `cmp qword/dword ptr [base + disp], imm8/imm32` (`0x83 /7` or `0x81 /7`)
+// Soundness is enforced by exact inter-block 16-GPR physical register liveness (`x64_compute_gpr_live_out`)
+// so a load destination register is folded ONLY when provably dead after the consuming instruction!
+
+import target
+import target.x86_64
+import backend.mir
+
+pure fn x64_gpr_bit(raw Int) Int {
+    if raw >= 0 && raw < 16 { 1 << raw } else { 0 }
+}
+
+// Conservative physical 16-GPR `(use_mask, def_mask)` for a post-RA MIR instruction.
+pure fn x64_inst_gpr_use_def(inst mir.MirInst, ret_mask Int) (Int, Int) {
+    let op = inst.op as Int
+    let rd = inst.dst as Int
+    let rn = inst.src0 as Int
+    let rm = inst.src1 as Int
+    let a0 = inst.aux0 as Int
+
+    match op {
+        target.M_NOP | target.M_BARRIER | target.M_TRAP | target.M_JMP => (0, 0)
+        target.M_RET => (ret_mask, 0)
+        target.M_CALL => {
+            // Conservatively treat all SysV/Win64 integer arg regs as used, caller-saved as defined
+            (0x03cf, 0x0fc7)
+        }
+        target.M_CALL_INDIRECT => {
+            (0x03cf | x64_gpr_bit(rm), 0x0fc7)
+        }
+        target.M_TAILCALL => {
+            (0x03cf | x64_gpr_bit(rn) | x64_gpr_bit(rm), 0)
+        }
+        target.M_STORE => {
+            (x64_gpr_bit(rn) | x64_gpr_bit(rm), 0)
+        }
+        target.M_STORE_IDX => {
+            (x64_gpr_bit(rn) | x64_gpr_bit(rm) | x64_gpr_bit(a0), 0)
+        }
+        target.M_SPILL | mir.M_STACK_ARG_OUT | target.M_PINNED_SET => {
+            (x64_gpr_bit(rn), 0)
+        }
+        target.M_ATOMIC_STORE => {
+            (x64_gpr_bit(rn) | x64_gpr_bit(rm), 0)
+        }
+        target.M_BR_NZ | target.M_CMP_IMM_BR | target.M_SWITCH => {
+            (x64_gpr_bit(rn), 0)
+        }
+        target.M_CMP_BR => {
+            (x64_gpr_bit(rn) | x64_gpr_bit(rm), 0)
+        }
+        target.M_MOV_IMM | target.M_RELOAD | target.M_SLOT_ADDR | target.M_SYM_ADDR
+            | mir.M_STACK_ARG_IN | target.M_PINNED_GET => {
+            (0, x64_gpr_bit(rd))
+        }
+        target.M_SDIV | target.M_UDIV => {
+            (x64_gpr_bit(rn) | x64_gpr_bit(rm), x64_gpr_bit(rd) | x64_gpr_bit(0) | x64_gpr_bit(2))
+        }
+        target.M_SHL | target.M_LSHR | target.M_ASHR => {
+            (x64_gpr_bit(rn) | x64_gpr_bit(rm), x64_gpr_bit(rd) | x64_gpr_bit(1))
+        }
+        target.M_SELECT | target.M_MADD | target.M_ATOMIC_CAS => {
+            (x64_gpr_bit(rn) | x64_gpr_bit(rm) | x64_gpr_bit(a0), x64_gpr_bit(rd))
+        }
+        target.M_INTRIN => {
+            (x64_gpr_bit(rn) | x64_gpr_bit(rm), x64_gpr_bit(rd))
+        }
+        target.M_INTRIN3 => {
+            (x64_gpr_bit(rn) | x64_gpr_bit(rm) | x64_gpr_bit(a0), x64_gpr_bit(rd))
+        }
+        target.M_EXT_OP => {
+            // Conservative: external target op may read all operands and write rd
+            (0xffff, x64_gpr_bit(rd))
+        }
+        _ => {
+            (x64_gpr_bit(rn) | x64_gpr_bit(rm), x64_gpr_bit(rd))
+        }
+    }
+}
+
+pure fn x64_block_succs(f mir.MirFunc, b Int) List[Int32] {
+    let nb = len(f.blocks)
+    let blk = f.blocks[b]
+    let ic = blk.inst_count as Int
+    if ic <= 0 {
+        return if b + 1 < nb { [(b + 1) as Int32] } else { [] }
+    }
+    let term = f.insts[(blk.inst_start as Int) + ic - 1]
+    let op = term.op as Int
+    let a0 = term.aux0 as Int
+    let a1 = term.aux1 as Int
+    match op {
+        target.M_RET | target.M_TRAP | target.M_TAILCALL => []
+        target.M_JMP => {
+            if a0 >= 0 && a0 < nb { [a0 as Int32] } else { [] }
+        }
+        target.M_BR_NZ => {
+            var s List[Int32] = []
+            if a0 >= 0 && a0 < nb { s.push(a0 as Int32) }
+            if a1 >= 0 && a1 < nb && a1 != a0 { s.push(a1 as Int32) }
+            s
+        }
+        target.M_CMP_BR | target.M_CMP_IMM_BR => {
+            let t_bb = mir.cmp_br_bb(a0)
+            let f_bb = mir.cmp_br_bb(a1)
+            var s List[Int32] = []
+            if t_bb >= 0 && t_bb < nb { s.push(t_bb as Int32) }
+            if f_bb >= 0 && f_bb < nb && f_bb != t_bb { s.push(f_bb as Int32) }
+            s
+        }
+        target.M_SWITCH => {
+            var s List[Int32] = []
+            let def_bb = f.arg_pool[a0] as Int
+            if def_bb >= 0 && def_bb < nb { s.push(def_bb as Int32) }
+            var ci = 0
+            while ci < a1 {
+                let cbb = f.arg_pool[a0 + 2 + ci * 2] as Int
+                if cbb >= 0 && cbb < nb { s.push(cbb as Int32) }
+                ci += 1
+            }
+            s
+        }
+        _ => if b + 1 < nb { [(b + 1) as Int32] } else { [] }
+    }
+}
+
+// Exact inter-block 16-GPR backward liveness analysis (fails closed to `0xffff` if non-convergent).
+pure fn x64_ret_gpr_mask(f mir.MirFunc) Int {
+    if f.ret_count >= 2 { x64_gpr_bit(0) | x64_gpr_bit(2) } else if f.ret_count == 1 { x64_gpr_bit(0) } else { 0 }
+}
+
+pure fn x64_compute_gpr_live_out(f mir.MirFunc) List[Int32] {
+    let nb = len(f.blocks)
+    let ret_mask = x64_ret_gpr_mask(f)
+    var use_m = List.filled(nb, 0i32)
+    var def_m = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        var bu = 0
+        var bd = 0
+        var k = 0
+        while k < ic {
+            let (iu, id) = x64_inst_gpr_use_def(f.insts[st + k], ret_mask)
+            bu = bu | (iu & (~bd))
+            bd = bd | id
+            k += 1
+        }
+        use_m[b] = bu as Int32
+        def_m[b] = bd as Int32
+        b += 1
+    }
+
+    var live_in = List.filled(nb, 0i32)
+    var live_out = List.filled(nb, 0i32)
+    var changed = true
+    var iter = 0
+    while changed && iter < 16 {
+        changed = false
+        iter += 1
+        b = nb - 1
+        while b >= 0 {
+            let succs = x64_block_succs(f, b)
+            var lo = 0
+            var si = 0
+            while si < len(succs) {
+                lo = lo | (live_in[succs[si] as Int] as Int)
+                si += 1
+            }
+            let li = (use_m[b] as Int) | (lo & (~(def_m[b] as Int)))
+            if lo != (live_out[b] as Int) || li != (live_in[b] as Int) {
+                live_out[b] = lo as Int32
+                live_in[b] = li as Int32
+                changed = true
+            }
+            b -= 1
+        }
+    }
+    if changed {
+        // Fail closed: mark all 16 GPRs live on every block exit if fixpoint did not converge
+        return List.filled(nb, 65535i32)
+    }
+    live_out
+}
+
+// Sound check: is physical GPR `reg` (`0..15`) guaranteed DEAD immediately after instruction `k_after` in block `b`?
+pure fn x64_gpr_dead_after(f mir.MirFunc, b Int, k_after Int, reg Int, live_out List[Int32]) Bool {
+    if reg < 0 || reg >= 16 {
+        return false
+    }
+    let bit = 1 << reg
+    let blk = f.blocks[b]
+    let st = blk.inst_start as Int
+    let ic = blk.inst_count as Int
+    let ret_mask = x64_ret_gpr_mask(f)
+    var j = k_after + 1
+    while j < ic {
+        let (iu, id) = x64_inst_gpr_use_def(f.insts[st + j], ret_mask)
+        if (iu & bit) != 0 {
+            return false
+        }
+        if (id & bit) != 0 {
+            return true
+        }
+        j += 1
+    }
+    ((live_out[b] as Int) & bit) == 0
+}
+
+// Emit `op reg, [base + disp]` (`0x03=ADD, 0x2b=SUB, 0x23=AND, 0x0b=OR, 0x33=XOR, 0x3b=CMP`)
+// using the formally verified `x64_cisc_modrm_mem` / `x64_cisc_alu_rm_op` encoders!
+pub pure fn x64_emit_cisc_alu_rm(
+    inout code Bytes,
+    kind Int,
+    is64 Bool,
+    reg x86_64.X64Reg,
+    base x86_64.X64Reg,
+    disp Int
+) {
+    let k = if kind >= 0 && kind <= 5 { kind } else { 0 }
+    x64_emit_rex_rr(code, is64, reg, base)
+    code.push(x86_64.x64_cisc_alu_rm_op(k))
+    x64_emit_mem_disp(code, x64_lo(reg), base, disp)
+}
+
+// Emit `cmp [base + disp], reg` (`0x39 /r`)
+pub pure fn x64_emit_cisc_cmp_mr(
+    inout code Bytes,
+    is64 Bool,
+    base x86_64.X64Reg,
+    disp Int,
+    reg x86_64.X64Reg
+) {
+    x64_emit_rex_rr(code, is64, reg, base)
+    code.push(0x39u8)
+    x64_emit_mem_disp(code, x64_lo(reg), base, disp)
+}
+
+// Emit `cmp qword/dword ptr [base + disp], imm8/imm32` (`0x83 /7` or `0x81 /7`)
+pub pure fn x64_emit_cisc_cmp_mi(
+    inout code Bytes,
+    is64 Bool,
+    base x86_64.X64Reg,
+    disp Int,
+    imm Int
+) {
+    let fits8 = imm >= -128 && imm <= 127
+    x64_emit_rex_rr(code, is64, 0, base)
+    code.push(x86_64.x64_cisc_cmp_imm_op(fits8))
+    x64_emit_mem_disp(code, 7, base, disp)
+    if fits8 {
+        code.push((imm & 255) as UInt8)
+    } else {
+        code.push_u32_le(imm)
+    }
+}
+
+// Emit `Jcc/JMP` branch suffix shared by `M_CMP_BR` & `M_CMP_IMM_BR` after flags are set
+pure fn x64_emit_cmp_branch_tail(
+    inout code Bytes,
+    inout intra_fixups List[X64PatchSite],
+    b Int,
+    pred Int,
+    t_bb Int,
+    f_bb Int
+) {
+    if t_bb == b + 1 && f_bb != b + 1 {
+        code.push(0x0fu8)
+        code.push(x86_64.x64_icmp_jcc_op(mir.invert_icmp_pred(pred)))
+        let d_off = code.len()
+        code.push_u32_le(0)
+        intra_fixups.push(X64PatchSite {
+                disp_off = d_off,
+                next_pc = code.len(),
+                kind = X64_FIX_JNE,
+                target = f_bb,
+        })
+    } else {
+        code.push(0x0fu8)
+        code.push(x86_64.x64_icmp_jcc_op(pred))
+        let d_off = code.len()
+        code.push_u32_le(0)
+        intra_fixups.push(X64PatchSite {
+                disp_off = d_off,
+                next_pc = code.len(),
+                kind = X64_FIX_JNE,
+                target = t_bb,
+        })
+        if f_bb != b + 1 {
+            code.push(0xe9u8)
+            let f_off = code.len()
+            code.push_u32_le(0)
+            intra_fixups.push(X64PatchSite {
+                    disp_off = f_off,
+                    next_pc = code.len(),
+                    kind = X64_FIX_JMP,
+                    target = f_bb,
+            })
+        }
+    }
+}
+
+// Attempt to fold an integer 4B/8B load `(ld_dst = [ld_base + ld_disp])` at `st + k` with the
+// immediately following ALU or CMP instruction at `st + k + 1` (and optional `M_SELECT` at `st + k + 2`).
+// Returns number of MIR instructions consumed (`0` if not folded, `2` for Load+ALU/CMP, `3` for Load+CMP+Select).
+pure fn x64_try_fold_load_cisc(
+    inout code Bytes,
+    inout intra_fixups List[X64PatchSite],
+    f mir.MirFunc,
+    b Int,
+    st Int,
+    ic Int,
+    k Int,
+    ld_dst Int,
+    ld_base Int,
+    ld_disp Int,
+    ld_sz Int,
+    live_out List[Int32],
+    inout has_ovf_trap Bool,
+    ovf_trap_bb Int,
+    cold_traps Bool
+) Int {
+    if k + 1 >= ic || ld_dst < 0 || ld_dst >= 16 || ld_base < 0 || ld_base >= 16 || (ld_sz != 4 && ld_sz != 8) {
+        return 0
+    }
+    let nxt = f.insts[st + k + 1]
+    let nop = nxt.op as Int
+    let n_rd = nxt.dst as Int
+    let n_rn = nxt.src0 as Int
+    let n_rm = nxt.src1 as Int
+    let na0 = nxt.aux0 as Int
+    let na1 = nxt.aux1 as Int
+    let base_r = x64_clamp(ld_base)
+
+    // 1. Fold `M_LOAD/M_RELOAD` + `M_ADD/M_ADD_OVF/M_SUB/M_SUB_OVF/M_AND/M_OR/M_XOR` -> `op r, [base+disp]`
+    if nop == target.M_ADD
+        || nop == target.M_ADD_OVF
+        || nop == target.M_SUB
+        || nop == target.M_SUB_OVF
+        || nop == target.M_AND
+        || nop == target.M_OR
+        || nop == target.M_XOR
+    {
+        let is64 = na0 != 32
+        if (is64 && ld_sz != 8) || (!is64 && ld_sz != 4) {
+            return 0
+        }
+        if n_rd < 0 || n_rd >= 16 || n_rn < 0 || n_rn >= 16 || n_rm < 0 || n_rm >= 16 {
+            return 0
+        }
+        let is_comm = nop != target.M_SUB && nop != target.M_SUB_OVF
+        var other = -1
+        if n_rm == ld_dst && n_rn != ld_dst {
+            other = n_rn
+        } else if is_comm && n_rn == ld_dst && n_rm != ld_dst {
+            other = n_rm
+        } else {
+            return 0
+        }
+        // Soundness: `ld_dst` must be overwritten by `n_rd` or provably dead after `k + 1`!
+        if n_rd != ld_dst && !x64_gpr_dead_after(f, b, k + 1, ld_dst, live_out) {
+            return 0
+        }
+        // Avoid clobbering `ld_base` if we must copy `other -> n_rd` before reading `[ld_base + ld_disp]`
+        if n_rd != other && n_rd == ld_base {
+            return 0
+        }
+        let dst_r = x64_clamp(n_rd)
+        let oth_r = x64_clamp(other)
+        if dst_r != oth_r {
+            x64_mov_rr64(code, dst_r, oth_r)
+        }
+        let alu_kind = match nop {
+            target.M_ADD | target.M_ADD_OVF => 0
+            target.M_SUB | target.M_SUB_OVF => 1
+            target.M_AND => 2
+            target.M_OR => 3
+            _ => 4 // M_XOR
+        }
+        x64_emit_cisc_alu_rm(code, alu_kind, is64, dst_r, base_r, ld_disp)
+        if nop == target.M_ADD_OVF || nop == target.M_SUB_OVF {
+            x64_emit_ovf_check(code, intra_fixups, has_ovf_trap, ovf_trap_bb, cold_traps)
+        }
+        return 2
+    }
+
+    // 2. Fold `M_LOAD/M_RELOAD` + `M_CMP_BR` -> `cmp r, [base+disp]` (0x3b) or `cmp [base+disp], r` (0x39) + `jcc`
+    if nop == target.M_CMP_BR {
+        let is64 = mir.cmp_br_meta(na1) != 32
+        if (is64 && ld_sz != 8) || (!is64 && ld_sz != 4) {
+            return 0
+        }
+        if n_rn < 0 || n_rn >= 16 || n_rm < 0 || n_rm >= 16 || n_rn == n_rm {
+            return 0
+        }
+        if n_rn != ld_dst && n_rm != ld_dst {
+            return 0
+        }
+        if !x64_gpr_dead_after(f, b, k + 1, ld_dst, live_out) {
+            return 0
+        }
+        if n_rm == ld_dst {
+            x64_emit_cisc_alu_rm(code, 5, is64, x64_clamp(n_rn), base_r, ld_disp)
+        } else {
+            x64_emit_cisc_cmp_mr(code, is64, base_r, ld_disp, x64_clamp(n_rm))
+        }
+        x64_emit_cmp_branch_tail(code, intra_fixups, b, mir.cmp_br_meta(na0), mir.cmp_br_bb(na0), mir.cmp_br_bb(na1))
+        return 2
+    }
+
+    // 3. Fold `M_LOAD/M_RELOAD` + `M_CMP_IMM_BR` -> `cmp qword ptr [base+disp], imm8/imm32` (0x83/0x81 /7) + `jcc`
+    if nop == target.M_CMP_IMM_BR {
+        if ld_sz != 8 || n_rn != ld_dst {
+            return 0
+        }
+        if !x64_gpr_dead_after(f, b, k + 1, ld_dst, live_out) {
+            return 0
+        }
+        x64_emit_cisc_cmp_mi(code, true, base_r, ld_disp, mir.cmp_imm_val(na1))
+        x64_emit_cmp_branch_tail(code, intra_fixups, b, mir.cmp_br_meta(na0), mir.cmp_br_bb(na0), mir.cmp_br_bb(na1))
+        return 2
+    }
+
+    // 4. Fold `M_LOAD/M_RELOAD` + `M_ICMP_SET` (+ optional `M_SELECT` cmovcc) -> `cmp [mem], imm/reg` or `cmp reg, [mem]`
+    if nop == target.M_ICMP_SET {
+        let is64 = (na1 & 255) != 32
+        if (is64 && ld_sz != 8) || (!is64 && ld_sz != 4) {
+            return 0
+        }
+        if n_rd < 0 || n_rd >= 16 {
+            return 0
+        }
+        let fuse_sel = mir.can_fuse_icmp_select(f, st, ic, k + 1)
+            && (f.insts[st + k + 2].dst as Int) < target.FPR_REG_BASE
+        // Check `ld_dst` dead: if fusing with M_SELECT, ensure M_SELECT doesn't read `ld_dst` as a data value
+        // and `ld_dst` is dead after `k + 2` (or overwritten by M_SELECT's dst).
+        if fuse_sel {
+            let s_ins = f.insts[st + k + 2]
+            let s_rd = s_ins.dst as Int
+            let s_rt = s_ins.src0 as Int
+            let s_rf = s_ins.src1 as Int
+            if s_rt == ld_dst || s_rf == ld_dst {
+                return 0
+            }
+            if s_rd != ld_dst && !x64_gpr_dead_after(f, b, k + 2, ld_dst, live_out) {
+                return 0
+            }
+        } else if n_rd != ld_dst && !x64_gpr_dead_after(f, b, k + 1, ld_dst, live_out) {
+            return 0
+        }
+
+        let pred = if n_rm < 0 { na0 & 255 } else { na0 }
+        if n_rm < 0 {
+            if n_rn != ld_dst {
+                return 0
+            }
+            x64_emit_cisc_cmp_mi(code, is64, base_r, ld_disp, na0 >> 8)
+        } else {
+            if n_rn < 0 || n_rn >= 16 || n_rm < 0 || n_rm >= 16 || n_rn == n_rm {
+                return 0
+            }
+            if n_rm == ld_dst {
+                x64_emit_cisc_alu_rm(code, 5, is64, x64_clamp(n_rn), base_r, ld_disp)
+            } else if n_rn == ld_dst {
+                x64_emit_cisc_cmp_mr(code, is64, base_r, ld_disp, x64_clamp(n_rm))
+            } else {
+                return 0
+            }
+        }
+
+        if fuse_sel {
+            let s_ins = f.insts[st + k + 2]
+            let s_rd = x64_clamp(s_ins.dst as Int)
+            let s_rt = x64_clamp(s_ins.src0 as Int)
+            let s_rf = x64_clamp(s_ins.src1 as Int)
+            if s_rd == s_rt {
+                x64_emit_rex_rr(code, true, s_rd, s_rf)
+                code.push(0x0fu8)
+                code.push(x86_64.x64_icmp_cmovcc_op(mir.invert_icmp_pred(pred)))
+                code.push(x86_64.x64_modrm(3, x64_lo(s_rd), x64_lo(s_rf)))
+            } else {
+                if s_rd != s_rf {
+                    x64_mov_rr64(code, s_rd, s_rf)
+                }
+                x64_emit_rex_rr(code, true, s_rd, s_rt)
+                code.push(0x0fu8)
+                code.push(x86_64.x64_icmp_cmovcc_op(pred))
+                code.push(x86_64.x64_modrm(3, x64_lo(s_rd), x64_lo(s_rt)))
+            }
+            return 3
+        }
+        // setcc r10b; movzx n_rd, r10b (zero RAX clobber!)
+        let rd_c = x64_clamp(n_rd)
+        code.push(x86_64.x64_rex(0, 0, 0, 1))
+        code.push(0x0fu8)
+        code.push(x86_64.x64_icmp_setcc_op(pred))
+        code.push(0xc2u8)
+        x64_emit_rex_rr(code, false, rd_c, 10)
+        code.push(0x0fu8)
+        code.push(0xb6u8)
+        code.push(x86_64.x64_modrm(3, x64_lo(rd_c), 2))
+        return 2
+    }
+
+    0
+}

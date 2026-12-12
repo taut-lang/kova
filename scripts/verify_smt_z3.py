@@ -97,6 +97,142 @@ ret_zero():
 }
 """,
     ),
+    (
+        "tv_05_bitcast_ptr_alias",
+        "bc_alias",
+        "-O2",
+        """module "tv_bc_alias"
+fn @bc_alias() -> (i64) cc(c) {
+entry():
+    %s = stack_slot.ptr<as0> 8, align 8
+    %z = const.i64 0
+    store %s, %z, align 8
+    %iv = bitcast.i64 %s
+    %p = bitcast.ptr<as0> %iv
+    %v = const.i64 12345
+    store %p, %v, align 8
+    %r = load.i64 %s, align 8
+    ret %r
+}
+""",
+    ),
+    (
+        "tv_06_switch_chain_merge",
+        "sw_merge",
+        "-O2",
+        """module "tv_sw_merge"
+fn @sw_merge(i64) -> (i64) cc(c) {
+entry(i64 %k):
+    switch %k, def1(), [0 => c0(), 1 => c1()]
+def1():
+    switch %k, def2(), [2 => c2(), 3 => c3()]
+c0():
+    %r0 = const.i64 10
+    ret %r0
+c1():
+    %r1 = const.i64 20
+    ret %r1
+c2():
+    %r2 = const.i64 30
+    ret %r2
+c3():
+    %r3 = const.i64 40
+    ret %r3
+def2():
+    %rd = const.i64 99
+    ret %rd
+}
+""",
+    ),
+    (
+        "tv_07_narrow_store_load_fwd",
+        "narrow_mem",
+        "-O2",
+        """module "tv_narrow_mem"
+fn @narrow_mem(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %v):
+    %b0 = trunc.i8 %v
+    %c8 = const.i64 8
+    %hi = lshr.i64 %v, %c8
+    %b1 = trunc.i8 %hi
+    %c1 = const.i64 1
+    %p1 = ptr_add.ptr<as0> %p, %c1
+    store %p, %b0, align 1
+    store %p1, %b1, align 1
+    %r0 = load.i8 %p, align 1
+    %r1 = load.i8 %p1, align 1
+    %z0 = zext.i64 %r0
+    %z1 = zext.i64 %r1
+    %s1 = shl.i64 %z1, %c8
+    %res = or.i64 %z0, %s1
+    ret %res
+}
+""",
+    ),
+]
+
+PAIR_TV_CASES = [
+    (
+        "tv_08_narrow_load_store_fusion_pair",
+        "fuse_u16",
+        False,
+        """module "tv_fuse_b"
+fn @fuse_u16(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %v):
+    %b0 = trunc.i8 %v
+    %c8 = const.i64 8
+    %hi = lshr.i64 %v, %c8
+    %b1 = trunc.i8 %hi
+    %c1 = const.i64 1
+    %p1 = ptr_add.ptr<as0> %p, %c1
+    store %p, %b0, align 1
+    store %p1, %b1, align 1
+    %r0 = load.i8 %p, align 1
+    %r1 = load.i8 %p1, align 1
+    %z0 = zext.i64 %r0
+    %z1 = zext.i64 %r1
+    %s1 = shl.i64 %z1, %c8
+    %res = or.i64 %z0, %s1
+    ret %res
+}
+""",
+        """module "tv_fuse_a"
+fn @fuse_u16(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %v):
+    %w = trunc.i16 %v
+    store %p, %w, align 2
+    %r = load.i16 %p, align 2
+    %res = zext.i64 %r
+    ret %res
+}
+""",
+    ),
+    (
+        "tv_09_neg_ctrl_bitcast_miscompile",
+        "bc_alias",
+        True,
+        """module "tv_bc_neg_b"
+fn @bc_alias() -> (i64) cc(c) {
+entry():
+    %s = stack_slot.ptr<as0> 8, align 8
+    %z = const.i64 0
+    store %s, %z, align 8
+    %iv = bitcast.i64 %s
+    %p = bitcast.ptr<as0> %iv
+    %v = const.i64 12345
+    store %p, %v, align 8
+    %r = load.i64 %s, align 8
+    ret %r
+}
+""",
+        """module "tv_bc_neg_a"
+fn @bc_alias() -> (i64) cc(c) {
+entry():
+    %z = const.i64 0
+    ret %z
+}
+""",
+    ),
 ]
 
 
@@ -164,6 +300,28 @@ def main() -> int:
                 return 2
             run_z3(z3, smt_path, expect_sat=False)
             print(f"  [Alive2 TV] {name:<40} -> PROVED 2^64 (unsat)")
+            total += 1
+
+        # Part 2b: Direct pair Alive2 TV (narrow load/store fusion + OP_BITCAST negative control!)
+        for name, fn_name, expect_sat, b_src, a_src in PAIR_TV_CASES:
+            b_path = os.path.join(tmp, f"{name}_before.kir")
+            a_path = os.path.join(tmp, f"{name}_after.kir")
+            smt_path = os.path.join(tmp, f"{name}.smt2")
+            with open(b_path, "w", encoding="utf-8") as f:
+                f.write(b_src)
+            with open(a_path, "w", encoding="utf-8") as f:
+                f.write(a_src)
+            eq_p = subprocess.run(
+                [kova, "verify-equiv", b_path, a_path, "--fn", fn_name, "--out", smt_path],
+                capture_output=True,
+                text=True,
+            )
+            if eq_p.returncode != 0:
+                print(f"FAIL verify-equiv {name}:\n{eq_p.stderr or eq_p.stdout}", file=sys.stderr)
+                return 2
+            run_z3(z3, smt_path, expect_sat=expect_sat)
+            tag = "NEG-CTRL REFUTED (sat)" if expect_sat else "PROVED 2^64 (unsat)"
+            print(f"  [Alive2 TV] {name:<40} -> {tag}")
             total += 1
 
         # Part 3: Live Alive2 Negative Control (corrupted caller heap store MUST return `sat`!)

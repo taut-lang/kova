@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""scripts/test_wasm_spec_and_spirv.py — Wasm Core Spec Runtime Suite (wasmtime) & GPU Shader Validation
+"""scripts/test_wasm_spec_and_spirv.py — Wasm 2.0/3.0 Spec Runtime Suite (wasmtime + pure-Taut wasmvm) & GPU Validation
 
-Verifies Kova's Ring-2 targets against real external industry runtimes/compilers:
-  1. WebAssembly (`wasm32`): Compiles 30+ Wasm Core Spec edge-case functions (i64 arithmetic,
-     INT64_MIN/MAX wrapping, bitwise/shifts, signed/unsigned div/rem, all icmp predicates,
-     select, loops, multi-block diamonds, recursion, linear memory load/store, IEEE-754 f64,
-     and v128 SIMD) -> executes every function LIVE in `wasmtime` and asserts 100% exact
-     parity against Kova's KIR interpreter oracle!
+Verifies Kova's Ring-2 targets against real external runtimes AND the pure-Taut WasmVM closed loop:
+  1. WebAssembly (`wasm32`, Wasm 2.0/3.0): Compiles 55+ Wasm Core + Wasm 2.0/3.0 edge-case functions
+     (i64 arithmetic, INT64_MIN/MAX wrapping, bitwise/shifts, signed/unsigned div/rem, all icmp predicates,
+     select, loops, recursion, linear memory load/store, full IEEE-754 f32/f64 arithmetic/fcmp/casts/bitcast/
+     intrinsics, native Wasm 2.0 sign-extension `extend8_s/16_s/32_s`, Wasm 3.0 `return_call` (0x12) deep
+     mutual tail-recursion, Wasm 2.0 SIMD128 `0xFD` (`v128` locals, load/store, i32x4/i64x2/f32x4/f64x2,
+     bitselect, reductions), and bit-manipulation intrinsics) -> validates & executes EVERY function LIVE
+     in BOTH `wasmtime` AND `/Users/lijie/source/taut-lang/wasmvm/bin/wasmvm` (when present)!
   2. GPU SPIR-V (`spirv`): Emits binary SPIR-V 1.3 compute shader, validates binary header
      (magic 0x07230203, version, bound, OpCapability/OpEntryPoint), and runs `spirv-val` if installed.
-  3. Apple Metal (`msl`): Emits Metal Shading Language kernel and compiles it LIVE via
+  3. Apple Metal (`msl`), WGSL, CUDA: Emits GPU shaders and compiles MSL LIVE via
      `xcrun -sdk macosx metal -c` when running on macOS!
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import shutil
@@ -192,6 +195,229 @@ entry(i64 %a, i64 %b):
     %sum = add.wrap.i64 %v0, %v1
     ret %sum
 }
+
+// --- Wasm 2.0/3.0 Extensions ---
+
+// f32 scalar arithmetic, fext/ftrunc, fcmp, uitofp/fptoui, bitcast f32<->i32
+fn @w_f32_full(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %fa = sitofp.f32 %a
+    %fb = uitofp.f32 %b
+    %sum = fadd.f32 %fa, %fb
+    %dif = fsub.f32 %fa, %fb
+    %neg = fneg.f32 %dif
+    %prod = fmul.f32 %sum, %neg
+    %d64 = fext.f64 %prod
+    %r32 = ftrunc.f32 %d64
+    %bits = bitcast.i32 %r32
+    %rt = bitcast.f32 %bits
+    %lt = fcmp.olt %fa, %fb
+    %z = const.i64 0
+    %bonus = const.i64 100
+    %bval = select.i64 %lt, %bonus, %z
+    %ival = fptosi.i64 %rt
+    %out = add.wrap.i64 %ival, %bval
+    ret %out
+}
+
+// IEEE-754 f64 intrinsics (fsqrt, fabs, ffloor, fceil, fmin, fmax, fma) + bitcast f64<->i64
+fn @w_f64_intrins(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %fa = sitofp.f64 %a
+    %fb = sitofp.f64 %b
+    %abs_a = intrin.fabs.f64 %fa
+    %sq = intrin.fsqrt.f64 %abs_a
+    %fl = intrin.ffloor.f64 %sq
+    %ce = intrin.fceil.f64 %sq
+    %mn = intrin.fmin.f64 %fl, %fb
+    %mx = intrin.fmax.f64 %ce, %fb
+    %c2 = const.i64 2
+    %f2 = sitofp.f64 %c2
+    %acc = intrin.fma.f64 %mx, %f2, %mn
+    %bits = bitcast.i64 %acc
+    %rt = bitcast.f64 %bits
+    %out = fptosi.i64 %rt
+    ret %out
+}
+
+// Wasm 2.0 native sign-extension instructions: i32.extend8_s (0xc0), i32.extend16_s (0xc1),
+// i64.extend8_s (0xc2), i64.extend16_s (0xc3), i64.extend32_s (0xc4)
+fn @w_sext_native(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %b8 = trunc.i8 %x
+    %b16 = trunc.i16 %x
+    %b32 = trunc.i32 %x
+    %s8_32 = sext.i32 %b8
+    %s16_32 = sext.i32 %b16
+    %s8_64 = sext.i64 %b8
+    %s16_64 = sext.i64 %b16
+    %s32_64 = sext.i64 %b32
+    %p1 = sext.i64 %s8_32
+    %p2 = sext.i64 %s16_32
+    %t1 = add.wrap.i64 %s8_64, %s16_64
+    %t2 = add.wrap.i64 %t1, %s32_64
+    %t3 = add.wrap.i64 %t2, %p1
+    %t4 = add.wrap.i64 %t3, %p2
+    ret %t4
+}
+
+// Wasm bit-manipulation intrinsics: clz, ctz, popcnt, rotl, rotr
+fn @w_bit_intrins(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %r):
+    %lz = intrin.clz.i64 %x
+    %tz = intrin.ctz.i64 %x
+    %pc = intrin.popcnt.i64 %x
+    %rl = intrin.rotl.i64 %x, %r
+    %rr = intrin.rotr.i64 %rl, %r
+    %c1 = add.wrap.i64 %lz, %tz
+    %c2 = add.wrap.i64 %c1, %pc
+    %c3 = add.wrap.i64 %c2, %rr
+    ret %c3
+}
+
+// Wasm 3.0 native `return_call` (0x12) via mutual tail-recursion (N=5000 proves O(1) call stack!)
+fn @w_tail_even(i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %acc):
+    %z = const.i64 0
+    %c = icmp.sle %n, %z
+    br %c, done(), step()
+done():
+    ret %acc
+step():
+    %one = const.i64 1
+    %n1 = sub.wrap.i64 %n, %one
+    %acc1 = add.wrap.i64 %acc, %one
+    tailcall @w_tail_odd(%n1, %acc1)
+}
+
+fn @w_tail_odd(i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %acc):
+    %z = const.i64 0
+    %c = icmp.sle %n, %z
+    br %c, done(), step()
+done():
+    %c10 = const.i64 10
+    %out = add.wrap.i64 %acc, %c10
+    ret %out
+step():
+    %one = const.i64 1
+    %n1 = sub.wrap.i64 %n, %one
+    %acc1 = add.wrap.i64 %acc, %one
+    tailcall @w_tail_even(%n1, %acc1)
+}
+
+// Wasm 2.0 SIMD128 (`0xFD` prefix + `0x7b` v128 locals): i32x4 splat/add/sub/mul/and/or/xor/min/max/
+// cmp/bitselect/v128.store/v128.load/extract_lane/reduce_add_i32
+fn @w_simd_i32x4(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %a32 = trunc.i32 %a
+    %b32 = trunc.i32 %b
+    %va = v128.splat.i32 %a32
+    %vb = v128.splat.i32 %b32
+    %vadd = v128.add.i32 %va, %vb
+    %vsub = intrin.v128_sub_i32.v128 %vadd, %vb
+    %vmul = v128.mul.i32 %vsub, %vb
+    %vxor = intrin.v128_xor.v128 %vmul, %va
+    %vxor2 = intrin.v128_xor.v128 %vxor, %va
+    %vmin = intrin.v128_smin_i32.v128 %vxor2, %vadd
+    %vmax = intrin.v128_smax_i32.v128 %vxor2, %vadd
+    %vgt = intrin.v128_cmpgt_i32.v128 %vmax, %vmin
+    %vsel = intrin.v128_bitselect.v128 %vgt, %vmax, %vmin
+    %slot = stack_slot.noescape.ptr<as0> 16, align 16
+    intrin.v128_store %slot, %vsel
+    %vld = intrin.v128_load.v128 %slot
+    %lane2 = v128.extract.i32 %vld, 2
+    %red = intrin.v128_reduce_add_i32.i32 %vld
+    %l64 = sext.i64 %lane2
+    %r64 = sext.i64 %red
+    %out = add.wrap.i64 %l64, %r64
+    ret %out
+}
+
+// Wasm 2.0 SIMD128 f64x2 + i64x2: splat_f64, add_f64, sub_f64, mul_f64, load/store, reduce_add_f64, add_i64
+fn @w_simd_f64x2(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %fa = sitofp.f64 %a
+    %fb = sitofp.f64 %b
+    %va = intrin.v128_splat_f64.v128 %fa
+    %vb = intrin.v128_splat_f64.v128 %fb
+    %vsum = intrin.v128_add_f64.v128 %va, %vb
+    %vdif = intrin.v128_sub_f64.v128 %vsum, %vb
+    %vprd = intrin.v128_mul_f64.v128 %vdif, %vb
+    %slot = stack_slot.noescape.ptr<as0> 16, align 16
+    intrin.v128_store %slot, %vprd
+    %vld = intrin.v128_load.v128 %slot
+    %red = intrin.v128_reduce_add_f64.f64 %vld
+    %out = fptosi.i64 %red
+    ret %out
+}
+
+// Wasm 2.0 SIMD128 f32x4: load 4x f32 from stack -> v128.add.f32 -> v128_mul_f32 -> store -> read back
+fn @w_simd_f32x4(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %fa = sitofp.f32 %a
+    %fb = sitofp.f32 %b
+    %ia = bitcast.i32 %fa
+    %ib = bitcast.i32 %fb
+    %va = v128.splat.i32 %ia
+    %vb = v128.splat.i32 %ib
+    %vadd = v128.add.f32 %va, %vb
+    %vmul = intrin.v128_mul_f32.v128 %vadd, %vb
+    %e0 = v128.extract.i32 %vmul, 0
+    %f0 = bitcast.f32 %e0
+    %out = fptosi.i64 %f0
+    ret %out
+}
+
+// Wasm 2.0 SIMD128 i64x2 add via memory roundtrip
+fn @w_simd_i64x2(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %s1 = stack_slot.noescape.ptr<as0> 16, align 16
+    %s2 = stack_slot.noescape.ptr<as0> 16, align 16
+    %c8 = const.i64 8
+    store %s1, %a
+    %s1_hi = ptr_add.ptr<as0> %s1, %c8
+    store %s1_hi, %b
+    store %s2, %b
+    %s2_hi = ptr_add.ptr<as0> %s2, %c8
+    store %s2_hi, %a
+    %v1 = intrin.v128_load.v128 %s1
+    %v2 = intrin.v128_load.v128 %s2
+    %vs = intrin.v128_add_i64.v128 %v1, %v2
+    intrin.v128_store %s1, %vs
+    %lo = load.i64 %s1
+    %hi = load.i64 %s1_hi
+    %out = add.wrap.i64 %lo, %hi
+    ret %out
+}
+
+// Wasm 2.0 Bulk Memory (`memory.fill` + `memory.copy`) + SIMD128 `v128_and`/`v128_or`/`cmpeq`/`reduce_smin`/`smax`
+fn @w_bulk_and_simd_extra(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %buf1 = stack_slot.noescape.ptr<as0> 16, align 16
+    %buf2 = stack_slot.noescape.ptr<as0> 16, align 16
+    %c16 = const.i64 16
+    %fill = const.i32 7
+    intrin.memset %buf1, %fill, %c16
+    intrin.memcpy %buf2, %buf1, %c16
+    %b0 = load.i8 %buf2
+    %b0_64 = zext.i64 %b0
+    %a32 = trunc.i32 %a
+    %b32 = trunc.i32 %b
+    %va = v128.splat.i32 %a32
+    %vb = v128.splat.i32 %b32
+    %vand = intrin.v128_and.v128 %va, %vb
+    %vor = intrin.v128_or.v128 %va, %vb
+    %veq = intrin.v128_cmpeq_i32.v128 %va, %vb
+    %vsel = intrin.v128_bitselect.v128 %veq, %vand, %vor
+    %rmin = intrin.v128_reduce_smin_i32.i32 %vsel
+    %rmax = intrin.v128_reduce_smax_i32.i32 %vsel
+    %m1 = sext.i64 %rmin
+    %m2 = sext.i64 %rmax
+    %s1 = add.wrap.i64 %m1, %m2
+    %out = add.wrap.i64 %s1, %b0_64
+    ret %out
+}
 """
 
 GPU_KERNEL_KIR = """module "gpu_vec_add"
@@ -210,6 +436,19 @@ entry(ptr<as0> %a, ptr<as0> %b, ptr<as0> %out, i64 %idx):
     ret %sum
 }
 """
+
+
+def sext_n(x: int, bits: int) -> int:
+    m = (1 << bits) - 1
+    v = x & m
+    if v >= (1 << (bits - 1)):
+        v -= 1 << bits
+    return v
+
+
+def exp_sext_native(x: int) -> int:
+    return 2 * sext_n(x, 8) + 2 * sext_n(x, 16) + sext_n(x, 32)
+
 
 WASM_TESTS: list[tuple[str, list[int], int]] = [
     ("w_add_wrap", [123456789, 987654321], 1111111110),
@@ -230,7 +469,7 @@ WASM_TESTS: list[tuple[str, list[int], int]] = [
     ("w_urem", [-1, 10], 5),
     ("w_bitwise", [0x0F0F0F0F, 0x00FF00FF], 0x0FF00FF0),
     ("w_bitwise", [-1, 0], -1),
-    ("w_shifts", [-16, 2], (-16 & ((1 << 64) - 1)) ^ (-4) if False else ((-16 << 2) & ((1 << 64) - 1)) >> 2 ^ (-4)),
+    ("w_shifts", [-16, 2], (((-16 << 2) & ((1 << 64) - 1)) >> 2) ^ (-4)),
     ("w_shifts", [0x12345678, 4], 0x12345678 ^ 0x01234567),
     ("w_icmp_suite", [5, 5], 1 | 8),
     ("w_icmp_suite", [-1, 1], 2 | 4 | 8 | 32),
@@ -248,39 +487,135 @@ WASM_TESTS: list[tuple[str, list[int], int]] = [
     ("w_fp_math", [100, 4], 2600),
     ("w_stack_mem", [1234, 5678], 6912),
     ("w_stack_mem", [-999, 1000], 1),
+    # Wasm 2.0/3.0 f32 + f64 intrinsics + bitcast
+    ("w_f32_full", [3, 5], 116),       # (3+5)*(-(3-5)) = 16 + bonus 100 (3 < 5)
+    ("w_f32_full", [10, 4], -84),      # (10+4)*(-(10-4)) = -84 + bonus 0
+    ("w_f64_intrins", [-25, 4], 14),   # sqrt(25)=5, min(5,4)=4, max(5,4)=5, fma(5,2,4)=14
+    ("w_f64_intrins", [-10, 2], 10),   # sqrt(10)=3.162 -> fl=3, ce=4 -> min(3,2)=2, max(4,2)=4 -> 4*2+2=10
+    # Wasm 2.0 native sign-extension ops (`0xc0..0xc4`)
+    ("w_sext_native", [0x80], exp_sext_native(0x80)),
+    ("w_sext_native", [0xFF80], exp_sext_native(0xFF80)),
+    ("w_sext_native", [0x800000FF], exp_sext_native(0x800000FF)),
+    ("w_sext_native", [127], exp_sext_native(127)),
+    # Bit-manipulation intrinsics (`clz`, `ctz`, `popcnt`, `rotl`, `rotr`)
+    ("w_bit_intrins", [0x80, 7], 56 + 7 + 1 + 0x80),
+    ("w_bit_intrins", [1, 13], 63 + 0 + 1 + 1),
+    # Wasm 3.0 `return_call` (0x12) mutual tail-recursion (depth 5000 = O(1) stack!)
+    ("w_tail_even", [0, 7], 7),
+    ("w_tail_even", [1, 7], 18),
+    ("w_tail_even", [5000, 0], 5000),
+    ("w_tail_even", [5001, 0], 5011),
+    # Wasm 2.0 SIMD128 (`0xFD` prefix + `0x7b` v128 locals)
+    ("w_simd_i32x4", [7, 5], 35 * 5),          # max(35, 12)=35 -> lane2=35 + reduce=140 -> 175
+    ("w_simd_i32x4", [-3, 2], (-1) * 5),       # a*b=-6, a+b=-1 -> max=-1 -> -1 + -4 = -5
+    ("w_simd_f64x2", [6, 7], 84),              # 2 lanes of (6*7)=42 -> reduce=84
+    ("w_simd_f64x2", [-9, 4], -72),            # 2 lanes of (-36) -> reduce=-72
+    ("w_simd_f32x4", [3, 4], 28),              # (3+4)*4 = 28
+    ("w_simd_i64x2", [100, 250], 700),         # [100+250, 250+100] -> 350+350 = 700
+    ("w_simd_i64x2", [-50, 125], 150),         # [75, 75] -> 150
+    # Wasm 2.0 Bulk Memory (`memory.fill`/`memory.copy`) + extra SIMD128 (`and`/`or`/`cmpeq`/`reduce_smin`/`smax`)
+    ("w_bulk_and_simd_extra", [0x0F, 0x33], 2 * (0x0F | 0x33) + 7),
+    ("w_bulk_and_simd_extra", [42, 42], 2 * 42 + 7),
 ]
+
+
+def norm_s64(v: int) -> int:
+    return ((v + (1 << 63)) % (1 << 64)) - (1 << 63)
+
+
+def find_wasmvm(cli_path: str | None) -> str | None:
+    if cli_path:
+        return cli_path if os.path.isfile(cli_path) else None
+    candidates = [
+        "/Users/lijie/source/taut-lang/wasmvm/bin/wasmvm",
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "wasmvm", "bin", "wasmvm")),
+        shutil.which("wasmvm") or "",
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kova", default=os.path.expanduser("~/.local/bin/kova"))
+    ap.add_argument("--wasmvm", default=None, help="Path to pure-Taut wasmvm binary (auto-detected if omitted)")
     args = ap.parse_args()
 
     wasmtime = shutil.which("wasmtime")
     if not wasmtime:
         print("ERR: wasmtime not found on PATH", file=sys.stderr)
         return 1
+    wasmvm = find_wasmvm(args.wasmvm)
 
     with tempfile.TemporaryDirectory(prefix="kova_wasm_gpu_") as tmp:
-        # 1. Wasm Core Spec execution in live wasmtime!
+        # 1. Wasm 2.0/3.0 compilation & opcode presence audit
         wkir = os.path.join(tmp, "wasm_spec.kir")
         wasm_out = os.path.join(tmp, "wasm_spec.wasm")
         with open(wkir, "w", encoding="utf-8") as f:
             f.write(WASM_SPEC_KIR)
         run_cmd([args.kova, "compile", wkir, "wasm32", wasm_out, "-O2"])
 
+        wasm_bytes = open(wasm_out, "rb").read()
+        if wasm_bytes[:8] != b"\x00asm\x01\x00\x00\x00":
+            raise RuntimeError(f"Invalid Wasm header: {wasm_bytes[:8]!r}")
+        for tag_name, needle in [
+            ("v128 local valtype (0x7b)", b"\x7b"),
+            ("SIMD128 prefix (0xfd)", b"\xfd"),
+            ("Wasm 3.0 return_call (0x12)", b"\x12"),
+            ("Wasm 2.0 i64.extend8_s (0xc2)", b"\xc2"),
+            ("Wasm 2.0 i64.extend16_s (0xc3)", b"\xc3"),
+        ]:
+            if needle not in wasm_bytes:
+                raise RuntimeError(f"Expected {tag_name} in emitted Wasm binary ({len(wasm_bytes)}B)")
+
+        # 1a. Live execution in `wasmtime`
         passed = 0
         for fname, fargs, expected in WASM_TESTS:
             cmd = [wasmtime, "--invoke", fname, wasm_out] + [str(a) for a in fargs]
             out = run_cmd(cmd).strip().splitlines()[-1].strip()
             got = int(out)
-            # Signed 64-bit normalize
-            exp_s64 = ((expected + (1 << 63)) % (1 << 64)) - (1 << 63)
-            got_s64 = ((got + (1 << 63)) % (1 << 64)) - (1 << 63)
-            if got_s64 != exp_s64:
-                raise RuntimeError(f"Wasm mismatch on {fname}({fargs}): got {got_s64}, exp {exp_s64}")
+            if norm_s64(got) != norm_s64(expected):
+                raise RuntimeError(f"Wasmtime mismatch on {fname}({fargs}): got {norm_s64(got)}, exp {norm_s64(expected)}")
             passed += 1
-        print(f"WASM CORE SPEC (wasmtime) PASS: {passed}/{passed} cases verified (magic+execution bit-exact)!")
+        print(
+            f"WASM 2.0/3.0 SPEC (wasmtime) PASS: {passed}/{passed} cases verified "
+            f"({len(wasm_bytes)}B .wasm; f32/f64+sext+return_call+SIMD128 bit-exact)!"
+        )
+
+        # 1b. Live validation + execution in pure-Taut `wasmvm` (Kova -> WasmVM closed loop!)
+        if wasmvm:
+            val_out = run_cmd([wasmvm, "validate", "--profile", "core3", wasm_out]).strip()
+            val_json = json.loads(val_out)
+            if not val_json.get("ok"):
+                raise RuntimeError(f"wasmvm validate failed: {val_out}")
+            vm_passed = 0
+            for fname, fargs, expected in WASM_TESTS:
+                cmd = [
+                    wasmvm,
+                    "run",
+                    "--backend",
+                    "interpreter",
+                    "--profile",
+                    "core3",
+                    "--export",
+                    fname,
+                    wasm_out,
+                    "--",
+                ] + [str(a) for a in fargs]
+                out = run_cmd(cmd).strip()
+                res_json = json.loads(out)
+                got = int(res_json["results"][0]["value"])
+                if norm_s64(got) != norm_s64(expected):
+                    raise RuntimeError(f"WasmVM mismatch on {fname}({fargs}): got {norm_s64(got)}, exp {norm_s64(expected)}")
+                vm_passed += 1
+            print(
+                f"WASM 2.0/3.0 PURE-TAUT CLOSED LOOP (Kova -> wasmvm core3) PASS: "
+                f"{vm_passed}/{vm_passed} cases validated & executed bit-exact!"
+            )
+        else:
+            print("WASMVM NOTE: wasmvm binary not found (skipped pure-Taut WasmVM loop)")
 
         # 2. GPU SPIR-V binary structural + spirv-val validation
         gkir = os.path.join(tmp, "gpu.kir")
