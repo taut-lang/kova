@@ -10,13 +10,15 @@ echo "=== Building production libkova.dylib + include/kova.h + libkova.a (--no-r
 mkdir -p "$ROOT/include" "$ROOT/bindings"
 
 taut build "$ROOT/libkova/libkova.taut" \
-    --lib shared --opt O2 \
+    --lib shared --opt O3 \
     --emit-header "$ROOT/include/kova.h" \
     -o "$TMP/libkova.dylib"
 
-# Verify strict symbol isolation on --lib shared (0 leaked _taut_* runtime symbols, >= 8 _kova_* exports!)
+# Verify strict symbol isolation on --lib shared (0 leaked _taut_* runtime symbols, >= 8 _kova_* exports, 0 trace overhead!)
 LEAKED_SHARED=$(nm -gU "$TMP/libkova.dylib" | grep -c " _taut_" || true)
 EXPORTED_KOVA=$(nm -gU "$TMP/libkova.dylib" | grep -c " _kova_" || true)
+TRACE_PUSH=$(nm "$TMP/libkova.dylib" | grep -c "taut_trace_push" || true)
+TRACE_POP=$(nm "$TMP/libkova.dylib" | grep -c "taut_trace_pop" || true)
 if [ "$LEAKED_SHARED" -ne 0 ]; then
     echo "FAIL: libkova.dylib leaked $LEAKED_SHARED internal _taut_* symbols!"
     nm -gU "$TMP/libkova.dylib" | grep " _taut_"
@@ -26,18 +28,27 @@ if [ "$EXPORTED_KOVA" -lt 8 ]; then
     echo "FAIL: expected >= 8 _kova_* exports in libkova.dylib, found $EXPORTED_KOVA"
     exit 1
 fi
-echo "libkova.dylib symbol isolation PASS: $EXPORTED_KOVA _kova_* exports, 0 leaked _taut_* symbols ($(wc -c < "$TMP/libkova.dylib" | tr -d ' ') bytes)"
+if [ "$TRACE_PUSH" -ne 0 ] || [ "$TRACE_POP" -ne 0 ]; then
+    echo "FAIL: production --opt O3 libkova.dylib still contains taut_trace_push($TRACE_PUSH) / taut_trace_pop($TRACE_POP)!"
+    exit 1
+fi
+echo "libkova.dylib symbol isolation PASS: $EXPORTED_KOVA _kova_* exports, 0 leaked _taut_* symbols, 0 trace hooks ($(wc -c < "$TMP/libkova.dylib" | tr -d ' ') bytes)"
 
-# Verify --lib static --no-runtime omits taut_rt_*.o!
+# Verify --lib static --no-runtime omits taut_rt_*.o and taut_trace_push/pop!
 taut build "$ROOT/libkova/libkova.taut" \
-    --lib static --no-runtime --opt O2 \
+    --lib static --no-runtime --opt O3 \
     -o "$TMP/libkova_nort.a"
 LEAKED_NORT=$(nm -gU "$TMP/libkova_nort.a" | grep -c " _taut_rc_" || true)
+TRACE_NORT=$(nm "$TMP/libkova_nort.a" | grep -c "taut_trace_push" || true)
 if [ "$LEAKED_NORT" -ne 0 ]; then
     echo "FAIL: libkova_nort.a still bundled _taut_rc_* symbols!"
     exit 1
 fi
-echo "libkova.a (--no-runtime) PASS: $(wc -c < "$TMP/libkova_nort.a" | tr -d ' ') bytes, 0 bundled _taut_rc_* symbols"
+if [ "$TRACE_NORT" -ne 0 ]; then
+    echo "FAIL: libkova_nort.a still references taut_trace_push ($TRACE_NORT)!"
+    exit 1
+fi
+echo "libkova.a (--no-runtime --opt O3) PASS: $(wc -c < "$TMP/libkova_nort.a" | tr -d ' ') bytes, 0 bundled _taut_rc_* symbols, 0 trace hooks"
 
 # 1. Compile & run C host linking against libkova.dylib + generated include/kova.h!
 cc -O2 -I"$ROOT/include" "$ROOT/examples/ffi_host/host_c.c" \
