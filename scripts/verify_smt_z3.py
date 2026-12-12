@@ -169,6 +169,22 @@ entry(ptr<as0> %p, i64 %v):
 }
 """,
     ),
+    (
+        "tv_10_atomic_rmw_xchg_and_or",
+        "rmw_seq",
+        "-O2",
+        """module "tv_atomic_rmw"
+fn @rmw_seq(ptr<as0>, i64, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %v0, i64 %mask, i64 %bits):
+    %old0 = atomic_xchg.seq_cst.i64 %p, %v0
+    %old1 = atomic_and.acq_rel.i64 %p, %mask
+    %old2 = atomic_or.seq_cst.i64 %p, %bits
+    %s0 = add.wrap.i64 %old0, %old1
+    %res = xor.i64 %s0, %old2
+    ret %res
+}
+""",
+    ),
 ]
 
 PAIR_TV_CASES = [
@@ -230,6 +246,25 @@ fn @bc_alias() -> (i64) cc(c) {
 entry():
     %z = const.i64 0
     ret %z
+}
+""",
+    ),
+    (
+        "tv_11_neg_ctrl_atomic_rmw_drop",
+        "rmw_drop",
+        True,
+        """module "tv_rmw_neg_b"
+fn @rmw_drop(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %v):
+    %old = atomic_or.seq_cst.i64 %p, %v
+    ret %old
+}
+""",
+        """module "tv_rmw_neg_a"
+fn @rmw_drop(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %v):
+    %old = atomic_load.seq_cst.i64 %p
+    ret %old
 }
 """,
     ),

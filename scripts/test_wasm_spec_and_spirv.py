@@ -418,6 +418,26 @@ entry(i64 %a, i64 %b):
     %out = add.wrap.i64 %s1, %b0_64
     ret %out
 }
+
+// Atomic RMW ops (`atomic_xchg`, `atomic_and`, `atomic_or`, `atomic_add`) over stack slot
+fn @w_atomic_rmw(i64, i64) -> (i64) cc(c) {
+entry(i64 %init, i64 %mask):
+    %s = stack_slot.ptr<as0> 8, align 8
+    store %s, %init, align 8
+    %c5 = const.i64 5
+    %old0 = atomic_add.seq_cst.i64 %s, %c5
+    %old1 = atomic_or.acq_rel.i64 %s, %mask
+    %c255 = const.i64 255
+    %old2 = atomic_and.acq_rel.i64 %s, %c255
+    %c999 = const.i64 999
+    %old3 = atomic_xchg.seq_cst.i64 %s, %c999
+    %fin = atomic_load.seq_cst.i64 %s
+    %t1 = add.wrap.i64 %old0, %old1
+    %t2 = add.wrap.i64 %t1, %old2
+    %t3 = add.wrap.i64 %t2, %old3
+    %out = add.wrap.i64 %t3, %fin
+    ret %out
+}
 """
 
 GPU_KERNEL_KIR = """module "gpu_vec_add"
@@ -516,6 +536,9 @@ WASM_TESTS: list[tuple[str, list[int], int]] = [
     # Wasm 2.0 Bulk Memory (`memory.fill`/`memory.copy`) + extra SIMD128 (`and`/`or`/`cmpeq`/`reduce_smin`/`smax`)
     ("w_bulk_and_simd_extra", [0x0F, 0x33], 2 * (0x0F | 0x33) + 7),
     ("w_bulk_and_simd_extra", [42, 42], 2 * 42 + 7),
+    # Atomic RMW (`atomic_add`, `atomic_or`, `atomic_and`, `atomic_xchg`)
+    ("w_atomic_rmw", [10, 0x100], 10 + 15 + (15 | 0x100) + ((15 | 0x100) & 255) + 999),
+    ("w_atomic_rmw", [0x50, 0x0A], 0x50 + 0x55 + (0x55 | 0x0A) + ((0x55 | 0x0A) & 255) + 999),
 ]
 
 

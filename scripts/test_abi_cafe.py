@@ -67,6 +67,15 @@ def main() -> int:
         "",
         "typedef struct { int8_t a; int32_t b; int64_t c; double d; } AbiStruct;",
         "typedef struct { uint64_t lo; uint64_t hi; } U128Pair;",
+        "typedef struct { int64_t a; int64_t b; int64_t c; } Byval24;",
+        "typedef struct { int64_t a; int64_t b; int64_t c; int64_t d; int64_t e; } Byval40;",
+        "",
+        "int64_t c_sum_byval24(Byval24 s, int64_t scale) {",
+        "    return (s.a + s.b * 2LL + s.c * 3LL) * scale;",
+        "}",
+        "int64_t c_sum_byval40(int64_t prefix, Byval40 s, int64_t suffix) {",
+        "    return prefix + s.a + s.b * 2LL + s.c * 3LL + s.d * 4LL + s.e * 5LL + suffix;",
+        "}",
         "",
         "int64_t c_helper_mix(int64_t a, int64_t b, int64_t c, int64_t d) {",
         "    return (a * 3LL) ^ (b * 5LL) + (c * 7LL) - (d * 11LL);",
@@ -88,6 +97,8 @@ def main() -> int:
 
     kir_lines.append("extern fn @c_helper_mix(i64, i64, i64, i64) -> (i64) cc(c)")
     kir_lines.append("extern fn @c_varargs_sum(i64, ...) -> (i64) cc(c)")
+    kir_lines.append("extern fn @c_sum_byval24(byval(24) ptr<as0>, i64) -> (i64) cc(c)")
+    kir_lines.append("extern fn @c_sum_byval40(i64, byval(40) ptr<as0>, i64) -> (i64) cc(c)")
     kir_lines.append("")
 
     # Family 1 & 2: Randomized multi-arg integer (1..10 args, testing reg + stack passing)
@@ -273,6 +284,105 @@ entry(i64 %a_lo, i64 %a_hi, i64 %b_lo, i64 %b_hi):
             f"if (gm.lo != (uint64_t)emul || gm.hi != (uint64_t)(emul >> 64)) {{ fprintf(stderr, \"FAIL mul128_{idx}\\n\"); return 8; }} "
             f"passed += 2; }}"
         )
+
+    c_decls.append("extern int64_t kova_recv_byval24(Byval24 s, int64_t scale);")
+    c_decls.append("extern int64_t kova_call_c_byval24(int64_t a, int64_t b, int64_t c, int64_t scale);")
+    c_decls.append("extern int64_t kova_recv_byval40(int64_t prefix, Byval40 s, int64_t suffix);")
+    c_decls.append("extern int64_t kova_call_c_byval40(int64_t pfx, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t sfx);")
+    kir_lines.append("""fn @kova_recv_byval24(byval(24) ptr<as0>, i64) -> (i64) cc(c) {
+entry(byval(24) ptr<as0> %s, i64 %scale):
+    %c8 = const.i64 8
+    %c16 = const.i64 16
+    %c2 = const.i64 2
+    %c3 = const.i64 3
+    %pa = load.i64 %s, align 8
+    %pb_ptr = ptr_add.ptr<as0> %s, %c8
+    %pb = load.i64 %pb_ptr, align 8
+    %pc_ptr = ptr_add.ptr<as0> %s, %c16
+    %pc = load.i64 %pc_ptr, align 8
+    %t1 = mul.wrap.i64 %pb, %c2
+    %t2 = mul.wrap.i64 %pc, %c3
+    %s1 = add.wrap.i64 %pa, %t1
+    %s2 = add.wrap.i64 %s1, %t2
+    %res = mul.wrap.i64 %s2, %scale
+    ret %res
+}
+
+fn @kova_call_c_byval24(i64, i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b, i64 %c, i64 %scale):
+    %slot = stack_slot.ptr<as0> 24, align 8
+    %c8 = const.i64 8
+    %c16 = const.i64 16
+    store %slot, %a, align 8
+    %p1 = ptr_add.ptr<as0> %slot, %c8
+    store %p1, %b, align 8
+    %p2 = ptr_add.ptr<as0> %slot, %c16
+    store %p2, %c, align 8
+    %r = call.i64 @c_sum_byval24(%slot, %scale)
+    ret %r
+}
+
+fn @kova_recv_byval40(i64, byval(40) ptr<as0>, i64) -> (i64) cc(c) {
+entry(i64 %prefix, byval(40) ptr<as0> %s, i64 %suffix):
+    %c8 = const.i64 8
+    %c16 = const.i64 16
+    %c24 = const.i64 24
+    %c32 = const.i64 32
+    %c2 = const.i64 2
+    %c3 = const.i64 3
+    %c4 = const.i64 4
+    %c5 = const.i64 5
+    %a = load.i64 %s, align 8
+    %pb = ptr_add.ptr<as0> %s, %c8
+    %b = load.i64 %pb, align 8
+    %pc = ptr_add.ptr<as0> %s, %c16
+    %c = load.i64 %pc, align 8
+    %pd = ptr_add.ptr<as0> %s, %c24
+    %d = load.i64 %pd, align 8
+    %pe = ptr_add.ptr<as0> %s, %c32
+    %e = load.i64 %pe, align 8
+    %b2 = mul.wrap.i64 %b, %c2
+    %c3v = mul.wrap.i64 %c, %c3
+    %d4 = mul.wrap.i64 %d, %c4
+    %e5 = mul.wrap.i64 %e, %c5
+    %acc0 = add.wrap.i64 %prefix, %a
+    %acc1 = add.wrap.i64 %acc0, %b2
+    %acc2 = add.wrap.i64 %acc1, %c3v
+    %acc3 = add.wrap.i64 %acc2, %d4
+    %acc4 = add.wrap.i64 %acc3, %e5
+    %res = add.wrap.i64 %acc4, %suffix
+    ret %res
+}
+
+fn @kova_call_c_byval40(i64, i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %pfx, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %sfx):
+    %slot = stack_slot.ptr<as0> 40, align 8
+    %c8 = const.i64 8
+    %c16 = const.i64 16
+    %c24 = const.i64 24
+    %c32 = const.i64 32
+    store %slot, %a, align 8
+    %p1 = ptr_add.ptr<as0> %slot, %c8
+    store %p1, %b, align 8
+    %p2 = ptr_add.ptr<as0> %slot, %c16
+    store %p2, %c, align 8
+    %p3 = ptr_add.ptr<as0> %slot, %c24
+    store %p3, %d, align 8
+    %p4 = ptr_add.ptr<as0> %slot, %c32
+    store %p4, %e, align 8
+    %r = call.i64 @c_sum_byval40(%pfx, %slot, %sfx)
+    ret %r
+}
+""")
+    c_main.append(
+        '    { Byval24 b24 = {11, 22, 33}; '
+        'if (kova_recv_byval24(b24, 5) != c_sum_byval24(b24, 5)) { fprintf(stderr, "FAIL recv_byval24\\n"); return 9; } '
+        'if (kova_call_c_byval24(11, 22, 33, 5) != c_sum_byval24(b24, 5)) { fprintf(stderr, "FAIL call_c_byval24\\n"); return 10; } '
+        'Byval40 b40 = {3, 5, 7, 11, 13}; '
+        'if (kova_recv_byval40(100, b40, 200) != c_sum_byval40(100, b40, 200)) { fprintf(stderr, "FAIL recv_byval40\\n"); return 11; } '
+        'if (kova_call_c_byval40(100, 3, 5, 7, 11, 13, 200) != c_sum_byval40(100, b40, 200)) { fprintf(stderr, "FAIL call_c_byval40\\n"); return 12; } '
+        'passed += 4; }'
+    )
 
     c_main.append('    printf("ABI-CAFE PASS: %d/%d cross-compiler C-ABI cases verified (Clang <-> Kova)!\\n", passed, passed);')
     c_main.append("    return 0;")
