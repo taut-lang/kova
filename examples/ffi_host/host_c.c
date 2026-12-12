@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
         assert((uint16_t)(p_a64l[18] | (p_a64l[19] << 8)) == 183U);
         kova_free_buf(p_a64l, mem_len);
 
-        // Error reporting via `kova_last_error()`
+        // Error reporting via `kova_last_error()` + Wave 10 `kova_supports_target()` non-mutation check!
         mem_ptr = 123; mem_len = 456;
         rc = kova_compile_kbc_mem(
             (const uint8_t*)KIR_MIX, (int64_t)mix_len,
@@ -262,6 +262,18 @@ int main(int argc, char** argv) {
         assert(rc == -10 && mem_ptr == 0 && mem_len == 0);
         const char* err = (const char*)kova_last_error();
         assert(err != NULL && strstr(err, "unsupported target") != NULL);
+        char saved_err[256];
+        snprintf(saved_err, sizeof(saved_err), "%s", err);
+        assert(kova_supports_target((const uint8_t*)"aarch64-macos") == 1);
+        assert(kova_supports_target((const uint8_t*)"x86_64-linux") == 1);
+        assert(kova_supports_target((const uint8_t*)"x86_64-windows") == 1);
+        assert(kova_supports_target((const uint8_t*)"aarch64-windows") == 1);
+        assert(kova_supports_target((const uint8_t*)"riscv64") == 1);
+        assert(kova_supports_target((const uint8_t*)"wasm32") == 1);
+        assert(kova_supports_target((const uint8_t*)"bogus-target") == 0);
+        assert(kova_supports_target(NULL) == 0);
+        const char* err_after = (const char*)kova_last_error();
+        assert(err_after != NULL && strcmp(err_after, saved_err) == 0);
     }
 
     // Multi-unit sequential in-process compilation: verify deterministic size & bounded steady-state RSS!
