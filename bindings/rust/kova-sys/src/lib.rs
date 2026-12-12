@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn rust_libkova_end_to_end() {
-        assert!(abi_version() >= 1);
+        assert!(abi_version() >= 700);
         assert!(verify_all_target_packs() >= 5);
         let kir = "module \"rs_demo\"\n\
                    fn @add_mul(i64, i64) -> (i64) cc(c) {\n\
