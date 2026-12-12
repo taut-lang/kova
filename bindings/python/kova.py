@@ -79,6 +79,8 @@ class Kova:
         lib.kova_compile_kbc_mem.restype = c_i64
         lib.kova_free_buf.argtypes = [ctypes.c_void_p, c_i64]
         lib.kova_free_buf.restype = None
+        lib.kova_supports_target.argtypes = [c_str]
+        lib.kova_supports_target.restype = ctypes.c_int32
         lib.kova_last_error.argtypes = []
         lib.kova_last_error.restype = c_str
 
@@ -125,6 +127,11 @@ class Kova:
                 str(out_path).encode("utf-8"),
             )
         )
+
+    def supports_target(self, target: str | None) -> bool:
+        if target is None:
+            return bool(self._lib.kova_supports_target(None))
+        return bool(self._lib.kova_supports_target(target.encode("utf-8")))
 
     def last_error(self) -> str:
         raw = self._lib.kova_last_error()
@@ -201,6 +208,17 @@ if __name__ == "__main__":
             raise AssertionError("expected bogus-target to raise")
         except RuntimeError as exc:
             assert "unsupported target" in str(exc)
+
+        # Wave 10: `kova_supports_target` must not mutate `kova_last_error()`!
+        saved_err = kova.last_error()
+        assert "unsupported target" in saved_err
+        assert kova.supports_target("aarch64-macos") is True
+        assert kova.supports_target("x86_64-linux") is True
+        assert kova.supports_target("x86_64-windows") is True
+        assert kova.supports_target("aarch64-windows") is True
+        assert kova.supports_target("bogus-target") is False
+        assert kova.supports_target(None) is False
+        assert kova.last_error() == saved_err
 
     print(
         f"PYTHON libkova BINDING PASS: abi_v={ver}, packs={packs}, rules={rules}, "

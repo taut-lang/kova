@@ -28,6 +28,7 @@ extern fn @__cxa_begin_catch(ptr<as0>) -> (ptr<as0>) cc(c)
 extern fn @__cxa_end_catch() -> () cc(c)
 extern fn @clang_throw_or_ret(i64, i64) -> (i64) cc(c)
 extern fn @clang_always_throw(i64) -> (i64) cc(c)
+extern fn @clang_throw_typed(i64) -> (i64) cc(c)
 
 tls @kova_thr_slot = "\x2a\x00\x00\x00\x00\x00\x00\x00", align 8
 
@@ -52,6 +53,88 @@ lpad():
     %s1 = add.wrap.i64 %cval, %saved
     %out_c = add.wrap.i64 %s1, %bonus
     ret %out_c
+}
+
+; 1b. Multi-clause C++ RTTI landingpad (`catch @_ZTIi, catch @_ZTId, catch null`)!
+fn @kova_catch_typed(i64) -> (i64) cc(c) personality @__gxx_personality_v0 {
+entry(i64 %kind):
+    %r = invoke.i64 @clang_throw_typed(%kind) to norm() unwind lpad()
+norm():
+    ret %r
+lpad():
+    %exc = landingpad.ptr<as0> catch @_ZTIi, catch @_ZTId, catch null
+    %sel = landingpad_sel.i64
+    %c1 = const.i64 1
+    %is_int = icmp.eq %sel, %c1
+    br %is_int, got_int(), check_dbl()
+got_int():
+    %pi = call.ptr<as0> @__cxa_begin_catch(%exc)
+    %vi = load.i32 %pi, align 4
+    call.void @__cxa_end_catch()
+    %wi = sext.i64 %vi
+    %k1000 = const.i64 1000
+    %ri = add.wrap.i64 %wi, %k1000
+    ret %ri
+check_dbl():
+    %c2 = const.i64 2
+    %is_dbl = icmp.eq %sel, %c2
+    br %is_dbl, got_dbl(), got_other()
+got_dbl():
+    %pd = call.ptr<as0> @__cxa_begin_catch(%exc)
+    %vd = load.f64 %pd, align 8
+    call.void @__cxa_end_catch()
+    %c10f = const.f64 10.0
+    %scaled = fmul.f64 %vd, %c10f
+    %wd = fptosi.i64 %scaled
+    %k2000 = const.i64 2000
+    %rd = add.wrap.i64 %wd, %k2000
+    ret %rd
+got_other():
+    %po = call.ptr<as0> @__cxa_begin_catch(%exc)
+    %vo = load.i64 %po, align 8
+    call.void @__cxa_end_catch()
+    %k3000 = const.i64 3000
+    %ro = add.wrap.i64 %vo, %k3000
+    ret %ro
+}
+
+; 1c. Mixed cleanup + typed catch + `resume %exc` rethrow to outer Clang++ catcher!
+fn @kova_cleanup_and_resume(ptr<as0>, i64) -> (i64) cc(c) personality @__gxx_personality_v0 {
+entry(ptr<as0> %flag, i64 %kind):
+    %r = invoke.i64 @clang_throw_typed(%kind) to norm() unwind lpad()
+norm():
+    ret %r
+lpad():
+    %exc = landingpad.cleanup.ptr<as0> catch @_ZTIi
+    %sel = landingpad_sel.i64
+    %c777 = const.i64 777
+    store %flag, %c777, align 8
+    %z = const.i64 0
+    %is_clean = icmp.eq %sel, %z
+    br %is_clean, do_resume(), do_int()
+do_resume():
+    resume %exc
+do_int():
+    %pi = call.ptr<as0> @__cxa_begin_catch(%exc)
+    %vi = load.i32 %pi, align 4
+    call.void @__cxa_end_catch()
+    %wi = sext.i64 %vi
+    ret %wi
+}
+
+; 1d. Typed-only catch (`catch @_ZTIi`, NO cleanup, NO catch-all): non-int throws MUST bypass this frame!
+fn @kova_typed_bypass(i64) -> (i64) cc(c) personality @__gxx_personality_v0 {
+entry(i64 %kind):
+    %r = invoke.i64 @clang_throw_typed(%kind) to norm() unwind lpad()
+norm():
+    ret %r
+lpad():
+    %exc = landingpad.ptr<as0> catch @_ZTIi
+    %pi = call.ptr<as0> @__cxa_begin_catch(%exc)
+    %vi = load.i32 %pi, align 4
+    call.void @__cxa_end_catch()
+    %wi = sext.i64 %vi
+    ret %wi
 }
 
 ; 2. Plain Kova frame (no personality, `"zR"` CIE) that uses multiple callee-saved regs
@@ -130,6 +213,22 @@ entry(ptr<as0> %buf):
     ret %tot
 }
 
+; 3b. High-register-pressure `atomic_cas` + `atomic_add` (stresses AArch64 x11/x12/x13 alias-proof LL/SC staging!)
+fn @kova_cas_high_pressure(ptr<as0>, i64, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %a, i64 %b, i64 %c):
+    %k1 = add.wrap.i64 %a, %b
+    %k2 = xor.i64 %b, %c
+    %exp = add.wrap.i64 %a, %c
+    %des = add.wrap.i64 %k1, %k2
+    %old1 = atomic_cas.seq_cst.i64 %p, %exp, %des
+    %old2 = atomic_add.seq_cst.i64 %p, %k2
+    %cur = atomic_load.seq_cst.i64 %p
+    %s1 = add.wrap.i64 %old1, %old2
+    %s2 = add.wrap.i64 %s1, %cur
+    %s3 = add.wrap.i64 %s2, %k1
+    ret %s3
+}
+
 ; 4. Native thread-local storage (`tls @kova_thr_slot`)
 fn @kova_tls_get() -> (i64) cc(c) {
 entry():
@@ -157,8 +256,12 @@ CPP_DRIVER = r"""
 
 extern "C" {
 int64_t kova_catch_cpp(int64_t do_throw, int64_t val);
+int64_t kova_catch_typed(int64_t kind);
+int64_t kova_cleanup_and_resume(int64_t* flag, int64_t kind);
+int64_t kova_typed_bypass(int64_t kind);
 int64_t kova_middle_unwind(int64_t a, int64_t b, int64_t c, int64_t d);
 int64_t kova_narrow_atomics_packed(void* buf);
+int64_t kova_cas_high_pressure(int64_t* slot, int64_t a, int64_t b, int64_t c);
 int64_t kova_tls_get(void);
 int64_t kova_tls_add(int64_t d);
 
@@ -171,6 +274,13 @@ int64_t clang_throw_or_ret(int64_t should_throw, int64_t val) {
 
 int64_t clang_always_throw(int64_t v) {
     throw (v + 7);
+}
+
+int64_t clang_throw_typed(int64_t kind) {
+    if (kind == 1) throw (int)42;
+    if (kind == 2) throw (double)3.5;
+    if (kind == 3) throw (int64_t)99;
+    return 1234;
 }
 }
 
@@ -222,6 +332,38 @@ int main() {
     int64_t caught2 = kova_catch_cpp(1, -123);
     assert(caught2 == (-123) + (1000 - 123) + 1000);
 
+    // 1b. Multi-clause C++ RTTI catch (`_ZTIi` / `_ZTId` / `catch null`)
+    assert(kova_catch_typed(0) == 1234);
+    assert(kova_catch_typed(1) == 1042); // int(42) -> sel=1 -> 1042
+    assert(kova_catch_typed(2) == 2035); // double(3.5) -> sel=2 -> 2035
+    assert(kova_catch_typed(3) == 3099); // int64_t(99) -> sel=3 (catch null) -> 3099
+
+    // 1c. Cleanup + typed catch + `resume %exc` rethrow to outer Clang++ `catch (double)`
+    int64_t cleanup_flag = 0;
+    assert(kova_cleanup_and_resume(&cleanup_flag, 1) == 42);
+    assert(cleanup_flag == 777);
+    cleanup_flag = 0;
+    double resumed_d = 0.0;
+    try {
+        kova_cleanup_and_resume(&cleanup_flag, 2);
+        assert(false && "expected resume to rethrow double!");
+    } catch (double d) {
+        resumed_d = d;
+    }
+    assert(cleanup_flag == 777);
+    assert(resumed_d == 3.5);
+
+    // 1d. Typed-only catch (`catch @_ZTIi` without cleanup/catch-all) skips Kova landingpad for `double`!
+    assert(kova_typed_bypass(1) == 42);
+    double bypassed_d = 0.0;
+    try {
+        kova_typed_bypass(2);
+        assert(false && "expected double to bypass int-only landingpad!");
+    } catch (double d) {
+        bypassed_d = d;
+    }
+    assert(bypassed_d == 3.5);
+
     // 2. Reverse direction: Clang++ try { kova_middle_unwind(...) } catch (int64_t)
     int64_t t1 = 11 + 22;
     int64_t t2 = 3 * 5;
@@ -245,6 +387,18 @@ int main() {
     assert(buf.b0 == 0xAA && buf.b1 == 0x44 && buf.b2 == 0xBB && buf.b3 == 0xCC);
     assert(buf.h0 == 4 && buf.h1 == 0x1234);
     assert(buf.w0 == 7777 && buf.w1 == 0xDEADBEEFU);
+
+    // 3b. High-register-pressure 64-bit atomic_cas + atomic_add (x11/x12/x13 alias-proof LL/SC!)
+    int64_t cas_slot = 10 + 30; // exp = a + c = 40
+    int64_t hp = kova_cas_high_pressure(&cas_slot, 10, 20, 30);
+    // k1=30, k2=20^30=10, exp=40, des=40 -> wait use distinct des: a=10, b=25, c=30
+    // Re-test with distinct exp != des:
+    int64_t cas_slot2 = 10 + 30; // exp = 40
+    int64_t hp2 = kova_cas_high_pressure(&cas_slot2, 10, 25, 30);
+    // k1 = 35, k2 = 25^30 = 7, exp = 40, des = 42 -> cas succeeds: old1=40, slot=42; add(7): old2=42, slot=49; sum = 40+42+49+35 = 166
+    (void)hp;
+    assert(cas_slot2 == 49);
+    assert(hp2 == 166);
 
     // 4. Multi-threaded native TLS isolation across 4 pthreads + main thread!
     assert(kova_tls_get() == 42);

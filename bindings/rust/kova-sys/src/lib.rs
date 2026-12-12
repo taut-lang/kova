@@ -51,6 +51,7 @@ extern "C" {
         out_len_slot: *mut i64,
     ) -> i64;
     pub fn kova_free_buf(ptr: *const u8, len: i64);
+    pub fn kova_supports_target(target_cstr: *const u8) -> i32;
     pub fn kova_last_error() -> *const u8;
 }
 
@@ -66,6 +67,13 @@ pub fn jit_eval_2_i64(kir_src: &str, fn_name: &str, a0: i64, a1: i64) -> Result<
     let c_src = CString::new(kir_src).map_err(|e| e.to_string())?;
     let c_fn = CString::new(fn_name).map_err(|e| e.to_string())?;
     Ok(unsafe { kova_jit_eval_2_i64(c_src.as_ptr() as *const u8, c_fn.as_ptr() as *const u8, a0, a1) })
+}
+
+pub fn supports_target(target: &str) -> bool {
+    match CString::new(target) {
+        Ok(c) => unsafe { kova_supports_target(c.as_ptr() as *const u8) != 0 },
+        Err(_) => false,
+    }
 }
 
 pub fn last_error() -> String {
@@ -150,5 +158,16 @@ mod tests {
 
         let err = compile_kbc_mem(kir.as_bytes(), "bogus-target", 2).unwrap_err();
         assert!(err.contains("unsupported target"), "unexpected error: {err}");
+
+        // Wave 10: `kova_supports_target` returns 1/0 without mutating `kova_last_error()`
+        let saved_err = last_error();
+        assert!(saved_err.contains("unsupported target"));
+        assert!(supports_target("aarch64-macos"));
+        assert!(supports_target("x86_64-linux"));
+        assert!(supports_target("x86_64-windows"));
+        assert!(supports_target("aarch64-windows"));
+        assert!(!supports_target("bogus-target"));
+        assert_eq!(unsafe { kova_supports_target(std::ptr::null()) }, 0);
+        assert_eq!(last_error(), saved_err);
     }
 }

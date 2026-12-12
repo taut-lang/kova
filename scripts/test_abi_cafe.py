@@ -63,6 +63,7 @@ def main() -> int:
         "#include <stdio.h>",
         "#include <stdlib.h>",
         "#include <stdarg.h>",
+        "#include <string.h>",
         "#include <math.h>",
         "",
         "typedef struct { int8_t a; int32_t b; int64_t c; double d; } AbiStruct;",
@@ -89,6 +90,15 @@ def main() -> int:
         "    return s;",
         "}",
         "",
+        "int64_t c_varargs_fp_mix(const char* fmt, ...) {",
+        "    char buf[128];",
+        "    va_list ap; va_start(ap, fmt);",
+        "    int n = vsnprintf(buf, sizeof(buf), fmt, ap);",
+        "    va_end(ap);",
+        "    if (n <= 0 || strcmp(buf, \"fp:3.25,7,-1.50,8.75\") != 0) return -1;",
+        "    return (int64_t)n;",
+        "}",
+        "",
     ]
     c_main = [
         "int main(void) {",
@@ -97,6 +107,8 @@ def main() -> int:
 
     kir_lines.append("extern fn @c_helper_mix(i64, i64, i64, i64) -> (i64) cc(c)")
     kir_lines.append("extern fn @c_varargs_sum(i64, ...) -> (i64) cc(c)")
+    kir_lines.append("extern fn @c_varargs_fp_mix(ptr<as0>, ...) -> (i64) cc(c)")
+    kir_lines.append('data @va_fp_fmt = "fp:%.2f,%lld,%.2f,%.2f\\0", align 1')
     kir_lines.append("extern fn @c_sum_byval24(byval(24) ptr<as0>, i64) -> (i64) cc(c)")
     kir_lines.append("extern fn @c_sum_byval40(i64, byval(40) ptr<as0>, i64) -> (i64) cc(c)")
     kir_lines.append("")
@@ -382,6 +394,19 @@ entry(i64 %pfx, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %sfx):
         'if (kova_recv_byval40(100, b40, 200) != c_sum_byval40(100, b40, 200)) { fprintf(stderr, "FAIL recv_byval40\\n"); return 11; } '
         'if (kova_call_c_byval40(100, 3, 5, 7, 11, 13, 200) != c_sum_byval40(100, b40, 200)) { fprintf(stderr, "FAIL call_c_byval40\\n"); return 12; } '
         'passed += 4; }'
+    )
+    c_decls.append("extern int64_t kova_call_c_varargs_fp(double a, int64_t b, double c, double d);")
+    kir_lines.append("""fn @kova_call_c_varargs_fp(f64, i64, f64, f64) -> (i64) cc(c) {
+entry(f64 %a, i64 %b, f64 %c, f64 %d):
+    %fmt = sym_addr.ptr<as0> @va_fp_fmt
+    %r = call.i64 @c_varargs_fp_mix(%fmt, %a, %b, %c, %d)
+    ret %r
+}
+""")
+    c_main.append(
+        '    { int64_t vfp = kova_call_c_varargs_fp(3.25, 7LL, -1.5, 8.75); '
+        'if (vfp != 20LL) { fprintf(stderr, "FAIL varargs_fp_mix got=%lld\\n", (long long)vfp); return 13; } '
+        'passed += 1; }'
     )
 
     c_main.append('    printf("ABI-CAFE PASS: %d/%d cross-compiler C-ABI cases verified (Clang <-> Kova)!\\n", passed, passed);')
