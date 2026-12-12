@@ -1,0 +1,591 @@
+// wave8_exedyn_tier2_cisc_test.taut — Wave 8A Comprehensive Unit & Codegen Tests:
+//   1. Pillar 1: `kova exe --dynamic` ELF64 (x86_64 + AArch64), PE64 (x86_64), and Mach-O (ARM64)
+//      `.data`/`.bss` + `.rodata` relocation patching & exact VA/RVA verification.
+//   2. Pillar 2: Tier-2 AArch64 + Middle-End optimizations (boolean double-icmp simplification,
+//      32-bit shifts/AND-imm/UBFX/CBZ/TBZ31/CMP-imm, multi-use UXTW AGU fusion, `ADD X,X,W,UXTW`,
+//      `CSEL XZR`/`CSINC`, `OP_ZEXT(OP_LOAD)` elision, zero-cost `INTRIN_PINNED_GET` direct binding).
+//   3. Pillar 3 + Bonus P0: x86_64 CISC memory-operand folding (`imul r, [m]`, `mov [m], imm`,
+//      `add/sub [m], imm`, 32-bit `cmp dword [m], imm`, volatile/sign-ext negative controls) AND
+//      `aarch64-linux` (`build_aarch64_linux_pack`) AAPCS64 register varargs vs Darwin stack varargs.
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.link
+import tck
+
+const SRC_WAVE8_EXEDYN_GLOBALS Text = """
+module "wave8_exedyn_globals"
+extern fn @abs(i32) -> (i32) cc(c)
+data @g_ro = "\x0a\x00\x00\x00\x00\x00\x00\x00", align 8
+data.mut @g_init = "\x2a\x00\x00\x00\x00\x00\x00\x00", align 8
+bss @g_bss = 16, align 8
+
+fn @main() -> (i64) cc(c) {
+entry():
+    %neg = const.i32 -5
+    %pos = call.i32 @abs(%neg)
+    %pos64 = zext.i64 %pos
+    %pro = sym_addr.ptr<as0> @g_ro
+    %pinit = sym_addr.ptr<as0> @g_init
+    %pbss = sym_addr.ptr<as0> @g_bss
+    %v_ro = load.i64 %pro, align 8
+    %v_init = load.i64 %pinit, align 8
+    %sum1 = add.wrap.i64 %v_ro, %v_init
+    %sum2 = add.wrap.i64 %sum1, %pos64
+    store %pbss, %sum2, align 8
+    %v_bss = load.i64 %pbss, align 8
+    %res = add.wrap.i64 %v_init, %v_bss
+    ret %res
+}
+"""
+
+pure fn read_i32_le(b Bytes, off Int) Int {
+    let u = b.read_u32_le(off) as Int
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+pure fn decode_a64_adrp_page_delta(w UInt32) Int {
+    let u = w as Int
+    let immlo = (u >> 29) & 3
+    let immhi = (u >> 5) & 524287
+    let raw = (immhi << 2) | immlo
+    if raw >= 1048576 { raw - 2097152 } else { raw }
+}
+
+pure fn decode_a64_add_imm12(w UInt32) Int {
+    ((w as Int) >> 10) & 4095
+}
+
+@test
+fn test_wave8_exedyn_rwdata_bss_all_targets() {
+    let m = match ir.parse_module(SRC_WAVE8_EXEDYN_GLOBALS) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert ir.verify_module(m).is_ok()
+
+    // 1. ELF64 x86_64 dynamic executable: every RELOC_RWDATA_PC must be non-zero & point into RW PT_LOAD!
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let em_x64 = match pipeline.compile_module_with_pack(m, p_x64, 0) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let elf_x64 = match link.emit_elf64_dynamic_executable(em_x64, 62, "main", [], false, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert elf_x64.len() > 4096
+    assert elf_x64[0] == 0x7fu8 && elf_x64[1] == 0x45u8
+    // Read PT_LOAD RW (Phdr 3 at offset 64 + 3*56 = 232) virtual address & memsz
+    let rw_va_x64 = elf_x64.read_u64_le(232 + 16) as Int
+    let rw_memsz_x64 = elf_x64.read_u64_le(232 + 40) as Int
+    assert rw_va_x64 > 4194304 && rw_memsz_x64 >= 24
+    // Locate em_x64.code inside ELF file by matching `main` prologue bytes (`em_x64.code` starts after stub)
+    // Simpler & exact: verify every `RELOC_RWDATA_PC` site was patched (not left 0!) and resolves inside RW PT_LOAD!
+    // Find `user_base_fileoff`: PT_LOAD RX starts at file offset 0, entry_va = elf_x64.read_u64_le(24), load_addr = 0x400000.
+    // Scan for `em_x64.code[0..4]` after entry_off to locate exact `user_base_fileoff` (only 1 match in `.text`)!
+    let entry_off_x64 = (elf_x64.read_u64_le(24) as Int) - 4194304
+    assert elf_x64[entry_off_x64 + 4] == 0xe8u8 // `_start`: `and rsp, -16; call main`
+    let ubase_x64 = (entry_off_x64 + 9) + read_i32_le(elf_x64, entry_off_x64 + 5)
+    assert ubase_x64 > entry_off_x64
+    var checked_x64_rw = 0
+    var dri = 0
+    while dri < len(em_x64.data_relocs) {
+        let dr = em_x64.data_relocs[dri]
+        if (dr.kind as Int) == mir.RELOC_RWDATA_PC {
+            let fpos = ubase_x64 + (dr.byte_off as Int)
+            let disp = read_i32_le(elf_x64, fpos)
+            assert disp != 0
+            let target_va = 4194304 + fpos + 4 + disp
+            assert target_va >= rw_va_x64 && target_va < rw_va_x64 + rw_memsz_x64
+            checked_x64_rw += 1
+        }
+        dri += 1
+    }
+    assert checked_x64_rw >= 2 // both @g_init (.data) and @g_bss (.bss)!
+
+    // 2. ELF64 AArch64 dynamic executable: ADRP+ADD relocs must point into RW PT_LOAD!
+    let p_a64l = aarch64.build_aarch64_linux_pack()
+    let em_a64 = match pipeline.compile_module_with_pack(m, p_a64l, 0) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let elf_a64 = match link.emit_elf64_dynamic_executable(em_a64, 183, "main", [], false, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert elf_a64.len() > 4096
+    let rw_va_a64 = elf_a64.read_u64_le(232 + 16) as Int
+    let rw_memsz_a64 = elf_a64.read_u64_le(232 + 40) as Int
+    assert rw_va_a64 > 4194304 && rw_memsz_a64 >= 24
+    let entry_off_a64 = (elf_a64.read_u64_le(24) as Int) - 4194304
+    let bl_w = elf_a64.read_u32_le(entry_off_a64 + 4) as Int
+    assert (bl_w & 0xfc000000) == 0x94000000 // `_start`: `stp x29, x30; bl main`
+    let bl_raw = bl_w & 67108863
+    let bl_s26 = if bl_raw >= 33554432 { bl_raw - 67108864 } else { bl_raw }
+    let ubase_a64 = (entry_off_a64 + 4) + bl_s26 * 4
+    assert ubase_a64 > entry_off_a64
+    var checked_a64_rw = 0
+    dri = 0
+    while dri < len(em_a64.data_relocs) {
+        let dr = em_a64.data_relocs[dri]
+        let dk = dr.kind as Int
+        if dk == mir.RELOC_RWDATA_PC {
+            let fpos = ubase_a64 + (dr.byte_off as Int)
+            let pc_va = 4194304 + fpos
+            let w_adrp = elf_a64.read_u32_le(fpos)
+            let w_add = elf_a64.read_u32_le(fpos + 4)
+            let pages = decode_a64_adrp_page_delta(w_adrp)
+            let off12 = decode_a64_add_imm12(w_add)
+            let target_va = ((pc_va >> 12) + pages) * 4096 + off12
+            assert target_va >= rw_va_a64 && target_va < rw_va_a64 + rw_memsz_a64
+            checked_a64_rw += 1
+        }
+        dri += 1
+    }
+    assert checked_a64_rw >= 2
+
+    // 3. PE64 x86_64 dynamic executable: 3rd `.data` section emitted & RELOC_RWDATA_PC resolves inside `.data` RVA!
+    let p_win = x86_64.build_x86_64_win64_pack()
+    let em_win = match pipeline.compile_module_with_pack(m, p_win, 0) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let pe_x64 = match link.emit_pe64_x64_dynamic_executable(em_win, "main", "msvcrt.dll") {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert pe_x64[0] == 0x4du8 && pe_x64[1] == 0x5au8 // "MZ"
+    let n_sects = (pe_x64[70] as Int) | ((pe_x64[71] as Int) << 8)
+    assert n_sects == 3 // `.text`, `.idata`, `.data`!
+    // Section 3 (`.data`) header starts at 64 + 4 + 20 + 240 + 2*40 = 408
+    assert pe_x64[408] == 0x2eu8 && pe_x64[409] == 0x64u8 // ".d"
+    let data_vsz = pe_x64.read_u32_le(408 + 8) as Int
+    let data_rva = pe_x64.read_u32_le(408 + 12) as Int
+    let data_chars = pe_x64.read_u32_le(408 + 36) as Int
+    assert data_vsz >= 24
+    assert data_rva >= 12288
+    assert data_chars == 0xc00000c0
+    // Verify `.text` `RELOC_RWDATA_PC` displacements resolve into `[data_rva, data_rva + data_vsz)`!
+    let text_fileoff = 512
+    assert pe_x64[text_fileoff + 4] == 0xe8u8 // `_start`: `sub rsp, 40; call main`
+    let ubase_pe = (text_fileoff + 9) + read_i32_le(pe_x64, text_fileoff + 5)
+    assert ubase_pe > text_fileoff
+    var checked_pe_rw = 0
+    dri = 0
+    while dri < len(em_win.data_relocs) {
+        let dr = em_win.data_relocs[dri]
+        if (dr.kind as Int) == mir.RELOC_RWDATA_PC {
+            let fpos = ubase_pe + (dr.byte_off as Int)
+            let disp = read_i32_le(pe_x64, fpos)
+            assert disp != 0
+            let next_rva = 4096 + (fpos - text_fileoff) + 4
+            let target_rva = next_rva + disp
+            assert target_rva >= data_rva && target_rva < data_rva + data_vsz
+            checked_pe_rw += 1
+        }
+        dri += 1
+    }
+    assert checked_pe_rw >= 2
+
+    // 4. Mach-O ARM64 dynamic executable sanity check
+    let p_a64m = aarch64.build_aarch64_pack()
+    let em_mac = match pipeline.compile_module_with_pack(m, p_a64m, 0) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let macho_res = link.emit_macho_arm64_dynamic_executable(em_mac, "main", "w8_dyn", [], false, false)
+    assert macho_res.is_ok()
+}
+
+const SRC_WAVE8_TIER2_A64 Text = """
+module "wave8_tier2_a64"
+pinned_regs 2
+
+fn @tier2_32bit_ops(i32, i32) -> (i64) cc(c) {
+entry(i32 %a, i32 %b):
+    %c3 = const.i32 3
+    %s1 = shl.i32 %a, %c3
+    %c2 = const.i32 2
+    %s2 = lshr.i32 %b, %c2
+    %c255 = const.i32 255
+    %m1 = and.i32 %s2, %c255
+    %c1 = const.i32 1
+    %neg1 = const.i32 4294967295
+    %dec = add.wrap.i32 %a, %neg1
+    %lt = icmp.slt %a, %b
+    %zlt = zext.i32 %lt
+    %c0 = const.i32 0
+    %is_zero = icmp.eq %zlt, %c0
+    %inc = add.wrap.i32 %s1, %c1
+    %sel1 = select.i32 %is_zero, %inc, %s1
+    %sel2 = select.i32 %lt, %c0, %m1
+    %sum1 = add.wrap.i32 %sel1, %sel2
+    %sum2 = add.wrap.i32 %sum1, %dec
+    %is_nz = icmp.ne %sum2, %c0
+    br %is_nz, pos(), zero_b()
+pos():
+    %r = zext.i64 %sum2
+    ret %r
+zero_b():
+    %rz = const.i64 999
+    ret %rz
+}
+
+fn @tier2_uxtw_chase(i64, i64) -> (i64) cc(c) {
+entry(i64 %seed, i64 %iters):
+    %buf = stack_slot.ptr<as0> 64, align 8
+    %c0 = const.i32 0
+    %c1 = const.i32 1
+    %c2 = const.i32 2
+    %c3 = const.i32 3
+    %c4 = const.i32 4
+    %c8 = const.i32 8
+    %c12 = const.i32 12
+    %c16 = const.i32 16
+    %s32 = trunc.i32 %seed
+    // Node 0 at byte 0: next=8, val=seed+1
+    %v0 = add.wrap.i32 %s32, %c1
+    store %buf, %c8, align 4
+    %p4 = ptr_add.ptr<as0> %buf, %c4
+    store %p4, %v0, align 4
+    // Node 1 at byte 8: next=16, val=seed+2
+    %p8 = ptr_add.ptr<as0> %buf, %c8
+    %v1 = add.wrap.i32 %s32, %c2
+    store %p8, %c16, align 4
+    %p12 = ptr_add.ptr<as0> %buf, %c12
+    store %p12, %v1, align 4
+    // Node 2 at byte 16: next=0, val=seed+3
+    %p16 = ptr_add.ptr<as0> %buf, %c16
+    %v2 = add.wrap.i32 %s32, %c3
+    store %p16, %c0, align 4
+    %c20 = const.i32 20
+    %p20 = ptr_add.ptr<as0> %buf, %c20
+    store %p20, %v2, align 4
+    %n64 = const.i64 0
+    jmp lp(%c0, %n64, %iters)
+lp(i32 %cur, i64 %acc, i64 %rem):
+    %z64 = const.i64 0
+    %done = icmp.sle %rem, %z64
+    br %done, exit(%acc), step()
+step():
+    %off = zext.i64 %cur
+    %pnode = ptr_add.ptr<as0> %buf, %off
+    %nxt = load.i32 %pnode, align 4
+    %c4_64 = const.i64 4
+    %pval = ptr_add.ptr<as0> %pnode, %c4_64
+    %val = load.i32 %pval, align 4
+    %val64 = zext.i64 %val
+    %acc2 = add.wrap.i64 %acc, %val64
+    %one64 = const.i64 1
+    %rem2 = sub.wrap.i64 %rem, %one64
+    jmp lp(%nxt, %acc2, %rem2)
+exit(i64 %out):
+    ret %out
+}
+
+fn @tier2_pinned_readonly(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %z = const.i64 0
+    jmp lp(%z, %z)
+lp(i64 %i, i64 %acc):
+    %go = icmp.slt %i, %n
+    br %go, body(), exit(%acc)
+body():
+    %b0 = intrin.pinned_get.i64 1
+    %b1 = intrin.pinned_get.i64 1
+    %t = add.wrap.i64 %b0, %b1
+    %acc2 = add.wrap.i64 %acc, %t
+    %one = const.i64 1
+    %i2 = add.wrap.i64 %i, %one
+    jmp lp(%i2, %acc2)
+exit(i64 %r):
+    ret %r
+}
+"""
+
+@test
+fn test_wave8_tier2_a64_32bit_uxtw_select_pinned() {
+    let m = match ir.parse_module(SRC_WAVE8_TIER2_A64) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert ir.verify_module(m).is_ok()
+    let (om, _) = match opt.optimize_module(m, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert ir.verify_module(om).is_ok()
+
+    // 1. Verify AEGraph boolean double-compare simplification eliminated `icmp.eq(zext(lt), 0)` in `@tier2_32bit_ops`!
+    let f0 = om.funcs[0]
+    var zext_i32_cnt = 0
+    var ii = 0
+    while ii < len(f0.insts) {
+        if ir.inst_op(f0.insts[ii]) == ir.OP_ZEXT && ir.inst_ty(f0.insts[ii]) == ir.TY_I32 {
+            zext_i32_cnt += 1
+        }
+        ii += 1
+    }
+    assert zext_i32_cnt == 0
+
+    // 2. Compile to AArch64 and inspect emitted instructions for 32-bit W-ops, UXTW, CSINC, and zero-copy x27!
+    let p_a64 = aarch64.build_aarch64_pack()
+    let em = match pipeline.compile_module_with_pack(om, p_a64, 0) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    // Check `@tier2_32bit_ops` emits 32-bit CBZ/CBNZ W (`0x34000000` / `0x35000000`) and CSINC/CSEL W
+    let f0_start = em.fn_offsets[0] as Int
+    let f0_end = em.fn_offsets[1] as Int
+    var has_cbz_w = false
+    var has_csel_or_csinc_w = false
+    var off = f0_start
+    while off + 4 <= f0_end {
+        let w = em.code.read_u32_le(off) as Int
+        if (w & 0x7e000000) == 0x34000000 { has_cbz_w = true }
+        if (w & 0xffe00c00) == 0x1a800000 || (w & 0xffe00c00) == 0x1a800400 {
+            has_csel_or_csinc_w = true
+        }
+        off += 4
+    }
+    assert has_cbz_w
+    assert has_csel_or_csinc_w
+
+    // Check `@tier2_uxtw_chase` emits AArch64 `LDR W, [Xn, Wm, UXTW]` (`0xb8604800` mask `0xffe0fc00`)
+    // OR `ADD Xd, Xn, Wm, UXTW` (`0x8b204000` mask `0xffe0fc00`)!
+    let f1_start = em.fn_offsets[1] as Int
+    let f1_end = em.fn_offsets[2] as Int
+    var has_uxtw_op = false
+    off = f1_start
+    while off + 4 <= f1_end {
+        let w = em.code.read_u32_le(off) as Int
+        if (w & 0xffe0fc00) == 0xb8604800 || (w & 0xffe0fc00) == 0x8b204000 {
+            has_uxtw_op = true
+        }
+        off += 4
+    }
+    assert has_uxtw_op
+
+    // Check `@tier2_pinned_readonly` binds pinned slot 1 directly to x27 (zero `mov x?, x27` inside!)
+    let f2_start = em.fn_offsets[2] as Int
+    let f2_end = em.code.len()
+    var mov_from_x27 = 0
+    off = f2_start
+    while off + 4 <= f2_end {
+        let w = em.code.read_u32_le(off) as Int
+        // `orr xd, xzr, x27` (`0xaa1b03e0` mask `0xffffffe0`)
+        if (w & 0xffffffe0) == 0xaa1b03e0 { mov_from_x27 += 1 }
+        off += 4
+    }
+    assert mov_from_x27 == 0
+
+    // 3. Verify live AArch64 execution parity against KIR interpreter oracle!
+    let cases = [(5, 20), (20, 5), (0, 0), (100, 100), (1, 1000)]
+    var ci = 0
+    while ci < len(cases) {
+        let (a, b) = cases[ci]
+        let exp0 = match ir.eval_func(m, "tier2_32bit_ops", [a, b], 100000) {
+            ir.InterpOutcome.Returned(rs) => rs[0].bits
+            ir.InterpOutcome.Trapped(e) => { panic(e) }
+        }
+        let opt0 = match ir.eval_func(om, "tier2_32bit_ops", [a, b], 100000) {
+            ir.InterpOutcome.Returned(rs) => rs[0].bits
+            ir.InterpOutcome.Trapped(e) => { panic(e) }
+        }
+        assert exp0 == opt0
+        let jit0 = match pipeline.jit_exec_aarch64(om, "tier2_32bit_ops", [a, b]) {
+            Ok(rs) => rs[0]
+            Err(e) => { panic(e) }
+        }
+        assert jit0 == exp0
+        ci += 1
+    }
+
+    let exp_chase = match ir.eval_func(m, "tier2_uxtw_chase", [10, 9], 100000) {
+        ir.InterpOutcome.Returned(rs) => rs[0].bits
+        ir.InterpOutcome.Trapped(e) => { panic(e) }
+    }
+    assert exp_chase == 108 // 3 full cycles of (11 + 12 + 13) = 3 * 36 = 108
+    let jit_chase = match pipeline.jit_exec_aarch64(om, "tier2_uxtw_chase", [10, 9]) {
+        Ok(rs) => rs[0]
+        Err(e) => { panic(e) }
+    }
+    assert jit_chase == exp_chase
+}
+
+const SRC_WAVE8_X64_CISC Text = """
+module "wave8_x64_cisc"
+
+fn @cisc_imul(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %a):
+    %v = load.i64 %p, align 8
+    %r = mul.wrap.i64 %a, %v
+    ret %r
+}
+
+fn @cisc_store_imm(ptr<as0>) -> () cc(c) {
+entry(ptr<as0> %p):
+    %c42 = const.i64 42
+    store %p, %c42, align 8
+    %c8 = const.i64 8
+    %p1 = ptr_add.ptr<as0> %p, %c8
+    %c7 = const.i8 7
+    store %p1, %c7, align 1
+    ret
+}
+
+fn @cisc_rmw_add(ptr<as0>) -> () cc(c) {
+entry(ptr<as0> %p):
+    %v = load.i64 %p, align 8
+    %one = const.i64 1
+    %v2 = add.wrap.i64 %v, %one
+    store %p, %v2, align 8
+    ret
+}
+
+fn @cisc_volatile_nofold(ptr<as0>) -> () cc(c) {
+entry(ptr<as0> %p):
+    %c42 = const.i64 42
+    store.volatile %p, %c42, align 8
+    ret
+}
+
+fn @cisc_exec_driver(i64) -> (i64) cc(c) {
+entry(i64 %a):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %iv = bitcast.i64 %s
+    %p = bitcast.ptr<as0> %iv
+    call.void @cisc_store_imm(%p)
+    call.void @cisc_rmw_add(%p)
+    %prod = call.i64 @cisc_imul(%p, %a)
+    %c8 = const.i64 8
+    %p1 = ptr_add.ptr<as0> %p, %c8
+    %b = load.i8 %p1, align 1
+    %b64 = zext.i64 %b
+    %res = add.wrap.i64 %prod, %b64
+    ret %res
+}
+"""
+
+const SRC_WAVE8_A64_VARARGS Text = """
+module "wave8_a64_va"
+extern fn @c_vfn(ptr<as0>, i64, ...) -> (i64) cc(c)
+fn @call_va(ptr<as0>, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %n, i64 %v):
+    %r = call.i64 @c_vfn(%p, %n, %v)
+    ret %r
+}
+"""
+
+pure fn bytes_has_pair(b Bytes, s Int, e Int, b0 UInt8, b1 UInt8) Bool {
+    var i = s
+    while i + 1 < e {
+        if b[i] == b0 && b[i + 1] == b1 { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn bytes_has_byte(b Bytes, s Int, e Int, needle UInt8) Bool {
+    var i = s
+    while i < e {
+        if b[i] == needle { return true }
+        i += 1
+    }
+    false
+}
+
+@test
+fn test_wave8_x64_cisc_folding_and_a64_linux_varargs() {
+    // 1. x86_64 CISC folding verification
+    let m = match ir.parse_module(SRC_WAVE8_X64_CISC) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert ir.verify_module(m).is_ok()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let em = match pipeline.compile_module_with_pack(m, p_x64, 0) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let o0 = em.fn_offsets[0] as Int
+    let o1 = em.fn_offsets[1] as Int
+    let o2 = em.fn_offsets[2] as Int
+    let o3 = em.fn_offsets[3] as Int
+    let o4 = em.fn_offsets[4] as Int
+
+    // @cisc_imul: must contain `0F AF` with non-register ModRM (mod != 3, i.e., `(modrm & 0xc0) != 0xc0`)!
+    var has_imul_mem = false
+    var i = o0
+    while i + 2 < o1 {
+        if em.code[i] == 0x0fu8 && em.code[i + 1] == 0xafu8 && ((em.code[i + 2] as Int) & 0xc0) != 0xc0 {
+            has_imul_mem = true
+        }
+        i += 1
+    }
+    assert has_imul_mem
+
+    // @cisc_store_imm: must contain `C7` (qword imm32 store) AND `C6` (byte imm8 store)!
+    assert bytes_has_byte(em.code, o1, o2, 0xc7u8)
+    assert bytes_has_byte(em.code, o1, o2, 0xc6u8)
+
+    // @cisc_rmw_add: must contain `48 83` (REX.W + `add qword ptr [rdi], 1`)!
+    assert bytes_has_pair(em.code, o2, o3, 0x48u8, 0x83u8)
+
+    // @cisc_volatile_nofold: MUST NOT fold `store.volatile` into `C7 /0`!
+    assert !bytes_has_byte(em.code, o3, o4, 0xc7u8)
+
+    // Live x86_64 simulator execution of all 3 folded CISC functions vs KIR interpreter oracle!
+    // (42 + 1) * a + 7 = 43*a + 7
+    let cisc_inputs = [0, 3, -5, 100]
+    var ci = 0
+    while ci < len(cisc_inputs) {
+        let a = cisc_inputs[ci]
+        let ir.InterpOutcome.Returned(exp) = ir.eval_func(m, "cisc_exec_driver", [a], 5000) else {
+            panic("oracle cisc_exec_driver")
+        }
+        let Ok(got) = tck.run_x64(em, "cisc_exec_driver", [a], 1, false) else {
+            panic("sim_x64 cisc_exec_driver")
+        }
+        assert got[0] == exp[0].bits && got[0] == 43 * a + 7
+        ci += 1
+    }
+
+    // 2. aarch64-linux (`build_aarch64_linux_pack`) vs aarch64-macos (`build_aarch64_pack`) varargs ABI!
+    let mva = match ir.parse_module(SRC_WAVE8_A64_VARARGS) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert ir.verify_module(mva).is_ok()
+    let p_linux = aarch64.build_aarch64_linux_pack()
+    let p_darwin = aarch64.build_aarch64_pack()
+    assert (p_linux.os_abi as Int) == target.OS_ABI_LINUX
+    assert (p_darwin.os_abi as Int) == target.OS_ABI_MACOS
+
+    let mir_linux = match codegen.select_module(mva, p_linux) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let alloc_linux = match codegen.allocate_module(mir_linux, p_linux) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let mir_darwin = match codegen.select_module(mva, p_darwin) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let alloc_darwin = match codegen.allocate_module(mir_darwin, p_darwin) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    // Linux AAPCS64 passes variadic arg #2 in `x2` (0 stack args!); Darwin ARM64 passes it on the stack!
+    assert alloc_linux.funcs[1].out_arg_bytes == 0
+    assert alloc_darwin.funcs[1].out_arg_bytes >= 8
+}

@@ -226,6 +226,49 @@ entry(ptr<as0> %p, i64 %a, i64 %b):
 }
 """,
     ),
+    (
+        "tv_14_bool_zext_double_icmp",
+        "bool_dbl",
+        "-O2",
+        """module "tv_bool_dbl"
+fn @bool_dbl(i32, i32, i64, i64) -> (i64) cc(c) {
+entry(i32 %a, i32 %b, i64 %x, i64 %y):
+    %lt = icmp.slt %a, %b
+    %z = zext.i32 %lt
+    %c0 = const.i32 0
+    %c1 = const.i32 1
+    %k1 = icmp.eq %z, %c0
+    %k2 = icmp.ne %c0, %z
+    %k3 = icmp.eq %z, %c1
+    %v1 = select.i64 %k1, %x, %y
+    %v2 = select.i64 %k2, %v1, %x
+    %v3 = select.i64 %k3, %v2, %y
+    ret %v3
+}
+""",
+    ),
+    (
+        "tv_15_asym_diamond_ifcvt",
+        "asym_ifcvt",
+        "-O2",
+        """module "tv_asym_ifcvt"
+fn @asym_ifcvt(i32, i64, i64) -> (i64) cc(c) {
+entry(i32 %k, i64 %a, i64 %b):
+    %c0 = const.i32 0
+    %cond = icmp.ne %k, %c0
+    br %cond, then_b(), else_b()
+then_b():
+    %c7 = const.i64 7
+    %t1 = add.wrap.i64 %a, %c7
+    %t2 = xor.i64 %t1, %b
+    jmp merge(%t2)
+else_b():
+    jmp merge(%b)
+merge(i64 %res):
+    ret %res
+}
+""",
+    ),
 ]
 
 PAIR_TV_CASES = [
