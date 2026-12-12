@@ -185,6 +185,31 @@ entry(ptr<as0> %p, i64 %v0, i64 %mask, i64 %bits):
 }
 """,
     ),
+    (
+        "tv_11_narrow_atomic_i8_i16_cas",
+        "narrow_rmw",
+        "-O2",
+        """module "tv_narrow_atomic"
+fn @narrow_rmw(ptr<as0>, i8, i8, i16) -> (i64) cc(c) {
+entry(ptr<as0> %p, i8 %d8, i8 %m8, i16 %h16):
+    %o0 = atomic_add.seq_cst.i8 %p, %d8
+    %o1 = atomic_or.acq_rel.i8 %p, %m8
+    %o2 = atomic_and.acq_rel.i8 %p, %m8
+    %o3 = atomic_cas.seq_cst.i8 %p, %o2, %d8
+    %c2 = const.i64 2
+    %p2 = ptr_add.ptr<as0> %p, %c2
+    %h0 = atomic_xchg.seq_cst.i16 %p2, %h16
+    %z0 = zext.i64 %o0
+    %z1 = zext.i64 %o1
+    %z2 = zext.i64 %o3
+    %z3 = zext.i64 %h0
+    %s1 = add.wrap.i64 %z0, %z1
+    %s2 = add.wrap.i64 %s1, %z2
+    %res = xor.i64 %s2, %z3
+    ret %res
+}
+""",
+    ),
 ]
 
 PAIR_TV_CASES = [

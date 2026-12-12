@@ -1,0 +1,470 @@
+// backend/obj/eh_table.taut — Layer 4.5: Itanium DWARF Exception Handling (`.eh_frame` + `.gcc_except_table` LSDA)
+// Emits standard Itanium C++ ABI unwind tables for AArch64 and x86_64 across BOTH Mach-O and ELF64:
+//   - `.gcc_except_table` / `__TEXT,__gcc_except_tab`: ULEB128 call-site table + catch-all/cleanup actions
+//   - `.eh_frame` / `__TEXT,__eh_frame`: CIE `"zR"` (plain frames) & `"zPLR"` (personality + LSDA frames)
+//     plus per-function FDEs restoring FP/LR/RBP and EVERY saved callee-saved register (`used_callee_regs`)!
+
+import ir
+import backend.mir
+
+pub const EH_REL_PERS Int = 1 // 4-byte PC-relative indirect personality ref
+pub const EH_REL_FN   Int = 2 // FDE initial_location -> defined function index
+pub const EH_REL_LSDA Int = 3 // FDE LSDA pointer -> byte offset in `lsda_bytes`
+
+pub record EhReloc {
+    eh_off     Int
+    kind       Int
+    target_idx Int
+    addend     Int
+}
+
+pub record EhFrameBundle {
+    eh_bytes   Bytes
+    lsda_bytes Bytes
+    pers_syms  List[Text]
+    relocs     List[EhReloc]
+}
+
+// Pure formally-verified register-number mappings (Kova preg -> DWARF EH register ID)
+pub pure fn eh_x64_reg_to_dwarf(r Int) Int
+    ensures result >= 0 && result <= 32
+{
+    if r >= 64 && r <= 79 {
+        17 + (r - 64)
+    } else {
+        match r {
+            0 => 0   // rax
+            1 => 2   // rcx
+            2 => 1   // rdx
+            3 => 3   // rbx
+            4 => 7   // rsp
+            5 => 6   // rbp
+            6 => 4   // rsi
+            7 => 5   // rdi
+            8 => 8
+            9 => 9
+            10 => 10
+            11 => 11
+            12 => 12
+            13 => 13
+            14 => 14
+            15 => 15
+            _ => 0
+        }
+    }
+}
+
+pub pure fn eh_a64_reg_to_dwarf(r Int) Int
+    ensures result >= 0 && result <= 95
+{
+    if r >= 0 && r <= 31 {
+        r
+    } else if r >= 64 && r <= 95 {
+        r
+    } else {
+        0
+    }
+}
+
+pub pure fn eh_lsda_action_for_site(lpad_off Int, lp_flags Int) Int
+    ensures result >= 0 && result <= 1
+{
+    if lpad_off < 0 || lp_flags == ir.LPAD_CLEANUP {
+        0
+    } else {
+        1
+    }
+}
+
+pure fn eh_push_uleb(inout out Bytes, val Int) {
+    var v = if val < 0 { 0 } else { val }
+    while true {
+        let byte = v & 127
+        v = v >> 7
+        if v != 0 {
+            out.push((byte | 128) as UInt8)
+        } else {
+            out.push(byte as UInt8)
+            break
+        }
+    }
+}
+
+pure fn eh_push_sleb(inout out Bytes, val Int) {
+    var v = val
+    var more = true
+    while more {
+        let byte = v & 127
+        v = v >> 7
+        let sign_bit = (byte & 64) != 0
+        if (v == 0 && !sign_bit) || (v == -1 && sign_bit) {
+            more = false
+            out.push(byte as UInt8)
+        } else {
+            out.push((byte | 128) as UInt8)
+        }
+    }
+}
+
+pure fn eh_push_cfa_advance(inout out Bytes, delta Int) {
+    if delta <= 0 {
+        return
+    }
+    if delta <= 63 {
+        out.push((0x40 | delta) as UInt8)
+    } else if delta <= 255 {
+        out.push(0x02u8)
+        out.push(delta as UInt8)
+    } else if delta <= 65535 {
+        out.push(0x03u8)
+        out.push((delta & 255) as UInt8)
+        out.push(((delta >> 8) & 255) as UInt8)
+    } else {
+        out.push(0x04u8)
+        out.push_u32_le(delta)
+    }
+}
+
+pure fn eh_push_cfa_offset(inout out Bytes, dwarf_reg Int, factored_off Int) {
+    if factored_off < 0 {
+        return
+    }
+    if dwarf_reg >= 0 && dwarf_reg <= 63 {
+        out.push((0x80 | dwarf_reg) as UInt8)
+        eh_push_uleb(out, factored_off)
+    } else if dwarf_reg >= 0 {
+        out.push(0x05u8) // DW_CFA_offset_extended
+        eh_push_uleb(out, dwarf_reg)
+        eh_push_uleb(out, factored_off)
+    }
+}
+
+pure fn eh_pad_record8(inout out Bytes, start_off Int) {
+    while ((out.len() - start_off) % 8) != 0 {
+        out.push(0x00u8) // DW_CFA_nop
+    }
+    let rec_len = out.len() - (start_off + 4)
+    out.write_u32_le(start_off, (rec_len & 4294967295) as UInt32)
+}
+
+pure fn eh_find_or_add_pers(inout pers List[Text], sym Text) Int {
+    var i = 0
+    while i < len(pers) {
+        if pers[i] == sym { return i }
+        i += 1
+    }
+    let idx = len(pers)
+    pers.push(sym)
+    idx
+}
+
+pub pure fn eh_module_has_eh(em mir.EmittedModule) Bool {
+    var i = 0
+    while i < len(em.fn_unwind) {
+        if em.fn_unwind[i].personality_sym.len() > 0 { return true }
+        i += 1
+    }
+    i = 0
+    while i < len(em.call_sites) {
+        if (em.call_sites[i].lpad_off as Int) >= 0 { return true }
+        i += 1
+    }
+    false
+}
+
+// Build Itanium `.gcc_except_table` LSDA bytes and per-function offsets (`-1` when none).
+pub pure fn build_lsda_table(em mir.EmittedModule) (Bytes, List[Int32]) {
+    let n_def = len(em.fn_names)
+    var lsda = Bytes.new(0)
+    var fn_lsda_off = List.filled(n_def, -1i32)
+
+    var fi = 0
+    while fi < n_def {
+        var has_invoke = false
+        var has_catch_all = false
+        var ci = 0
+        while ci < len(em.call_sites) {
+            let cs = em.call_sites[ci]
+            if (cs.fn_idx as Int) == fi && (cs.lpad_off as Int) >= 0 {
+                has_invoke = true
+                if eh_lsda_action_for_site(cs.lpad_off as Int, cs.lp_flags as Int) == 1 {
+                    has_catch_all = true
+                }
+            }
+            ci += 1
+        }
+        if has_invoke {
+            while (lsda.len() % 4) != 0 {
+                lsda.push(0u8)
+            }
+            let entry_start = lsda.len()
+            fn_lsda_off[fi] = entry_start as Int32
+            let fn_start = em.fn_offsets[fi] as Int
+
+            var cs_tbl = Bytes.new(0)
+            ci = 0
+            while ci < len(em.call_sites) {
+                let cs = em.call_sites[ci]
+                if (cs.fn_idx as Int) == fi {
+                    let s_rel = (cs.call_off as Int) - fn_start
+                    let c_len = cs.call_len as Int
+                    let lp_off = cs.lpad_off as Int
+                    let lp_rel = if lp_off >= fn_start { lp_off - fn_start } else { 0 }
+                    let act = eh_lsda_action_for_site(lp_off, cs.lp_flags as Int)
+                    eh_push_uleb(cs_tbl, if s_rel >= 0 { s_rel } else { 0 })
+                    eh_push_uleb(cs_tbl, if c_len >= 0 { c_len } else { 0 })
+                    eh_push_uleb(cs_tbl, lp_rel)
+                    eh_push_uleb(cs_tbl, act)
+                }
+                ci += 1
+            }
+
+            if has_catch_all {
+                // Header: LPStart=omit (0xff), TType=indirect|pcrel|sdata4 (0x9b), uleb(ttbase_rel)
+                var body = Bytes.new(0)
+                body.push(0x01u8) // call-site encoding = DW_EH_PE_uleb128
+                eh_push_uleb(body, cs_tbl.len())
+                body.append(cs_tbl)
+                eh_push_sleb(body, 1) // action entry 1: tt_filter = +1 (catch-all)
+                eh_push_sleb(body, 0) // next = 0
+                // Determine exact uleb size for ttbase_rel so 4-byte NULL type_table entry is 4B-aligned
+                var hdr_len = 1
+                var pad4 = (4 - ((2 + hdr_len + body.len()) % 4)) % 4
+                var ttbase_rel = body.len() + pad4 + 4
+                var hdr_tmp = Bytes.new(0)
+                eh_push_uleb(hdr_tmp, ttbase_rel)
+                if hdr_tmp.len() != hdr_len {
+                    hdr_len = hdr_tmp.len()
+                    pad4 = (4 - ((2 + hdr_len + body.len()) % 4)) % 4
+                    ttbase_rel = body.len() + pad4 + 4
+                }
+                lsda.push(0xffu8)
+                lsda.push(0x9bu8)
+                eh_push_uleb(lsda, ttbase_rel)
+                lsda.append(body)
+                var pi = 0
+                while pi < pad4 {
+                    lsda.push(0u8)
+                    pi += 1
+                }
+                lsda.push_u32_le(0) // TType[-1] = NULL (catch-all)
+            } else {
+                // Cleanup-only LSDA: LPStart=omit (0xff), TType=omit (0xff)
+                lsda.push(0xffu8)
+                lsda.push(0xffu8)
+                lsda.push(0x01u8)
+                eh_push_uleb(lsda, cs_tbl.len())
+                lsda.append(cs_tbl)
+            }
+        }
+        fi += 1
+    }
+    (lsda, fn_lsda_off)
+}
+
+pure fn eh_emit_cie_init_cfi(inout eh Bytes, is_aarch64 Bool) {
+    if is_aarch64 {
+        eh.push(0x0cu8) // DW_CFA_def_cfa
+        eh_push_uleb(eh, 31) // SP
+        eh_push_uleb(eh, 0)
+    } else {
+        eh.push(0x0cu8) // DW_CFA_def_cfa
+        eh_push_uleb(eh, 7) // RSP
+        eh_push_uleb(eh, 8)
+        eh_push_cfa_offset(eh, 16, 1) // RIP at CFA-8
+    }
+}
+
+// Build complete `.eh_frame` + `.gcc_except_table` + symbolic relocations for Mach-O or ELF64.
+pub pure fn build_eh_frame_bundle(
+    em mir.EmittedModule,
+    is_aarch64 Bool,
+    is_macho Bool
+) EhFrameBundle {
+    let n_def = len(em.fn_names)
+    if n_def == 0 || len(em.fn_unwind) != n_def {
+        return EhFrameBundle {
+            eh_bytes = Bytes.new(0),
+            lsda_bytes = Bytes.new(0),
+            pers_syms = [],
+            relocs = [],
+        }
+    }
+
+    let (lsda_bytes, fn_lsda_off) = build_lsda_table(em)
+    var pers_syms List[Text] = []
+    var fn_pers_idx = List.filled(n_def, -1i32)
+    var fi = 0
+    while fi < n_def {
+        let ps = em.fn_unwind[fi].personality_sym
+        if ps.len() > 0 {
+            fn_pers_idx[fi] = eh_find_or_add_pers(pers_syms, ps) as Int32
+        }
+        fi += 1
+    }
+
+    var eh = Bytes.new(0)
+    var relocs List[EhReloc] = []
+    let ra_reg = if is_aarch64 { 30 } else { 16 }
+    let ptr_enc = if is_macho { 0x10u8 } else { 0x1bu8 }
+
+    // 1. CIE 0: standard `"zR"` CIE for functions without a personality routine
+    let cie0_off = eh.len()
+    eh.push_u32_le(0) // length placeholder
+    eh.push_u32_le(0) // CIE ID = 0
+    eh.push(1u8)      // version = 1
+    eh.append("zR".to_bytes()); eh.push(0u8)
+    eh_push_uleb(eh, 1)  // code_align = 1
+    eh_push_sleb(eh, -8) // data_align = -8
+    eh_push_uleb(eh, ra_reg)
+    eh_push_uleb(eh, 1)  // aug_len = 1
+    eh.push(ptr_enc)     // FDE ptr encoding
+    eh_emit_cie_init_cfi(eh, is_aarch64)
+    eh_pad_record8(eh, cie0_off)
+
+    // 2. One `"zPLR"` CIE per unique personality routine
+    var pers_cie_offs List[Int] = []
+    var pi = 0
+    while pi < len(pers_syms) {
+        let pcie_off = eh.len()
+        pers_cie_offs.push(pcie_off)
+        eh.push_u32_le(0)
+        eh.push_u32_le(0)
+        eh.push(1u8)
+        eh.append("zPLR".to_bytes()); eh.push(0u8)
+        eh_push_uleb(eh, 1)
+        eh_push_sleb(eh, -8)
+        eh_push_uleb(eh, ra_reg)
+        eh_push_uleb(eh, 7) // aug_len: 1(pers_enc) + 4(pers_ptr) + 1(lsda_enc) + 1(fde_enc)
+        eh.push(0x9bu8)     // DW_EH_PE_pcrel | DW_EH_PE_indirect | DW_EH_PE_sdata4
+        let pers_field_off = eh.len()
+        relocs.push(EhReloc {
+                eh_off = pers_field_off,
+                kind = EH_REL_PERS,
+                target_idx = pi,
+                addend = 0,
+        })
+        eh.push_u32_le(0) // patched by Mach-O / ELF64 object writer
+        eh.push(ptr_enc)  // LSDA encoding
+        eh.push(ptr_enc)  // FDE encoding
+        eh_emit_cie_init_cfi(eh, is_aarch64)
+        eh_pad_record8(eh, pcie_off)
+        pi += 1
+    }
+
+    // 3. Emit one FDE per defined function with exact prologue CFA & callee-saved register rules!
+    let code_len = em.code.len()
+    fi = 0
+    while fi < n_def {
+        let uw = em.fn_unwind[fi]
+        let s_pc = em.fn_offsets[fi] as Int
+        let e_pc = if fi + 1 < n_def { em.fn_offsets[fi + 1] as Int } else { code_len }
+        let fn_len = if e_pc > s_pc { e_pc - s_pc } else { 4 }
+        let pidx = fn_pers_idx[fi] as Int
+        let cie_off = if pidx >= 0 { pers_cie_offs[pidx] } else { cie0_off }
+
+        let fde_start = eh.len()
+        eh.push_u32_le(0) // FDE length placeholder
+        let cie_ptr_off = eh.len()
+        eh.push_u32_le(cie_ptr_off - cie_off)
+
+        let pc_field_off = eh.len()
+        relocs.push(EhReloc {
+                eh_off = pc_field_off,
+                kind = EH_REL_FN,
+                target_idx = fi,
+                addend = 0,
+        })
+        if is_macho {
+            eh.push_u64_le(0)
+            eh.push_u64_le(fn_len)
+        } else {
+            eh.push_u32_le(0)
+            eh.push_u32_le(fn_len)
+        }
+
+        if pidx >= 0 {
+            let l_off = fn_lsda_off[fi] as Int
+            eh_push_uleb(eh, if is_macho { 8 } else { 4 })
+            let lsda_field_off = eh.len()
+            if l_off >= 0 {
+                relocs.push(EhReloc {
+                        eh_off = lsda_field_off,
+                        kind = EH_REL_LSDA,
+                        target_idx = l_off,
+                        addend = 0,
+                })
+            }
+            if is_macho {
+                eh.push_u64_le(0)
+            } else {
+                eh.push_u32_le(0)
+            }
+        } else {
+            eh_push_uleb(eh, 0)
+        }
+
+        // Exact per-architecture prologue CFI rules
+        let plen = uw.prologue_len as Int
+        let fsz = uw.frame_size as Int
+        let base = uw.out_arg_bytes as Int
+        if is_aarch64 {
+            if !uw.is_leaf && fsz > 0 {
+                eh_push_cfa_advance(eh, if plen > 0 { plen } else { 4 })
+                eh.push(0x0eu8) // DW_CFA_def_cfa_offset
+                eh_push_uleb(eh, fsz)
+                let fp_off = fsz - base
+                let lr_off = fsz - base - 8
+                if fp_off >= 8 && (fp_off % 8) == 0 {
+                    eh_push_cfa_offset(eh, 29, fp_off / 8)
+                }
+                if lr_off >= 8 && (lr_off % 8) == 0 {
+                    eh_push_cfa_offset(eh, 30, lr_off / 8)
+                }
+                var ci = 0
+                while ci < len(uw.used_callee_regs) {
+                    let raw = uw.used_callee_regs[ci] as Int
+                    let dreg = eh_a64_reg_to_dwarf(raw)
+                    let roff = fsz - base - 16 - ci * 8
+                    if roff >= 8 && (roff % 8) == 0 {
+                        eh_push_cfa_offset(eh, dreg, roff / 8)
+                    }
+                    ci += 1
+                }
+            }
+        } else {
+            // x86_64 SysV/macOS prologue: push rbp (1B); mov rbp, rsp (3B); sub rsp, fsz; save callee regs
+            eh_push_cfa_advance(eh, 1)
+            eh.push(0x0eu8) // DW_CFA_def_cfa_offset(16)
+            eh_push_uleb(eh, 16)
+            eh_push_cfa_offset(eh, 6, 2) // rbp at CFA-16
+            eh_push_cfa_advance(eh, 3)
+            eh.push(0x0du8) // DW_CFA_def_cfa_register(rbp=6)
+            eh_push_uleb(eh, 6)
+            if plen > 4 {
+                eh_push_cfa_advance(eh, plen - 4)
+            }
+            var ci = 0
+            while ci < len(uw.used_callee_regs) {
+                let raw = uw.used_callee_regs[ci] as Int
+                if raw >= 0 && raw < 64 {
+                    let dreg = eh_x64_reg_to_dwarf(raw)
+                    let roff = fsz - base - ci * 8
+                    if roff >= 8 && (roff % 8) == 0 {
+                        eh_push_cfa_offset(eh, dreg, roff / 8)
+                    }
+                }
+                ci += 1
+            }
+        }
+        eh_pad_record8(eh, fde_start)
+        fi += 1
+    }
+
+    EhFrameBundle {
+        eh_bytes = eh,
+        lsda_bytes = lsda_bytes,
+        pers_syms = pers_syms,
+        relocs = relocs,
+    }
+}

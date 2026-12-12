@@ -438,6 +438,46 @@ entry(i64 %init, i64 %mask):
     %out = add.wrap.i64 %t3, %fin
     ret %out
 }
+
+// Wave 5: Narrow-width atomics (`i8`/`i16`) with neighbor-byte isolation & wrap-around
+fn @w_atomic_narrow(i64, i64) -> (i64) cc(c) {
+entry(i64 %init8, i64 %delta8):
+    %buf = stack_slot.ptr<as0> 8, align 8
+    %c1 = const.i64 1
+    %c2 = const.i64 2
+    %c4 = const.i64 4
+    %g0 = const.i8 170
+    %g2 = const.i8 187
+    %p1 = ptr_add.ptr<as0> %buf, %c1
+    %p2 = ptr_add.ptr<as0> %buf, %c2
+    %v0 = trunc.i8 %init8
+    %d0 = trunc.i8 %delta8
+    store %buf, %g0, align 1
+    atomic_store.seq_cst.i8 %p1, %v0
+    store %p2, %g2, align 1
+    %old_add = atomic_add.seq_cst.i8 %p1, %d0
+    %cur8 = atomic_load.seq_cst.i8 %p1
+    %chk0 = load.i8 %buf, align 1
+    %chk2 = load.i8 %p2, align 1
+    %p4 = ptr_add.ptr<as0> %buf, %c4
+    %h_init = const.i16 65530
+    atomic_store.seq_cst.i16 %p4, %h_init
+    %h_d = const.i16 10
+    %h_old = atomic_add.seq_cst.i16 %p4, %h_d
+    %h_cur = atomic_load.seq_cst.i16 %p4
+    %z0 = zext.i64 %old_add
+    %z1 = zext.i64 %cur8
+    %z2 = zext.i64 %chk0
+    %z3 = zext.i64 %chk2
+    %z4 = zext.i64 %h_old
+    %z5 = zext.i64 %h_cur
+    %s1 = add.wrap.i64 %z0, %z1
+    %s2 = add.wrap.i64 %s1, %z2
+    %s3 = add.wrap.i64 %s2, %z3
+    %s4 = add.wrap.i64 %s3, %z4
+    %res = add.wrap.i64 %s4, %z5
+    ret %res
+}
 """
 
 GPU_KERNEL_KIR = """module "gpu_vec_add"
@@ -539,6 +579,9 @@ WASM_TESTS: list[tuple[str, list[int], int]] = [
     # Atomic RMW (`atomic_add`, `atomic_or`, `atomic_and`, `atomic_xchg`)
     ("w_atomic_rmw", [10, 0x100], 10 + 15 + (15 | 0x100) + ((15 | 0x100) & 255) + 999),
     ("w_atomic_rmw", [0x50, 0x0A], 0x50 + 0x55 + (0x55 | 0x0A) + ((0x55 | 0x0A) & 255) + 999),
+    # Narrow-width atomics (`i8`/`i16`) with neighbor-byte isolation & wrap-around
+    ("w_atomic_narrow", [253, 5], 253 + 2 + 170 + 187 + 65530 + 4),
+    ("w_atomic_narrow", [100, 20], 100 + 120 + 170 + 187 + 65530 + 4),
 ]
 
 
