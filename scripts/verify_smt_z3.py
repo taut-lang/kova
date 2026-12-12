@@ -269,6 +269,40 @@ merge(i64 %res):
 }
 """,
     ),
+    (
+        "tv_16_mul_pow2_plus1_strength_red",
+        "mul_p2p1",
+        "-O2",
+        """module "tv_mul_p2p1"
+fn @mul_p2p1(i32, i64) -> (i64) cc(c) {
+entry(i32 %a, i64 %b):
+    %c3 = const.i32 3
+    %c17 = const.i32 17
+    %c33 = const.i64 33
+    %m1 = mul.wrap.i32 %a, %c3
+    %m2 = mul.wrap.i32 %m1, %c17
+    %z = zext.i64 %m2
+    %m3 = mul.wrap.i64 %b, %c33
+    %r = add.wrap.i64 %z, %m3
+    ret %r
+}
+""",
+    ),
+    (
+        "tv_17_sext_narrow_load_and_store_trunc",
+        "sext_narrow_rw",
+        "-O2",
+        """module "tv_sext_narrow_rw"
+fn @sext_narrow_rw(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %v):
+    %t16 = trunc.i16 %v
+    store %p, %t16, align 2
+    %ld = load.i16 %p, align 2
+    %sx = sext.i64 %ld
+    ret %sx
+}
+""",
+    ),
 ]
 
 PAIR_TV_CASES = [

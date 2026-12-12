@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 MODULES = [
-    ("target/aarch64/aarch64.taut", 830),
+    ("target/aarch64/aarch64.taut", 890),
     ("target/riscv32/riscv32.taut", 27),
     ("target/riscv64/riscv64.taut", 294),
     ("target/xtensa/xtensa.taut", 144),
@@ -24,10 +24,10 @@ MODULES = [
     ("target/arm32/arm32.taut", 75),
     ("verify/rule_prover.taut", 720),
     ("ir/abstract_proofs.taut", 10),
-    ("opt/proofs/opt_proofs.taut", 125),
+    ("opt/proofs/opt_proofs.taut", 135),
     ("backend/obj/proofs/obj_proofs.taut", 120),
     ("backend/runtime/proofs/rt_proofs.taut", 35),
-    ("backend/emit/a64/proofs/uxtw_proofs.taut", 55),
+    ("backend/emit/a64/proofs/uxtw_proofs.taut", 110),
     ("mod_wasm/proofs/wasm_proofs.taut", 26),
 ]
 
