@@ -499,6 +499,7 @@ if (navDrawer) {
     "Reference": "参考手册",
     "Releases": "发布下载",
     "Taut Lang": "Taut 语言",
+    "← Ecosystem": "← 生态",
     "GitHub Repository": "GitHub 仓库",
     "Menu": "菜单",
     "Copy": "复制",
