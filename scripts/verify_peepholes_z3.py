@@ -456,6 +456,200 @@ def build_a64_obligations() -> List[Tuple[str, str, bool]]:
 """
     obs.append(("a64_stp_post_index_64b_all_aliases", smt_stp, False))
 
+    # 12. P6: Dead scratch `M_MOV_IMM z, #0` elision (when `z in {16, 17}` is strictly dead after)
+    smt_dead0 = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_z  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(assert (or (= r_z (_ bv16 5)) (= r_z (_ bv17 5))))
+(assert (distinct r_q r_z))
+{bind("r_orig", REG5, r_set("regs", "r_z", bv(0)))}
+(assert (distinct {r_get("r_orig", "r_q")} {r_get("regs", "r_q")}))
+(check-sat)
+"""
+    obs.append(("a64_p6_dead_mov_zero_elision", smt_dead0, False))
+
+    # 13. P6: Single `M_MOV_IMM z, #0` + 2 adjacent 8B `M_STORE`s -> `stp xzr, xzr, [base, #min_off]` (asc & desc!)
+    for tag, d1, d2 in (("asc", 0, 8), ("desc", 8, 0)):
+        smt_zs = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem  {MEM8})
+(declare-const r_b  (_ BitVec 5))
+(declare-const r_z  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(declare-const off  (_ BitVec 64))
+(declare-const probe_addr (_ BitVec 64))
+(assert (or (= r_z (_ bv16 5)) (= r_z (_ bv17 5))))
+(assert (distinct r_b r_z))
+(assert (distinct r_b (_ bv31 5)))
+(assert (distinct r_q r_z))
+{bind("r1",     REG5, r_set("regs", "r_z", bv(0)))}
+{bind("a1",     "(_ BitVec 64)", f"(bvadd (bvadd {r_get('r1', 'r_b')} off) {bv(d1)})")}
+{bind("a2",     "(_ BitVec 64)", f"(bvadd (bvadd {r_get('r1', 'r_b')} off) {bv(d2)})")}
+{bind("m1",     MEM8, store_le("mem", "a1", r_get("r1", "r_z"), 8))}
+{bind("m_orig", MEM8, store_le("m1", "a2", r_get("r1", "r_z"), 8))}
+{bind("ao1",    "(_ BitVec 64)", f"(bvadd {r_get('regs', 'r_b')} off)")}
+{bind("ao2",    "(_ BitVec 64)", f"(bvadd ao1 {bv(8)})")}
+{bind("mo1",    MEM8, store_le("mem", "ao1", bv(0), 8))}
+{bind("m_opt",  MEM8, store_le("mo1", "ao2", bv(0), 8))}
+(assert (or {mem_diff("m_orig", "m_opt")} (distinct {r_get("r1", "r_q")} {r_get("regs", "r_q")})))
+(check-sat)
+"""
+        obs.append((f"a64_p6_zero_store_run_stp_{tag}", smt_zs, False))
+
+    # 13b. P6: Non-scratch GPR `M_MOV_IMM r_z, #0` + 2 adjacent 8B `M_STORE`s:
+    #   - When `r_z` IS live after (`!z_dead`): keep `mov r_z, #0` + emit `stp xzr, xzr` (all regs & mem identical!)
+    #   - When `r_z` is dead (`actual_n == tagged_n`): elide `mov r_z, #0` + emit `stp xzr, xzr` (`r_q != r_z` & mem identical!)
+    for mode in ("live_keep_mov", "dead_elide_mov"):
+        r_opt_e = r_set("regs", "r_z", bv(0)) if mode == "live_keep_mov" else "regs"
+        rq_guard = "true" if mode == "live_keep_mov" else "(distinct r_q r_z)"
+        smt_ns = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem  {MEM8})
+(declare-const r_b  (_ BitVec 5))
+(declare-const r_z  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(declare-const off  (_ BitVec 64))
+(declare-const probe_addr (_ BitVec 64))
+(assert (distinct r_b (_ bv31 5)))
+(assert (distinct r_z (_ bv31 5)))
+(assert (distinct r_b r_z))
+(assert {rq_guard})
+{bind("r_orig", REG5, r_set("regs", "r_z", bv(0)))}
+{bind("a1",     "(_ BitVec 64)", f"(bvadd {r_get('r_orig', 'r_b')} off)")}
+{bind("a2",     "(_ BitVec 64)", f"(bvadd a1 {bv(8)})")}
+{bind("m1",     MEM8, store_le("mem", "a1", r_get("r_orig", "r_z"), 8))}
+{bind("m_orig", MEM8, store_le("m1", "a2", r_get("r_orig", "r_z"), 8))}
+{bind("r_opt",  REG5, r_opt_e)}
+{bind("ao1",    "(_ BitVec 64)", f"(bvadd {r_get('r_opt', 'r_b')} off)")}
+{bind("ao2",    "(_ BitVec 64)", f"(bvadd ao1 {bv(8)})")}
+{bind("mo1",    MEM8, store_le("mem", "ao1", bv(0), 8))}
+{bind("m_opt",  MEM8, store_le("mo1", "ao2", bv(0), 8))}
+(assert (or {mem_diff("m_orig", "m_opt")} (distinct {r_get("r_orig", "r_q")} {r_get("r_opt", "r_q")})))
+(check-sat)
+"""
+        obs.append((f"a64_p6_nonscratch_zero_stp_{mode}", smt_ns, False))
+
+    # 14. P6: Reversed `M_MOV_IMM z, #0; M_SLOT_ADDR s, off; M_STORE [s+d], z` (x2) -> `stp xzr, xzr, [sp, #min_off]`
+    smt_rev = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem  {MEM8})
+(declare-const sp   (_ BitVec 64))
+(declare-const r_s1 (_ BitVec 5))
+(declare-const r_z1 (_ BitVec 5))
+(declare-const r_s2 (_ BitVec 5))
+(declare-const r_z2 (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(declare-const off  (_ BitVec 64))
+(declare-const probe_addr (_ BitVec 64))
+(assert (or (= r_s1 (_ bv16 5)) (= r_s1 (_ bv17 5))))
+(assert (or (= r_z1 (_ bv16 5)) (= r_z1 (_ bv17 5))))
+(assert (distinct r_s1 r_z1))
+(assert (or (= r_s2 (_ bv16 5)) (= r_s2 (_ bv17 5))))
+(assert (or (= r_z2 (_ bv16 5)) (= r_z2 (_ bv17 5))))
+(assert (distinct r_s2 r_z2))
+(assert (distinct r_q (_ bv16 5)))
+(assert (distinct r_q (_ bv17 5)))
+{bind("r1",     REG5, r_set("regs", "r_z1", bv(0)))}
+{bind("r2",     REG5, r_set("r1", "r_s1", "(bvadd sp off)"))}
+{bind("m1",     MEM8, store_le("mem", r_get("r2", "r_s1"), r_get("r2", "r_z1"), 8))}
+{bind("r3",     REG5, r_set("r2", "r_z2", bv(0)))}
+{bind("r4",     REG5, r_set("r3", "r_s2", f"(bvadd (bvadd sp off) {bv(8)})"))}
+{bind("m_orig", MEM8, store_le("m1", r_get("r4", "r_s2"), r_get("r4", "r_z2"), 8))}
+{bind("mo1",    MEM8, store_le("mem", "(bvadd sp off)", bv(0), 8))}
+{bind("m_opt",  MEM8, store_le("mo1", f"(bvadd (bvadd sp off) {bv(8)})", bv(0), 8))}
+(assert (or {mem_diff("m_orig", "m_opt")} (distinct {r_get("r4", "r_q")} {r_get("regs", "r_q")})))
+(check-sat)
+"""
+    obs.append(("a64_p6_rev_mov_slot_store_stp_pair", smt_rev, False))
+
+    # 15. P6: Consecutive zero `M_SPILL` pairing (`M_MOV_IMM z, #0; M_SPILL z, off; M_SPILL z, off+8` -> `stp xzr`)
+    smt_sp = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem  {MEM8})
+(declare-const sp   (_ BitVec 64))
+(declare-const r_z  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(declare-const off  (_ BitVec 64))
+(declare-const probe_addr (_ BitVec 64))
+(assert (or (= r_z (_ bv16 5)) (= r_z (_ bv17 5))))
+(assert (distinct r_q r_z))
+{bind("r1",     REG5, r_set("regs", "r_z", bv(0)))}
+{bind("a1",     "(_ BitVec 64)", "(bvadd sp off)")}
+{bind("a2",     "(_ BitVec 64)", f"(bvadd a1 {bv(8)})")}
+{bind("m1",     MEM8, store_le("mem", "a1", r_get("r1", "r_z"), 8))}
+{bind("m_orig", MEM8, store_le("m1", "a2", r_get("r1", "r_z"), 8))}
+{bind("mo1",    MEM8, store_le("mem", "a1", bv(0), 8))}
+{bind("m_opt",  MEM8, store_le("mo1", "a2", bv(0), 8))}
+(assert (or {mem_diff("m_orig", "m_opt")} (distinct {r_get("r1", "r_q")} {r_get("regs", "r_q")})))
+(check-sat)
+"""
+    obs.append(("a64_p6_zero_spill_pair_stp_xzr", smt_sp, False))
+
+    # 16. P6: `try_emit_a64_tbz_peephole` — `M_AND_IMM` (64-bit) + `M_CMP_IMM_BR`/`M_BR_NZ` -> `tbz`/`tbnz`
+    for bit_k in (0, 1, 7, 31, 32, 63):
+        mask = 1 << bit_k
+        smt_tbz64 = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_d  (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(assert (distinct r_d (_ bv31 5)))
+(assert (distinct r_n (_ bv31 5)))
+(assert (distinct r_q r_d))
+{bind("xn",     "(_ BitVec 64)", r_get("regs", "r_n"))}
+{bind("res",    "(_ BitVec 64)", f"(bvand xn {bv(mask)})")}
+{bind("r_orig", REG5, r_set("regs", "r_d", "res"))}
+{bind("br_o64", "Bool", f"(= {r_get('r_orig', 'r_d')} {bv(0)})")}
+{bind("br_opt", "Bool", f"(= ((_ extract {bit_k} {bit_k}) xn) (_ bv0 1))")}
+(assert (or (distinct br_o64 br_opt) (distinct {r_get("r_orig", "r_q")} {r_get("regs", "r_q")})))
+(check-sat)
+"""
+        obs.append((f"a64_p6_tbz_and64_bit{bit_k}_all_aliases", smt_tbz64, False))
+
+    # 17. P6: `try_emit_a64_tbz_peephole` — `M_AND_IMM` (32-bit) + 32b/64b `M_CMP_IMM_BR` -> `tbz`/`tbnz`
+    for bit_k in (0, 15, 31):
+        mask = 1 << bit_k
+        smt_tbz32 = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_d  (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(assert (distinct r_d (_ bv31 5)))
+(assert (distinct r_n (_ bv31 5)))
+(assert (distinct r_q r_d))
+{bind("xn",     "(_ BitVec 64)", r_get("regs", "r_n"))}
+{bind("res",    "(_ BitVec 64)", zext32(f"(bvand xn {bv(mask)})"))}
+{bind("r_orig", REG5, r_set("regs", "r_d", "res"))}
+{bind("br_o32", "Bool", f"(= ((_ extract 31 0) {r_get('r_orig', 'r_d')}) (_ bv0 32))")}
+{bind("br_o64", "Bool", f"(= {r_get('r_orig', 'r_d')} {bv(0)})")}
+{bind("br_opt", "Bool", f"(= ((_ extract {bit_k} {bit_k}) xn) (_ bv0 1))")}
+(assert (or (distinct br_o32 br_opt) (distinct br_o64 br_opt) (distinct {r_get("r_orig", "r_q")} {r_get("regs", "r_q")})))
+(check-sat)
+"""
+        obs.append((f"a64_p6_tbz_and32_bit{bit_k}_all_aliases", smt_tbz32, False))
+
+    # 18. P6: `try_emit_a64_tbz_peephole` — 1-bit `M_UBFX` + 32b/64b `M_CMP_IMM_BR` -> `tbz`/`tbnz`
+    for bit_k in (0, 31, 32, 63):
+        smt_ubfx = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_d  (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(assert (distinct r_d (_ bv31 5)))
+(assert (distinct r_n (_ bv31 5)))
+(assert (distinct r_q r_d))
+{bind("xn",     "(_ BitVec 64)", r_get("regs", "r_n"))}
+{bind("res",    "(_ BitVec 64)", f"((_ zero_extend 63) ((_ extract {bit_k} {bit_k}) xn))")}
+{bind("r_orig", REG5, r_set("regs", "r_d", "res"))}
+{bind("br_o32", "Bool", f"(= ((_ extract 31 0) {r_get('r_orig', 'r_d')}) (_ bv0 32))")}
+{bind("br_o64", "Bool", f"(= {r_get('r_orig', 'r_d')} {bv(0)})")}
+{bind("br_opt", "Bool", f"(= ((_ extract {bit_k} {bit_k}) xn) (_ bv0 1))")}
+(assert (or (distinct br_o32 br_opt) (distinct br_o64 br_opt) (distinct {r_get("r_orig", "r_q")} {r_get("regs", "r_q")})))
+(check-sat)
+"""
+        obs.append((f"a64_p6_tbz_ubfx_bit{bit_k}_all_aliases", smt_ubfx, False))
+
     return obs
 
 
@@ -763,6 +957,51 @@ def build_negative_controls() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """
     negs.append(("neg_ctrl_a64_ldp_base_clobber", smt_n7, True))
+
+    # N8 (P6): Unguarded 64-bit `M_AND_IMM` testing bit 32 paired with 32-bit `M_CMP_IMM_BR` -> `tbz x, #32`!
+    smt_n8 = f"""(set-logic QF_BV)
+(declare-const xn (_ BitVec 64))
+{bind("res",    "(_ BitVec 64)", f"(bvand xn {bv(1 << 32)})")}
+{bind("br_o32", "Bool", "(= ((_ extract 31 0) res) (_ bv0 32))")}
+{bind("br_bug", "Bool", "(= ((_ extract 32 32) xn) (_ bv0 1))")}
+(assert (distinct br_o32 br_bug))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_p6_tbz_and64_hi_bit_with_32b_cmp", smt_n8, True))
+
+    # N9 (P6): Unguarded `M_AND_IMM` -> `tbz` eliding `rd` when `rd` IS STILL LIVE after the branch!
+    smt_n9 = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+{bind("xn",     "(_ BitVec 64)", r_get("regs", "(_ bv0 5)"))}
+{bind("r_orig", REG5, r_set("regs", "(_ bv8 5)", f"(bvand xn {bv(1 << 5)})"))}
+(assert (distinct {r_get("r_orig", "(_ bv8 5)")} {r_get("regs", "(_ bv8 5)")}))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_p6_tbz_live_dst_after_branch", smt_n9, True))
+
+    # N10 (P6): Unguarded `M_AND_IMM` with 2-bit mask `0b11` (`imms == 1`) wrongly fused to `tbz #0`!
+    smt_n10 = f"""(set-logic QF_BV)
+(declare-const xn (_ BitVec 64))
+{bind("br_orig", "Bool", f"(= (bvand xn {bv(3)}) {bv(0)})")}
+{bind("br_bug",  "Bool", "(= ((_ extract 0 0) xn) (_ bv0 1))")}
+(assert (distinct br_orig br_bug))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_p6_tbz_two_bit_mask_imms1", smt_n10, True))
+
+    # N11 (P6): Unguarded `stp xzr, xzr` pairing non-adjacent zero spills (`off` and `off + 16`)!
+    smt_n11 = f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const sp  (_ BitVec 64))
+(declare-const probe_addr (_ BitVec 64))
+{bind("m1",     MEM8, store_le("mem", "sp", bv(0), 8))}
+{bind("m_orig", MEM8, store_le("m1", f"(bvadd sp {bv(16)})", bv(0), 8))}
+{bind("mo1",    MEM8, store_le("mem", "sp", bv(0), 8))}
+{bind("m_bug",  MEM8, store_le("mo1", f"(bvadd sp {bv(8)})", bv(0), 8))}
+(assert {mem_diff("m_orig", "m_bug")})
+(check-sat)
+"""
+    negs.append(("neg_ctrl_p6_zero_spill_pair_unaligned_gap", smt_n11, True))
 
     return negs
 

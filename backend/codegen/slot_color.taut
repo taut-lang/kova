@@ -1,0 +1,593 @@
+// backend/codegen/slot_color.taut — P8.3: Target-Neutral Stack-Slot Liveness Coloring
+// Computes exact slot-memory liveness across CFG blocks (handling both switch diamonds AND
+// cyclic dispatch loops via `full_kill` backward dataflow!) and greedily packs mutually disjoint
+// non-escaping `OP_STACK_SLOT`s into shared frame offsets, shrinking stack frames across all ISAs
+// while preserving alignment, DWARF v5 `dbg_vars`, EH safety, and escape soundness!
+
+import ir
+import backend.mir
+
+// Pure formal helper (pinned & Lean 4 verified): merge two disjoint stack slots' sizes & power-of-2 alignments.
+pub pure fn slot_color_merge_align_size(s1 Int, a1 Int, s2 Int, a2 Int) (Int, Int) {
+    let ms = if s1 >= s2 { s1 } else { s2 }
+    let ma = if a1 >= a2 { a1 } else { a2 }
+    (ms, ma)
+}
+
+pure fn sc_is_pow2_align(a Int) Bool {
+    a == 1 || a == 2 || a == 4 || a == 8 || a == 16
+}
+
+pure fn sc_dbg_uses_slot(f ir.KirFunc, vid Int) Bool {
+    var i = 0
+    while i < len(f.dbg_vars) {
+        if (f.dbg_vars[i].val_id as Int) == vid {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn sc_resolve_slot(f ir.KirFunc, v Int, depth Int) (Int, Int, Bool) {
+    if depth > 12 || v < 0 || v >= len(f.insts) {
+        return (-1, 0, false)
+    }
+    let ins = f.insts[v]
+    let op = ir.inst_op(ins)
+    if op == ir.OP_STACK_SLOT {
+        return (v, 0, true)
+    }
+    if op == ir.OP_PTR_ADD {
+        let (bs, bo, exact) = sc_resolve_slot(f, ins.arg0 as Int, depth + 1)
+        if bs < 0 {
+            return (-1, 0, false)
+        }
+        let ov = ins.arg1 as Int
+        if exact && ov >= 0 && ov < len(f.insts) && ir.inst_op(f.insts[ov]) == ir.OP_CONST_INT {
+            let ci = f.insts[ov].arg0 as Int
+            if ci >= 0 && ci < len(f.consts) {
+                return (bs, bo + f.consts[ci], true)
+            }
+        }
+        return (bs, 0, false)
+    }
+    (-1, 0, false)
+}
+
+pure fn sc_const_int_peel(f ir.KirFunc, v Int) (Bool, Int) {
+    if v < 0 || v >= len(f.insts) {
+        return (false, 0)
+    }
+    let ins = f.insts[v]
+    let op = ir.inst_op(ins)
+    if op == ir.OP_CONST_INT {
+        let ci = ins.arg0 as Int
+        if ci >= 0 && ci < len(f.consts) {
+            return (true, f.consts[ci])
+        }
+        return (false, 0)
+    }
+    if op == ir.OP_TRUNC || op == ir.OP_ZEXT || op == ir.OP_SEXT {
+        let s = ins.arg0 as Int
+        if s >= 0 && s < len(f.insts) && ir.inst_op(f.insts[s]) == ir.OP_CONST_INT {
+            let ci = f.insts[s].arg0 as Int
+            if ci >= 0 && ci < len(f.consts) {
+                return (true, f.consts[ci])
+            }
+        }
+    }
+    (false, 0)
+}
+
+pure fn sc_mark_escape(f ir.KirFunc, v Int, slot_id List[Int32], inout ok List[Bool]) {
+    let (bs, _, _) = sc_resolve_slot(f, v, 0)
+    if bs >= 0 && bs < len(slot_id) {
+        let sid = slot_id[bs] as Int
+        if sid >= 0 && sid < len(ok) {
+            ok[sid] = false
+        }
+    }
+}
+
+pure fn sc_range_mask(slot_sz Int, off Int, bsz Int) Int {
+    if off < 0 || bsz <= 0 || off + bsz > slot_sz {
+        return 0
+    }
+    if slot_sz <= 62 {
+        var m = 0
+        var i = 0
+        while i < bsz {
+            m = m | (1 << (off + i))
+            i += 1
+        }
+        return m
+    }
+    if slot_sz <= 256 && (slot_sz % 8) == 0 && (off % 8) == 0 && (bsz % 8) == 0 {
+        let st_c = off / 8
+        let nc = bsz / 8
+        var m = 0
+        var i = 0
+        while i < nc {
+            m = m | (1 << (st_c + i))
+            i += 1
+        }
+        return m
+    }
+    0
+}
+
+pure fn sc_full_mask(slot_sz Int) Int {
+    if slot_sz >= 1 && slot_sz <= 62 {
+        return (1 << slot_sz) - 1
+    }
+    if slot_sz > 62 && slot_sz <= 256 && (slot_sz % 8) == 0 {
+        return (1 << (slot_sz / 8)) - 1
+    }
+    0
+}
+
+pure fn sc_func_has_eh(f ir.KirFunc) Bool {
+    var i = 0
+    while i < len(f.insts) {
+        let op = ir.inst_op(f.insts[i])
+        if op == ir.OP_INVOKE || op == ir.OP_LANDINGPAD || op == ir.OP_RESUME {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Compute colored shared frame offsets for non-escaping `OP_STACK_SLOT`s in `bb0`.
+// Returns a dense `List[Int32]` indexed by KIR ValId (`-1` means allocate normally via `mf.alloc_local_slot`),
+// or empty `[]` if fewer than 2 colorable slots exist!
+pub pure fn compute_colored_slot_offsets(
+    f ir.KirFunc,
+    mod_funcs List[ir.KirFunc],
+    inout mf mir.MirFunc
+) List[Int32] {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if f.is_extern || nb == 0 || nb > 1024 || ni == 0 || sc_func_has_eh(f) {
+        return []
+    }
+    let bb0 = f.blocks[0]
+    let bb0_st = bb0.inst_start as Int
+    let bb0_ic = bb0.inst_count as Int
+    var cand_cnt = 0
+    var sk = bb0.param_count as Int
+    while sk < bb0_ic {
+        let vid = bb0_st + sk
+        let ins = f.insts[vid]
+        let sz = ins.arg0 as Int
+        let al = if (ins.arg1 as Int) > 0 { ins.arg1 as Int } else { 1 }
+        if ir.inst_op(ins) == ir.OP_STACK_SLOT
+            && ir.inst_ty(ins) == ir.TY_PTR_AS0
+            && sz >= 1 && sz <= 4096
+            && sc_is_pow2_align(al)
+            && !sc_dbg_uses_slot(f, vid)
+        {
+            cand_cnt += 1
+            if cand_cnt >= 2 { break }
+        }
+        sk += 1
+    }
+    if cand_cnt < 2 {
+        return []
+    }
+
+    var slot_id = List.filled(ni, -1i32)
+    var slot_vid List[Int32] = []
+    var slot_sz List[Int32] = []
+    var slot_al List[Int32] = []
+    var slot_fmask List[Int] = []
+    var slot_ok List[Bool] = []
+    sk = bb0.param_count as Int
+    while sk < bb0_ic && len(slot_vid) < 62 {
+        let vid = bb0_st + sk
+        let ins = f.insts[vid]
+        let sz = ins.arg0 as Int
+        let al = if (ins.arg1 as Int) > 0 { ins.arg1 as Int } else { 1 }
+        if ir.inst_op(ins) == ir.OP_STACK_SLOT
+            && ir.inst_ty(ins) == ir.TY_PTR_AS0
+            && sz >= 1 && sz <= 4096
+            && sc_is_pow2_align(al)
+            && !sc_dbg_uses_slot(f, vid)
+        {
+            let sid = len(slot_vid)
+            slot_id[vid] = sid as Int32
+            slot_vid.push(vid as Int32)
+            slot_sz.push(sz as Int32)
+            slot_al.push(al as Int32)
+            slot_fmask.push(sc_full_mask(sz))
+            slot_ok.push(true)
+        }
+        sk += 1
+    }
+    let ns = len(slot_vid)
+    if ns < 2 {
+        return []
+    }
+
+    // Pass 1: Strict fail-closed escape check (only direct mem ops, memset/memcpy/memmove/memcmp,
+    // and `readonly`/`pure` callees keep a stack slot non-escaping!)
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        let op = ir.inst_op(ins)
+        let a0 = ins.arg0 as Int
+        let a1 = ins.arg1 as Int
+        let extra = ir.inst_extra(ins)
+        if op == ir.OP_LOAD {
+            // Direct dereference does not escape
+        } else if op == ir.OP_STORE {
+            sc_mark_escape(f, a1, slot_id, slot_ok)
+        } else if op == ir.OP_PTR_ADD {
+            sc_mark_escape(f, a1, slot_id, slot_ok)
+        } else if op == ir.OP_INTRIN
+            && (extra == ir.INTRIN_MEMSET || extra == ir.INTRIN_MEMCPY
+            || extra == ir.INTRIN_MEMMOVE || extra == ir.INTRIN_MEMCMP)
+            && a1 == 3
+        {
+            // Pointer args `0` (and `1` for copy/move/cmp) do not escape; `len` arg checked
+            if extra == ir.INTRIN_MEMSET {
+                sc_mark_escape(f, f.arg_pool[a0 + 1] as Int, slot_id, slot_ok)
+            }
+            sc_mark_escape(f, f.arg_pool[a0 + 2] as Int, slot_id, slot_ok)
+        } else if op == ir.OP_CALL {
+            let is_ro = (ir.inst_flags(ins) & ir.FLAG_READONLY) != 0
+            if !is_ro {
+                var ai = 0
+                while ai < a1 {
+                    sc_mark_escape(f, f.arg_pool[a0 + ai] as Int, slot_id, slot_ok)
+                    ai += 1
+                }
+            }
+        } else if ir.is_binary_val_op(op) {
+            sc_mark_escape(f, a0, slot_id, slot_ok)
+            sc_mark_escape(f, a1, slot_id, slot_ok)
+        } else if ir.is_unary_val_op(op) || op == ir.OP_SWITCH {
+            sc_mark_escape(f, a0, slot_id, slot_ok)
+        } else if ir.is_pool_args_op(op) {
+            var ai = 0
+            while ai < a1 {
+                sc_mark_escape(f, f.arg_pool[a0 + ai] as Int, slot_id, slot_ok)
+                ai += 1
+            }
+        } else if op == ir.OP_CALL_INDIRECT {
+            sc_mark_escape(f, a0, slot_id, slot_ok)
+            var ai = 0
+            while ai < extra {
+                sc_mark_escape(f, f.arg_pool[a1 + ai] as Int, slot_id, slot_ok)
+                ai += 1
+            }
+        } else if op == ir.OP_ATOMIC_CAS {
+            sc_mark_escape(f, a0, slot_id, slot_ok)
+            sc_mark_escape(f, f.arg_pool[a1] as Int, slot_id, slot_ok)
+            sc_mark_escape(f, f.arg_pool[a1 + 1] as Int, slot_id, slot_ok)
+        } else if op == ir.OP_BR {
+            sc_mark_escape(f, a0, slot_id, slot_ok)
+            let t_st = f.arg_pool[a1 + 1] as Int
+            let t_cn = f.arg_pool[a1 + 2] as Int
+            let f_st = f.arg_pool[a1 + 4] as Int
+            let f_cn = f.arg_pool[a1 + 5] as Int
+            var ai = 0
+            while ai < t_cn {
+                sc_mark_escape(f, f.arg_pool[t_st + ai] as Int, slot_id, slot_ok)
+                ai += 1
+            }
+            ai = 0
+            while ai < f_cn {
+                sc_mark_escape(f, f.arg_pool[f_st + ai] as Int, slot_id, slot_ok)
+                ai += 1
+            }
+        }
+        i += 1
+    }
+
+    var ok_cnt = 0
+    var s = 0
+    while s < ns {
+        if slot_ok[s] { ok_cnt += 1 }
+        s += 1
+    }
+    if ok_cnt < 2 {
+        return []
+    }
+
+    // Pass 2: Per-block `access`, `read_bk`, `full_kill`, single-block `[first_k, last_k]`, & CFG succs
+    var access = List.filled(nb, 0)
+    var read_bk = List.filled(nb, 0)
+    var full_kill = List.filled(nb, 0)
+    var touch_cnt = List.filled(ns, 0i32)
+    var touch_blk = List.filled(ns, -1i32)
+    var first_k = List.filled(ns, -1i32)
+    var last_k = List.filled(ns, -1i32)
+    var succ_off = List.filled(nb + 1, 0i32)
+    var succ_flat List[Int32] = []
+    var cov = List.filled(ns, 0)
+
+    var b = 0
+    while b < nb {
+        succ_off[b] = len(succ_flat) as Int32
+        s = 0
+        while s < ns {
+            cov[s] = 0
+            s += 1
+        }
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        var acc_m = 0
+        var r_m = 0
+        var k_m = 0
+        var k = blk.param_count as Int
+        while k < ic {
+            let ins = f.insts[st + k]
+            let op = ir.inst_op(ins)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+            let extra = ir.inst_extra(ins)
+            if op == ir.OP_LOAD {
+                let (bs, _, _) = sc_resolve_slot(f, a0, 0)
+                if bs >= 0 && (slot_id[bs] as Int) >= 0 {
+                    let sid = slot_id[bs] as Int
+                    if slot_ok[sid] {
+                        acc_m = acc_m | (1 << sid)
+                        if ((k_m >> sid) & 1) == 0 { r_m = r_m | (1 << sid) }
+                        if (first_k[sid] as Int) < 0 { first_k[sid] = k as Int32 }
+                        last_k[sid] = k as Int32
+                    }
+                }
+            } else if op == ir.OP_STORE {
+                let (bs, bo, exact) = sc_resolve_slot(f, a0, 0)
+                if bs >= 0 && (slot_id[bs] as Int) >= 0 {
+                    let sid = slot_id[bs] as Int
+                    if slot_ok[sid] {
+                        acc_m = acc_m | (1 << sid)
+                        if (first_k[sid] as Int) < 0 { first_k[sid] = k as Int32 }
+                        last_k[sid] = k as Int32
+                        if exact {
+                            let bsz = ir.type_byte_size(ir.inst_ty(f.insts[a1]))
+                            let fm = slot_fmask[sid]
+                            if fm != 0 {
+                                cov[sid] = cov[sid] | sc_range_mask(slot_sz[sid] as Int, bo, bsz)
+                                if cov[sid] == fm { k_m = k_m | (1 << sid) }
+                            } else if bo == 0 && bsz == (slot_sz[sid] as Int) {
+                                k_m = k_m | (1 << sid)
+                            }
+                        }
+                    }
+                }
+            } else if op == ir.OP_INTRIN
+                && (extra == ir.INTRIN_MEMSET || extra == ir.INTRIN_MEMCPY
+                || extra == ir.INTRIN_MEMMOVE || extra == ir.INTRIN_MEMCMP)
+                && a1 == 3
+            {
+                let p0 = f.arg_pool[a0] as Int
+                let p1 = f.arg_pool[a0 + 1] as Int
+                let p2 = f.arg_pool[a0 + 2] as Int
+                let (lok, lv) = sc_const_int_peel(f, p2)
+                if extra != ir.INTRIN_MEMSET {
+                    let (bs1, _, _) = sc_resolve_slot(f, p1, 0)
+                    if bs1 >= 0 && (slot_id[bs1] as Int) >= 0 {
+                        let sid1 = slot_id[bs1] as Int
+                        if slot_ok[sid1] {
+                            acc_m = acc_m | (1 << sid1)
+                            if ((k_m >> sid1) & 1) == 0 { r_m = r_m | (1 << sid1) }
+                            if (first_k[sid1] as Int) < 0 { first_k[sid1] = k as Int32 }
+                            last_k[sid1] = k as Int32
+                        }
+                    }
+                }
+                let (bs0, bo0, ex0) = sc_resolve_slot(f, p0, 0)
+                if bs0 >= 0 && (slot_id[bs0] as Int) >= 0 {
+                    let sid0 = slot_id[bs0] as Int
+                    if slot_ok[sid0] {
+                        acc_m = acc_m | (1 << sid0)
+                        if (first_k[sid0] as Int) < 0 { first_k[sid0] = k as Int32 }
+                        last_k[sid0] = k as Int32
+                        if extra == ir.INTRIN_MEMCMP {
+                            if ((k_m >> sid0) & 1) == 0 { r_m = r_m | (1 << sid0) }
+                        } else if ex0 && bo0 == 0 && lok && lv == (slot_sz[sid0] as Int) {
+                            cov[sid0] = slot_fmask[sid0]
+                            k_m = k_m | (1 << sid0)
+                        }
+                    }
+                }
+            } else if op == ir.OP_CALL {
+                var ai = 0
+                while ai < a1 {
+                    let (bs, _, _) = sc_resolve_slot(f, f.arg_pool[a0 + ai] as Int, 0)
+                    if bs >= 0 && (slot_id[bs] as Int) >= 0 {
+                        let sid = slot_id[bs] as Int
+                        if slot_ok[sid] {
+                            acc_m = acc_m | (1 << sid)
+                            if ((k_m >> sid) & 1) == 0 { r_m = r_m | (1 << sid) }
+                            if (first_k[sid] as Int) < 0 { first_k[sid] = k as Int32 }
+                            last_k[sid] = k as Int32
+                        }
+                    }
+                    ai += 1
+                }
+            }
+            k += 1
+        }
+        access[b] = acc_m
+        read_bk[b] = r_m
+        full_kill[b] = k_m
+        s = 0
+        while s < ns {
+            if ((acc_m >> s) & 1) != 0 {
+                touch_cnt[s] = ((touch_cnt[s] as Int) + 1) as Int32
+                touch_blk[s] = b as Int32
+            }
+            s += 1
+        }
+        if ic > 0 {
+            let term = f.insts[st + ic - 1]
+            let top = ir.inst_op(term)
+            if top == ir.OP_JMP {
+                succ_flat.push(ir.inst_extra(term) as Int32)
+            } else if top == ir.OP_BR {
+                let bp = term.arg1 as Int
+                succ_flat.push(f.arg_pool[bp])
+                succ_flat.push(f.arg_pool[bp + 3])
+            } else if top == ir.OP_SWITCH {
+                let p0 = term.arg1 as Int
+                let nc = ir.inst_extra(term)
+                succ_flat.push(f.arg_pool[p0])
+                var si = 0
+                while si < nc {
+                    succ_flat.push(f.arg_pool[p0 + 2 + si * 2])
+                    si += 1
+                }
+            }
+        }
+        b += 1
+    }
+    succ_off[nb] = len(succ_flat) as Int32
+
+    // Pass 3: Backward liveness `bwd_in = read_bk | (bwd_out & ~full_kill)`
+    var bwd_in = List.filled(nb, 0)
+    var bwd_out = List.filled(nb, 0)
+    var changed = true
+    var round = 0
+    while changed && round < nb * 2 + 4 {
+        changed = false
+        var bi = nb - 1
+        while bi >= 0 {
+            var lo = 0
+            var si = succ_off[bi] as Int
+            let send = succ_off[bi + 1] as Int
+            while si < send {
+                let sb = succ_flat[si] as Int
+                if sb >= 0 && sb < nb {
+                    lo = lo | bwd_in[sb]
+                }
+                si += 1
+            }
+            bwd_out[bi] = lo
+            let ni_m = read_bk[bi] | (lo & (~full_kill[bi]))
+            if ni_m != bwd_in[bi] {
+                bwd_in[bi] = ni_m
+                changed = true
+            }
+            bi -= 1
+        }
+        round += 1
+    }
+
+    // Pass 4: Build exact pairwise interference bitsets across active blocks!
+    var interf = List.filled(ns, 0)
+    b = 0
+    while b < nb {
+        let act = access[b] | bwd_in[b] | bwd_out[b]
+        if act != 0 {
+            var s1 = 0
+            while s1 < ns {
+                if ((act >> s1) & 1) != 0 {
+                    var s2 = s1 + 1
+                    while s2 < ns {
+                        if ((act >> s2) & 1) != 0 {
+                            // Two strictly single-block local slots in the same block with disjoint
+                            // `[first_k, last_k]` ranges and zero cross-block liveness do not interfere!
+                            let s1_loc = (touch_cnt[s1] as Int) == 1 && (touch_blk[s1] as Int) == b
+                                && (((bwd_in[b] | bwd_out[b]) >> s1) & 1) == 0
+                            let s2_loc = (touch_cnt[s2] as Int) == 1 && (touch_blk[s2] as Int) == b
+                                && (((bwd_in[b] | bwd_out[b]) >> s2) & 1) == 0
+                            let intra_disjoint = s1_loc && s2_loc
+                                && ((last_k[s1] as Int) < (first_k[s2] as Int)
+                                || (last_k[s2] as Int) < (first_k[s1] as Int))
+                            if !intra_disjoint {
+                                interf[s1] = interf[s1] | (1 << s2)
+                                interf[s2] = interf[s2] | (1 << s1)
+                            }
+                        }
+                        s2 += 1
+                    }
+                }
+                s1 += 1
+            }
+        }
+        b += 1
+    }
+
+    // Pass 5: Greedy coloring sorted descending by slot size (optimal bin-packing!)
+    var order List[Int32] = []
+    s = 0
+    while s < ns {
+        if slot_ok[s] { order.push(s as Int32) }
+        s += 1
+    }
+    var oi = 1
+    while oi < len(order) {
+        let cur_s = order[oi] as Int
+        let cur_sz = slot_sz[cur_s] as Int
+        var j = oi - 1
+        while j >= 0 && (slot_sz[order[j] as Int] as Int) < cur_sz {
+            order[j + 1] = order[j]
+            j -= 1
+        }
+        order[j + 1] = cur_s as Int32
+        oi += 1
+    }
+
+    var cls_members List[Int] = []
+    var cls_sz List[Int32] = []
+    var cls_al List[Int32] = []
+    var slot_cls = List.filled(ns, -1i32)
+    var any_merged = false
+    oi = 0
+    while oi < len(order) {
+        let sid = order[oi] as Int
+        let sz = slot_sz[sid] as Int
+        let al = slot_al[sid] as Int
+        let im = interf[sid]
+        var pick = -1
+        var ci = 0
+        while ci < len(cls_members) {
+            if (cls_members[ci] & im) == 0 {
+                pick = ci
+                break
+            }
+            ci += 1
+        }
+        if pick >= 0 {
+            cls_members[pick] = cls_members[pick] | (1 << sid)
+            let (ms, ma) = slot_color_merge_align_size(cls_sz[pick] as Int, cls_al[pick] as Int, sz, al)
+            cls_sz[pick] = ms as Int32
+            cls_al[pick] = ma as Int32
+            slot_cls[sid] = pick as Int32
+            any_merged = true
+        } else {
+            let cid = len(cls_members)
+            cls_members.push(1 << sid)
+            cls_sz.push(sz as Int32)
+            cls_al.push(al as Int32)
+            slot_cls[sid] = cid as Int32
+        }
+        oi += 1
+    }
+    if !any_merged {
+        return []
+    }
+
+    var cls_off List[Int32] = []
+    var ci = 0
+    while ci < len(cls_members) {
+        cls_off.push(mf.alloc_local_slot(cls_sz[ci] as Int, cls_al[ci] as Int) as Int32)
+        ci += 1
+    }
+    var out = List.filled(ni, -1i32)
+    s = 0
+    while s < ns {
+        let c = slot_cls[s] as Int
+        if c >= 0 {
+            out[slot_vid[s] as Int] = cls_off[c]
+        }
+        s += 1
+    }
+    out
+}

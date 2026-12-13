@@ -22,7 +22,7 @@ pure fn emit_a64_shift_bit_op(
     a0 Int,
     a1 Int
 ) {
-    let is32 = a1 == 32
+    let is32 = (a1 & 255) == 32
     match op {
         target.M_ADD_SHL => {
             let w = if (a0 & 256) != 0 {
@@ -245,7 +245,7 @@ pure fn patch_a64_intra_fixups(
             }
             code.write_u32_le(fx.byte_off, aarch64.enc_b(rel_insts))
         } else if fx.kind == FIX_TBZ63 || fx.kind == FIX_TBNZ63 || fx.kind == FIX_TBZ31
-            || fx.kind == FIX_TBNZ31
+            || fx.kind == FIX_TBNZ31 || fx.kind == FIX_TBZ || fx.kind == FIX_TBNZ
         {
             if rel_insts < -8192 || rel_insts > 8191 {
                 if !long_cond_br {
@@ -258,8 +258,18 @@ pure fn patch_a64_intra_fixups(
                 code.write_u32_le(fx.byte_off, aarch64.enc_tbnz_x(clamp_reg5(fx.reg), 63, rel_insts))
             } else if fx.kind == FIX_TBZ31 {
                 code.write_u32_le(fx.byte_off, aarch64.enc_tbz_x(clamp_reg5(fx.reg), 31, rel_insts))
-            } else {
+            } else if fx.kind == FIX_TBNZ31 {
                 code.write_u32_le(fx.byte_off, aarch64.enc_tbnz_x(clamp_reg5(fx.reg), 31, rel_insts))
+            } else if fx.kind == FIX_TBZ {
+                code.write_u32_le(
+                    fx.byte_off,
+                    aarch64.enc_tbz_x(clamp_reg5(fx.reg & 31), clamp_sh6((fx.reg >> 5) & 63), rel_insts)
+                )
+            } else {
+                code.write_u32_le(
+                    fx.byte_off,
+                    aarch64.enc_tbnz_x(clamp_reg5(fx.reg & 31), clamp_sh6((fx.reg >> 5) & 63), rel_insts)
+                )
             }
         } else if rel_insts < -262144 || rel_insts > 262143 {
             if !long_cond_br {
@@ -297,10 +307,148 @@ pure fn a64_swap_icmp_pred(pred Int) Int {
     }
 }
 
-// Peephole (P2): fuse scratch `M_MOV_IMM x16/x17, #0` + `M_STORE`/`M_STORE_IDX`/consecutive `M_SPILL`s/
-// `M_CMP_BR`/`M_ICMP_SET` into `xzr`/`wzr`, `cbz`/`cbnz`, `tbz`/`tbnz`, or `cmp rn, #0` ONLY when the
-// elided scratch register is provably dead after the fused slice (`codegen.a64_scratch_dead_after`).
-// Returns `(consumed_insts, elided_scratch_mask)`.
+// Emit a contiguous run `[first_j ..= last_j]` of zero `M_STORE`s relative to `base5` (+ `base_disp`),
+// greedily pairing adjacent 8-byte aligned stores within signed 7-bit scaled imm range (`-512..=504`,
+// or `0..=504` when `base5 == 31` SP) into single-instruction `stp xzr, xzr, [base, #min_off]`!
+pure fn emit_a64_zero_store_run(
+    inout code Bytes,
+    f mir.MirFunc,
+    st Int,
+    first_j Int,
+    last_j Int,
+    base5 aarch64.Reg5,
+    base_disp Int
+) {
+    let lo_lim = if base5 == 31 { 0 } else { -512 }
+    var p = first_j
+    while p <= last_j {
+        let mp = f.insts[st + p]
+        let bw1 = mp.aux0 as Int
+        let off1 = base_disp + (mp.aux1 as Int)
+        if p + 1 <= last_j && bw1 == 8 && (off1 % 8) == 0 {
+            let mq = f.insts[st + p + 1]
+            let bw2 = mq.aux0 as Int
+            let off2 = base_disp + (mq.aux1 as Int)
+            if bw2 == 8 && (off2 == off1 + 8 || off1 == off2 + 8) {
+                let min_off = if off2 == off1 + 8 { off1 } else { off2 }
+                if min_off >= lo_lim && min_off <= 504 && (min_off % 8) == 0 {
+                    emit_u32(code, aarch64.enc_stp_off_x(31, 31, base5, min_off / 8))
+                    p += 2
+                    continue
+                }
+            }
+        }
+        emit_a64_mem_store(code, 31, base5, bw1, off1, false)
+        p += 1
+    }
+}
+
+// Peephole (P6): fuse single-bit `M_AND_IMM` / 1-bit `M_UBFX` (+ optional no-op self-copies)
+// followed by `M_CMP_IMM_BR(..., #0, EQ|NE)` or `M_BR_NZ` into a single `tbz`/`tbnz x, #k, target`
+// ONLY when `rd` is provably dead after the branch (tagged `a1 & 256 != 0` by pre-RA `peephole`
+// or dead intra-BB scratch `x16`/`x17`)! Returns `(consumed_insts, elided_scratch_mask)`.
+pure fn try_emit_a64_tbz_peephole(
+    inout code Bytes,
+    inout intra_fixups List[PatchSite],
+    f mir.MirFunc,
+    b Int,
+    st Int,
+    ic Int,
+    k Int,
+    long_cond_br Bool
+) (Int, Int) {
+    if k + 1 >= ic {
+        return (0, 0)
+    }
+    let cur = f.insts[st + k]
+    let op = cur.op as Int
+    let raw_rd = cur.dst as Int
+    let raw_rn = cur.src0 as Int
+    if raw_rd < 0 || raw_rd >= target.FPR_REG_BASE || raw_rn < 0 || raw_rn >= target.FPR_REG_BASE {
+        return (0, 0)
+    }
+    let a0 = cur.aux0 as Int
+    let a1 = cur.aux1 as Int
+    let is32 = (a1 & 255) == 32
+    let bit_k = if op == target.M_AND_IMM {
+        if is32 {
+            if (a0 & 31) == 0 { (32 - ((a0 >> 8) & 31)) & 31 } else { -1 }
+        } else {
+            if (a0 & 63) == 0 { (64 - ((a0 >> 8) & 63)) & 63 } else { -1 }
+        }
+    } else if op == target.M_UBFX {
+        if is32 {
+            if (a0 & 31) == 1 { (a0 >> 8) & 31 } else { -1 }
+        } else {
+            if (a0 & 63) == 1 { (a0 >> 8) & 63 } else { -1 }
+        }
+    } else {
+        -1
+    }
+    if bit_k < 0 || bit_k > 63 {
+        return (0, 0)
+    }
+    var nk = k + 1
+    while nk < ic
+        && (f.insts[st + nk].op as Int) == target.M_COPY
+        && (f.insts[st + nk].dst as Int) == (f.insts[st + nk].src0 as Int)
+    {
+        nk += 1
+    }
+    if nk >= ic {
+        return (0, 0)
+    }
+    let br = f.insts[st + nk]
+    let bop = br.op as Int
+    if (br.src0 as Int) != raw_rd {
+        return (0, 0)
+    }
+    let rd_dead = (a1 & 256) != 0
+        || ((raw_rd == 16 || raw_rd == 17) && codegen.a64_scratch_dead_after(f, st, ic, nk, raw_rd))
+    if !rd_dead {
+        return (0, 0)
+    }
+    var is_eq = false
+    var t_bb = -1
+    var f_bb = -1
+    if bop == target.M_BR_NZ {
+        is_eq = false
+        t_bb = br.aux0 as Int
+        f_bb = br.aux1 as Int
+    } else if bop == target.M_CMP_IMM_BR {
+        let br_is32 = mir.cmp_imm_is32(br.aux0 as Int)
+        let br_pred = mir.cmp_imm_pred(br.aux0 as Int)
+        let br_imm = mir.cmp_imm_val(br.aux1 as Int)
+        if br_imm != 0 || (br_pred != ir.ICMP_EQ && br_pred != ir.ICMP_NE) {
+            return (0, 0)
+        }
+        if br_is32 && op == target.M_AND_IMM && bit_k >= 32 {
+            return (0, 0)
+        }
+        is_eq = br_pred == ir.ICMP_EQ
+        t_bb = mir.cmp_br_bb(br.aux0 as Int)
+        f_bb = mir.cmp_br_bb(br.aux1 as Int)
+    } else {
+        return (0, 0)
+    }
+    let enc_reg = (bit_k << 5) | (clamp_reg5(raw_rn) as Int)
+    if t_bb == b + 1 && f_bb != b + 1 {
+        emit_a64_cond_br(code, intra_fixups, if is_eq { FIX_TBNZ } else { FIX_TBZ }, f_bb, enc_reg, long_cond_br)
+    } else {
+        emit_a64_cond_br(code, intra_fixups, if is_eq { FIX_TBZ } else { FIX_TBNZ }, t_bb, enc_reg, long_cond_br)
+        if f_bb != b + 1 {
+            intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_B, target = f_bb, reg = 0 })
+            emit_u32(code, aarch64.enc_nop())
+        }
+    }
+    let elided_m = if raw_rd == 16 || raw_rd == 17 { 1 << raw_rd } else { 0 }
+    (nk - k + 1, elided_m)
+}
+
+// Peephole (P2/P6): fuse scratch `M_MOV_IMM x16/x17, #0` + `M_STORE`/`M_STORE_IDX`/consecutive `M_SPILL`s/
+// reversed `M_SLOT_ADDR+M_STORE`/`M_CMP_BR`/`M_ICMP_SET` into `xzr`/`wzr`, `stp xzr, xzr`,
+// `cbz`/`cbnz`, `tbz`/`tbnz`, or `cmp rn, #0` ONLY when every elided scratch register is provably dead
+// after the fused slice (`codegen.a64_scratch_dead_after`). Returns `(consumed_insts, elided_scratch_mask)`.
 pure fn try_emit_a64_zero_peephole(
     inout code Bytes,
     inout intra_fixups List[PatchSite],
@@ -310,18 +458,95 @@ pure fn try_emit_a64_zero_peephole(
     ic Int,
     k Int,
     spill_base Int,
+    local_base Int,
     long_cond_br Bool
 ) (Int, Int) {
-    if k + 1 >= ic {
-        return (0, 0)
-    }
     let cur = f.insts[st + k]
     let z_reg = cur.dst as Int
-    if (z_reg != 16 && z_reg != 17) || f.imms[cur.aux0 as Int] != 0 {
+    let is_scratch = z_reg == 16 || z_reg == 17
+    if z_reg < 0 || z_reg >= 31 || f.imms[cur.aux0 as Int] != 0 {
+        return (0, 0)
+    }
+    // P6: Dead scratch `M_MOV_IMM x16/x17, #0` (e.g. left before `cbz`/`cbnz`) -> 0 instructions!
+    if is_scratch && codegen.a64_scratch_dead_after(f, st, ic, k, z_reg) {
+        return (1, 1 << z_reg)
+    }
+    if k + 1 >= ic {
         return (0, 0)
     }
     let m1 = f.insts[st + k + 1]
     let op1 = m1.op as Int
+
+    // P6: Reversed-order `M_MOV_IMM z, #0; M_SLOT_ADDR s, off; M_STORE [s + disp], z` (3-inst & 6-inst `stp xzr`)!
+    if is_scratch && op1 == target.M_SLOT_ADDR && k + 2 < ic {
+        let s_reg = m1.dst as Int
+        if (s_reg == 16 || s_reg == 17) && s_reg != z_reg {
+            let m2 = f.insts[st + k + 2]
+            if (m2.op as Int) == target.M_STORE
+                && (m2.src0 as Int) == s_reg
+                && (m2.src1 as Int) == z_reg
+                && !mir.mir_mem_is_volatile(m2.aux0 as Int)
+            {
+                let slot_base = local_base + (m1.aux0 as Int)
+                let bw = m2.aux0 as Int
+                let sp_off = slot_base + (m2.aux1 as Int)
+                if a64_mem_off_fits(sp_off, bw) {
+                    if bw == 8 && (sp_off % 8) == 0 && k + 5 < ic {
+                        let m3 = f.insts[st + k + 3]
+                        let m4 = f.insts[st + k + 4]
+                        let m5 = f.insts[st + k + 5]
+                        let z2 = m3.dst as Int
+                        let s2 = m4.dst as Int
+                        if (m3.op as Int) == target.M_MOV_IMM
+                            && (z2 == 16 || z2 == 17)
+                            && f.imms[m3.aux0 as Int] == 0
+                            && (m4.op as Int) == target.M_SLOT_ADDR
+                            && (s2 == 16 || s2 == 17)
+                            && s2 != z2
+                            && (m5.op as Int) == target.M_STORE
+                            && (m5.src0 as Int) == s2
+                            && (m5.src1 as Int) == z2
+                            && (m5.aux0 as Int) == 8
+                            && (z2 == z_reg || codegen.a64_scratch_dead_after(f, st, ic, k + 5, z_reg))
+                            && (s2 == s_reg || codegen.a64_scratch_dead_after(f, st, ic, k + 5, s_reg))
+                            && codegen.a64_scratch_dead_after(f, st, ic, k + 5, z2)
+                            && codegen.a64_scratch_dead_after(f, st, ic, k + 5, s2)
+                        {
+                            let sp_off2 = local_base + (m4.aux0 as Int) + (m5.aux1 as Int)
+                            let min_off = if sp_off2 == sp_off + 8 { sp_off } else if sp_off == sp_off2 + 8 { sp_off2 } else { -1 }
+                            if min_off >= 0 && min_off <= 504 && (min_off % 8) == 0 {
+                                emit_u32(code, aarch64.enc_stp_off_x(31, 31, 31, min_off / 8))
+                                return (6, (1 << z_reg) | (1 << s_reg) | (1 << z2) | (1 << s2))
+                            }
+                        }
+                    }
+                    var last_sj = k + 2
+                    var sj = k + 3
+                    while sj < ic {
+                        let mj = f.insts[st + sj]
+                        if (mj.op as Int) == target.M_STORE
+                            && (mj.src0 as Int) == s_reg
+                            && (mj.src1 as Int) == z_reg
+                            && !mir.mir_mem_is_volatile(mj.aux0 as Int)
+                            && a64_mem_off_fits(slot_base + (mj.aux1 as Int), mj.aux0 as Int)
+                        {
+                            last_sj = sj
+                            sj += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if codegen.a64_scratch_dead_after(f, st, ic, last_sj, z_reg)
+                        && codegen.a64_scratch_dead_after(f, st, ic, last_sj, s_reg)
+                    {
+                        emit_a64_zero_store_run(code, f, st, k + 2, last_sj, 31, slot_base)
+                        return (last_sj - k + 1, (1 << z_reg) | (1 << s_reg))
+                    }
+                }
+            }
+        }
+        return (0, 0)
+    }
 
     if op1 == target.M_STORE && (m1.src1 as Int) == z_reg && !mir.mir_mem_is_volatile(m1.aux0 as Int) {
         let raw_b = m1.src0 as Int
@@ -330,6 +555,49 @@ pure fn try_emit_a64_zero_peephole(
             let off1 = m1.aux1 as Int
             if a64_mem_off_fits(off1, bw) {
                 let b5 = clamp_reg5(raw_b)
+                // Case A: single `M_MOV_IMM z, #0` feeding 1..N consecutive `M_STORE [base, off_i], z`!
+                // Works for BOTH scratch (`x16`/`x17`) AND allocated GPRs (`x0..x30`):
+                //   - Elide `mov` when `z` is strictly dead (`actual_n == tagged_n` or dead scratch `x16`/`x17`).
+                //   - If `z` is live non-scratch GPR and `>= 2` stores follow, keep `mov z, #0` and still
+                //     pair adjacent 8B stores into `stp xzr, xzr`!
+                var last_st = k + 1
+                var sj = k + 2
+                while sj < ic {
+                    let mj = f.insts[st + sj]
+                    if (mj.op as Int) == target.M_STORE
+                        && (mj.src0 as Int) == raw_b
+                        && (mj.src1 as Int) == z_reg
+                        && !mir.mir_mem_is_volatile(mj.aux0 as Int)
+                        && a64_mem_off_fits(mj.aux1 as Int, mj.aux0 as Int)
+                    {
+                        last_st = sj
+                        sj += 1
+                    } else {
+                        break
+                    }
+                }
+                let tagged_n = ((cur.aux1 as Int) >> 8) & 31
+                let actual_n = last_st - k
+                let z_dead_all = (!is_scratch && tagged_n > 0 && actual_n == tagged_n)
+                    || (is_scratch && codegen.a64_scratch_dead_after(f, st, ic, last_st, z_reg))
+                if last_st > k + 1 {
+                    if z_dead_all {
+                        emit_a64_zero_store_run(code, f, st, k + 1, last_st, b5, 0)
+                        return (last_st - k + 1, if is_scratch { 1 << z_reg } else { 0 })
+                    }
+                    if !is_scratch {
+                        emit_mov_imm64(code, clamp_reg5(z_reg), 0)
+                        emit_a64_zero_store_run(code, f, st, k + 1, last_st, b5, 0)
+                        return (last_st - k + 1, 0)
+                    }
+                } else if z_dead_all && !is_scratch {
+                    emit_a64_mem_store(code, 31, b5, bw, off1, false)
+                    return (2, 0)
+                }
+                if !is_scratch {
+                    return (0, 0)
+                }
+                // Case B: two paired `M_MOV_IMM z1, #0; M_STORE [b, off1], z1; M_MOV_IMM z2, #0; M_STORE [b, off2], z2`
                 if bw == 8 && (off1 % 8) == 0 && k + 3 < ic {
                     let m2 = f.insts[st + k + 2]
                     let m3 = f.insts[st + k + 3]
@@ -361,6 +629,10 @@ pure fn try_emit_a64_zero_peephole(
                 }
             }
         }
+        return (0, 0)
+    }
+
+    if !is_scratch {
         return (0, 0)
     }
 
@@ -410,14 +682,31 @@ pure fn try_emit_a64_zero_peephole(
             }
         }
         if last_spill_j >= k + 1 && codegen.a64_scratch_dead_after(f, st, ic, last_spill_j, z_reg) {
+            var sp_offs List[Int] = []
             var p = k + 1
             while p <= last_spill_j {
                 let mp = f.insts[st + p]
                 if (mp.op as Int) == target.M_SPILL {
-                    let b_off = spill_base + f.spill_offset(mp.aux0 as Int, 8)
-                    emit_sp_store_x(code, 31, b_off)
+                    sp_offs.push(spill_base + f.spill_offset(mp.aux0 as Int, 8))
                 }
                 p += 1
+            }
+            var si = 0
+            while si < len(sp_offs) {
+                let o1 = sp_offs[si]
+                if si + 1 < len(sp_offs) && (o1 % 8) == 0 {
+                    let o2 = sp_offs[si + 1]
+                    if o2 == o1 + 8 || o1 == o2 + 8 {
+                        let min_o = if o2 == o1 + 8 { o1 } else { o2 }
+                        if min_o >= 0 && min_o <= 504 && (min_o % 8) == 0 {
+                            emit_u32(code, aarch64.enc_stp_off_x(31, 31, 31, min_o / 8))
+                            si += 2
+                            continue
+                        }
+                    }
+                }
+                emit_sp_store_x(code, 31, o1)
+                si += 1
             }
             return (last_spill_j - k + 1, 1 << z_reg)
         }
