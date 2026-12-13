@@ -1132,7 +1132,15 @@ entry(ptr<as0> %p, i64 %v):
             print(f"  [Z3 W15C  ] {eq_name:<40} -> {tag}")
             total += 1
 
-    print(f"Z3 64-BIT SMT + LIVE ALIVE2 TV REPLAY PASS: {total}/{total} obligations verified!")
+        # Part 7: G1 64-bit QF_ABV/QF_BV Post-RA Emitter Peephole Equivalence (AArch64, x86_64, RV64)
+        scripts_dir = os.path.dirname(os.path.abspath(__file__))
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import verify_peepholes_z3
+
+        total += verify_peepholes_z3.run_all_peephole_checks(z3)
+
+    print(f"Z3 64-BIT SMT + LIVE ALIVE2 TV + G1 PEEPHOLE REPLAY PASS: {total}/{total} obligations verified!")
     return 0
 
 
