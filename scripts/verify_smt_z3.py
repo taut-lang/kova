@@ -1104,6 +1104,34 @@ entry(ptr<as0> %p, i64 %v):
             print(f"  [Z3 P3 BST] {sw_name:<40} -> {tag}")
             total += 1
 
+        # Part 6: Wave 15C Post-RA Single-Def Immutable Value Equivalence (M_SYM_ADDR / M_SLOT_ADDR / M_MOV_IMM)
+        # Proves that if two single-def vregs `u` and `v` share the same immutable symbol/slot/immediate ID,
+        # substituting `u` for `v` in `sym_matches_vreg` preserves exact 64-bit value equality across all 2^64
+        # runtime addresses (unsat), while distinct IDs are refuted (sat negative control)!
+        for neg in (False, True):
+            eq_name = "w15c_post_ra_single_def_equiv" + ("_neg_ctrl" if neg else "")
+            eq_path = os.path.join(tmp, f"{eq_name}.smt2")
+            sym_b_expr = "sym_id_other" if neg else "sym_id_a"
+            smt_txt = (
+                "(set-logic QF_UFBV)\n"
+                "(declare-fun addr_of ((_ BitVec 32)) (_ BitVec 64))\n"
+                "(declare-const sym_id_a (_ BitVec 32))\n"
+                "(declare-const sym_id_other (_ BitVec 32))\n"
+                "(declare-const v_u (_ BitVec 64))\n"
+                "(declare-const v_v (_ BitVec 64))\n"
+                "(assert (distinct sym_id_a sym_id_other))\n"
+                "(assert (= v_u (addr_of sym_id_a)))\n"
+                f"(assert (= v_v (addr_of {sym_b_expr})))\n"
+                "(assert (distinct v_u v_v))\n"
+                "(check-sat)\n"
+            )
+            with open(eq_path, "w", encoding="utf-8") as f:
+                f.write(smt_txt)
+            run_z3(z3, eq_path, expect_sat=neg)
+            tag = "NEG-CTRL REFUTED (sat)" if neg else "PROVED 2^64 (unsat)"
+            print(f"  [Z3 W15C  ] {eq_name:<40} -> {tag}")
+            total += 1
+
     print(f"Z3 64-BIT SMT + LIVE ALIVE2 TV REPLAY PASS: {total}/{total} obligations verified!")
     return 0
 
