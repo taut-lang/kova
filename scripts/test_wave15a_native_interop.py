@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Wave 15A Live Native Interop Verification (K3, K4, K5, K9, K11/P5).
+
+Runs real host C / Apple ld64 / Clang `preserve_all` + `preserve_most` / `backtrace(3)` /
+`libkova` FFI execution tests against freshly compiled Kova artifacts:
+  1. K11 + P5: Live Clang `__attribute__((preserve_all))` & `__attribute__((preserve_most))`
+     callees clobbering `x0..x8` + `v0..v7` (ARM64) / caller-saved regs (x86_64) via inline
+     asm, called from a Kova function holding live GPR & FP state across both calls (-O0 & -O2).
+  2. K5 (macOS ARM64): Live `backtrace(3)` across 3 nested Kova frames (`f1 -> f2 -> f3 -> C`),
+     verifying all 3 symbols appear in the real stack trace AND `llvm-objdump --unwind-info`
+     shows native Apple ARM64 compact unwind (`0x04000000` / `0x04000001`, NOT DWARF fallback).
+  3. K3 + K4 (macOS): Live Apple `ld64 -dead_strip` linking a Kova `.o` with `OP_SYM_ADDR`
+     local fn ptr, dead unused function, pure rodata, AND relocatable rodata (function pointer
+     table), asserting 0 text-relocation errors, `SUBSECTIONS_VIA_SYMBOLS` flag, `__DATA_CONST`,
+     and exact runtime output.
+  4. K9 (optional `--libkova`): Live `ctypes` call to `kova_compile_kbc_mem` triggering IR
+     verify failure (`rc == -3`), asserting `kova_last_error()` returns clean printable ASCII
+     containing `"ir verify failed"` and the failing function name.
+"""
+
+import argparse
+import ctypes
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def run_cmd(cmd, *, cwd=None):
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(
+            f"Command failed ({p.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}"
+        )
+    return p
+
+
+def host_target():
+    sysname = platform.system()
+    mach = platform.machine().lower()
+    if sysname == "Darwin":
+        return "aarch64" if mach in ("arm64", "aarch64") else "x86_64-macos"
+    if sysname == "Linux":
+        return "aarch64-linux" if mach in ("arm64", "aarch64") else "x86_64-linux"
+    raise RuntimeError(f"Unsupported host platform: {sysname}/{mach}")
+
+
+def test_k11_clang_preserve_interop(kova: str, tmp: str, tgt: str):
+    is_a64 = tgt in ("aarch64", "aarch64-linux")
+    kir = """module "w15a_live_k11"
+extern fn @c_pall_clobber(i64, f64) -> (i64) cc(c) preserve(all)
+extern fn @c_pmost_clobber(i64) -> (i64) cc(c) preserve(most)
+
+fn @kova_k11_entry(i64, i64, i64, i64, f64, f64, f64, f64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b, i64 %c, i64 %d, f64 %f0, f64 %f1, f64 %f2, f64 %f3):
+    %g0 = add.wrap.i64 %a, %b
+    %g1 = add.wrap.i64 %c, %d
+    %g2 = xor.i64 %a, %c
+    %g3 = xor.i64 %b, %d
+    %g4 = sub.wrap.i64 %g0, %g2
+    %g5 = add.wrap.i64 %g1, %g3
+    %g6 = add.wrap.i64 %g4, %a
+    %g7 = add.wrap.i64 %g5, %b
+    %fp4 = fadd.f64 %f0, %f1
+    %fp5 = fadd.f64 %f2, %f3
+    %fp6 = fsub.f64 %fp4, %f2
+    %fp7 = fadd.f64 %fp5, %f0
+    %r1 = call.i64 @c_pall_clobber(%g0, %fp4)
+    %r2 = call.i64 @c_pmost_clobber(%g1)
+    %fs0 = fadd.f64 %f0, %f1
+    %fs1 = fadd.f64 %f2, %f3
+    %fs2 = fadd.f64 %fp4, %fp5
+    %fs3 = fadd.f64 %fp6, %fp7
+    %fsa = fadd.f64 %fs0, %fs1
+    %fsb = fadd.f64 %fs2, %fs3
+    %fst = fadd.f64 %fsa, %fsb
+    %fi = fptosi.i64 %fst
+    %s0 = add.wrap.i64 %g0, %g1
+    %s1 = add.wrap.i64 %g2, %g3
+    %s2 = add.wrap.i64 %g4, %g5
+    %s3 = add.wrap.i64 %g6, %g7
+    %sa = add.wrap.i64 %s0, %s1
+    %sb = add.wrap.i64 %s2, %s3
+    %st = add.wrap.i64 %sa, %sb
+    %sc = add.wrap.i64 %st, %r1
+    %sd = add.wrap.i64 %sc, %r2
+    %out = add.wrap.i64 %sd, %fi
+    ret %out
+}
+"""
+    if is_a64:
+        clobber_pall = """
+    __asm__ volatile(
+        "mov x2, #0x1111\\n"
+        "mov x3, #0x2222\\n"
+        "mov x4, #0x3333\\n"
+        "mov x5, #0x4444\\n"
+        "mov x6, #0x5555\\n"
+        "mov x7, #0x6666\\n"
+        "mov x8, #0x7777\\n"
+        "fmov d1, #1.0\\n"
+        "fmov d2, #2.0\\n"
+        "fmov d3, #3.0\\n"
+        "fmov d4, #4.0\\n"
+        "fmov d5, #5.0\\n"
+        "fmov d6, #6.0\\n"
+        "fmov d7, #7.0\\n"
+        ::: "x2","x3","x4","x5","x6","x7","x8",
+            "v1","v2","v3","v4","v5","v6","v7"
+    );
+"""
+        clobber_pmost = """
+    __asm__ volatile(
+        "mov x1, #0xaaaa\\n"
+        "mov x2, #0xbbbb\\n"
+        "mov x8, #0xcccc\\n"
+        "fmov d0, #9.0\\n"
+        "fmov d7, #8.0\\n"
+        "fmov d16, #7.0\\n"
+        ::: "x1","x2","x8","v0","v7","v16"
+    );
+"""
+    else:
+        clobber_pall = """
+    __asm__ volatile("mov $0x1111, %%r11" ::: "r11");
+"""
+        clobber_pmost = """
+    __asm__ volatile("pxor %%xmm0, %%xmm0\\npxor %%xmm7, %%xmm7" ::: "xmm0","xmm7");
+"""
+
+    c_src = f"""#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+__attribute__((preserve_all, noinline))
+int64_t c_pall_clobber(int64_t x, double y) {{
+{clobber_pall}
+    return x + (int64_t)y + 7;
+}}
+
+__attribute__((preserve_most, noinline))
+int64_t c_pmost_clobber(int64_t x) {{
+{clobber_pmost}
+    return x + 13;
+}}
+
+extern int64_t kova_k11_entry(
+    int64_t a, int64_t b, int64_t c, int64_t d,
+    double f0, double f1, double f2, double f3
+);
+
+int main(void) {{
+    int64_t a = 10, b = 20, c = 30, d = 40;
+    double f0 = 1.0, f1 = 2.0, f2 = 3.0, f3 = 4.0;
+    int64_t g0 = a + b, g1 = c + d, g2 = a ^ c, g3 = b ^ d;
+    int64_t g4 = g0 - g2, g5 = g1 + g3, g6 = g4 + a, g7 = g5 + b;
+    double fp4 = f0 + f1, fp5 = f2 + f3, fp6 = fp4 - f2, fp7 = fp5 + f0;
+    int64_t r1 = g0 + (int64_t)fp4 + 7;
+    int64_t r2 = g1 + 13;
+    int64_t fi = (int64_t)((f0 + f1) + (f2 + f3) + (fp4 + fp5) + (fp6 + fp7));
+    int64_t exp = g0 + g1 + g2 + g3 + g4 + g5 + g6 + g7 + r1 + r2 + fi;
+    int64_t got = kova_k11_entry(a, b, c, d, f0, f1, f2, f3);
+    if (got != exp) {{
+        fprintf(stderr, "K11 MISMATCH: got=%lld exp=%lld\\n", (long long)got, (long long)exp);
+        return 1;
+    }}
+    printf("K11 PASS (%lld)\\n", (long long)got);
+    return 0;
+}}
+"""
+    kir_path = os.path.join(tmp, "k11.kir")
+    c_path = os.path.join(tmp, "k11.c")
+    with open(kir_path, "w", encoding="utf-8") as f:
+        f.write(kir)
+    with open(c_path, "w", encoding="utf-8") as f:
+        f.write(c_src)
+
+    cc = shutil.which("clang") or shutil.which("cc")
+    for opt_flag in ("-O0", "-O2"):
+        obj_path = os.path.join(tmp, f"k11_{opt_flag[1:]}.o")
+        bin_path = os.path.join(tmp, f"k11_{opt_flag[1:]}")
+        run_cmd([kova, "compile", kir_path, tgt, obj_path, opt_flag])
+        run_cmd([cc, "-O2", c_path, obj_path, "-o", bin_path])
+        out = run_cmd([bin_path]).stdout.strip()
+        assert "K11 PASS" in out, out
+    print(f"  [K11/P5] Live Clang preserve_all + preserve_most interop (-O0/-O2) PASS")
+
+
+def test_k5_k3_k4_macos(kova: str, tmp: str, tgt: str):
+    if platform.system() != "Darwin":
+        print("  [K3/K4/K5] Skipped macOS-specific ld64/backtrace checks on non-Darwin host")
+        return
+
+    # 1. K5: Live `backtrace(3)` across 3 nested Kova frames (separate TUs so -O2 keeps all 3 real frames!)
+    kir_bt1 = """module "w15a_bt1"
+extern fn @kova_bt_f2(i64) -> (i64) cc(c)
+fn @kova_bt_leaf(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 1
+    %r = add.wrap.i64 %x, %c1
+    ret %r
+}
+fn @kova_bt_f1(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %r = call.i64 @kova_bt_f2(%x)
+    %l = call.i64 @kova_bt_leaf(%r)
+    ret %l
+}
+"""
+    kir_bt2 = """module "w15a_bt2"
+extern fn @kova_bt_f3(i64) -> (i64) cc(c)
+fn @kova_bt_f2(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c2 = const.i64 2
+    %y = add.wrap.i64 %x, %c2
+    %r = call.i64 @kova_bt_f3(%y)
+    %out = add.wrap.i64 %r, %x
+    ret %out
+}
+"""
+    kir_bt3 = """module "w15a_bt3"
+extern fn @c_check_backtrace(i64) -> (i64) cc(c)
+fn @kova_bt_f3(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c3 = const.i64 3
+    %y = add.wrap.i64 %x, %c3
+    %r = call.i64 @c_check_backtrace(%y)
+    %out = add.wrap.i64 %r, %x
+    ret %out
+}
+"""
+    c_bt = """#include <execinfo.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int64_t kova_bt_f1(int64_t x);
+
+int64_t c_check_backtrace(int64_t x) {
+    void* frames[32];
+    int n = backtrace(frames, 32);
+    char** syms = backtrace_symbols(frames, n);
+    int seen_f1 = 0, seen_f2 = 0, seen_f3 = 0;
+    for (int i = 0; i < n; i++) {
+        if (strstr(syms[i], "kova_bt_f1")) seen_f1 = 1;
+        if (strstr(syms[i], "kova_bt_f2")) seen_f2 = 1;
+        if (strstr(syms[i], "kova_bt_f3")) seen_f3 = 1;
+    }
+    free(syms);
+    if (!seen_f1 || !seen_f2 || !seen_f3) {
+        fprintf(stderr, "K5 BACKTRACE MISSING FRAMES: n=%d f1=%d f2=%d f3=%d\\n", n, seen_f1, seen_f2, seen_f3);
+        exit(2);
+    }
+    return x + 100;
+}
+
+int main(void) {
+    int64_t got = kova_bt_f1(10);
+    // f1(10) -> f2(10) -> f3(12) -> c(15)=115 -> f3=127 -> f2=137 -> leaf(137)=138
+    if (got != 138) {
+        fprintf(stderr, "K5 VALUE MISMATCH: got=%lld exp=138\\n", (long long)got);
+        return 1;
+    }
+    printf("K5 BACKTRACE PASS (%lld)\\n", (long long)got);
+    return 0;
+}
+"""
+    bt_c = os.path.join(tmp, "k5_bt.c")
+    bt_objs = []
+    for idx, ksrc in enumerate((kir_bt1, kir_bt2, kir_bt3), start=1):
+        kp = os.path.join(tmp, f"k5_bt{idx}.kir")
+        op = os.path.join(tmp, f"k5_bt{idx}.o")
+        with open(kp, "w", encoding="utf-8") as f:
+            f.write(ksrc)
+        run_cmd([kova, "compile", kp, tgt, op, "-O2"])
+        bt_objs.append(op)
+    bt_bin = os.path.join(tmp, "k5_bt_bin")
+    with open(bt_c, "w", encoding="utf-8") as f:
+        f.write(c_bt)
+    if tgt == "aarch64":
+        uw1 = run_cmd(["xcrun", "llvm-objdump", "--unwind-info", bt_objs[0]]).stdout
+        assert "0x040000" in uw1, f"Expected native ARM64 MODE_FRAME compact unwind:\n{uw1}"
+        assert "0x020000" in uw1, f"Expected native ARM64 MODE_FRAMELESS compact unwind:\n{uw1}"
+        uw2 = run_cmd(["xcrun", "llvm-objdump", "--unwind-info", bt_objs[1]]).stdout
+        assert "0x040000" in uw2, f"Expected native ARM64 MODE_FRAME compact unwind in bt2:\n{uw2}"
+    run_cmd(["cc", "-O2", bt_c, *bt_objs, "-o", bt_bin])
+    out = run_cmd([bt_bin]).stdout.strip()
+    assert "K5 BACKTRACE PASS" in out, out
+    print("  [K5] Live macOS backtrace(3) (3 nested Kova frames) + native compact unwind PASS")
+
+    # 2. K3 + K4: Apple ld64 `-dead_strip` + `SUBSECTIONS_VIA_SYMBOLS` + `__DATA_CONST,__const`
+    kir_k34 = """module "w15a_k34"
+data @pure_const = "KOVA\x00", align 1
+data @fn_vtable = "\x00\x00\x00\x00\x00\x00\x00\x00", align 8, reloc 0 @live_target
+
+fn @dead_unused_fn(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c999 = const.i64 999
+    %r = mul.wrap.i64 %x, %c999
+    ret %r
+}
+fn @live_target(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c7 = const.i64 7
+    %r = add.wrap.i64 %x, %c7
+    ret %r
+}
+fn @kova_k34_entry(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %tp = sym_addr.ptr<as0> @fn_vtable
+    %fp = load.ptr<as0> %tp, align 8
+    %r1 = call_indirect.i64 %fp(%x)
+    %fp2 = sym_addr.ptr<as0> @live_target
+    %r2 = call_indirect.i64 %fp2(%r1)
+    %sp = sym_addr.ptr<as0> @pure_const
+    %b0 = load.i8 %sp, align 1
+    %z0 = zext.i64 %b0
+    %out = add.wrap.i64 %r2, %z0
+    ret %out
+}
+"""
+    c_k34 = """#include <stdint.h>
+#include <stdio.h>
+extern int64_t kova_k34_entry(int64_t x);
+int main(void) {
+    int64_t got = kova_k34_entry(10);
+    // live_target(10)=17 -> live_target(17)=24 -> + 'K'(75) = 99
+    if (got != 99) {
+        fprintf(stderr, "K3/K4 MISMATCH: got=%lld exp=99\\n", (long long)got);
+        return 1;
+    }
+    printf("K3+K4 PASS (%lld)\\n", (long long)got);
+    return 0;
+}
+"""
+    k34_kir = os.path.join(tmp, "k34.kir")
+    k34_c = os.path.join(tmp, "k34.c")
+    k34_o = os.path.join(tmp, "k34.o")
+    k34_bin = os.path.join(tmp, "k34_bin")
+    with open(k34_kir, "w", encoding="utf-8") as f:
+        f.write(kir_k34)
+    with open(k34_c, "w", encoding="utf-8") as f:
+        f.write(c_k34)
+    run_cmd([kova, "compile", k34_kir, tgt, k34_o, "-O2"])
+    hv = run_cmd(["xcrun", "otool", "-hv", k34_o]).stdout
+    assert "SUBSECTIONS_VIA_SYMBOLS" in hv, f"Missing SUBSECTIONS_VIA_SYMBOLS:\n{hv}"
+    ol = run_cmd(["xcrun", "otool", "-l", k34_o]).stdout
+    assert "__DATA_CONST" in ol, f"Missing __DATA_CONST segment:\n{ol}"
+    run_cmd(["cc", "-O2", "-Wl,-dead_strip", k34_c, k34_o, "-o", k34_bin])
+    nm_out = run_cmd(["xcrun", "nm", k34_bin]).stdout
+    assert "dead_unused_fn" not in nm_out, f"ld64 -dead_strip failed to strip dead_unused_fn:\n{nm_out}"
+    out = run_cmd([k34_bin]).stdout.strip()
+    assert "K3+K4 PASS" in out, out
+    print("  [K3+K4] Apple ld64 -dead_strip + SUBSECTIONS_VIA_SYMBOLS + __DATA_CONST,__const PASS")
+
+
+def test_k9_libkova_rc3_error(libkova_path: str):
+    lib = ctypes.CDLL(libkova_path)
+    lib.kova_compile_kbc_mem.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_int64,
+        ctypes.c_char_p,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.kova_compile_kbc_mem.restype = ctypes.c_int64
+    lib.kova_last_error.argtypes = []
+    lib.kova_last_error.restype = ctypes.c_char_p
+
+    bad_kir = (
+        b'module "bad_k9_py"\n'
+        b"fn @broken_py_k9(i64) -> (i64) cc(c) {\n"
+        b"entry(i64 %x):\n"
+        b"  %c = const.i32 1\n"
+        b"  %r = add.wrap.i64 %x, %c\n"
+        b"  ret %r\n"
+        b"}\n"
+    )
+    out_ptr = ctypes.c_int64(123)
+    out_len = ctypes.c_int64(456)
+    rc = lib.kova_compile_kbc_mem(
+        bad_kir, len(bad_kir), b"aarch64-macos", 2, ctypes.byref(out_ptr), ctypes.byref(out_len)
+    )
+    assert rc == -3, f"expected rc=-3, got {rc}"
+    assert out_ptr.value == 0 and out_len.value == 0
+    raw = lib.kova_last_error()
+    assert raw is not None
+    msg = raw.decode("ascii")
+    assert "ir verify failed" in msg and "broken_py_k9" in msg, f"unexpected error: {msg!r}"
+    print(f"  [K9] libkova kova_compile_kbc_mem rc=-3 clean ASCII error PASS: {msg}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--kova", required=True, help="Path to kova CLI binary")
+    ap.add_argument("--libkova", default="", help="Optional path to libkova.{dylib,so}")
+    args = ap.parse_args()
+
+    tgt = host_target()
+    with tempfile.TemporaryDirectory(prefix="kova_w15a_") as tmp:
+        test_k11_clang_preserve_interop(args.kova, tmp, tgt)
+        test_k5_k3_k4_macos(args.kova, tmp, tgt)
+        if args.libkova:
+            test_k9_libkova_rc3_error(args.libkova)
+    print("WAVE 15A NATIVE INTEROP SUITE PASS!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

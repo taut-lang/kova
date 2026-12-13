@@ -26,8 +26,10 @@ const SECT_DEBUG_FLAGS   Int = 0x02000000 // S_ATTR_DEBUG
 const SECT_MOD_INIT    Int = 0x00000009 // S_MOD_INIT_FUNC_POINTERS
 const SECT_TLS_REGULAR Int = 0x00000011 // S_THREAD_LOCAL_REGULAR
 const SECT_TLS_VARS    Int = 0x00000013 // S_THREAD_LOCAL_VARIABLES
-const UNWIND_ARM64_MODE_DWARF  Int = 0x03000000
-const UNWIND_X86_64_MODE_DWARF Int = 0x04000000
+const UNWIND_ARM64_MODE_FRAMELESS Int = 0x02000000
+const UNWIND_ARM64_MODE_DWARF     Int = 0x03000000
+const UNWIND_ARM64_MODE_FRAME     Int = 0x04000000
+const UNWIND_X86_64_MODE_DWARF    Int = 0x04000000
 
 pure fn push_fixed_str16(inout buf Bytes, s Text) {
     let raw = s.to_bytes()
@@ -126,21 +128,43 @@ pure fn macho_collect_ctors(em mir.EmittedModule) List[Int] {
     ctors
 }
 
-// Build Apple Mach-O `__LD,__compact_unwind` section (32 bytes/fn, MODE_DWARF delegating to `__eh_frame`)!
+// Build Apple Mach-O `__LD,__compact_unwind` section (32 bytes/fn):
+//   - On ARM64: emits native `UNWIND_ARM64_MODE_FRAMELESS` (leaf) and `UNWIND_ARM64_MODE_FRAME | pair_mask`
+//     (matching top-of-frame `x29` + canonical pair saves!) so Apple `ld64` compresses unwind into 4-byte
+//     `__unwind_info` entries instead of retaining full `__eh_frame` FDEs; delegates EH/personality/non-pair
+//     functions cleanly to `UNWIND_ARM64_MODE_DWARF`!
 pub pure fn build_macho_compact_unwind_arch(em mir.EmittedModule, is_x64 Bool) Bytes {
-    var out = Bytes.new(len(em.fn_names) * 32)
+    let n_def = len(em.fn_names)
+    var out = Bytes.new(n_def * 32)
     let code_len = em.code.len()
-    let mode = if is_x64 { UNWIND_X86_64_MODE_DWARF } else { UNWIND_ARM64_MODE_DWARF }
+    let has_uw = len(em.fn_unwind) == n_def
     var i = 0
-    while i < len(em.fn_names) {
+    while i < n_def {
         let s_pc = em.fn_offsets[i] as Int
         let e_pc = if i + 1 < len(em.fn_offsets) { em.fn_offsets[i + 1] as Int } else { code_len }
         let fn_len = if e_pc > s_pc { e_pc - s_pc } else { 4 }
+        var enc = if is_x64 { UNWIND_X86_64_MODE_DWARF } else { UNWIND_ARM64_MODE_DWARF }
+        if !is_x64 && has_uw {
+            let uw = em.fn_unwind[i]
+            let sflags = mir.em_fn_sym_flag(em, i)
+            if (sflags & ir.SYM_NAKED) == 0 && uw.personality_sym.len() == 0 {
+                if uw.is_leaf {
+                    enc = UNWIND_ARM64_MODE_FRAMELESS
+                } else if (uw.frame_size as Int) >= 16 {
+                    let raw_cb = len(uw.used_callee_regs) * 8
+                    let callee_bytes = if (raw_cb % 16) == 0 { raw_cb } else { raw_cb + (16 - (raw_cb % 16)) }
+                    let pm = mir.a64_compact_unwind_pair_mask(uw.used_callee_regs, callee_bytes)
+                    if pm >= 0 {
+                        enc = UNWIND_ARM64_MODE_FRAME | pm
+                    }
+                }
+            }
+        }
         out.push_u64_le(0)       // functionStart (relocated to extern _fn, addend = 0!)
         out.push_u32_le(fn_len)  // functionLength
-        out.push_u32_le(mode)    // MODE_DWARF -> ld64 uses exact __TEXT,__eh_frame FDE + LSDA!
-        out.push_u64_le(0)       // personalityFunction (in __eh_frame CIE)
-        out.push_u64_le(0)       // lsda (in __eh_frame FDE)
+        out.push_u32_le(enc)     // native ARM64 compact unwind or MODE_DWARF -> __eh_frame FDE + LSDA!
+        out.push_u64_le(0)       // personalityFunction (in __eh_frame CIE when MODE_DWARF)
+        out.push_u64_le(0)       // lsda (in __eh_frame FDE when MODE_DWARF)
         i += 1
     }
     out
@@ -150,31 +174,46 @@ pub pure fn build_macho_compact_unwind(em mir.EmittedModule) Bytes {
     build_macho_compact_unwind_arch(em, false)
 }
 
+// Always preserves `MH_SUBSECTIONS_VIA_SYMBOLS` (`0x2000`) on BOTH ARM64 and x86_64 Mach-O:
+//   - ARM64 `RELOC_LOCAL_CALL_PC`/`RELOC_LOCAL_TAIL_PC` -> zero imm26 + `ARM64_RELOC_BRANCH26`
+//   - ARM64 `RELOC_LOCAL_FN_ADDR` -> rewrite 3-word `adr+add+add` to `adrp+add+nop` + `PAGE21`/`PAGEOFF12`
+//   - x86_64 `local_relocs` -> zero `rel32` + `X86_64_RELOC_BRANCH` / `X86_64_RELOC_SIGNED`
 pure fn prepare_macho_code_and_local_relocs(em mir.EmittedModule, is_x64 Bool) (Bytes, List[mir.CodeReloc], Int) {
-    if is_x64 {
-        let fl = if len(em.fn_names) <= 1 { 0x2000 } else { 0 }
-        return (em.code, [], fl)
-    }
     let n_lr = len(em.local_relocs)
     if n_lr == 0 {
         return (em.code, [], 0x2000)
     }
-    var i = 0
-    while i < n_lr {
-        if (em.local_relocs[i].kind as Int) == mir.RELOC_LOCAL_FN_ADDR {
-            return (em.code, [], 0)
-        }
-        i += 1
-    }
     var patched = Bytes.new(em.code.len())
     patched.append(em.code)
     var out_relocs List[mir.CodeReloc] = []
-    i = 0
+    var i = 0
+    if is_x64 {
+        while i < n_lr {
+            let lr = em.local_relocs[i]
+            let bo = lr.byte_off as Int
+            let sym = lr.sym_idx as Int
+            if bo >= 0 && bo + 4 <= patched.len() && sym >= 0 && sym < len(em.fn_names) {
+                patched.write_u32_le(bo, 0u32)
+                out_relocs.push(lr)
+            }
+            i += 1
+        }
+        return (patched, out_relocs, 0x2000)
+    }
     while i < n_lr {
         let lr = em.local_relocs[i]
         let bo = lr.byte_off as Int
         let sym = lr.sym_idx as Int
-        if bo >= 0 && bo + 4 <= patched.len() && sym >= 0 && sym < len(em.fn_names) {
+        let rk = lr.kind as Int
+        if rk == mir.RELOC_LOCAL_FN_ADDR {
+            if bo >= 0 && bo + 12 <= patched.len() && sym >= 0 && sym < len(em.fn_names) {
+                let rd = (patched[bo] as Int) & 31
+                patched.write_u32_le(bo, (0x90000000 | rd) as UInt32)                 // adrp x_rd, _fn@PAGE
+                patched.write_u32_le(bo + 4, (0x91000000 | (rd << 5) | rd) as UInt32) // add x_rd, x_rd, _fn@PAGEOFF
+                patched.write_u32_le(bo + 8, 0xd503201fu32)                           // nop
+                out_relocs.push(lr)
+            }
+        } else if bo >= 0 && bo + 4 <= patched.len() && sym >= 0 && sym < len(em.fn_names) {
             let b0 = patched[bo] as Int
             let b1 = patched[bo + 1] as Int
             let b2 = patched[bo + 2] as Int
@@ -200,7 +239,7 @@ pure fn write_macho_64_core(
     dw_loc Bytes
 ) Bytes {
     let (init_code_bytes, local_br_relocs, header_flags) = prepare_macho_code_and_local_relocs(em, is_x64)
-    let plan = build_custom_sec_plan(em, init_code_bytes, local_br_relocs)
+    let plan = build_custom_sec_plan_ex(em, init_code_bytes, local_br_relocs, true)
     let n_csec = len(plan.csecs)
     let n_def = len(em.fn_names)
     let n_ro = len(em.rodata_names)
@@ -211,7 +250,7 @@ pure fn write_macho_64_core(
 
     // Build real Itanium DWARF `.eh_frame` + `.gcc_except_tab` LSDA whenever unwind metadata exists
     let eh_bundle = build_eh_frame_bundle(em, !is_x64, true)
-    let use_bundle_eh = eh_bundle.eh_bytes.len() > 0 && !plan.has_custom
+    let use_bundle_eh = eh_bundle.eh_bytes.len() > 0 && !plan.has_custom_text
     var eh_bytes = Bytes.new(0)
     if use_bundle_eh {
         eh_bytes.append(eh_bundle.eh_bytes)
@@ -227,7 +266,7 @@ pure fn write_macho_64_core(
     let has_ctor = len(ctors) > 0
     let has_lsda = use_bundle_eh && lsda_bytes.len() > 0
     let has_eh = eh_bytes.len() > 0
-    let cu_bytes = if (has_eh || has_dwarf) && n_def > 0 && !plan.has_custom {
+    let cu_bytes = if (has_eh || has_dwarf) && n_def > 0 && !plan.has_custom_text {
         build_macho_compact_unwind_arch(em, is_x64)
     } else {
         Bytes.new(0)
@@ -355,14 +394,26 @@ pure fn write_macho_64_core(
     i = 0
     while i < len(local_br_relocs) {
         let lr = local_br_relocs[i]
-        let rpair = (plan.local_reloc_off[i], ((lr.sym_idx as Int) & 0x00ffffff) | 0x2d000000)
+        let lsym = (lr.sym_idx as Int) & 0x00ffffff
+        let loff = plan.local_reloc_off[i]
         let rc = plan.local_reloc_csec[i]
-        if rc >= 0 {
-            var cr = csec_relocs[rc]
-            cr.push(rpair)
-            csec_relocs[rc] = cr
+        let rk = lr.kind as Int
+        if !is_x64 && rk == mir.RELOC_LOCAL_FN_ADDR {
+            let rp0 = (loff, lsym | 0x3d000000)     // ARM64_RELOC_PAGE21
+            let rp1 = (loff + 4, lsym | 0x4c000000) // ARM64_RELOC_PAGEOFF12
+            if rc >= 0 {
+                var cr = csec_relocs[rc]; cr.push(rp0); cr.push(rp1); csec_relocs[rc] = cr
+            } else {
+                text_reloc_pairs.push(rp0); text_reloc_pairs.push(rp1)
+            }
         } else {
-            text_reloc_pairs.push(rpair)
+            let rfl = if is_x64 && rk == mir.RELOC_LOCAL_FN_ADDR { 0x1d000000 } else { 0x2d000000 }
+            let rpair = (loff, lsym | rfl)
+            if rc >= 0 {
+                var cr = csec_relocs[rc]; cr.push(rpair); csec_relocs[rc] = cr
+            } else {
+                text_reloc_pairs.push(rpair)
+            }
         }
         i += 1
     }
@@ -370,7 +421,8 @@ pure fn write_macho_64_core(
     while i < len(em.relocs) {
         let rel = em.relocs[i]
         let sym_idx = ext_sym_base + (rel.sym_idx as Int)
-        let rpair = (plan.ext_reloc_off[i], (sym_idx & 0x00ffffff) | 0x2d000000)
+        let rfl = if is_x64 && (rel.kind as Int) == mir.RELOC_LOCAL_FN_ADDR { 0x1d000000 } else { 0x2d000000 }
+        let rpair = (plan.ext_reloc_off[i], (sym_idx & 0x00ffffff) | rfl)
         let rc = plan.ext_reloc_csec[i]
         if rc >= 0 {
             var cr = csec_relocs[rc]
@@ -596,7 +648,7 @@ pure fn write_macho_64_core(
         ro_str_offsets.push(strtab.len() as Int32)
         let rfl = mir.em_data_sym_flag(em.rodata_sym_flags, i)
         if (rfl & (ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON | ir.SYM_VIS_HIDDEN | ir.SYM_USED)) != 0
-            || plan.ro_csec[i] >= 0
+            || mir.em_section_at(em.rodata_sections, i).len() > 0
         {
             strtab.push(95u8); strtab.append(em.rodata_names[i].to_bytes()); strtab.push(0u8)
         } else {
@@ -772,7 +824,13 @@ pure fn write_macho_64_core(
     i = 0
     while i < n_csec {
         let cs = plan.csecs[i]
-        let (mseg, msect) = macho_split_section_name(cs.name, cs.kind)
+        let (mseg0, msect) = macho_split_section_name(cs.name, cs.kind)
+        // Relocation-bearing read-only data MUST reside in `__DATA_CONST` (never `__TEXT`, avoiding ld64 Illegal text-relocations!)
+        let mseg = if cs.kind == CSEC_RODATA && len(csec_relocs[i]) > 0 && mseg0 == "__TEXT" {
+            "__DATA_CONST"
+        } else {
+            mseg0
+        }
         let cs_base_fl = if cs.kind == CSEC_TEXT { SECT_TEXT_FLAGS } else { 0 }
         let cs_fl = cs_base_fl | (if cs.has_used { SECT_NO_DEAD_STRIP } else { 0 })
         let cs_align_p2 = if cs.kind == CSEC_TEXT { 4 } else { 3 }
@@ -946,7 +1004,7 @@ pure fn write_macho_64_core(
         let rfl = mir.em_data_sym_flag(em.rodata_sym_flags, i)
         let rc = plan.ro_csec[i]
         let (nt, nd) = if (rfl & (ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON | ir.SYM_VIS_HIDDEN | ir.SYM_USED)) != 0
-            || rc >= 0
+            || mir.em_section_at(em.rodata_sections, i).len() > 0
         {
             macho_fn_nlist_type_desc(rfl)
         } else {
