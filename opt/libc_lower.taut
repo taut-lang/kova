@@ -1,0 +1,375 @@
+// opt/libc_lower.taut — General Constant-Size Standard Libc Call Lowering (`memset`, `memcpy`, `memcmp`)
+// Lowers small, constant-length standard C memory calls into straight-line KIR loads/stores:
+//   1. `memset(dst, const_byte, const_len <= 64)` -> unrolled `store.i64/i32/i16/i8` (align 1), returns `dst`
+//      (unlocks AArch64 `STP XZR, XZR` zero-init pairing & exposes zero-stores to `mem_opt` DSE!).
+//   2. `memcpy(dst, src, const_len <= 32)` -> unrolled `load`/`store` chunks (align 1), returns `dst`.
+//   3. `memcmp(p1, p2, const_len in 1..=8)` -> endian-independent XOR/OR equality check ONLY when EVERY
+//      use of the call result in the function is `icmp.eq(_, 0)` or `icmp.ne(_, 0)` (zero ordering assumptions!).
+
+import ir
+import guard
+
+// Pure formal helper (pinned & Lean 4 verified): broadcast low 8 bits `b & 255` into all 8 bytes of a 64-bit word.
+pub pure fn libc_broadcast_byte_u64(b Int) Int {
+    let u = b & 255
+    let u16 = u | (u << 8)
+    let u32 = u16 | (u16 << 16)
+    u32 | (u32 << 32)
+}
+
+// Pure formal helper (pinned & Lean 4 verified): compute the overlapping-load width `w` (`2` or `4`)
+// and tail offset `len - w` for non-power-of-2 equality `memcmp` lengths in `{3, 5, 6, 7}`.
+pub pure fn libc_memcmp_overlap_plan(n Int) (Int, Int) {
+    if n == 3 {
+        (2, 1)
+    } else if n == 5 || n == 6 || n == 7 {
+        (4, n - 4)
+    } else {
+        (0, 0)
+    }
+}
+
+// Peel `trunc`/`zext`/`sext` around a constant integer so `trunc.i32(const.i64 0)` resolves even pre-AEGraph.
+pure fn libc_const_int_peel(f ir.KirFunc, v Int) (Bool, Int) {
+    let (ok, cv) = ir_const_int(f, v)
+    if ok {
+        return (true, cv)
+    }
+    if v >= 0 && v < len(f.insts) {
+        let ins = f.insts[v]
+        let op = ir.inst_op(ins)
+        if op == ir.OP_TRUNC || op == ir.OP_ZEXT || op == ir.OP_SEXT {
+            return ir_const_int(f, ins.arg0 as Int)
+        }
+    }
+    (false, 0)
+}
+
+// Check if `val_id` is ONLY ever used by `icmp.eq(val_id, 0)` / `icmp.ne(val_id, 0)` (allowing 1-hop `sext`/`zext`!).
+pure fn libc_only_zero_eq_tested(f ir.KirFunc, val_id Int) Bool {
+    libc_only_zero_eq_tested_d(f, val_id, 0)
+}
+
+pure fn libc_only_zero_eq_tested_d(f ir.KirFunc, val_id Int, depth Int) Bool {
+    if depth > 2 {
+        return false
+    }
+    let ni = len(f.insts)
+    var saw_use = false
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        let op = ir.inst_op(ins)
+        let a0 = ins.arg0 as Int
+        let a1 = ins.arg1 as Int
+        let extra = ir.inst_extra(ins)
+        if op == ir.OP_ICMP {
+            if a0 == val_id || a1 == val_id {
+                let pred = extra
+                if pred != ir.ICMP_EQ && pred != ir.ICMP_NE {
+                    return false
+                }
+                let other = if a0 == val_id { a1 } else { a0 }
+                let (ok_z, zv) = libc_const_int_peel(f, other)
+                if !ok_z || zv != 0 {
+                    return false
+                }
+                saw_use = true
+            }
+        } else if (op == ir.OP_SEXT || op == ir.OP_ZEXT) && a0 == val_id {
+            if !libc_only_zero_eq_tested_d(f, i, depth + 1) {
+                return false
+            }
+            saw_use = true
+        } else if ir.is_binary_val_op(op) {
+            if a0 == val_id || a1 == val_id { return false }
+        } else if ir.is_unary_val_op(op) {
+            if a0 == val_id { return false }
+        } else if ir.is_pool_args_op(op) {
+            var ai = 0
+            while ai < a1 {
+                if (f.arg_pool[a0 + ai] as Int) == val_id { return false }
+                ai += 1
+            }
+        } else if op == ir.OP_CALL_INDIRECT {
+            if a0 == val_id { return false }
+            var ai = 0
+            while ai < extra {
+                if (f.arg_pool[a1 + ai] as Int) == val_id { return false }
+                ai += 1
+            }
+        } else if op == ir.OP_INVOKE {
+            var ai = 0
+            while ai < a1 {
+                if (f.arg_pool[a0 + ai] as Int) == val_id { return false }
+                ai += 1
+            }
+            let dp = a0 + a1
+            let n_st = f.arg_pool[dp + 1] as Int
+            let n_cn = f.arg_pool[dp + 2] as Int
+            let u_st = f.arg_pool[dp + 4] as Int
+            let u_cn = f.arg_pool[dp + 5] as Int
+            ai = 0
+            while ai < n_cn {
+                if (f.arg_pool[n_st + ai] as Int) == val_id { return false }
+                ai += 1
+            }
+            ai = 0
+            while ai < u_cn {
+                if (f.arg_pool[u_st + ai] as Int) == val_id { return false }
+                ai += 1
+            }
+        } else if op == ir.OP_ATOMIC_CAS {
+            if a0 == val_id || (f.arg_pool[a1] as Int) == val_id || (f.arg_pool[a1 + 1] as Int) == val_id {
+                return false
+            }
+        } else if op == ir.OP_SWITCH {
+            if a0 == val_id { return false }
+        } else if op == ir.OP_BR {
+            if a0 == val_id { return false }
+            let t_st = f.arg_pool[a1 + 1] as Int
+            let t_cn = f.arg_pool[a1 + 2] as Int
+            let f_st = f.arg_pool[a1 + 4] as Int
+            let f_cn = f.arg_pool[a1 + 5] as Int
+            var ai = 0
+            while ai < t_cn {
+                if (f.arg_pool[t_st + ai] as Int) == val_id { return false }
+                ai += 1
+            }
+            ai = 0
+            while ai < f_cn {
+                if (f.arg_pool[f_st + ai] as Int) == val_id { return false }
+                ai += 1
+            }
+        }
+        i += 1
+    }
+    saw_use
+}
+
+// Classify `OP_CALL` at `idx`:
+//   1 = `memset(dst, c_byte, c_len <= 64)` -> `(1, c_byte, c_len)`
+//   2 = `memcpy(dst, src, c_len <= 32)`    -> `(2, 0, c_len)`
+//   3 = `memcmp(p1, p2, c_len in 1..=8)` (only zero-eq tested!) -> `(3, 0, c_len)`
+pure fn libc_classify_call(f ir.KirFunc, m ir.KirModule, idx Int) (Int, Int, Int) {
+    let ins = f.insts[idx]
+    if ir.inst_op(ins) != ir.OP_CALL || (ins.arg1 as Int) != 3 {
+        return (0, 0, 0)
+    }
+    let cid = ir.inst_extra(ins)
+    if cid < 0 || cid >= len(m.funcs) {
+        return (0, 0, 0)
+    }
+    let callee = m.funcs[cid]
+    if !callee.is_extern || len(callee.param_tys) != 3 {
+        return (0, 0, 0)
+    }
+    let a0 = ins.arg0 as Int
+    let p0 = f.arg_pool[a0] as Int
+    let p1 = f.arg_pool[a0 + 1] as Int
+    let p2 = f.arg_pool[a0 + 2] as Int
+    let pty0 = ir.inst_ty(f.insts[p0])
+    if !ir.is_ptr_type(pty0) || pty0 == ir.TY_PTR_MMIO {
+        return (0, 0, 0)
+    }
+    let (ok_n, n) = libc_const_int_peel(f, p2)
+    if !ok_n || n < 0 {
+        return (0, 0, 0)
+    }
+    let rty = ir.inst_ty(ins)
+    if callee.name == "memset" && n <= 64 && (rty == ir.TY_VOID || rty == pty0) {
+        let (ok_b, bv) = libc_const_int_peel(f, p1)
+        if ok_b {
+            return (1, bv & 255, n)
+        }
+    } else if callee.name == "memcpy" && n <= 32 && (rty == ir.TY_VOID || rty == pty0) {
+        let pty1 = ir.inst_ty(f.insts[p1])
+        if ir.is_ptr_type(pty1) && pty1 != ir.TY_PTR_MMIO {
+            return (2, 0, n)
+        }
+    } else if callee.name == "memcmp" && n >= 1 && n <= 8 && rty == ir.TY_I32 {
+        let pty1 = ir.inst_ty(f.insts[p1])
+        if ir.is_ptr_type(pty1) && pty1 != ir.TY_PTR_MMIO && libc_only_zero_eq_tested(f, idx) {
+            return (3, 0, n)
+        }
+    }
+    (0, 0, 0)
+}
+
+pure fn libc_ptr_at(inout out ir.KirFunc, base Int, pty Int, off Int) Int {
+    if off == 0 {
+        return base
+    }
+    let ci = out.add_const(off)
+    let cv = out.emit6(ir.OP_CONST_INT, 0, ir.TY_I64, 0, ci, 0)
+    out.emit6(ir.OP_PTR_ADD, 0, pty & 65535, 0, base, cv)
+}
+
+pure fn libc_emit_memset(inout out ir.KirFunc, dst Int, pty Int, b Int, n Int) {
+    let q64 = libc_broadcast_byte_u64(b)
+    let c64 = if n >= 8 { out.emit6(ir.OP_CONST_INT, 0, ir.TY_I64, 0, out.add_const(q64), 0) } else { -1 }
+    var off = 0
+    while off + 8 <= n {
+        let p = libc_ptr_at(out, dst, pty, off)
+        discard out.emit6(ir.OP_STORE, 0, ir.TY_VOID, 1, p, c64)
+        off += 8
+    }
+    if off + 4 <= n {
+        let q32 = q64 & 4294967295
+        let c32 = out.emit6(ir.OP_CONST_INT, 0, ir.TY_I32, 0, out.add_const(q32), 0)
+        let p = libc_ptr_at(out, dst, pty, off)
+        discard out.emit6(ir.OP_STORE, 0, ir.TY_VOID, 1, p, c32)
+        off += 4
+    }
+    if off + 2 <= n {
+        let q16 = q64 & 65535
+        let c16 = out.emit6(ir.OP_CONST_INT, 0, ir.TY_I16, 0, out.add_const(q16), 0)
+        let p = libc_ptr_at(out, dst, pty, off)
+        discard out.emit6(ir.OP_STORE, 0, ir.TY_VOID, 1, p, c16)
+        off += 2
+    }
+    if off < n {
+        let c8 = out.emit6(ir.OP_CONST_INT, 0, ir.TY_I8, 0, out.add_const(b & 255), 0)
+        let p = libc_ptr_at(out, dst, pty, off)
+        discard out.emit6(ir.OP_STORE, 0, ir.TY_VOID, 1, p, c8)
+    }
+}
+
+pure fn libc_emit_memcpy(inout out ir.KirFunc, dst Int, dpty Int, src Int, spty Int, n Int) {
+    // Load all chunks before storing so even edge-case overlaps are preserved faithfully.
+    var vals List[Int32] = []
+    var offs List[Int32] = []
+    var off = 0
+    while off + 8 <= n {
+        let sp = libc_ptr_at(out, src, spty, off)
+        vals.push(out.emit6(ir.OP_LOAD, 0, ir.TY_I64, 1, sp, 0) as Int32)
+        offs.push(off as Int32)
+        off += 8
+    }
+    if off + 4 <= n {
+        let sp = libc_ptr_at(out, src, spty, off)
+        vals.push(out.emit6(ir.OP_LOAD, 0, ir.TY_I32, 1, sp, 0) as Int32)
+        offs.push(off as Int32)
+        off += 4
+    }
+    if off + 2 <= n {
+        let sp = libc_ptr_at(out, src, spty, off)
+        vals.push(out.emit6(ir.OP_LOAD, 0, ir.TY_I16, 1, sp, 0) as Int32)
+        offs.push(off as Int32)
+        off += 2
+    }
+    if off < n {
+        let sp = libc_ptr_at(out, src, spty, off)
+        vals.push(out.emit6(ir.OP_LOAD, 0, ir.TY_I8, 1, sp, 0) as Int32)
+        offs.push(off as Int32)
+    }
+    var i = 0
+    while i < len(vals) {
+        let dp = libc_ptr_at(out, dst, dpty, offs[i] as Int)
+        discard out.emit6(ir.OP_STORE, 0, ir.TY_VOID, 1, dp, vals[i] as Int)
+        i += 1
+    }
+}
+
+pure fn libc_emit_memcmp_eq(inout out ir.KirFunc, p1 Int, pty1 Int, p2 Int, pty2 Int, n Int) Int {
+    if n == 1 || n == 2 || n == 4 || n == 8 {
+        let lty = if n == 1 {
+            ir.TY_I8
+        } else if n == 2 {
+            ir.TY_I16
+        } else if n == 4 {
+            ir.TY_I32
+        } else {
+            ir.TY_I64
+        }
+        let v1 = out.emit6(ir.OP_LOAD, 0, lty & 65535, 1, p1, 0)
+        let v2 = out.emit6(ir.OP_LOAD, 0, lty & 65535, 1, p2, 0)
+        let ne = out.emit6(ir.OP_ICMP, 0, ir.TY_I1, ir.ICMP_NE, v1, v2)
+        return out.emit6(ir.OP_ZEXT, 0, ir.TY_I32, 0, ne, 0)
+    }
+    let (w, tail_off) = libc_memcmp_overlap_plan(n)
+    let lty = if w == 2 { ir.TY_I16 } else { ir.TY_I32 }
+    let a0 = out.emit6(ir.OP_LOAD, 0, lty & 65535, 1, p1, 0)
+    let b0 = out.emit6(ir.OP_LOAD, 0, lty & 65535, 1, p2, 0)
+    let p1t = libc_ptr_at(out, p1, pty1, tail_off)
+    let p2t = libc_ptr_at(out, p2, pty2, tail_off)
+    let a1 = out.emit6(ir.OP_LOAD, 0, lty & 65535, 1, p1t, 0)
+    let b1 = out.emit6(ir.OP_LOAD, 0, lty & 65535, 1, p2t, 0)
+    let x0 = out.emit6(ir.OP_XOR, 0, lty & 65535, 0, a0, b0)
+    let x1 = out.emit6(ir.OP_XOR, 0, lty & 65535, 0, a1, b1)
+    let diff = out.emit6(ir.OP_OR, 0, lty & 65535, 0, x0, x1)
+    let z = out.emit6(ir.OP_CONST_INT, 0, lty & 65535, 0, out.add_const(0), 0)
+    let ne = out.emit6(ir.OP_ICMP, 0, ir.TY_I1, ir.ICMP_NE, diff, z)
+    out.emit6(ir.OP_ZEXT, 0, ir.TY_I32, 0, ne, 0)
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn lower_small_libc_calls_func(f ir.KirFunc, m ir.KirModule) (ir.KirFunc, Bool) {
+    if f.is_extern || len(f.insts) == 0 {
+        return (f, false)
+    }
+    let ni = len(f.insts)
+    var has_any = false
+    var i = 0
+    while i < ni {
+        let (k, _, _) = libc_classify_call(f, m, i)
+        if k > 0 {
+            has_any = true
+            break
+        }
+        i += 1
+    }
+    if !has_any {
+        return (f, false)
+    }
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+    let nb = len(f.blocks)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        ir_copy_block_params(f, b, out, remap, false)
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let (kind, bv, n) = libc_classify_call(f, m, idx)
+            if kind == 1 {
+                let a0 = f.insts[idx].arg0 as Int
+                let dst_old = f.arg_pool[a0] as Int
+                let dst = remap[dst_old] as Int
+                let pty = ir.inst_ty(f.insts[dst_old])
+                libc_emit_memset(out, dst, pty, bv, n)
+                remap[idx] = dst as Int32
+            } else if kind == 2 {
+                let a0 = f.insts[idx].arg0 as Int
+                let dst_old = f.arg_pool[a0] as Int
+                let src_old = f.arg_pool[a0 + 1] as Int
+                let dst = remap[dst_old] as Int
+                let src = remap[src_old] as Int
+                libc_emit_memcpy(out, dst, ir.inst_ty(f.insts[dst_old]), src, ir.inst_ty(f.insts[src_old]), n)
+                remap[idx] = dst as Int32
+            } else if kind == 3 {
+                let a0 = f.insts[idx].arg0 as Int
+                let p1_old = f.arg_pool[a0] as Int
+                let p2_old = f.arg_pool[a0 + 1] as Int
+                let p1 = remap[p1_old] as Int
+                let p2 = remap[p2_old] as Int
+                let res = libc_emit_memcmp_eq(out, p1, ir.inst_ty(f.insts[p1_old]), p2, ir.inst_ty(f.insts[p2_old]), n)
+                remap[idx] = res as Int32
+            } else {
+                remap[idx] = ir_emit_remapped_inst(out, f, idx, remap, []) as Int32
+            }
+            k += 1
+        }
+        b += 1
+    }
+    match ir.verify_func_ssa_cfg(out) {
+        Ok(_) => (out, true)
+        Err(_) => (f, false)
+    }
+}

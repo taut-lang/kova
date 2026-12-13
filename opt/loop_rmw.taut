@@ -1,0 +1,920 @@
+// opt/loop_rmw.taut — Loop-Invariant Scalar RMW Accumulator Promotion (Register Blocking)
+// Promotes 1..=16 loop-invariant non-overlapping scalar `load`/`store` accumulators
+// (`i64`/`f64`/`i32`/`f32`) into live SSA block-parameter registers across counted loops
+// (e.g., tiled GEMM `k` loops after inner `j` straight-line unrolling), eliminating ALL
+// inner-loop accumulator memory traffic and unlocking paired `LDP`/`STP` load/store framing!
+
+import ir
+import guard
+
+// Pure formal helper (pinned & Lean 4 verified): check pairwise byte-range non-overlap
+// for uniform-width scalar slots `[off_a, off_a + eb)` and `[off_b, off_b + eb)`.
+pub pure fn rmw_slots_disjoint(off_a Int, off_b Int, eb Int) Bool {
+    if eb <= 0 {
+        return false
+    }
+    let diff = off_a - off_b
+    diff <= -eb || diff >= eb
+}
+
+// Statically prove a non-negative `i32` upper bound `0 <= v <= U` (`U <= 1048576`) inside its defining loop,
+// failing closed (`-1`) whenever non-negativity or boundedness cannot be established cleanly.
+pure fn rmw_i32_nonneg_ub(
+    f ir.KirFunc,
+    v Int,
+    pcnt List[Int32],
+    p0 List[Int32],
+    p1 List[Int32],
+    depth Int
+) Int {
+    if depth > 6 || v < 0 || v >= len(f.insts) {
+        return -1
+    }
+    let ins = f.insts[v]
+    let op = ir.inst_op(ins)
+    if op == ir.OP_CONST_INT {
+        let (ok, cv) = ir_const_int(f, v)
+        if ok && cv >= 0 && cv <= 1048576 {
+            return cv
+        }
+        return -1
+    }
+    if op == ir.OP_ADD && (ir.inst_flags(ins) & ir.FLAG_OVF) == 0 {
+        let ba = rmw_i32_nonneg_ub(f, ins.arg0 as Int, pcnt, p0, p1, depth + 1)
+        let bb = rmw_i32_nonneg_ub(f, ins.arg1 as Int, pcnt, p0, p1, depth + 1)
+        if ba >= 0 && bb >= 0 && ba + bb <= 1048576 {
+            return ba + bb
+        }
+        return -1
+    }
+    if op == ir.OP_MUL && (ir.inst_flags(ins) & ir.FLAG_OVF) == 0 {
+        let ba = rmw_i32_nonneg_ub(f, ins.arg0 as Int, pcnt, p0, p1, depth + 1)
+        let bb = rmw_i32_nonneg_ub(f, ins.arg1 as Int, pcnt, p0, p1, depth + 1)
+        if ba >= 0 && bb >= 0 && ba * bb <= 1048576 {
+            return ba * bb
+        }
+        return -1
+    }
+    if op == ir.OP_PARAM {
+        let nb = len(f.blocks)
+        var h = 1
+        while h < nb {
+            let blk = f.blocks[h]
+            let hst = blk.inst_start as Int
+            let hpc = blk.param_count as Int
+            if v >= hst && v < hst + hpc {
+                if (pcnt[h] as Int) == 2 {
+                    let pa = p0[h] as Int
+                    let pb = p1[h] as Int
+                    let pre = if pa < h && pb >= h { pa } else if pb < h && pa >= h { pb } else { -1 }
+                    let be = if pre == pa { pb } else if pre == pb { pa } else { -1 }
+                    if pre >= 0 && be >= 0 {
+                        let pi = v - hst
+                        let init_v = mem_edge_arg(f, pre, h, pi)
+                        let next_v = mem_edge_arg(f, be, h, pi)
+                        if init_v >= 0 && next_v >= 0 && next_v < len(f.insts) {
+                            let nins = f.insts[next_v]
+                            if ir.inst_op(nins) == ir.OP_ADD && (ir.inst_flags(nins) & ir.FLAG_OVF) == 0 {
+                                let na0 = nins.arg0 as Int
+                                let na1 = nins.arg1 as Int
+                                var step = -1
+                                if na0 == v {
+                                    let (sk, sv) = ir_const_int(f, na1)
+                                    if sk { step = sv }
+                                } else if na1 == v {
+                                    let (sk, sv) = ir_const_int(f, na0)
+                                    if sk { step = sv }
+                                }
+                                if step >= 1 && step <= 1024 {
+                                    let b_init = rmw_i32_nonneg_ub(f, init_v, pcnt, p0, p1, depth + 1)
+                                    let hic = blk.inst_count as Int
+                                    let hterm = f.insts[hst + hic - 1]
+                                    if b_init >= 0 && ir.inst_op(hterm) == ir.OP_BR {
+                                        let cv = hterm.arg0 as Int
+                                        if cv >= hst && cv < hst + hic - 1 {
+                                            let cins = f.insts[cv]
+                                            if ir.inst_op(cins) == ir.OP_ICMP && ir.inst_extra(cins) == ir.ICMP_SLT
+                                                && (cins.arg0 as Int) == v
+                                            {
+                                                let blim = rmw_i32_nonneg_ub(
+                                                    f, cins.arg1 as Int, pcnt, p0, p1, depth + 1
+                                                )
+                                                if blim >= 0 && blim + step <= 1048576 {
+                                                    return blim
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return -1
+            }
+            h += 1
+        }
+    }
+    -1
+}
+
+// Return true iff `v` is provably loop-invariant wrt `[h_st .. b_end)` (either `< h_st`,
+// or a pure side-effect-free arithmetic/cast/const op inside `[b_st .. b_end - 1)` whose
+// operands are recursively loop-invariant). Never accepts `[h_st .. b_st)` (header/IV).
+pure fn rmw_is_loop_inv(f ir.KirFunc, v Int, h_st Int, b_st Int, b_end Int, depth Int) Bool {
+    if v < 0 || depth > 6 {
+        return false
+    }
+    if v < h_st {
+        return true
+    }
+    if v < b_st || v >= b_end - 1 {
+        return false
+    }
+    let ins = f.insts[v]
+    let op = ir.inst_op(ins)
+    if op == ir.OP_CONST_INT || op == ir.OP_CONST_FLOAT {
+        return true
+    }
+    if op == ir.OP_SEXT || op == ir.OP_ZEXT || op == ir.OP_TRUNC || op == ir.OP_NEG {
+        return rmw_is_loop_inv(f, ins.arg0 as Int, h_st, b_st, b_end, depth + 1)
+    }
+    if (op == ir.OP_ADD || op == ir.OP_SUB || op == ir.OP_MUL || op == ir.OP_SHL
+        || op == ir.OP_LSHR || op == ir.OP_ASHR || op == ir.OP_AND || op == ir.OP_OR
+        || op == ir.OP_XOR || op == ir.OP_PTR_ADD)
+        && (ir.inst_flags(ins) & ir.FLAG_OVF) == 0
+    {
+        return rmw_is_loop_inv(f, ins.arg0 as Int, h_st, b_st, b_end, depth + 1)
+            && rmw_is_loop_inv(f, ins.arg1 as Int, h_st, b_st, b_end, depth + 1)
+    }
+    false
+}
+
+// Match an affine pointer `ptr_add(base_p, shl(idx64, sh))` inside `[b_st, b_end)` that steps by
+// a provably exact constant `byte_stride` on each `+1` step of `iv_cand` (`iv_ub` proved non-wrapping!).
+pure fn rmw_match_affine_iv_ptr(
+    f ir.KirFunc,
+    ptr_v Int,
+    iv_cand Int,
+    iv_ty Int,
+    iv_ub Int,
+    h_st Int,
+    b_st Int,
+    b_end Int,
+    pcnt List[Int32],
+    p0 List[Int32],
+    p1 List[Int32]
+) (Bool, Int) {
+    if ptr_v < b_st || ptr_v >= b_end - 1 {
+        return (false, 0)
+    }
+    let pins = f.insts[ptr_v]
+    if ir.inst_op(pins) != ir.OP_PTR_ADD {
+        return (false, 0)
+    }
+    let base_p = pins.arg0 as Int
+    let off_v = pins.arg1 as Int
+    if !rmw_is_loop_inv(f, base_p, h_st, b_st, b_end, 0) || off_v < b_st || off_v >= b_end - 1 {
+        return (false, 0)
+    }
+    let oins = f.insts[off_v]
+    if ir.inst_op(oins) != ir.OP_SHL {
+        return (false, 0)
+    }
+    let (sh_ok, sh) = ir_const_int(f, oins.arg1 as Int)
+    if !sh_ok || sh < 0 || sh > 4 {
+        return (false, 0)
+    }
+    var cur = oins.arg0 as Int
+    if cur < b_st || cur >= b_end - 1 {
+        return (false, 0)
+    }
+    // Peel optional loop-invariant `add.wrap.i64(inv64, inner)` (including unhoisted pure invs!)
+    if ir.inst_op(f.insts[cur]) == ir.OP_ADD && (ir.inst_flags(f.insts[cur]) & ir.FLAG_OVF) == 0
+        && ir.inst_ty(f.insts[cur]) == ir.TY_I64
+    {
+        let a0 = f.insts[cur].arg0 as Int
+        let a1 = f.insts[cur].arg1 as Int
+        let inv0 = rmw_is_loop_inv(f, a0, h_st, b_st, b_end, 0)
+        let inv1 = rmw_is_loop_inv(f, a1, h_st, b_st, b_end, 0)
+        if inv0 && !inv1 && a1 >= b_st && a1 < b_end - 1 {
+            cur = a1
+        } else if inv1 && !inv0 && a0 >= b_st && a0 < b_end - 1 {
+            cur = a0
+        }
+    }
+    if iv_ty == ir.TY_I64 {
+        if cur == iv_cand {
+            return (true, 1 << sh)
+        }
+        if cur >= b_st && cur < b_end - 1 && ir.inst_op(f.insts[cur]) == ir.OP_MUL
+            && (ir.inst_flags(f.insts[cur]) & ir.FLAG_OVF) == 0
+        {
+            let m0 = f.insts[cur].arg0 as Int
+            let m1 = f.insts[cur].arg1 as Int
+            var c_mul = -1
+            if m0 == iv_cand {
+                let (ck, cv) = ir_const_int(f, m1)
+                if ck { c_mul = cv }
+            } else if m1 == iv_cand {
+                let (ck, cv) = ir_const_int(f, m0)
+                if ck { c_mul = cv }
+            }
+            if c_mul >= 1 && c_mul <= 4096 {
+                return (true, c_mul << sh)
+            }
+        }
+        return (false, 0)
+    }
+    // `iv_ty == ir.TY_I32`: peel `sext.i64` / `zext.i64` and prove zero 32-bit wrap statically!
+    if iv_ub < 0 || cur < b_st || cur >= b_end - 1 {
+        return (false, 0)
+    }
+    let cop = ir.inst_op(f.insts[cur])
+    if cop != ir.OP_SEXT && cop != ir.OP_ZEXT {
+        return (false, 0)
+    }
+    let inner = f.insts[cur].arg0 as Int
+    if inner == iv_cand {
+        return (true, 1 << sh)
+    }
+    if inner < b_st || inner >= b_end - 1 {
+        return (false, 0)
+    }
+    let iins = f.insts[inner]
+    let iop = ir.inst_op(iins)
+    if iop == ir.OP_ADD && (ir.inst_flags(iins) & ir.FLAG_OVF) == 0 {
+        let a0 = iins.arg0 as Int
+        let a1 = iins.arg1 as Int
+        let inv32 = if a0 == iv_cand && a1 >= 0 && a1 < h_st {
+            a1
+        } else if a1 == iv_cand && a0 >= 0 && a0 < h_st {
+            a0
+        } else {
+            -1
+        }
+        if inv32 >= 0 {
+            let binv = rmw_i32_nonneg_ub(f, inv32, pcnt, p0, p1, 0)
+            if binv >= 0 && binv + iv_ub <= 1048576 {
+                return (true, 1 << sh)
+            }
+        }
+    } else if iop == ir.OP_MUL && (ir.inst_flags(iins) & ir.FLAG_OVF) == 0 {
+        let m0 = iins.arg0 as Int
+        let m1 = iins.arg1 as Int
+        var c_mul = -1
+        if m0 == iv_cand {
+            let (ck, cv) = ir_const_int(f, m1)
+            if ck { c_mul = cv }
+        } else if m1 == iv_cand {
+            let (ck, cv) = ir_const_int(f, m0)
+            if ck { c_mul = cv }
+        }
+        if c_mul >= 1 && c_mul <= 4096 && iv_ub * c_mul <= 1048576 {
+            return (true, c_mul << sh)
+        }
+    }
+    (false, 0)
+}
+
+// Recursively clone a pure address sub-DAG `[b_st .. b_end)` into `pre_ld_bb` with `iv_cand` mapped to `r_init`.
+pure fn rmw_clone_pure_addr_dag(
+    f ir.KirFunc,
+    inout out ir.KirFunc,
+    v Int,
+    b_st Int,
+    b_end Int,
+    inout pre_map List[Int32],
+    bb_map List[Int32],
+    depth Int
+) Int {
+    if v < b_st || v >= b_end || (pre_map[v] as Int) >= 0 || depth > 10 {
+        return ir_remap_val(pre_map, v)
+    }
+    let ins = f.insts[v]
+    let op = ir.inst_op(ins)
+    if ir.is_binary_val_op(op) {
+        discard rmw_clone_pure_addr_dag(f, out, ins.arg0 as Int, b_st, b_end, pre_map, bb_map, depth + 1)
+        discard rmw_clone_pure_addr_dag(f, out, ins.arg1 as Int, b_st, b_end, pre_map, bb_map, depth + 1)
+    } else if ir.is_unary_val_op(op) {
+        discard rmw_clone_pure_addr_dag(f, out, ins.arg0 as Int, b_st, b_end, pre_map, bb_map, depth + 1)
+    }
+    let nid = opt_clone_inst(f, out, v, pre_map, bb_map)
+    pre_map[v] = nid as Int32
+    nid
+}
+
+// Mark which IV-dependent body instructions belong strictly to the pure address sub-DAG of `lsr_ptrs`.
+// Pure loop-invariant instructions (`rmw_is_loop_inv`, e.g. constants or `sext(%jj)`) are left unmarked
+// so sharing them with non-address instructions never blocks `use_countdown` (and DCE removes them if dead).
+pure fn rmw_mark_addr_deps(
+    f ir.KirFunc,
+    v Int,
+    h_st Int,
+    b_st Int,
+    b_end Int,
+    inout in_dag List[Bool],
+    depth Int
+) {
+    if v < b_st || v >= b_end || depth > 10 {
+        return
+    }
+    if rmw_is_loop_inv(f, v, h_st, b_st, b_end, 0) {
+        return
+    }
+    let rel = v - b_st
+    if in_dag[rel] {
+        return
+    }
+    in_dag[rel] = true
+    let ins = f.insts[v]
+    let op = ir.inst_op(ins)
+    if ir.is_binary_val_op(op) {
+        rmw_mark_addr_deps(f, ins.arg0 as Int, h_st, b_st, b_end, in_dag, depth + 1)
+        rmw_mark_addr_deps(f, ins.arg1 as Int, h_st, b_st, b_end, in_dag, depth + 1)
+    } else if ir.is_unary_val_op(op) {
+        rmw_mark_addr_deps(f, ins.arg0 as Int, h_st, b_st, b_end, in_dag, depth + 1)
+    }
+}
+
+// Resolve a loop-invariant pointer chain `ptr_add(...ptr_add(base, const_k1)..., const_kn)`
+// where `base < hdr_st` is defined before the loop header.
+pure fn rmw_resolve_inv_scalar_ptr(f ir.KirFunc, p_in Int, hdr_st Int) (Bool, Int, Int) {
+    var cur = p_in
+    var off = 0
+    var hops = 0
+    while hops < 8 && cur >= 0 && cur < len(f.insts) {
+        let ins = f.insts[cur]
+        if ir.inst_op(ins) == ir.OP_PTR_ADD {
+            let (ck, cv) = ir_const_int(f, ins.arg1 as Int)
+            if ck {
+                off += cv
+                cur = ins.arg0 as Int
+                hops += 1
+                continue
+            }
+        }
+        break
+    }
+    if cur >= 0 && cur < hdr_st && ir.is_ptr_type(ir.inst_ty(f.insts[cur]))
+        && ir.inst_ty(f.insts[cur]) != ir.TY_PTR_MMIO
+    {
+        return (true, cur, off)
+    }
+    (false, -1, 0)
+}
+
+pure fn promote_one_loop_scalar_rmw(f ir.KirFunc) (Bool, ir.KirFunc) {
+    let nb = len(f.blocks)
+    if f.is_extern || nb < 4 || nb > 64 || func_has_eh(f) {
+        return (false, f)
+    }
+    let (pcnt, p0, p1) = ir_count_preds_with_p01(f)
+    var pick_pre = -1
+    var pick_hdr = -1
+    var pick_body = -1
+    var pick_exit = -1
+    var pick_iv_ty = ir.TY_I32
+    var pick_init = -1
+    var pick_lim = -1
+    var pick_next_iv = -1
+    var pick_inv_base = -1
+    var pick_elem_ty = 0
+    var pick_elem_bytes = 0
+    var pick_offs List[Int] = []
+    var pick_aligns List[Int32] = []
+
+    var h = 1
+    while h < nb && pick_hdr < 0 {
+        let hblk = f.blocks[h]
+        let h_st = hblk.inst_start as Int
+        let h_ic = hblk.inst_count as Int
+        let h_pc = hblk.param_count as Int
+        if (pcnt[h] as Int) == 2 && h_pc == 1 && h_ic == 3 {
+            let h_term = f.insts[h_st + 2]
+            let cmp_ins = f.insts[h_st + 1]
+            let iv_cand = h_st
+            let iv_ty = ir.inst_ty(f.insts[iv_cand])
+            if ir.inst_op(h_term) == ir.OP_BR && (h_term.arg0 as Int) == h_st + 1
+                && ir.inst_op(cmp_ins) == ir.OP_ICMP && ir.inst_extra(cmp_ins) == ir.ICMP_SLT
+                && (cmp_ins.arg0 as Int) == iv_cand
+                && (iv_ty == ir.TY_I32 || iv_ty == ir.TY_I64)
+            {
+                let lim_v = cmp_ins.arg1 as Int
+                let bp = h_term.arg1 as Int
+                let t_bb = f.arg_pool[bp] as Int
+                let t_cn = f.arg_pool[bp + 2] as Int
+                let f_bb = f.arg_pool[bp + 3] as Int
+                let f_cn = f.arg_pool[bp + 5] as Int
+                if lim_v >= 0 && lim_v < h_st && t_cn == 0 && f_cn == 0
+                    && t_bb >= 0 && t_bb < nb && f_bb >= 0 && f_bb < nb && f_bb <= 65535
+                    && t_bb != h && f_bb != h && t_bb != f_bb
+                    && (pcnt[t_bb] as Int) == 1 && (f.blocks[f_bb].param_count as Int) == 0
+                {
+                    let pa = p0[h] as Int
+                    let pb = p1[h] as Int
+                    let pre_bb = if pa == t_bb { pb } else if pb == t_bb { pa } else { -1 }
+                    if pre_bb >= 0 && pre_bb < h {
+                        let pre_blk = f.blocks[pre_bb]
+                        let pre_term = f.insts[(pre_blk.inst_start as Int) + (pre_blk.inst_count as Int) - 1]
+                        let bblk = f.blocks[t_bb]
+                        let b_st = bblk.inst_start as Int
+                        let b_ic = bblk.inst_count as Int
+                        let b_end = b_st + b_ic
+                        if (bblk.param_count as Int) == 0 && b_ic >= 6 && b_ic <= 240
+                            && ir.inst_op(pre_term) == ir.OP_JMP && ir.inst_extra(pre_term) == h
+                            && (pre_term.arg1 as Int) == 1
+                        {
+                            let b_term = f.insts[b_end - 1]
+                            if ir.inst_op(b_term) == ir.OP_JMP && ir.inst_extra(b_term) == h
+                                && (b_term.arg1 as Int) == 1
+                            {
+                                let init_v = f.arg_pool[pre_term.arg0 as Int] as Int
+                                let next_iv = f.arg_pool[b_term.arg0 as Int] as Int
+                                if init_v >= 0 && init_v < h_st
+                                    && next_iv >= b_st && next_iv < b_end - 1
+                                    && u4_is_step1(f, next_iv, iv_cand)
+                                {
+                                    // Pass 1: collect 1..=16 uniform-type, non-overlapping loop-invariant `OP_STORE` slots.
+                                    var ok_body = true
+                                    var inv_base = -1
+                                    var ety = 0
+                                    var eb = 0
+                                    var offs List[Int] = []
+                                    var aligns List[Int32] = []
+                                    var k = 0
+                                    while k < b_ic - 1 && ok_body {
+                                        let ins = f.insts[b_st + k]
+                                        let op = ir.inst_op(ins)
+                                        if op == ir.OP_CALL || op == ir.OP_CALL_INDIRECT || op == ir.OP_INVOKE
+                                            || op == ir.OP_RESUME || op == ir.OP_TRAP || op == ir.OP_BARRIER
+                                            || op == ir.OP_TARGET_OP || op == ir.OP_ASSERT || op == ir.OP_ASSUME
+                                            || ir.is_atomic_op(op)
+                                            || (op == ir.OP_LOAD && (ir.inst_flags(ins) & ir.FLAG_VOLATILE) != 0)
+                                            || (op == ir.OP_INTRIN && !ir.intrin_is_pure(ir.inst_extra(ins)))
+                                        {
+                                            ok_body = false
+                                        } else if op == ir.OP_STORE {
+                                            if (ir.inst_flags(ins) & ir.FLAG_VOLATILE) != 0 {
+                                                ok_body = false
+                                            } else {
+                                                let p_v = ins.arg0 as Int
+                                                let val_v = ins.arg1 as Int
+                                                let sty = ir.inst_ty(f.insts[val_v])
+                                                let seb = if sty == ir.TY_I64 || sty == ir.TY_F64 {
+                                                    8
+                                                } else if sty == ir.TY_I32 || sty == ir.TY_F32 {
+                                                    4
+                                                } else {
+                                                    0
+                                                }
+                                                let (pok, pb_v, boff) = rmw_resolve_inv_scalar_ptr(f, p_v, h_st)
+                                                if seb == 0 || !pok {
+                                                    ok_body = false
+                                                } else if inv_base < 0 {
+                                                    inv_base = pb_v
+                                                    ety = sty
+                                                    eb = seb
+                                                    offs.push(boff)
+                                                    aligns.push((ir.inst_extra(ins) & 65535) as Int32)
+                                                } else if inv_base != pb_v || sty != ety {
+                                                    ok_body = false
+                                                } else {
+                                                    var hit = -1
+                                                    var oi = 0
+                                                    while oi < len(offs) {
+                                                        if offs[oi] == boff {
+                                                            hit = oi
+                                                        } else if !rmw_slots_disjoint(boff, offs[oi], eb) {
+                                                            ok_body = false
+                                                        }
+                                                        oi += 1
+                                                    }
+                                                    if ok_body && hit < 0 {
+                                                        if len(offs) >= 16 {
+                                                            ok_body = false
+                                                        } else {
+                                                            offs.push(boff)
+                                                            aligns.push((ir.inst_extra(ins) & 65535) as Int32)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        k += 1
+                                    }
+
+                                    // Pass 2: verify every `OP_LOAD` is either an exact promoted slot (same type!) or disjoint!
+                                    var matched_loads = 0
+                                    if ok_body && inv_base >= 0 && len(offs) >= 1 {
+                                        k = 0
+                                        while k < b_ic - 1 && ok_body {
+                                            let ins = f.insts[b_st + k]
+                                            if ir.inst_op(ins) == ir.OP_LOAD {
+                                                let q_v = ins.arg0 as Int
+                                                let qty = ir.inst_ty(ins)
+                                                let (qok, qb_v, qoff) = rmw_resolve_inv_scalar_ptr(f, q_v, h_st)
+                                                var slot_hit = -1
+                                                if qok && qb_v == inv_base {
+                                                    var oi = 0
+                                                    while oi < len(offs) {
+                                                        if offs[oi] == qoff && qty == ety {
+                                                            slot_hit = oi
+                                                            break
+                                                        }
+                                                        if !rmw_slots_disjoint(qoff, offs[oi], eb) {
+                                                            ok_body = false
+                                                        }
+                                                        oi += 1
+                                                    }
+                                                }
+                                                if slot_hit >= 0 {
+                                                    matched_loads += 1
+                                                } else if ok_body && !av_ptrs_disjoint(f, inv_base, q_v) {
+                                                    ok_body = false
+                                                }
+                                            }
+                                            k += 1
+                                        }
+                                    }
+
+                                    if ok_body && inv_base >= 0 && len(offs) >= 1 && matched_loads >= 1 {
+                                        pick_pre = pre_bb
+                                        pick_hdr = h
+                                        pick_body = t_bb
+                                        pick_exit = f_bb
+                                        pick_iv_ty = iv_ty
+                                        pick_init = init_v
+                                        pick_lim = lim_v
+                                        pick_next_iv = next_iv
+                                        pick_inv_base = inv_base
+                                        pick_elem_ty = ety & 65535
+                                        pick_elem_bytes = eb
+                                        pick_offs = offs
+                                        pick_aligns = aligns
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        h += 1
+    }
+
+    if pick_hdr < 0 {
+        return (false, f)
+    }
+
+    let n_slots = len(pick_offs)
+    let pre_ld_bb = nb
+    let rot_bb = nb + 1
+    let exit_st_bb = nb + 2
+    let const_c = av_const_trip_count(f, pick_init, pick_lim)
+    let no_ovf_trip = const_c > 0 && av_trip_add_no_overflow(f, pick_pre, pick_init, pick_iv_ty, const_c)
+    let h_st_orig = f.blocks[pick_hdr].inst_start as Int
+    let b_st_orig = f.blocks[pick_body].inst_start as Int
+    let b_ic_orig = f.blocks[pick_body].inst_count as Int
+    let inv_pty = (ir.inst_ty(f.insts[pick_inv_base]) & 65535)
+    discard pick_elem_bytes
+
+    var bb_map List[Int32] = []
+    var b = 0
+    while b < nb {
+        bb_map.push(b as Int32)
+        b += 1
+    }
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(len(f.insts), -1i32)
+
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        ir_copy_block_params(f, b, out, remap, false)
+        let copy_end = if b == pick_pre { ic - 1 } else { ic }
+        var k = pc
+        while k < copy_end {
+            remap[st + k] = opt_clone_inst(f, out, st + k, remap, bb_map) as Int32
+            k += 1
+        }
+        if b == pick_pre {
+            if no_ovf_trip {
+                discard out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, pre_ld_bb & 65535, 0, 0))
+            } else {
+                let r_init = ir_remap_val(remap, pick_init)
+                let r_lim = ir_remap_val(remap, pick_lim)
+                let enter = out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SLT, r_init, r_lim))
+                let bp = out.push_args([pre_ld_bb as Int32, 0i32, 0i32, pick_exit as Int32, 0i32, 0i32])
+                discard out.emit(ir.make_inst(ir.OP_BR, ir.FLAG_NONE, ir.TY_VOID, 0, enter, bp))
+            }
+        }
+        b += 1
+    }
+
+    // Discover up to 2 live provably-exact affine read-only pointer IVs inside `body` for zero-mul pointer-IV LSR!
+    // First mark dead pure instructions inside `pick_body` (e.g. stale pre-unroll address chains) so dead
+    // pointer ops never steal an LSR slot or block countdown-IV conversion.
+    let b_end_orig = b_st_orig + b_ic_orig
+    var ucnt_body = ir_compute_use_counts(f)
+    var dead_body = List.filled(b_ic_orig, false)
+    var dk = b_ic_orig - 2
+    while dk >= 0 {
+        let didx = b_st_orig + dk
+        let dins = f.insts[didx]
+        let dop = ir.inst_op(dins)
+        let is_pure_d = dop == ir.OP_PTR_ADD || dop == ir.OP_SHL || dop == ir.OP_LSHR || dop == ir.OP_ASHR
+            || dop == ir.OP_SEXT || dop == ir.OP_ZEXT || dop == ir.OP_TRUNC
+            || dop == ir.OP_CONST_INT || dop == ir.OP_CONST_FLOAT
+            || ((dop == ir.OP_ADD || dop == ir.OP_SUB || dop == ir.OP_MUL || dop == ir.OP_AND
+                || dop == ir.OP_OR || dop == ir.OP_XOR) && (ir.inst_flags(dins) & ir.FLAG_OVF) == 0)
+        if is_pure_d && (ucnt_body[didx] as Int) == 0 {
+            dead_body[dk] = true
+            if ir.is_binary_val_op(dop) {
+                let d0 = dins.arg0 as Int
+                let d1 = dins.arg1 as Int
+                if d0 >= 0 && d0 < len(ucnt_body) && (ucnt_body[d0] as Int) > 0 {
+                    ucnt_body[d0] = ((ucnt_body[d0] as Int) - 1) as Int32
+                }
+                if d1 >= 0 && d1 < len(ucnt_body) && (ucnt_body[d1] as Int) > 0 {
+                    ucnt_body[d1] = ((ucnt_body[d1] as Int) - 1) as Int32
+                }
+            } else if ir.is_unary_val_op(dop) {
+                let d0 = dins.arg0 as Int
+                if d0 >= 0 && d0 < len(ucnt_body) && (ucnt_body[d0] as Int) > 0 {
+                    ucnt_body[d0] = ((ucnt_body[d0] as Int) - 1) as Int32
+                }
+            }
+        }
+        dk -= 1
+    }
+    let iv_ub = rmw_i32_nonneg_ub(f, h_st_orig, pcnt, p0, p1, 0)
+    var lsr_ptrs List[Int32] = []
+    var lsr_strides List[Int] = []
+    var lsr_ptys List[Int32] = []
+    var lk = 0
+    while lk < b_ic_orig - 1 && len(lsr_ptrs) < 2 {
+        let idx = b_st_orig + lk
+        if !dead_body[lk] {
+            let (aok, astride) = rmw_match_affine_iv_ptr(
+                f, idx, h_st_orig, pick_iv_ty, iv_ub, h_st_orig, b_st_orig, b_end_orig, pcnt, p0, p1
+            )
+            if aok && astride > 0 {
+                lsr_ptrs.push(idx as Int32)
+                lsr_strides.push(astride)
+                lsr_ptys.push((ir.inst_ty(f.insts[idx]) & 65535) as Int32)
+            }
+        }
+        lk += 1
+    }
+    let n_lsr = len(lsr_ptrs)
+    // Check if `iv_cand` (`h_st_orig`) is ONLY used by `lsr_ptrs` sub-DAGs + `pick_next_iv` -> countdown IV!
+    var lsr_dag = List.filled(b_ic_orig, false)
+    var li_m = 0
+    while li_m < n_lsr {
+        rmw_mark_addr_deps(f, lsr_ptrs[li_m] as Int, h_st_orig, b_st_orig, b_end_orig, lsr_dag, 0)
+        li_m += 1
+    }
+    var use_countdown = no_ovf_trip && const_c > 0 && const_c <= 1048576 && n_lsr > 0
+    if use_countdown {
+        var ck = 0
+        while ck < b_ic_orig - 1 && use_countdown {
+            let idx = b_st_orig + ck
+            if idx != pick_next_iv && !lsr_dag[ck] && !dead_body[ck] {
+                let ins = f.insts[idx]
+                let op = ir.inst_op(ins)
+                var u0 = -1
+                var u1 = -1
+                if ir.is_binary_val_op(op) {
+                    u0 = ins.arg0 as Int
+                    u1 = ins.arg1 as Int
+                } else if ir.is_unary_val_op(op) {
+                    u0 = ins.arg0 as Int
+                }
+                var check_u = 0
+                while check_u < 2 && use_countdown {
+                    let uv = if check_u == 0 { u0 } else { u1 }
+                    if uv == h_st_orig {
+                        use_countdown = false
+                    } else if uv >= b_st_orig && uv < b_end_orig - 1 && lsr_dag[uv - b_st_orig] {
+                        var is_root = false
+                        var ri = 0
+                        while ri < n_lsr {
+                            if (lsr_ptrs[ri] as Int) == uv { is_root = true }
+                            ri += 1
+                        }
+                        if !is_root { use_countdown = false }
+                    }
+                    check_u += 1
+                }
+            }
+            ck += 1
+        }
+    }
+
+    // pre_ld_bb: load all `M` scalar accumulators + initialize affine pointer IVs ONCE before the loop!
+    discard out.add_block([])
+    let r_inv_base = ir_remap_val(remap, pick_inv_base)
+    let r_init_ld = ir_remap_val(remap, pick_init)
+    let r_lim_ld = ir_remap_val(remap, pick_lim)
+    var c_ptrs List[Int32] = []
+    let first_iv_arg = if use_countdown {
+        out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I32, 0, out.add_const(const_c), 0))
+    } else {
+        r_init_ld
+    }
+    var rot_init_args List[Int32] = [first_iv_arg as Int32]
+    var si = 0
+    while si < n_slots {
+        let boff = pick_offs[si]
+        let cp = if boff == 0 {
+            r_inv_base
+        } else {
+            let co = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(boff), 0))
+            out.emit(ir.make_inst(ir.OP_PTR_ADD, ir.FLAG_NONE, inv_pty, 0, r_inv_base, co))
+        }
+        c_ptrs.push(cp as Int32)
+        let al = (pick_aligns[si] as Int) & 65535
+        let init_v = out.emit(ir.make_inst(ir.OP_LOAD, ir.FLAG_NONE, pick_elem_ty & 65535, al, cp, 0))
+        rot_init_args.push(init_v as Int32)
+        si += 1
+    }
+    if n_lsr > 0 {
+        var pre_map = remap
+        var ck_clr = b_st_orig
+        while ck_clr < b_end_orig {
+            pre_map[ck_clr] = -1i32
+            ck_clr += 1
+        }
+        pre_map[h_st_orig] = r_init_ld as Int32
+        var pi = 0
+        while pi < n_lsr {
+            let p0_v = rmw_clone_pure_addr_dag(
+                f, out, lsr_ptrs[pi] as Int, b_st_orig, b_end_orig, pre_map, bb_map, 0
+            )
+            rot_init_args.push(p0_v as Int32)
+            pi += 1
+        }
+    }
+    let rot_init_st = out.push_args(rot_init_args)
+    discard out.emit(ir.make_inst(
+            ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, rot_bb & 65535, rot_init_st, len(rot_init_args)
+    ))
+
+    // rot_bb(iv_ty %iv, elem_ty %c0 .. elem_ty %c_{M-1}, ptr %p0 ..): zero C loads/stores & zero addr muls!
+    let rot_iv_ty = if use_countdown { ir.TY_I32 } else { pick_iv_ty }
+    var rot_ptys List[Int32] = [rot_iv_ty as Int32]
+    si = 0
+    while si < n_slots {
+        rot_ptys.push(pick_elem_ty as Int32)
+        si += 1
+    }
+    var pi_l = 0
+    while pi_l < n_lsr {
+        rot_ptys.push(lsr_ptys[pi_l])
+        pi_l += 1
+    }
+    discard out.add_block(rot_ptys)
+    let rot_st = out.blocks[rot_bb].inst_start as Int
+    var body_remap = remap
+    body_remap[h_st_orig] = rot_st as Int32
+    var cur_slots List[Int32] = []
+    si = 0
+    while si < n_slots {
+        cur_slots.push((rot_st + 1 + si) as Int32)
+        si += 1
+    }
+    pi_l = 0
+    while pi_l < n_lsr {
+        body_remap[lsr_ptrs[pi_l] as Int] = (rot_st + 1 + n_slots + pi_l) as Int32
+        pi_l += 1
+    }
+    var k = 0
+    while k < b_ic_orig - 1 {
+        let idx = b_st_orig + k
+        var is_lsr_p = false
+        pi_l = 0
+        while pi_l < n_lsr {
+            if (lsr_ptrs[pi_l] as Int) == idx {
+                is_lsr_p = true
+                break
+            }
+            pi_l += 1
+        }
+        if dead_body[k] || is_lsr_p || (use_countdown && (lsr_dag[k] || idx == pick_next_iv)) {
+            k += 1
+            continue
+        }
+        let ins = f.insts[idx]
+        let op = ir.inst_op(ins)
+        if op == ir.OP_LOAD {
+            let q_v = ins.arg0 as Int
+            let (qok, qb_v, qoff) = rmw_resolve_inv_scalar_ptr(f, q_v, h_st_orig)
+            var hit = -1
+            if qok && qb_v == pick_inv_base {
+                var oi = 0
+                while oi < n_slots {
+                    if pick_offs[oi] == qoff {
+                        hit = oi
+                        break
+                    }
+                    oi += 1
+                }
+            }
+            if hit >= 0 {
+                body_remap[idx] = cur_slots[hit]
+            } else {
+                body_remap[idx] = opt_clone_inst(f, out, idx, body_remap, bb_map) as Int32
+            }
+        } else if op == ir.OP_STORE {
+            let p_v = ins.arg0 as Int
+            let val_v = ins.arg1 as Int
+            let (_, _, boff) = rmw_resolve_inv_scalar_ptr(f, p_v, h_st_orig)
+            var oi = 0
+            while oi < n_slots {
+                if pick_offs[oi] == boff {
+                    cur_slots[oi] = body_remap[val_v]
+                    break
+                }
+                oi += 1
+            }
+        } else {
+            body_remap[idx] = opt_clone_inst(f, out, idx, body_remap, bb_map) as Int32
+        }
+        k += 1
+    }
+    let next_iv_out = if use_countdown {
+        let c1 = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I32, 0, out.add_const(1), 0))
+        out.emit(ir.make_inst(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I32, 0, rot_st, c1))
+    } else {
+        body_remap[pick_next_iv] as Int
+    }
+    let cont = if use_countdown {
+        let c0 = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I32, 0, out.add_const(0), 0))
+        out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_NE, next_iv_out, c0))
+    } else {
+        out.emit(ir.make_inst(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SLT, next_iv_out, r_lim_ld))
+    }
+    var back_args List[Int32] = [next_iv_out as Int32]
+    si = 0
+    while si < n_slots {
+        back_args.push(cur_slots[si])
+        si += 1
+    }
+    pi_l = 0
+    while pi_l < n_lsr {
+        let cs = out.emit(ir.make_inst(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(lsr_strides[pi_l]), 0))
+        let np = out.emit(ir.make_inst(
+                ir.OP_PTR_ADD, ir.FLAG_NONE, (lsr_ptys[pi_l] as Int) & 65535, 0, rot_st + 1 + n_slots + pi_l, cs
+        ))
+        back_args.push(np as Int32)
+        pi_l += 1
+    }
+    let back_st = out.push_args(back_args)
+    let exit_st = out.push_args(cur_slots)
+    let rot_bp = out.push_args([
+            rot_bb as Int32, back_st as Int32, len(back_args) as Int32,
+            exit_st_bb as Int32, exit_st as Int32, n_slots as Int32,
+    ])
+    discard out.emit(ir.make_inst(ir.OP_BR, ir.FLAG_NONE, ir.TY_VOID, 0, cont, rot_bp))
+
+    // exit_st_bb(elem_ty %out0 .. elem_ty %out_{M-1}): store all `M` accumulators ONCE on loop exit!
+    var st_ptys List[Int32] = []
+    si = 0
+    while si < n_slots {
+        st_ptys.push(pick_elem_ty as Int32)
+        si += 1
+    }
+    discard out.add_block(st_ptys)
+    let est_id = out.blocks[exit_st_bb].inst_start as Int
+    si = 0
+    while si < n_slots {
+        let al = (pick_aligns[si] as Int) & 65535
+        discard out.emit(ir.make_inst(ir.OP_STORE, ir.FLAG_NONE, ir.TY_VOID, al, c_ptrs[si] as Int, est_id + si))
+        si += 1
+    }
+    discard out.emit(ir.make_inst(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, pick_exit & 65535, 0, 0))
+
+    let out_v = ir_canonicalize_dom_order_func(out)
+    match ir.verify_func_ssa_cfg(out_v) {
+        Ok(_) => (true, out_v)
+        Err(_) => (false, f)
+    }
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn promote_loop_scalar_rmw_func(f ir.KirFunc) ir.KirFunc {
+    var cur = f
+    var round = 0
+    while round < 4 {
+        let (ok, nxt) = promote_one_loop_scalar_rmw(cur)
+        if !ok { break }
+        cur = nxt
+        round += 1
+    }
+    cur
+}
