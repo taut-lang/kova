@@ -274,6 +274,33 @@ int main(int argc, char** argv) {
         assert(kova_supports_target(NULL) == 0);
         const char* err_after = (const char*)kova_last_error();
         assert(err_after != NULL && strcmp(err_after, saved_err) == 0);
+
+        // Wave 15A (K9): IR verification failure (`rc == -3`) must report a clean ASCII
+        // diagnostic via `kova_last_error()` (never garbled pointer/struct bytes!).
+        const char* kir_bad_verify =
+            "module \"bad_k9\"\n"
+            "fn @broken_k9_fn(i64) -> (i64) cc(c) {\n"
+            "entry(i64 %x):\n"
+            "  %c = const.i32 1\n"
+            "  %r = add.wrap.i64 %x, %c\n"
+            "  ret %r\n"
+            "}\n";
+        mem_ptr = 777; mem_len = 888;
+        rc = kova_compile_kbc_mem(
+            (const uint8_t*)kir_bad_verify, (int64_t)strlen(kir_bad_verify),
+            (const uint8_t*)"aarch64-macos", 2, &mem_ptr, &mem_len
+        );
+        assert(rc == -3 && mem_ptr == 0 && mem_len == 0);
+        const char* err_k9 = (const char*)kova_last_error();
+        assert(err_k9 != NULL);
+        size_t err_k9_len = strlen(err_k9);
+        assert(err_k9_len > 16 && err_k9_len < 512);
+        for (size_t ci = 0; ci < err_k9_len; ci++) {
+            unsigned char ch = (unsigned char)err_k9[ci];
+            assert(ch >= 0x20 && ch <= 0x7e);
+        }
+        assert(strstr(err_k9, "ir verify failed") != NULL);
+        assert(strstr(err_k9, "broken_k9_fn") != NULL);
     }
 
     // Multi-unit sequential in-process compilation: verify deterministic size & bounded steady-state RSS!

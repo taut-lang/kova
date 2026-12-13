@@ -825,6 +825,110 @@ entry(ptr<as0> %p, i64 %v):
         print(f"  [Alive2 TV] {'tv_05_neg_ctrl_dropped_heap_store':<40} -> NEG-CTRL REFUTED (sat)")
         total += 1
 
+        # Part 4: Wave 15A (K8) Exhaustive 2^64 QF_BV Equivalence Proofs for Narrow i8/i16 Bitops
+        # Proves Kova's AArch64/x86_64 bitrev/clz/ctz/popcnt/rotl/rotr sequences match exact i8/i16
+        # semantics across ALL 2^64 64-bit register inputs (including arbitrary dirty upper bits!).
+        def emit_k8_smt(bw: int, kind: str, negative_ctrl: bool = False) -> str:
+            mask = (1 << bw) - 1
+            hi_bit = bw - 1
+            # Exact reference spec over x_lo = x[bw-1:0]
+            lines = ["(set-logic QF_BV)", "(declare-const x (_ BitVec 64))", "(declare-const s (_ BitVec 64))"]
+            lines.append(f"(define-fun x32 () (_ BitVec 32) ((_ extract 31 0) x))")
+            lines.append(f"(define-fun xlo () (_ BitVec {bw}) ((_ extract {hi_bit} 0) x))")
+            lines.append(f"(define-fun xmask32 () (_ BitVec 32) ((_ zero_extend {32 - bw}) xlo))")
+            lines.append(f"(define-fun xmask64 () (_ BitVec 64) ((_ zero_extend {64 - bw}) xlo))")
+            # Helper: 32-bit rbit
+            rbit32_bits = " ".join(f"((_ extract {i} {i}) v)" for i in range(32))
+            lines.append(f"(define-fun rbit32 ((v (_ BitVec 32))) (_ BitVec 32) (concat {rbit32_bits}))")
+            # Helper: 32-bit clz (exact cascading ite)
+            clz32_expr = "(_ bv32 32)"
+            for i in range(32):
+                clz32_expr = f"(ite (= ((_ extract {i} {i}) v) #b1) (_ bv{31 - i} 32) {clz32_expr})"
+            lines.append(f"(define-fun clz32 ((v (_ BitVec 32))) (_ BitVec 32) {clz32_expr})")
+            # Helper: bw-bit exact clz / ctz / bitrev / popcnt
+            clz_bw = f"(_ bv{bw} 32)"
+            for i in range(bw):
+                clz_bw = f"(ite (= ((_ extract {i} {i}) v) #b1) (_ bv{bw - 1 - i} 32) {clz_bw})"
+            lines.append(f"(define-fun clz_bw ((v (_ BitVec {bw}))) (_ BitVec 32) {clz_bw})")
+            ctz_bw = f"(_ bv{bw} 32)"
+            for i in range(bw - 1, -1, -1):
+                ctz_bw = f"(ite (= ((_ extract {i} {i}) v) #b1) (_ bv{i} 32) {ctz_bw})"
+            lines.append(f"(define-fun ctz_bw ((v (_ BitVec {bw}))) (_ BitVec 32) {ctz_bw})")
+            rbit_bw_bits = " ".join(f"((_ extract {i} {i}) v)" for i in range(bw))
+            lines.append(
+                f"(define-fun bitrev_bw ((v (_ BitVec {bw}))) (_ BitVec 32) "
+                f"((_ zero_extend {32 - bw}) (concat {rbit_bw_bits})))"
+            )
+            pop_terms = " ".join(f"((_ zero_extend 31) ((_ extract {i} {i}) v))" for i in range(bw))
+            lines.append(f"(define-fun popcnt_bw ((v (_ BitVec {bw}))) (_ BitVec 32) (bvadd {pop_terms}))")
+            pop32_terms = " ".join(f"((_ zero_extend 31) ((_ extract {i} {i}) v))" for i in range(32))
+            lines.append(f"(define-fun popcnt32 ((v (_ BitVec 32))) (_ BitVec 32) (bvadd {pop32_terms}))")
+
+            if kind == "bitrev":
+                spec = "(bitrev_bw xlo)"
+                impl = f"(bvlshr (rbit32 x32) (_ bv{32 - bw} 32))"
+                lines.append(f"(assert (distinct {impl} {spec}))")
+            elif kind == "clz":
+                spec = "(clz_bw xlo)"
+                if negative_ctrl:
+                    impl = "(clz32 x32)"
+                else:
+                    sent = 1 << (31 - bw)
+                    impl = f"(clz32 (bvor (bvshl xmask32 (_ bv{32 - bw} 32)) (_ bv{sent} 32)))"
+                lines.append(f"(assert (distinct {impl} {spec}))")
+            elif kind == "ctz":
+                spec = "(ctz_bw xlo)"
+                sent = 1 << bw
+                impl = f"(clz32 (rbit32 (bvor xmask32 (_ bv{sent} 32))))"
+                lines.append(f"(assert (distinct {impl} {spec}))")
+            elif kind == "popcnt":
+                spec = "(popcnt_bw xlo)"
+                impl = "(popcnt32 xmask32)"
+                lines.append(f"(assert (distinct {impl} {spec}))")
+            elif kind == "rotr":
+                lines.append(f"(define-fun s_mod () (_ BitVec {bw}) (bvand ((_ extract {hi_bit} 0) s) (_ bv{bw - 1} {bw})))")
+                lines.append(f"(define-fun s_inv () (_ BitVec {bw}) (bvand (bvneg s_mod) (_ bv{bw - 1} {bw})))")
+                spec = "((_ zero_extend " + str(64 - bw) + ") (bvor (bvlshr xlo s_mod) (bvshl xlo s_inv)))"
+                lines.append(f"(define-fun doubled () (_ BitVec 64) (bvor xmask64 (bvshl xmask64 (_ bv{bw} 64))))")
+                lines.append(f"(define-fun sm64 () (_ BitVec 64) (bvand s (_ bv{bw - 1} 64)))")
+                impl = f"(bvand (bvlshr doubled sm64) (_ bv{mask} 64))"
+                lines.append(f"(assert (distinct {impl} {spec}))")
+            elif kind == "rotl":
+                lines.append(f"(define-fun s_mod () (_ BitVec {bw}) (bvand ((_ extract {hi_bit} 0) s) (_ bv{bw - 1} {bw})))")
+                lines.append(f"(define-fun s_inv () (_ BitVec {bw}) (bvand (bvneg s_mod) (_ bv{bw - 1} {bw})))")
+                spec = "((_ zero_extend " + str(64 - bw) + ") (bvor (bvshl xlo s_mod) (bvlshr xlo s_inv)))"
+                lines.append(f"(define-fun doubled () (_ BitVec 64) (bvor xmask64 (bvshl xmask64 (_ bv{bw} 64))))")
+                lines.append(f"(define-fun sm64 () (_ BitVec 64) (bvand s (_ bv{bw - 1} 64)))")
+                impl = f"(bvand (bvlshr (bvshl doubled sm64) (_ bv{bw} 64)) (_ bv{mask} 64))"
+                lines.append(f"(assert (distinct {impl} {spec}))")
+            lines.append("(check-sat)")
+            return "\n".join(lines) + "\n"
+
+        k8_specs = [
+            (8, "bitrev", False),
+            (16, "bitrev", False),
+            (8, "clz", False),
+            (16, "clz", False),
+            (8, "ctz", False),
+            (16, "ctz", False),
+            (8, "popcnt", False),
+            (16, "popcnt", False),
+            (8, "rotl", False),
+            (16, "rotl", False),
+            (8, "rotr", False),
+            (16, "rotr", False),
+            (8, "clz", True),
+        ]
+        for bw, kind, is_neg in k8_specs:
+            k8_name = f"w15a_k8_i{bw}_{kind}" + ("_neg_ctrl" if is_neg else "")
+            k8_path = os.path.join(tmp, f"{k8_name}.smt2")
+            with open(k8_path, "w", encoding="utf-8") as f:
+                f.write(emit_k8_smt(bw, kind, is_neg))
+            run_z3(z3, k8_path, expect_sat=is_neg)
+            tag = "NEG-CTRL REFUTED (sat)" if is_neg else "PROVED 2^64 (unsat)"
+            print(f"  [Z3 K8 BV ] {k8_name:<40} -> {tag}")
+            total += 1
+
     print(f"Z3 64-BIT SMT + LIVE ALIVE2 TV REPLAY PASS: {total}/{total} obligations verified!")
     return 0
 
