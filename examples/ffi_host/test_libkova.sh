@@ -9,10 +9,15 @@ trap 'rm -rf "$TMP"' EXIT
 echo "=== Building production libkova.dylib + include/kova.h + libkova.a (--no-runtime) ==="
 mkdir -p "$ROOT/include" "$ROOT/bindings"
 
-taut build "$ROOT/libkova/libkova.taut" \
-    --lib shared --opt O3 \
-    --emit-header "$ROOT/include/kova.h" \
-    -o "$TMP/libkova.dylib"
+if [ -n "${KOVA_PREBUILT_DYLIB:-}" ] && [ -f "$KOVA_PREBUILT_DYLIB" ]; then
+    echo "Reusing prebuilt libkova.dylib from $KOVA_PREBUILT_DYLIB"
+    cp "$KOVA_PREBUILT_DYLIB" "$TMP/libkova.dylib"
+else
+    taut build "$ROOT/libkova/libkova.taut" \
+        --lib shared --opt O3 \
+        --emit-header "$ROOT/include/kova.h" \
+        -o "$TMP/libkova.dylib"
+fi
 
 # Verify strict symbol isolation on --lib shared (0 leaked _taut_* runtime symbols, >= 8 _kova_* exports, 0 trace overhead!)
 LEAKED_SHARED=$(nm -gU "$TMP/libkova.dylib" | grep -c " _taut_" || true)
