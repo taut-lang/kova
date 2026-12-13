@@ -1,0 +1,605 @@
+// opt/divconst.taut — Formally Verified 64-Bit Constant Division & Modulo Strength Reduction
+// Every non-power-of-two magic multiplier `(magic, shift, add_ind)` generated here MUST pass an
+// independent, zero-shared-code exact 256-bit arithmetic certificate check (`divconst_verify_*_cert`)
+// matching the Lean 4 theorems in `opt/proofs/divconst_proofs.taut`. If the certificate check ever
+// rejects, lowering fails closed and preserves the original hardware `OP_UDIV`/`OP_SDIV`/`OP_UREM`/`OP_SREM`.
+
+import ir
+
+pub const DIVC_NONE          Int = 0
+pub const DIVC_U64_POW2      Int = 1
+pub const DIVC_U64_BIG       Int = 2 // d > 2^63: q = zext(n >=u d)
+pub const DIVC_U64_MAGIC     Int = 3 // q = umulh(n, m) >>u s
+pub const DIVC_U64_MAGIC_ADD Int = 4 // t = umulh(n, m); q = (t + ((n - t) >>u 1)) >>u (s - 1)
+pub const DIVC_S64_POW2      Int = 5 // d = +2^s (1..=62)
+pub const DIVC_S64_NEG_POW2  Int = 6 // d = -2^s (1..=62)
+pub const DIVC_S64_INT_MIN   Int = 7 // d = -2^63: q = zext(n == INT64_MIN)
+pub const DIVC_S64_MAGIC     Int = 8 // d >= 3: t = smulh(n, m) [+ n if add_ind]; q = (t >>s s) + (t >>u 63)
+pub const DIVC_S64_NEG_MAGIC Int = 9 // d <= -3: t = smulh(n, m) [- n if add_ind]; q = (t >>s s) + (t >>u 63)
+
+pub record DivConstPlan {
+    kind    Int
+    magic   UInt64 // unsigned multiplier bits (reinterpreted as signed Int64 for SMULH)
+    shift   Int    // post-shift in 0..=63
+    add_ind Bool   // true when M exceeds single-word signed/unsigned range
+}
+
+pure fn divc_none() DivConstPlan {
+    DivConstPlan { kind = DIVC_NONE, magic = 0u64, shift = 0, add_ind = false }
+}
+
+// =========================================================================
+// 1. Independent Exact 256-Bit Unsigned Arithmetic (Certificate Checker Only)
+//    Shares ZERO code with the restoring-division magic-number generator below!
+// =========================================================================
+record CertU256 {
+    w0 UInt64 // bits   0..63
+    w1 UInt64 // bits  64..127
+    w2 UInt64 // bits 128..191
+    w3 UInt64 // bits 192..255
+}
+
+// Exact 64×64 -> 128-bit unsigned multiply `(lo, hi)` using four 32×32 products
+pure fn cert_mul_u64_wide(a UInt64, b UInt64) (UInt64, UInt64) {
+    let m32 = 0xffffffffu64
+    let a0 = a & m32
+    let a1 = a >> 32u64
+    let b0 = b & m32
+    let b1 = b >> 32u64
+    let p00 = a0.wrapping_mul(b0)
+    let p01 = a0.wrapping_mul(b1)
+    let p10 = a1.wrapping_mul(b0)
+    let p11 = a1.wrapping_mul(b1)
+    let mid = (p00 >> 32u64).wrapping_add(p01 & m32).wrapping_add(p10 & m32)
+    let lo = (p00 & m32) | ((mid & m32) << 32u64)
+    let hi = p11.wrapping_add(p01 >> 32u64).wrapping_add(p10 >> 32u64).wrapping_add(mid >> 32u64)
+    (lo, hi)
+}
+
+pure fn cert_u256_add(a CertU256, b CertU256) CertU256 {
+    let s0 = a.w0.wrapping_add(b.w0)
+    let c0 = if s0 < a.w0 { 1u64 } else { 0u64 }
+    let s1a = a.w1.wrapping_add(b.w1)
+    let c1a = if s1a < a.w1 { 1u64 } else { 0u64 }
+    let s1 = s1a.wrapping_add(c0)
+    let c1 = c1a.wrapping_add(if s1 < s1a { 1u64 } else { 0u64 })
+    let s2a = a.w2.wrapping_add(b.w2)
+    let c2a = if s2a < a.w2 { 1u64 } else { 0u64 }
+    let s2 = s2a.wrapping_add(c1)
+    let c2 = c2a.wrapping_add(if s2 < s2a { 1u64 } else { 0u64 })
+    let s3 = a.w3.wrapping_add(b.w3).wrapping_add(c2)
+    CertU256 { w0 = s0, w1 = s1, w2 = s2, w3 = s3 }
+}
+
+pure fn cert_u256_sub(a CertU256, b CertU256) CertU256 {
+    let d0 = a.w0.wrapping_sub(b.w0)
+    let b0 = if a.w0 < b.w0 { 1u64 } else { 0u64 }
+    let d1a = a.w1.wrapping_sub(b.w1)
+    let b1a = if a.w1 < b.w1 { 1u64 } else { 0u64 }
+    let d1 = d1a.wrapping_sub(b0)
+    let b1 = b1a.wrapping_add(if d1a < b0 { 1u64 } else { 0u64 })
+    let d2a = a.w2.wrapping_sub(b.w2)
+    let b2a = if a.w2 < b.w2 { 1u64 } else { 0u64 }
+    let d2 = d2a.wrapping_sub(b1)
+    let b2 = b2a.wrapping_add(if d2a < b1 { 1u64 } else { 0u64 })
+    let d3 = a.w3.wrapping_sub(b.w3).wrapping_sub(b2)
+    CertU256 { w0 = d0, w1 = d1, w2 = d2, w3 = d3 }
+}
+
+// Compare two CertU256 values: -1 if a < b, 0 if a == b, +1 if a > b
+pure fn cert_u256_cmp(a CertU256, b CertU256) Int {
+    if a.w3 != b.w3 { return if a.w3 < b.w3 { -1 } else { 1 } }
+    if a.w2 != b.w2 { return if a.w2 < b.w2 { -1 } else { 1 } }
+    if a.w1 != b.w1 { return if a.w1 < b.w1 { -1 } else { 1 } }
+    if a.w0 != b.w0 { return if a.w0 < b.w0 { -1 } else { 1 } }
+    0
+}
+
+// Exact 2^k as CertU256 for `0 <= k <= 191`
+pure fn cert_pow2(k Int) CertU256 {
+    if k < 0 || k >= 192 {
+        return CertU256 { w0 = 0u64, w1 = 0u64, w2 = 0u64, w3 = 0u64 }
+    }
+    if k < 64 {
+        CertU256 { w0 = 1u64 << (k as UInt64), w1 = 0u64, w2 = 0u64, w3 = 0u64 }
+    } else if k < 128 {
+        CertU256 { w0 = 0u64, w1 = 1u64 << ((k - 64) as UInt64), w2 = 0u64, w3 = 0u64 }
+    } else {
+        CertU256 { w0 = 0u64, w1 = 0u64, w2 = 1u64 << ((k - 128) as UInt64), w3 = 0u64 }
+    }
+}
+
+// Exact `d * M` where `M = (m_hi << 64) + m_lo` (`m_hi in {0, 1}`) -> CertU256
+pure fn cert_mul_d_m(d UInt64, m_lo UInt64, m_hi UInt64) CertU256 {
+    let (p0, p1) = cert_mul_u64_wide(d, m_lo)
+    let base = CertU256 { w0 = p0, w1 = p1, w2 = 0u64, w3 = 0u64 }
+    if m_hi == 0u64 {
+        base
+    } else {
+        cert_u256_add(base, CertU256 { w0 = 0u64, w1 = d, w2 = 0u64, w3 = 0u64 })
+    }
+}
+
+// Exact `r * (2^64 - 1) = (r << 64) - r` for `r.w3 == 0`
+pure fn cert_mul_u64_max(r CertU256) CertU256 {
+    let shifted = CertU256 { w0 = 0u64, w1 = r.w0, w2 = r.w1, w3 = r.w2 }
+    cert_u256_sub(shifted, r)
+}
+
+// Exact `r * 2^63` for `r.w3 == 0`
+pure fn cert_mul_2p63(r CertU256) CertU256 {
+    CertU256 {
+        w0 = r.w0 << 63u64,
+        w1 = (r.w0 >> 1u64) | (r.w1 << 63u64),
+        w2 = (r.w1 >> 1u64) | (r.w2 << 63u64),
+        w3 = r.w2 >> 1u64,
+    }
+}
+
+// Independent Fail-Closed Unsigned 64-Bit DivConst Certificate Checker:
+// Verifies the exact Lean 4 theorem hypotheses (`opt/proofs/divconst_proofs.taut`):
+//   - POW2:      1 <= s <= 63 && d == 2^s
+//   - BIG:       d > 2^63
+//   - MAGIC:     0 <= s <= 63, d * m >= 2^(64+s), (d * m - 2^(64+s)) * (2^64 - 1) < 2^(64+s)
+//   - MAGIC_ADD: 1 <= s <= 63, d * (2^64+m) >= 2^(64+s), (d * (2^64+m) - 2^(64+s)) * (2^64 - 1) < 2^(64+s)
+pub pure fn divconst_verify_u64_cert(d UInt64, plan DivConstPlan) Bool {
+    if d < 2u64 { return false }
+    if plan.kind == DIVC_U64_POW2 {
+        return plan.shift >= 1 && plan.shift <= 63 && d == (1u64 << (plan.shift as UInt64))
+    }
+    if plan.kind == DIVC_U64_BIG {
+        return d > 0x8000000000000000u64
+    }
+    if plan.kind == DIVC_U64_MAGIC {
+        if plan.add_ind || plan.shift < 0 || plan.shift > 63 || plan.magic == 0u64 { return false }
+        let prod = cert_mul_d_m(d, plan.magic, 0u64)
+        let p_val = cert_pow2(64 + plan.shift)
+        if cert_u256_cmp(prod, p_val) < 0 { return false }
+        let rem = cert_u256_sub(prod, p_val)
+        if rem.w3 != 0u64 { return false }
+        return cert_u256_cmp(cert_mul_u64_max(rem), p_val) < 0
+    }
+    if plan.kind == DIVC_U64_MAGIC_ADD {
+        if !plan.add_ind || plan.shift < 1 || plan.shift > 63 { return false }
+        let prod = cert_mul_d_m(d, plan.magic, 1u64)
+        let p_val = cert_pow2(64 + plan.shift)
+        if cert_u256_cmp(prod, p_val) < 0 { return false }
+        let rem = cert_u256_sub(prod, p_val)
+        if rem.w3 != 0u64 { return false }
+        return cert_u256_cmp(cert_mul_u64_max(rem), p_val) < 0
+    }
+    false
+}
+
+// Independent Fail-Closed Signed 64-Bit DivConst Certificate Checker:
+// Verifies the exact Lean 4 theorem hypotheses (`opt/proofs/divconst_proofs.taut`):
+//   - S64_POW2:      1 <= s <= 62 && d == +2^s
+//   - S64_NEG_POW2:  1 <= s <= 62 && d == -2^s
+//   - S64_INT_MIN:   d == -2^63
+//   - S64_MAGIC:     d >= 3, 0 <= s <= 62, M_abs in (0, 2^64),
+//                    r = d * M_abs - 2^(64+s) >= 1, r * 2^63 <= 2^(64+s)
+//   - S64_NEG_MAGIC: d <= -3, a = -d >= 3, 0 <= s <= 62, M_abs in (0, 2^64),
+//                    r = a * M_abs - 2^(64+s) >= 1, r * 2^63 < 2^(64+s) (strict!)
+pub pure fn divconst_verify_s64_cert(d Int, plan DivConstPlan) Bool {
+    let int_min = -9223372036854775807 - 1
+    if d == 0 || d == 1 || d == -1 { return false }
+    if plan.kind == DIVC_S64_INT_MIN {
+        return d == int_min
+    }
+    if plan.kind == DIVC_S64_POW2 {
+        return d >= 2 && plan.shift >= 1 && plan.shift <= 62 && d == (1 << plan.shift)
+    }
+    if plan.kind == DIVC_S64_NEG_POW2 {
+        return d <= -2 && plan.shift >= 1 && plan.shift <= 62 && d == (0 - (1 << plan.shift))
+    }
+    if plan.kind == DIVC_S64_MAGIC {
+        if d < 3 || plan.shift < 0 || plan.shift > 62 { return false }
+        let m_s = plan.magic as Int
+        // Check `add_ind` matches signed overflow of M_abs:
+        //   !add_ind => 0 < m_s < 2^63, M_abs = m_s
+        //    add_ind => -2^63 <= m_s < 0, M_abs = 2^64 + m_s (exact raw UInt64 bits of `plan.magic`!)
+        if !plan.add_ind {
+            if m_s <= 0 { return false }
+        } else {
+            if m_s >= 0 { return false }
+        }
+        let m_abs = plan.magic
+        let a_u = d as UInt64
+        let prod = cert_mul_d_m(a_u, m_abs, 0u64)
+        let p_val = cert_pow2(64 + plan.shift)
+        if cert_u256_cmp(prod, p_val) <= 0 { return false } // requires r >= 1
+        let rem = cert_u256_sub(prod, p_val)
+        if rem.w3 != 0u64 { return false }
+        return cert_u256_cmp(cert_mul_2p63(rem), p_val) <= 0
+    }
+    if plan.kind == DIVC_S64_NEG_MAGIC {
+        if d > -3 || d == int_min || plan.shift < 0 || plan.shift > 62 { return false }
+        let m_s = plan.magic as Int
+        // For negative divisor `d <= -3`:
+        //   !add_ind => -2^63 <= m_s < 0, M_abs = -m_s = (0u64.wrapping_sub(plan.magic))
+        //    add_ind => 0 < m_s < 2^63,   M_abs = 2^64 - m_s = (0u64.wrapping_sub(plan.magic))
+        if !plan.add_ind {
+            if m_s >= 0 { return false }
+        } else {
+            if m_s <= 0 { return false }
+        }
+        let m_abs = 0u64.wrapping_sub(plan.magic)
+        if m_abs == 0u64 { return false }
+        let a_u = (0 - d) as UInt64
+        let prod = cert_mul_d_m(a_u, m_abs, 0u64)
+        let p_val = cert_pow2(64 + plan.shift)
+        if cert_u256_cmp(prod, p_val) <= 0 { return false } // requires r >= 1
+        let rem = cert_u256_sub(prod, p_val)
+        if rem.w3 != 0u64 { return false }
+        return cert_u256_cmp(cert_mul_2p63(rem), p_val) < 0 // strict for d < 0 (protects INT64_MIN!)
+    }
+    false
+}
+
+// =========================================================================
+// 2. Magic-Number Generator (Restoring 128-Bit Long Division + Cert Gate)
+// =========================================================================
+// Compute `(floor(2^(64 + s) / d), 2^(64 + s) % d)` for `d >= 2` and `0 <= s <= 63`
+// Returns `(q_hi, q_lo, rem)` where `q = (q_hi << 64) + q_lo`.
+pure fn gen_div_pow2_by_u64(s Int, d UInt64) (UInt64, UInt64, UInt64) {
+    if d < 2u64 || s < 0 || s > 63 { return (0u64, 0u64, 0u64) }
+    var q_hi = 0u64
+    var q_lo = 0u64
+    var rem = 0u64
+    let total_bits = 64 + s
+    // Bit `total_bits` is 1, all lower bits `total_bits-1 .. 0` are 0!
+    // Process from bit `total_bits` down to `0`:
+    var bit = total_bits
+    while bit >= 0 {
+        let carry_out = (rem >> 63u64) != 0u64
+        let in_bit = if bit == total_bits { 1u64 } else { 0u64 }
+        rem = (rem << 1u64) | in_bit
+        if carry_out || rem >= d {
+            rem = rem.wrapping_sub(d)
+            if bit >= 64 {
+                q_hi = q_hi | (1u64 << ((bit - 64) as UInt64))
+            } else {
+                q_lo = q_lo | (1u64 << (bit as UInt64))
+            }
+        }
+        bit -= 1
+    }
+    (q_hi, q_lo, rem)
+}
+
+pure fn gen_u64_exact_log2(d UInt64) Int {
+    if d < 2u64 || (d & d.wrapping_sub(1u64)) != 0u64 { return -1 }
+    var v = d
+    var sh = 0
+    while v > 1u64 {
+        v = v >> 1u64
+        sh += 1
+    }
+    sh
+}
+
+// Compute a certified 64-bit unsigned division plan for `n /u d`.
+// ALWAYS passes `divconst_verify_u64_cert` before returning non-`DIVC_NONE`!
+pub pure fn divconst_plan_u64(d UInt64) DivConstPlan {
+    if d < 2u64 { return divc_none() }
+    let p2 = gen_u64_exact_log2(d)
+    if p2 >= 1 && p2 <= 63 {
+        let cand = DivConstPlan { kind = DIVC_U64_POW2, magic = 0u64, shift = p2, add_ind = false }
+        return if divconst_verify_u64_cert(d, cand) { cand } else { divc_none() }
+    }
+    if d > 0x8000000000000000u64 {
+        let cand = DivConstPlan { kind = DIVC_U64_BIG, magic = 0u64, shift = 0, add_ind = false }
+        return if divconst_verify_u64_cert(d, cand) { cand } else { divc_none() }
+    }
+    // Find minimal `s in 0..=63` where `ceil(2^(64+s) / d)` yields a certified MAGIC or MAGIC_ADD plan!
+    // Try direct `MAGIC` (`q_hi == 0`) first, then `MAGIC_ADD` (`q_hi == 1, s >= 1`) as fallback.
+    var s = 0
+    while s <= 63 {
+        let (q_hi, q_lo, rem) = gen_div_pow2_by_u64(s, d)
+        var m_hi = q_hi
+        var m_lo = q_lo
+        if rem != 0u64 {
+            m_lo = m_lo.wrapping_add(1u64)
+            if m_lo == 0u64 { m_hi = m_hi.wrapping_add(1u64) }
+        }
+        if m_hi == 0u64 {
+            let cand = DivConstPlan { kind = DIVC_U64_MAGIC, magic = m_lo, shift = s, add_ind = false }
+            if divconst_verify_u64_cert(d, cand) {
+                return cand
+            }
+        } else if m_hi == 1u64 && s >= 1 {
+            let cand = DivConstPlan { kind = DIVC_U64_MAGIC_ADD, magic = m_lo, shift = s, add_ind = true }
+            if divconst_verify_u64_cert(d, cand) {
+                return cand
+            }
+        }
+        s += 1
+    }
+    divc_none()
+}
+
+// Compute a certified 64-bit signed division plan for `n /s d`.
+// ALWAYS passes `divconst_verify_s64_cert` before returning non-`DIVC_NONE`!
+pub pure fn divconst_plan_s64(d Int) DivConstPlan {
+    let int_min = -9223372036854775807 - 1
+    if d == 0 || d == 1 || d == -1 { return divc_none() }
+    if d == int_min {
+        let cand = DivConstPlan { kind = DIVC_S64_INT_MIN, magic = 0u64, shift = 0, add_ind = false }
+        return if divconst_verify_s64_cert(d, cand) { cand } else { divc_none() }
+    }
+    let is_neg = d < 0
+    let a_u = if is_neg { (0 - d) as UInt64 } else { d as UInt64 }
+    let p2 = gen_u64_exact_log2(a_u)
+    if p2 >= 1 && p2 <= 62 {
+        let cand = DivConstPlan {
+            kind = if is_neg { DIVC_S64_NEG_POW2 } else { DIVC_S64_POW2 },
+            magic = 0u64,
+            shift = p2,
+            add_ind = false,
+        }
+        return if divconst_verify_s64_cert(d, cand) { cand } else { divc_none() }
+    }
+    // Find minimal `s in 0..=62` whose `M_abs = ceil(2^(64+s) / a_u)` passes the independent certificate!
+    var s = 0
+    while s <= 62 {
+        let (q_hi, q_lo, rem) = gen_div_pow2_by_u64(s, a_u)
+        var m_hi = q_hi
+        var m_lo = q_lo
+        if rem != 0u64 {
+            m_lo = m_lo.wrapping_add(1u64)
+            if m_lo == 0u64 { m_hi = m_hi.wrapping_add(1u64) }
+        }
+        if m_hi == 0u64 && m_lo != 0u64 {
+            if !is_neg {
+                let add_i = m_lo >= 0x8000000000000000u64
+                let cand = DivConstPlan {
+                    kind = DIVC_S64_MAGIC,
+                    magic = m_lo,
+                    shift = s,
+                    add_ind = add_i,
+                }
+                if divconst_verify_s64_cert(d, cand) {
+                    return cand
+                }
+            } else {
+                // `m_neg_bits = 2^64 - m_lo`:
+                //   m_lo <= 2^63 => m_neg_bits >= 2^63 (negative signed Int64, add_ind = false)
+                //   m_lo >  2^63 => m_neg_bits <  2^63 (positive signed Int64, add_ind = true)
+                let m_neg = 0u64.wrapping_sub(m_lo)
+                let add_i = m_lo > 0x8000000000000000u64
+                let cand = DivConstPlan {
+                    kind = DIVC_S64_NEG_MAGIC,
+                    magic = m_neg,
+                    shift = s,
+                    add_ind = add_i,
+                }
+                if divconst_verify_s64_cert(d, cand) {
+                    return cand
+                }
+            }
+        }
+        s += 1
+    }
+    divc_none()
+}
+
+// =========================================================================
+// 3. Certified KIR Emission Helper (called from `aegraph.taut`)
+// =========================================================================
+pure fn dc_emit_c64(
+    inout st_f ir.KirFunc,
+    val Int,
+    inout is_const List[Bool],
+    inout const_val List[Int],
+    inout known_mask List[Int]
+) Int {
+    let ci = st_f.add_const(val)
+    let id = st_f.emit6(ir.OP_CONST_INT, 0, ir.TY_I64, 0, ci, 0)
+    is_const.push(true)
+    const_val.push(val)
+    known_mask.push(val)
+    id
+}
+
+pure fn dc_emit_op(
+    inout st_f ir.KirFunc,
+    op ir.U16Field,
+    flags ir.U16Field,
+    ty ir.U16Field,
+    extra ir.U16Field,
+    a0 Int,
+    a1 Int,
+    inout is_const List[Bool],
+    inout const_val List[Int],
+    inout known_mask List[Int]
+) Int {
+    let id = st_f.emit6(op, flags, ty, extra, a0, a1)
+    is_const.push(false)
+    const_val.push(0)
+    known_mask.push(-1)
+    id
+}
+
+pure fn dc_emit_intrin2(
+    inout st_f ir.KirFunc,
+    iid ir.U16Field,
+    x Int,
+    y Int,
+    inout is_const List[Bool],
+    inout const_val List[Int],
+    inout known_mask List[Int]
+) Int {
+    let ps = st_f.push_args([x as Int32, y as Int32])
+    dc_emit_op(st_f, ir.OP_INTRIN, 0, ir.TY_I64, iid, ps, 2, is_const, const_val, known_mask)
+}
+
+// Lower a 64-bit constant `OP_UDIV`/`OP_UREM`/`OP_SDIV`/`OP_SREM` into certified branchless KIR.
+// Returns `-1` if no certified non-trivial lowering applies (caller preserves hardware div/rem).
+pub pure fn try_emit_divconst_i64(
+    inout st_f ir.KirFunc,
+    eff_op Int,
+    r0 Int,
+    d_raw Int,
+    inout is_const List[Bool],
+    inout const_val List[Int],
+    inout known_mask List[Int]
+) Int {
+    let is_unsigned = eff_op == ir.OP_UDIV || eff_op == ir.OP_UREM
+    let is_rem = eff_op == ir.OP_UREM || eff_op == ir.OP_SREM
+
+    var q_id = -1
+    if is_unsigned {
+        let d_u = d_raw as UInt64
+        let plan = divconst_plan_u64(d_u)
+        if plan.kind == DIVC_NONE {
+            return -1
+        }
+        if plan.kind == DIVC_U64_POW2 {
+            if is_rem {
+                let mc = dc_emit_c64(st_f, d_u.wrapping_sub(1u64) as Int, is_const, const_val, known_mask)
+                return dc_emit_op(st_f, ir.OP_AND, 0, ir.TY_I64, 0, r0, mc, is_const, const_val, known_mask)
+            }
+            let sc = dc_emit_c64(st_f, plan.shift, is_const, const_val, known_mask)
+            return dc_emit_op(st_f, ir.OP_LSHR, 0, ir.TY_I64, 0, r0, sc, is_const, const_val, known_mask)
+        }
+        if plan.kind == DIVC_U64_BIG {
+            let dc = dc_emit_c64(st_f, d_raw, is_const, const_val, known_mask)
+            let ge = dc_emit_op(st_f, ir.OP_ICMP, 0, ir.TY_I1, ir.ICMP_UGE, r0, dc, is_const, const_val, known_mask)
+            if is_rem {
+                let diff = dc_emit_op(
+                    st_f,
+                    ir.OP_SUB,
+                    ir.FLAG_WRAP,
+                    ir.TY_I64,
+                    0,
+                    r0,
+                    dc,
+                    is_const,
+                    const_val,
+                    known_mask
+                )
+                let ps = st_f.push_args([ge as Int32, diff as Int32, r0 as Int32])
+                return dc_emit_op(st_f, ir.OP_SELECT, 0, ir.TY_I64, 0, ps, 3, is_const, const_val, known_mask)
+            }
+            return dc_emit_op(st_f, ir.OP_ZEXT, 0, ir.TY_I64, 0, ge, 0, is_const, const_val, known_mask)
+        }
+        let mc = dc_emit_c64(st_f, plan.magic as Int, is_const, const_val, known_mask)
+        let hi = dc_emit_intrin2(st_f, ir.INTRIN_UMULH, r0, mc, is_const, const_val, known_mask)
+        if plan.kind == DIVC_U64_MAGIC {
+            if plan.shift == 0 {
+                q_id = hi
+            } else {
+                let sc = dc_emit_c64(st_f, plan.shift, is_const, const_val, known_mask)
+                q_id = dc_emit_op(st_f, ir.OP_LSHR, 0, ir.TY_I64, 0, hi, sc, is_const, const_val, known_mask)
+            }
+        } else {
+            // DIVC_U64_MAGIC_ADD: `t = umulh(n, m); q = (t + ((n - t) >>u 1)) >>u (s - 1)`
+            let diff = dc_emit_op(st_f, ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, r0, hi, is_const, const_val, known_mask)
+            let c1 = dc_emit_c64(st_f, 1, is_const, const_val, known_mask)
+            let half = dc_emit_op(st_f, ir.OP_LSHR, 0, ir.TY_I64, 0, diff, c1, is_const, const_val, known_mask)
+            let sum = dc_emit_op(st_f, ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, hi, half, is_const, const_val, known_mask)
+            if plan.shift <= 1 {
+                q_id = sum
+            } else {
+                let sc = dc_emit_c64(st_f, plan.shift - 1, is_const, const_val, known_mask)
+                q_id = dc_emit_op(st_f, ir.OP_LSHR, 0, ir.TY_I64, 0, sum, sc, is_const, const_val, known_mask)
+            }
+        }
+    } else {
+        let plan = divconst_plan_s64(d_raw)
+        if plan.kind == DIVC_NONE || (plan.kind == DIVC_S64_POW2 && !is_rem) {
+            return -1
+        }
+        if plan.kind == DIVC_S64_INT_MIN {
+            let mc = dc_emit_c64(st_f, d_raw, is_const, const_val, known_mask)
+            let eq = dc_emit_op(st_f, ir.OP_ICMP, 0, ir.TY_I1, ir.ICMP_EQ, r0, mc, is_const, const_val, known_mask)
+            q_id = dc_emit_op(st_f, ir.OP_ZEXT, 0, ir.TY_I64, 0, eq, 0, is_const, const_val, known_mask)
+        } else if plan.kind == DIVC_S64_POW2 || plan.kind == DIVC_S64_NEG_POW2 {
+            // Exact signed pow2 quotient `q_pos = (n + ((n >>s 63) >>u (64 - s))) >>s s`; negate if d < 0
+            let c63 = dc_emit_c64(st_f, 63, is_const, const_val, known_mask)
+            let sgn = dc_emit_op(st_f, ir.OP_ASHR, 0, ir.TY_I64, 0, r0, c63, is_const, const_val, known_mask)
+            let sh_r = dc_emit_c64(st_f, 64 - plan.shift, is_const, const_val, known_mask)
+            let bias = dc_emit_op(st_f, ir.OP_LSHR, 0, ir.TY_I64, 0, sgn, sh_r, is_const, const_val, known_mask)
+            let adj = dc_emit_op(st_f, ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, r0, bias, is_const, const_val, known_mask)
+            let sc = dc_emit_c64(st_f, plan.shift, is_const, const_val, known_mask)
+            let q_pos = dc_emit_op(st_f, ir.OP_ASHR, 0, ir.TY_I64, 0, adj, sc, is_const, const_val, known_mask)
+            if plan.kind == DIVC_S64_NEG_POW2 {
+                let c0 = dc_emit_c64(st_f, 0, is_const, const_val, known_mask)
+                q_id = dc_emit_op(
+                    st_f,
+                    ir.OP_SUB,
+                    ir.FLAG_WRAP,
+                    ir.TY_I64,
+                    0,
+                    c0,
+                    q_pos,
+                    is_const,
+                    const_val,
+                    known_mask
+                )
+            } else {
+                q_id = q_pos
+            }
+        } else {
+            // DIVC_S64_MAGIC (`d >= 3`) or DIVC_S64_NEG_MAGIC (`d <= -3`):
+            let mc = dc_emit_c64(st_f, plan.magic as Int, is_const, const_val, known_mask)
+            var t_id = dc_emit_intrin2(st_f, ir.INTRIN_SMULH, r0, mc, is_const, const_val, known_mask)
+            if plan.add_ind {
+                if plan.kind == DIVC_S64_MAGIC {
+                    t_id = dc_emit_op(
+                        st_f,
+                        ir.OP_ADD,
+                        ir.FLAG_WRAP,
+                        ir.TY_I64,
+                        0,
+                        t_id,
+                        r0,
+                        is_const,
+                        const_val,
+                        known_mask
+                    )
+                } else {
+                    t_id = dc_emit_op(
+                        st_f,
+                        ir.OP_SUB,
+                        ir.FLAG_WRAP,
+                        ir.TY_I64,
+                        0,
+                        t_id,
+                        r0,
+                        is_const,
+                        const_val,
+                        known_mask
+                    )
+                }
+            }
+            let shifted = if plan.shift == 0 {
+                t_id
+            } else {
+                let sc = dc_emit_c64(st_f, plan.shift, is_const, const_val, known_mask)
+                dc_emit_op(st_f, ir.OP_ASHR, 0, ir.TY_I64, 0, t_id, sc, is_const, const_val, known_mask)
+            }
+            let c63 = dc_emit_c64(st_f, 63, is_const, const_val, known_mask)
+            let sbit = dc_emit_op(st_f, ir.OP_LSHR, 0, ir.TY_I64, 0, t_id, c63, is_const, const_val, known_mask)
+            q_id = dc_emit_op(
+                st_f,
+                ir.OP_ADD,
+                ir.FLAG_WRAP,
+                ir.TY_I64,
+                0,
+                shifted,
+                sbit,
+                is_const,
+                const_val,
+                known_mask
+            )
+        }
+    }
+
+    if !is_rem {
+        return q_id
+    }
+    let dc = dc_emit_c64(st_f, d_raw, is_const, const_val, known_mask)
+    let prod = dc_emit_op(st_f, ir.OP_MUL, ir.FLAG_WRAP, ir.TY_I64, 0, q_id, dc, is_const, const_val, known_mask)
+    dc_emit_op(st_f, ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, r0, prod, is_const, const_val, known_mask)
+}

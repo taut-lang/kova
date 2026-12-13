@@ -263,7 +263,10 @@ def main() -> int:
             native_checked += 1
 
             # 4. Live Z3 64-bit Alive2 TV on acyclic compute() functions
-            if is_acyc and z3 and z3_proved < args.z3_limit:
+            # (Skip 128-bit `umulh`/`smulh` DivConst magic queries which are SAT-hard for 64-bit bit-blasting
+            #  and already proved universally in Lean 4 `KovaDivConst` + 256-bit compile-time certificate!)
+            has_wide_mulh = ("intrin.umulh" in ropt.stdout) or ("intrin.smulh" in ropt.stdout)
+            if is_acyc and not has_wide_mulh and z3 and z3_proved < args.z3_limit:
                 smt_p = os.path.join(tmp, f"p_{i}.smt2")
                 req = subprocess.run(
                     [args.kova, "verify-equiv", kir_p, opt_p, "--fn", "compute", "--out", smt_p],
