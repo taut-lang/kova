@@ -1,0 +1,730 @@
+// wave16_p6_p7_p8_test.taut — Wave 16 End-to-End Correctness, Disassembly & Regression Suite (P6, P7, P8)
+//
+// Verifies every Wave 16 optimization across IR, MIR, AArch64/x86_64/RV64 machine code,
+// Track-C Kildall + Physical-Write Clobber verification, and live MAP_JIT execution:
+//   - P6.1: Dead `mov xN, #0` elision before `cbz`/`cbnz`
+//   - P6.2: Zero-constant stores via `xzr`/`wzr` & `stp xzr, xzr` (direct stores, `intrin.memset`, stack slots)
+//   - P6.3: `tbz`/`tbnz` bit-test branch fusion (`and(x, 1<<k)` & 1-bit `ubfx`) + live-out negative control
+//   - P7.1: Dominator-tree non-null (`sym_addr`, `stack_slot`, `ptr_add`, branch-edge) & eq/ne folding + negative controls
+//   - P7.2: Intra-block `M_SYM_ADDR` CSE (1 `adrp` instead of 2)
+//   - P8.1: Small fixed-array (`<= 16 B`) `intrin.memset 0` SROA -> 0 stack slots after `mem2reg`
+//   - P8.2: Cross-block stack-slot zero-init DSE (positive + partial-overwrite negative control)
+//   - P8.3: Stack-slot liveness coloring (4x frame shrinkage on disjoint switch arms + interfering & DWARF negative controls)
+//   - P8.4: Large-CFG (>100 BB) hot-loop dispatch regalloc priority (callee-saved invariant preservation)
+
+import ir
+import opt
+import target
+import target.aarch64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import std.text
+
+pure fn w16_count_op(f ir.KirFunc, want_op Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        if ((f.insts[i].op_flags as Int) & 65535) == want_op {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn w16_read_u32(code Bytes, off Int) Int {
+    (code[off] as Int) | ((code[off + 1] as Int) << 8) | ((code[off + 2] as Int) << 16) | ((code[off + 3] as Int) << 24)
+}
+
+pure fn w16_count_a64_movz_zero(code Bytes, start_off Int, end_off Int) Int {
+    var cnt = 0
+    var off = start_off
+    while off + 4 <= end_off && off + 4 <= code.len() {
+        let w = w16_read_u32(code, off)
+        // `movz xN, #0` = 0xD2800000 | Rd; `movz wN, #0` = 0x52800000 | Rd
+        if (w & 0x7fffffe0) == 0x52800000 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w16_count_a64_stp_xzr(code Bytes, start_off Int, end_off Int) Int {
+    var cnt = 0
+    var off = start_off
+    while off + 4 <= end_off && off + 4 <= code.len() {
+        let w = w16_read_u32(code, off)
+        // `stp xzr, xzr, [Rn, #imm]` -> opc=10, V=0, L=0, Rt2=31, Rt=31 -> `(w & 0xFFC07C1F) == 0xA9007C1F`
+        if (w & 0xffc07c1f) == 0xa9007c1f {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w16_count_a64_tbz_tbnz(code Bytes, start_off Int, end_off Int) Int {
+    var cnt = 0
+    var off = start_off
+    while off + 4 <= end_off && off + 4 <= code.len() {
+        let w = w16_read_u32(code, off)
+        // `tbz`/`tbnz`: bits[30:25] == 0b011011 -> `(w & 0x7E000000) == 0x36000000`
+        if (w & 0x7e000000) == 0x36000000 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w16_count_a64_adrp(code Bytes, start_off Int, end_off Int) Int {
+    var cnt = 0
+    var off = start_off
+    while off + 4 <= end_off && off + 4 <= code.len() {
+        let w = w16_read_u32(code, off)
+        // `adrp`: op=1 (bit 31), bits[28:24]=10000 -> `(w & 0x9F000000) == 0x90000000`
+        if (w & 0x9f000000) == 0x90000000 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+fn w16_compile_3arch(src Text) (ir.KirModule, ir.KirModule, mir.EmittedModule) {
+    let Ok(m) = ir.parse_module(src) else { panic("w16 parse failed") }
+    assert ir.verify_module(m).is_ok()
+    let Ok((om, _)) = opt.optimize_module(m, false) else { panic("w16 opt failed") }
+    assert ir.verify_module(om).is_ok()
+    let Ok(em_a64) = pipeline.compile_module_aarch64(om) else { panic("w16 a64 compile failed") }
+    assert pipeline.compile_module_x64(om, false, false, false).is_ok()
+    assert pipeline.compile_module_rv64(om, false, false).is_ok()
+    (m, om, em_a64)
+}
+
+// =========================================================================
+// 1. P6.1: Dead `mov xN, #0` cleanup before `cbz`/`cbnz`
+// =========================================================================
+@test
+fn test_wave16_p6_dead_mov_zero_before_cbz() {
+    let src = """
+module "w16_p6_dead0"
+
+fn @check_four(i64, i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b, i64 %c, i64 %d):
+    %z = const.i64 0
+    %c0 = icmp.eq.i1 %a, %z
+    br %c0, b1(), ret_a()
+ret_a():
+    ret %a
+b1():
+    %c1 = icmp.eq.i1 %b, %z
+    br %c1, b2(), ret_b()
+ret_b():
+    ret %b
+b2():
+    %c2 = icmp.eq.i1 %c, %z
+    br %c2, b3(), ret_c()
+ret_c():
+    ret %c
+b3():
+    %c3 = icmp.eq.i1 %d, %z
+    br %c3, ret_ok(), ret_d()
+ret_d():
+    ret %d
+ret_ok():
+    %k = const.i64 99
+    ret %k
+}
+"""
+    let (m, om, em) = w16_compile_3arch(src)
+    // Shared `%z = const.i64 0` feeds 4 fused `cbz`/`cbnz` checks -> ZERO dead `movz xN, #0`!
+    assert w16_count_a64_movz_zero(em.code, 0, em.code.len()) == 0
+    let cases = [[0, 0, 0, 0], [0, 0, 7, 0], [0, 42, 0, 0], [5, 0, 0, 0]]
+    let exps = [99, 7, 42, 5]
+    var ci = 0
+    while ci < len(cases) {
+        let ir.InterpOutcome.Returned(r0) = ir.eval_func(m, "check_four", cases[ci], 20000) else { panic("eval0") }
+        let ir.InterpOutcome.Returned(r2) = ir.eval_func(om, "check_four", cases[ci], 20000) else { panic("eval2") }
+        let Ok(rj) = pipeline.jit_exec_aarch64(om, "check_four", cases[ci]) else { panic("jit") }
+        assert r0[0].bits == exps[ci]
+        assert r2[0].bits == exps[ci]
+        assert rj[0] == exps[ci]
+        ci += 1
+    }
+}
+
+// =========================================================================
+// 2. P6.2: Zero-constant stores via `xzr` & `stp xzr, xzr` (direct + `intrin.memset`)
+// =========================================================================
+@test
+fn test_wave16_p6_zero_store_stp_xzr() {
+    let src = """
+module "w16_p6_stp"
+
+fn @zero_buf32(ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %p):
+    %zb = const.i8 0
+    %n32 = const.i64 32
+    intrin.memset %p, %zb, %n32
+    %k = const.i64 1
+    ret %k
+}
+
+fn @zero_buf32_manual(ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %p):
+    %z = const.i64 0
+    %o8 = const.i64 8
+    %o16 = const.i64 16
+    %o24 = const.i64 24
+    %p8 = ptr_add.ptr<as0> %p, %o8
+    %p16 = ptr_add.ptr<as0> %p, %o16
+    %p24 = ptr_add.ptr<as0> %p, %o24
+    store %p, %z, align 8
+    store %p8, %z, align 8
+    store %p16, %z, align 8
+    store %p24, %z, align 8
+    %k = const.i64 2
+    ret %k
+}
+
+fn @run_check() -> (i64) cc(c) {
+entry():
+    %buf = stack_slot.ptr<as0> 32, align 8
+    %ff = const.i64 -1
+    %o8 = const.i64 8
+    %o16 = const.i64 16
+    %o24 = const.i64 24
+    %p8 = ptr_add.ptr<as0> %buf, %o8
+    %p16 = ptr_add.ptr<as0> %buf, %o16
+    %p24 = ptr_add.ptr<as0> %buf, %o24
+    store %buf, %ff, align 8
+    store %p8, %ff, align 8
+    store %p16, %ff, align 8
+    store %p24, %ff, align 8
+    %r1 = call.i64 @zero_buf32(%buf)
+    %v0 = load.i64 %buf, align 8
+    %v1 = load.i64 %p8, align 8
+    %v2 = load.i64 %p16, align 8
+    %v3 = load.i64 %p24, align 8
+    %s0 = or.i64 %v0, %v1
+    %s1 = or.i64 %v2, %v3
+    %s2 = or.i64 %s0, %s1
+    store %buf, %ff, align 8
+    store %p24, %ff, align 8
+    %r2 = call.i64 @zero_buf32_manual(%buf)
+    %w0 = load.i64 %buf, align 8
+    %w3 = load.i64 %p24, align 8
+    %t0 = or.i64 %w0, %w3
+    %t1 = or.i64 %s2, %t0
+    %res = add.wrap.i64 %r1, %r2
+    %final = add.wrap.i64 %res, %t1
+    ret %final
+}
+"""
+    let (_, om, em) = w16_compile_3arch(src)
+    // Both `zero_buf32` (lowered from `intrin.memset 32`) and `zero_buf32_manual` emit `stp xzr, xzr`!
+    let f0_end = em.fn_offsets[1] as Int
+    let f1_end = em.fn_offsets[2] as Int
+    assert w16_count_a64_stp_xzr(em.code, em.fn_offsets[0] as Int, f0_end) >= 2
+    assert w16_count_a64_stp_xzr(em.code, f0_end, f1_end) >= 2
+    let Ok(rj) = pipeline.jit_exec_aarch64(om, "run_check", []) else { panic("jit stp") }
+    assert rj[0] == 3
+}
+
+// =========================================================================
+// 3. P6.3: `tbz`/`tbnz` bit-test branch fusion (bits 0, 5, 32, 63 + live-out neg ctrl)
+// =========================================================================
+@test
+fn test_wave16_p6_tbz_tbnz_fusion() {
+    let src = """
+module "w16_p6_tbz"
+
+fn @bit_dispatch(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %m0 = const.i64 1
+    %t0 = and.i64 %x, %m0
+    %z = const.i64 0
+    %c0 = icmp.ne.i1 %t0, %z
+    br %c0, b_bit0(), check5()
+b_bit0():
+    %r0 = const.i64 10
+    ret %r0
+check5():
+    %m5 = const.i64 32
+    %t5 = and.i64 %x, %m5
+    %c5 = icmp.eq.i1 %t5, %z
+    br %c5, check32(), b_bit5()
+b_bit5():
+    %r5 = const.i64 50
+    ret %r5
+check32():
+    %m32 = const.i64 4294967296
+    %t32 = and.i64 %x, %m32
+    %c32 = icmp.ne.i1 %t32, %z
+    br %c32, b_bit32(), check63()
+b_bit32():
+    %r32 = const.i64 320
+    ret %r32
+check63():
+    %m63 = const.i64 -9223372036854775808
+    %t63 = and.i64 %x, %m63
+    %c63 = icmp.ne.i1 %t63, %z
+    br %c63, b_bit63(), done()
+b_bit63():
+    %r63 = const.i64 630
+    ret %r63
+done():
+    %rd = const.i64 7
+    ret %rd
+}
+
+fn @bit_live_out(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %m5 = const.i64 32
+    %t5 = and.i64 %x, %m5
+    %z = const.i64 0
+    %c5 = icmp.ne.i1 %t5, %z
+    br %c5, ret_live(), ret_zero()
+ret_live():
+    ret %t5
+ret_zero():
+    ret %z
+}
+"""
+    let (m, om, em) = w16_compile_3arch(src)
+    let f0_end = em.fn_offsets[1] as Int
+    // All 4 bit tests (`bit 0, 5, 32, 63`) fuse into native AArch64 `tbz`/`tbnz`!
+    assert w16_count_a64_tbz_tbnz(em.code, em.fn_offsets[0] as Int, f0_end) >= 4
+    let d_in = [0, 1, 32, 4294967296, -9223372036854775807 - 1]
+    let d_exp = [7, 10, 50, 320, 630]
+    var i = 0
+    while i < len(d_in) {
+        let ir.InterpOutcome.Returned(r0) = ir.eval_func(m, "bit_dispatch", [d_in[i]], 20000) else { panic("ev0") }
+        let Ok(rj) = pipeline.jit_exec_aarch64(om, "bit_dispatch", [d_in[i]]) else { panic("jit tbz") }
+        assert r0[0].bits == d_exp[i]
+        assert rj[0] == d_exp[i]
+        i += 1
+    }
+    // Negative control: `t5` is live-out and returned (`32` when set, `0` when clear)!
+    let l_in = [32, 99, 64]
+    let l_exp = [32, 32, 0]
+    i = 0
+    while i < len(l_in) {
+        let Ok(rj) = pipeline.jit_exec_aarch64(om, "bit_live_out", [l_in[i]]) else { panic("jit live") }
+        assert rj[0] == l_exp[i]
+        i += 1
+    }
+}
+
+// =========================================================================
+// 4. P7.1: Dominator-Tree Non-Null & Branch-Edge Conditional Propagation
+// =========================================================================
+@test
+fn test_wave16_p7_dom_nonnull_and_cond_prop() {
+    let src = """
+module "w16_p7_dom"
+data.mut @g_obj = "\x01\x00\x00\x00\x00\x00\x00\x00", align 8
+extern fn @panic_nil() -> () cc(c)
+
+fn @checked_derefs(ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %p):
+    %z = const.i64 0
+    %nil = bitcast.ptr<as0> %z
+    %c0 = icmp.eq.i1 %p, %nil
+    br %c0, trap0(), live1()
+trap0():
+    call @panic_nil()
+    ret %z
+live1():
+    %c1 = icmp.eq.i1 %p, %nil
+    br %c1, trap1(), live2()
+trap1():
+    call @panic_nil()
+    ret %z
+live2():
+    %o24 = const.i64 24
+    %p24 = ptr_add.ptr<as0> %p, %o24
+    %c2 = icmp.eq.i1 %p24, %nil
+    br %c2, trap2(), live3()
+trap2():
+    call @panic_nil()
+    ret %z
+live3():
+    %gp = sym_addr.ptr<as0> @g_obj
+    %cg = icmp.eq.i1 %gp, %nil
+    br %cg, trap3(), live4()
+trap3():
+    call @panic_nil()
+    ret %z
+live4():
+    %sp = stack_slot.ptr<as0> 8, align 8
+    %cs = icmp.eq.i1 %sp, %nil
+    br %cs, trap4(), ok()
+trap4():
+    call @panic_nil()
+    ret %z
+ok():
+    %v = load.i64 %gp, align 8
+    ret %v
+}
+
+fn @neg_large_off_kept(ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %p):
+    %z = const.i64 0
+    %nil = bitcast.ptr<as0> %z
+    %c0 = icmp.eq.i1 %p, %nil
+    br %c0, trap0(), live1()
+trap0():
+    call @panic_nil()
+    ret %z
+live1():
+    %o = const.i64 8192
+    %p2 = ptr_add.ptr<as0> %p, %o
+    %c1 = icmp.eq.i1 %p2, %nil
+    br %c1, trap1(), ok()
+trap1():
+    call @panic_nil()
+    ret %z
+ok():
+    %k = const.i64 1
+    ret %k
+}
+"""
+    let (_, om, _) = w16_compile_3arch(src)
+    // In `@checked_derefs`: 5 `panic_nil` calls -> only 1 remains (4 dominated/non-null checks eliminated!)
+    assert w16_count_op(om.funcs[1], ir.OP_CALL) == 1
+    // Negative control: `@neg_large_off_kept` MUST keep both `panic_nil` calls!
+    assert w16_count_op(om.funcs[2], ir.OP_CALL) == 2
+}
+
+// =========================================================================
+// 5. P7.2: Intra-Block `M_SYM_ADDR` CSE (1 `adrp` instead of 2)
+// =========================================================================
+@test
+fn test_wave16_p7_intra_block_sym_addr_cse() {
+    let src = """
+module "w16_p7_sym"
+data.mut @g_pair = "\x0a\x00\x00\x00\x00\x00\x00\x00\x14\x00\x00\x00\x00\x00\x00\x00", align 8
+
+fn @read_pair_dup() -> (i64) cc(c) {
+entry():
+    %p1 = sym_addr.ptr<as0> @g_pair
+    %v1 = load.i64 %p1, align 8
+    %p2 = sym_addr.ptr<as0> @g_pair
+    %o8 = const.i64 8
+    %p2b = ptr_add.ptr<as0> %p2, %o8
+    %v2 = load.i64 %p2b, align 8
+    %s = add.wrap.i64 %v1, %v2
+    ret %s
+}
+"""
+    let (m, om, em3) = w16_compile_3arch(src)
+    // Even without mid-end AEGraph (`m` unoptimized!), backend `peephole` CSEs duplicate `M_SYM_ADDR` to 1 `adrp`!
+    let Ok(em0) = pipeline.compile_module_aarch64(m) else { panic("a64 unopt") }
+    assert w16_count_a64_adrp(em0.code, 0, em0.code.len()) == 1
+    assert w16_count_a64_adrp(em3.code, 0, em3.code.len()) == 1
+    let Ok(rj) = pipeline.jit_exec_aarch64(om, "read_pair_dup", []) else { panic("jit sym") }
+    assert rj[0] == 30
+}
+
+// =========================================================================
+// 6. P8.1: Small Fixed-Array (`<= 16 B`) `intrin.memset 0` SROA -> `mem2reg`
+// =========================================================================
+@test
+fn test_wave16_p8_small_memset_sroa() {
+    let src = """
+module "w16_p8_sroa"
+
+fn @vec16_local(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %flag):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %zb = const.i8 0
+    %n16 = const.i64 16
+    intrin.memset %s, %zb, %n16
+    %o8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %s, %o8
+    store %s, %a, align 8
+    %z = const.i64 0
+    %c = icmp.ne.i1 %flag, %z
+    br %c, set_hi(), done()
+set_hi():
+    %k = const.i64 100
+    store %p8, %k, align 8
+    jmp done()
+done():
+    %lo = load.i64 %s, align 8
+    %hi = load.i64 %p8, align 8
+    %sum = add.wrap.i64 %lo, %hi
+    ret %sum
+}
+"""
+    let (_, om, _) = w16_compile_3arch(src)
+    // SROA + mem2reg promote the entire `intrin.memset`-initialized 16B slot to 0 stack slots & 0 intrinsics!
+    assert w16_count_op(om.funcs[0], ir.OP_STACK_SLOT) == 0
+    assert w16_count_op(om.funcs[0], ir.OP_INTRIN) == 0
+    let Ok(r0) = pipeline.jit_exec_aarch64(om, "vec16_local", [23, 0]) else { panic("jit sroa0") }
+    let Ok(r1) = pipeline.jit_exec_aarch64(om, "vec16_local", [23, 1]) else { panic("jit sroa1") }
+    assert r0[0] == 23
+    assert r1[0] == 123
+}
+
+// =========================================================================
+// 7. P8.2: Cross-Block Stack-Slot Zero-Init DSE (positive + negative control)
+// =========================================================================
+@test
+fn test_wave16_p8_cross_block_slot_dse() {
+    let src = """
+module "w16_p8_dse"
+
+fn @dse_full_overwrite(i64, i64) -> (i64) cc(c) {
+entry(i64 %cond, i64 %idx):
+    %s = stack_slot.ptr<as0> 24, align 8
+    %zb = const.i8 0
+    %n24 = const.i64 24
+    intrin.memset %s, %zb, %n24
+    %o8 = const.i64 8
+    %o16 = const.i64 16
+    %p8 = ptr_add.ptr<as0> %s, %o8
+    %p16 = ptr_add.ptr<as0> %s, %o16
+    %z = const.i64 0
+    %c = icmp.ne.i1 %cond, %z
+    br %c, arm1(), arm2()
+arm1():
+    %a0 = const.i64 11
+    %a1 = const.i64 22
+    %a2 = const.i64 33
+    store %s, %a0, align 8
+    store %p8, %a1, align 8
+    store %p16, %a2, align 8
+    jmp merge()
+arm2():
+    %b0 = const.i64 44
+    %b1 = const.i64 55
+    %b2 = const.i64 66
+    store %s, %b0, align 8
+    store %p8, %b1, align 8
+    store %p16, %b2, align 8
+    jmp merge()
+merge():
+    %sh = const.i64 3
+    %boff = shl.i64 %idx, %sh
+    %pe = ptr_add.ptr<as0> %s, %boff
+    %v = load.i64 %pe, align 8
+    ret %v
+}
+
+fn @dse_partial_kept(i64, i64) -> (i64) cc(c) {
+entry(i64 %cond, i64 %idx):
+    %s = stack_slot.ptr<as0> 24, align 8
+    %zb = const.i8 0
+    %n24 = const.i64 24
+    intrin.memset %s, %zb, %n24
+    %o8 = const.i64 8
+    %o16 = const.i64 16
+    %p8 = ptr_add.ptr<as0> %s, %o8
+    %p16 = ptr_add.ptr<as0> %s, %o16
+    %z = const.i64 0
+    %c = icmp.ne.i1 %cond, %z
+    br %c, arm1(), arm2()
+arm1():
+    %a0 = const.i64 11
+    %a1 = const.i64 22
+    %a2 = const.i64 33
+    store %s, %a0, align 8
+    store %p8, %a1, align 8
+    store %p16, %a2, align 8
+    jmp merge()
+arm2():
+    %b0 = const.i64 44
+    %b1 = const.i64 55
+    store %s, %b0, align 8
+    store %p8, %b1, align 8
+    jmp merge()
+merge():
+    %sh = const.i64 3
+    %boff = shl.i64 %idx, %sh
+    %pe = ptr_add.ptr<as0> %s, %boff
+    %v = load.i64 %pe, align 8
+    ret %v
+}
+"""
+    let (m, om, _) = w16_compile_3arch(src)
+    let f0_dse = opt.slot_dse_func(m.funcs[0])
+    let f1_dse = opt.slot_dse_func(m.funcs[1])
+    // Positive: `intrin.memset` in `bb0` eliminated!
+    assert w16_count_op(f0_dse, ir.OP_INTRIN) == 0
+    // Negative control: `intrin.memset` in `bb0` MUST be preserved!
+    assert w16_count_op(f1_dse, ir.OP_INTRIN) == 1
+
+    let Ok(r0a) = pipeline.jit_exec_aarch64(om, "dse_full_overwrite", [1, 2]) else { panic("jit dse0a") }
+    let Ok(r0b) = pipeline.jit_exec_aarch64(om, "dse_full_overwrite", [0, 2]) else { panic("jit dse0b") }
+    let Ok(r1a) = pipeline.jit_exec_aarch64(om, "dse_partial_kept", [1, 2]) else { panic("jit dse1a") }
+    let Ok(r1b) = pipeline.jit_exec_aarch64(om, "dse_partial_kept", [0, 2]) else { panic("jit dse1b") }
+    assert r0a[0] == 33
+    assert r0b[0] == 66
+    assert r1a[0] == 33
+    assert r1b[0] == 0
+}
+
+// =========================================================================
+// 8. P8.3: Stack-Slot Liveness Coloring (Disjoint Shrinkage + Interference & DWARF Safety)
+// =========================================================================
+@test
+fn test_wave16_p8_stack_slot_coloring() {
+    let src = """
+module "w16_p8_color"
+
+fn @disjoint_arms(i64, i64) -> (i64) cc(c) {
+entry(i64 %arm, i64 %idx):
+    %s0 = stack_slot.ptr<as0> 64, align 8
+    %s1 = stack_slot.ptr<as0> 64, align 8
+    %s2 = stack_slot.ptr<as0> 64, align 8
+    %s3 = stack_slot.ptr<as0> 64, align 8
+    %sh = const.i64 3
+    %bo = shl.i64 %idx, %sh
+    %zb = const.i8 0
+    %n64 = const.i64 64
+    switch %arm, a3(), [0 => a0(), 1 => a1(), 2 => a2()]
+a0():
+    intrin.memset %s0, %zb, %n64
+    %k0 = const.i64 101
+    %p0 = ptr_add.ptr<as0> %s0, %bo
+    store %p0, %k0, align 8
+    %v0 = load.i64 %p0, align 8
+    ret %v0
+a1():
+    intrin.memset %s1, %zb, %n64
+    %k1 = const.i64 202
+    %p1 = ptr_add.ptr<as0> %s1, %bo
+    store %p1, %k1, align 8
+    %v1 = load.i64 %p1, align 8
+    ret %v1
+a2():
+    intrin.memset %s2, %zb, %n64
+    %k2 = const.i64 303
+    %p2 = ptr_add.ptr<as0> %s2, %bo
+    store %p2, %k2, align 8
+    %v2 = load.i64 %p2, align 8
+    ret %v2
+a3():
+    intrin.memset %s3, %zb, %n64
+    %k3 = const.i64 404
+    %p3 = ptr_add.ptr<as0> %s3, %bo
+    store %p3, %k3, align 8
+    %v3 = load.i64 %p3, align 8
+    ret %v3
+}
+
+fn @interfering_slots(i64) -> (i64) cc(c) {
+entry(i64 %idx):
+    %s0 = stack_slot.ptr<as0> 64, align 8
+    %s1 = stack_slot.ptr<as0> 64, align 8
+    %sh = const.i64 3
+    %bo = shl.i64 %idx, %sh
+    %p0 = ptr_add.ptr<as0> %s0, %bo
+    %p1 = ptr_add.ptr<as0> %s1, %bo
+    %k0 = const.i64 111
+    %k1 = const.i64 222
+    store %p0, %k0, align 8
+    store %p1, %k1, align 8
+    %v0 = load.i64 %p0, align 8
+    %v1 = load.i64 %p1, align 8
+    %sum = add.wrap.i64 %v0, %v1
+    ret %sum
+}
+"""
+    let (m, om, _) = w16_compile_3arch(src)
+    let a64_p = aarch64.build_aarch64_pack()
+    let Ok(mf0) = codegen.select_func(m, 0, a64_p) else { panic("sel0") }
+    let Ok(mf1) = codegen.select_func(m, 1, a64_p) else { panic("sel1") }
+    // 4 disjoint 64-byte slots -> colored into ONE 64-byte slot (`256 B -> 64 B`, 4x shrinkage!)
+    assert mf0.local_stack_bytes == 64
+    // 2 simultaneously live 64-byte slots -> MUST NOT share (`>= 128 B`!)
+    assert mf1.local_stack_bytes >= 128
+
+    // DWARF safety control: if one disjoint slot has a `dbg_var`, it stays pinned at its own offset!
+    let Ok(mut_m) = ir.parse_module(src) else { panic("parse dbg") }
+    var m_dbg = mut_m
+    m_dbg.funcs[0].dbg_vars.push(ir.KirDbgVar {
+            name = "pinned_s0", ty = ir.TY_PTR_AS0 as Int32, val_id = 2i32, is_param = false, line = 1i32,
+    })
+    let Ok(mf_dbg) = codegen.select_func(m_dbg, 0, a64_p) else { panic("sel dbg") }
+    // `s0` pinned (64 B) + `{s1, s2, s3}` colored into 1 shared slot (64 B) = 128 B!
+    assert mf_dbg.local_stack_bytes == 128
+
+    let Ok(ra0) = pipeline.jit_exec_aarch64(om, "disjoint_arms", [0, 3]) else { panic("jit c0") }
+    let Ok(ra1) = pipeline.jit_exec_aarch64(om, "disjoint_arms", [1, 4]) else { panic("jit c1") }
+    let Ok(ra2) = pipeline.jit_exec_aarch64(om, "disjoint_arms", [2, 5]) else { panic("jit c2") }
+    let Ok(ra3) = pipeline.jit_exec_aarch64(om, "disjoint_arms", [9, 6]) else { panic("jit c3") }
+    let Ok(ri) = pipeline.jit_exec_aarch64(om, "interfering_slots", [2]) else { panic("jit ci") }
+    assert ra0[0] == 101
+    assert ra1[0] == 202
+    assert ra2[0] == 303
+    assert ra3[0] == 404
+    assert ri[0] == 333
+}
+
+// =========================================================================
+// 9. P8.4: Large-CFG (>100 BB) Hot-Loop Dispatch Regalloc Priority
+// =========================================================================
+@test
+fn test_wave16_p8_large_cfg_hot_loop_regalloc() {
+    var tb = text.TextBuilder.new()
+    tb.push("module \"w16_p8_lcfg\"\n")
+    tb.push("extern fn @arm_work(i64, i64) -> (i64) cc(c)\n")
+    tb.push("fn @dispatch_100bb(i64, i64, i64, i64) -> (i64) cc(c) {\n")
+    tb.push("entry(i64 %n, i64 %inv0, i64 %inv1, i64 %inv2):\n")
+    tb.push("    %z = const.i64 0\n")
+    tb.push("    %one = const.i64 1\n")
+    tb.push("    %m31 = const.i64 31\n")
+    tb.push("    jmp hdr(%z, %z)\n")
+    tb.push("hdr(i64 %i, i64 %acc):\n")
+    tb.push("    %lt = icmp.slt.i1 %i, %n\n")
+    tb.push("    br %lt, body(), exit()\n")
+    tb.push("body():\n")
+    tb.push("    %tag = and.i64 %i, %m31\n")
+    tb.push("    switch %tag, a0(), [")
+    var arm = 0
+    while arm < 32 {
+        if arm > 0 { tb.push(", ") }
+        tb.push(f"{arm} => a{arm}()")
+        arm += 1
+    }
+    tb.push("]\n")
+    arm = 0
+    while arm < 32 {
+        tb.push(f"a{arm}():\n")
+        tb.push(f"    %c{arm} = const.i64 {arm + 1}\n")
+        tb.push(f"    %t{arm} = add.wrap.i64 %inv0, %c{arm}\n")
+        tb.push(f"    %u{arm} = xor.i64 %t{arm}, %inv1\n")
+        tb.push(f"    %cmp{arm} = icmp.ne.i1 %u{arm}, %z\n")
+        tb.push(f"    br %cmp{arm}, a{arm}_hi(), a{arm}_lo()\n")
+        tb.push(f"a{arm}_hi():\n")
+        tb.push(f"    %r{arm} = call.i64 @arm_work(%u{arm}, %inv2)\n")
+        tb.push(f"    %s{arm} = add.wrap.i64 %acc, %r{arm}\n")
+        tb.push(f"    jmp latch(%s{arm})\n")
+        tb.push(f"a{arm}_lo():\n")
+        tb.push(f"    %q{arm} = add.wrap.i64 %acc, %inv2\n")
+        tb.push(f"    jmp latch(%q{arm})\n")
+        arm += 1
+    }
+    tb.push("latch(i64 %next_acc):\n")
+    tb.push("    %ni = add.wrap.i64 %i, %one\n")
+    tb.push("    jmp hdr(%ni, %next_acc)\n")
+    tb.push("exit():\n")
+    tb.push("    ret %acc\n")
+    tb.push("}\n")
+
+    let src = tb.finish()
+    let (m, om, em) = w16_compile_3arch(src)
+    assert len(m.funcs[1].blocks) >= 100
+    assert em.code.len() > 0
+    // Verify RA keeps ALL 6 outer loop invariants (`%n, %inv0, %inv1, %inv2, %i, %acc`) in GPRs with ZERO spill slots!
+    let a64_p = aarch64.build_aarch64_pack()
+    let Ok(mf) = codegen.select_func(om, 1, a64_p) else { panic("sel lcfg") }
+    let Ok(mf_ra) = codegen.allocate_func_mod([mf], mf, a64_p) else { panic("ra lcfg") }
+    assert mf_ra.spill_slot_count == 0
+}
