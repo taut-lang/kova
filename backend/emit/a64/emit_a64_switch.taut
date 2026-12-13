@@ -1,0 +1,265 @@
+// backend/emit/a64/emit_a64_switch.taut — AArch64 Multi-Cluster Jump-Table + Balanced BST Switch Emitter (P3)
+// Lowers ANY `M_SWITCH` using `mir.build_switch_plan`:
+//   - Dense clusters -> O(1) PC-relative 32-bit jump table (`adr + ldrsw + add + br`)
+//   - Multiple clusters / sparse switches -> O(log K) signed balanced binary search tree
+//   - Tiny scalar leaves (`<= 3` keys) -> compact linear `cbz`/`cmp #imm`/`cmn #imm`/`b.eq`
+// Safe even when scrutinee `rn` is reloaded in `x16` or `x17` (zero clobber during BST navigation!).
+
+import target
+import target.aarch64
+import backend.mir
+
+// Emit signed 64-bit `cmp rn, #k` without clobbering `rn` (even if `rn == 16` or `rn == 17`!).
+pure fn emit_a64_sw_cmp_imm(inout code Bytes, rn aarch64.Reg5, k Int) {
+    if k >= 0 && k <= 4095 {
+        emit_u32(code, aarch64.enc_cmp_imm_x(rn, k))
+    } else if k >= -4095 && k < 0 {
+        // `cmn rn, #(-k)` (`adds xzr, rn, #(-k)`) sets identical signed EQ/LT/GT flags to `cmp rn, #k` for all 2^64 `rn`!
+        emit_u32(code, aarch64.enc_adds_imm_x(31, rn, 0 - k))
+    } else {
+        let tmp = if (rn as Int) == 17 { 16 } else { 17 }
+        emit_mov_imm64(code, tmp, k)
+        emit_u32(code, aarch64.enc_cmp_x(rn, tmp))
+    }
+}
+
+// Emit a placeholder local conditional branch inside `M_SWITCH` (patched by `patch_a64_sw_local_br`).
+// When `long_cond_br` is true, reserves 2 instructions (`b.!cond +8; b target`, +-128 MiB range!).
+pure fn emit_a64_sw_local_br_stub(inout code Bytes, cond Int, long_cond_br Bool) Int
+    requires cond >= 0 && cond <= 15
+{
+    let site = code.len()
+    if long_cond_br {
+        emit_u32(code, aarch64.enc_b_cond(cond ^ 1, 2))
+        emit_u32(code, aarch64.enc_nop())
+    } else {
+        emit_u32(code, aarch64.enc_nop())
+    }
+    site
+}
+
+// Backpatch a local BST branch stub emitted by `emit_a64_sw_local_br_stub`.
+pure fn patch_a64_sw_local_br(
+    inout code Bytes,
+    site Int,
+    target_off Int,
+    cond Int,
+    long_cond_br Bool
+)
+    requires cond >= 0 && cond <= 15
+{
+    if long_cond_br {
+        let rel_insts = (target_off - (site + 4)) / 4
+        if rel_insts >= -33554432 && rel_insts <= 33554431 {
+            code.write_u32_le(site + 4, aarch64.enc_b(rel_insts))
+        }
+    } else {
+        let rel_insts = (target_off - site) / 4
+        if rel_insts >= -262144 && rel_insts <= 262143 {
+            code.write_u32_le(site, aarch64.enc_b_cond(cond, rel_insts))
+        }
+    }
+}
+
+// Emit an O(1) PC-relative 32-bit jump table for dense cluster `c`.
+// When `bounds_known` is true, the caller already proved `c.lo <= rn <= c.hi`, eliding the range check!
+pure fn emit_a64_sw_jtable(
+    inout code Bytes,
+    inout intra_fixups List[PatchSite],
+    plan mir.SwitchPlan,
+    c mir.SwitchCluster,
+    rn aarch64.Reg5,
+    def_bb Int,
+    bounds_known Bool,
+    long_cond_br Bool
+) {
+    let min_v = c.lo
+    let span = c.hi - c.lo + 1
+    let rn_i = rn as Int
+    let idx_r = if min_v == 0 && rn_i != 16 && rn_i != 17 {
+        rn
+    } else if min_v == 0 {
+        if rn_i != 16 { emit_u32(code, aarch64.enc_mov_x(16, rn)) }
+        16
+    } else if min_v > 0 && min_v <= 4095 {
+        emit_u32(code, aarch64.enc_subs_imm_x(16, rn, min_v))
+        16
+    } else if min_v < 0 && (0 - min_v) <= 4095 {
+        emit_u32(code, aarch64.enc_adds_imm_x(16, rn, 0 - min_v))
+        16
+    } else if rn_i == 17 {
+        emit_mov_imm64(code, 16, min_v)
+        emit_u32(code, aarch64.enc_sub_x(16, 17, 16))
+        16
+    } else {
+        emit_mov_imm64(code, 17, min_v)
+        emit_u32(code, aarch64.enc_sub_x(16, rn, 17))
+        16
+    }
+    if !bounds_known {
+        if span >= 0 && span <= 4095 {
+            emit_u32(code, aarch64.enc_cmp_imm_x(idx_r, span))
+        } else {
+            emit_mov_imm64(code, 17, span)
+            emit_u32(code, aarch64.enc_cmp_x(idx_r, 17))
+        }
+        emit_a64_cond_br(code, intra_fixups, FIX_B_COND, def_bb, 2, long_cond_br) // b.hs def_bb
+    }
+    emit_u32(code, aarch64.enc_adr(17, 16)) // table starts 4 insts (16B) ahead!
+    emit_u32(code, aarch64.enc_ldrsw_reg(16, 17, idx_r))
+    emit_u32(code, aarch64.enc_add_x(16, 17, 16))
+    emit_u32(code, aarch64.enc_br(16))
+    let tbl_base = code.len()
+    var slot_targets = List.filled(span, def_bb as Int32)
+    var si = 0
+    while si < c.count {
+        let cv = (plan.keys[c.start + si] as Int) - min_v
+        if cv >= 0 && cv < span {
+            slot_targets[cv] = plan.targets[c.start + si]
+        }
+        si += 1
+    }
+    var ti = 0
+    while ti < span {
+        intra_fixups.push(PatchSite {
+                byte_off = code.len(),
+                kind = FIX_JTABLE,
+                target = slot_targets[ti] as Int,
+                reg = tbl_base,
+        })
+        code.push_u32_le(0)
+        ti += 1
+    }
+}
+
+pure fn emit_a64_sw_def_jump(
+    inout code Bytes,
+    inout intra_fixups List[PatchSite],
+    def_bb Int,
+    next_bb Int,
+    is_tail Bool
+) {
+    if !(is_tail && def_bb == next_bb) {
+        intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_B, target = def_bb, reg = 0 })
+        emit_u32(code, aarch64.enc_nop())
+    }
+}
+
+// Recursive balanced BST emitter over `plan.clusters[lo..hi)` (max depth <= 16 for <= 65,535 clusters!).
+pure fn emit_a64_sw_bst(
+    inout code Bytes,
+    inout intra_fixups List[PatchSite],
+    plan mir.SwitchPlan,
+    lo Int,
+    hi Int,
+    rn aarch64.Reg5,
+    def_bb Int,
+    next_bb Int,
+    is_tail Bool,
+    long_cond_br Bool
+) {
+    if lo >= hi {
+        emit_a64_sw_def_jump(code, intra_fixups, def_bb, next_bb, is_tail)
+        return
+    }
+    let cnt = hi - lo
+    // Single dense jump-table cluster: emit direct O(1) range-checked jump table!
+    if cnt == 1 && plan.clusters[lo].is_jtable {
+        emit_a64_sw_jtable(code, intra_fixups, plan, plan.clusters[lo], rn, def_bb, false, long_cond_br)
+        return
+    }
+    // Small leaf of <= 3 scalar entries: emit compact linear compare-and-branch (0 BST overhead!).
+    if cnt <= 3 {
+        var all_scalar = true
+        var ci = lo
+        while ci < hi {
+            if plan.clusters[ci].is_jtable { all_scalar = false }
+            ci += 1
+        }
+        if all_scalar {
+            ci = lo
+            while ci < hi {
+                let c = plan.clusters[ci]
+                let cv = c.lo
+                let cbb = plan.targets[c.start] as Int
+                if cv == 0 {
+                    emit_a64_cond_br(code, intra_fixups, FIX_CBZ, cbb, rn as Int, long_cond_br)
+                } else {
+                    emit_a64_sw_cmp_imm(code, rn, cv)
+                    emit_a64_cond_br(code, intra_fixups, FIX_B_COND, cbb, 0, long_cond_br)
+                }
+                ci += 1
+            }
+            emit_a64_sw_def_jump(code, intra_fixups, def_bb, next_bb, is_tail)
+            return
+        }
+    }
+
+    let mid = mir.switch_bst_mid(lo, hi)
+    let piv = plan.clusters[mid]
+    let has_left = mid > lo
+    let has_right = mid + 1 < hi
+
+    if piv.is_jtable {
+        // Check `< piv.lo` -> left (or def_bb), `> piv.hi` -> right (or def_bb), else fall through to O(1) jtable!
+        emit_a64_sw_cmp_imm(code, rn, piv.lo)
+        var left_site = -1
+        if has_left {
+            left_site = emit_a64_sw_local_br_stub(code, 11, long_cond_br) // b.lt left
+        } else {
+            emit_a64_cond_br(code, intra_fixups, FIX_B_COND, def_bb, 11, long_cond_br)
+        }
+        emit_a64_sw_cmp_imm(code, rn, piv.hi)
+        var right_site = -1
+        if has_right {
+            right_site = emit_a64_sw_local_br_stub(code, 12, long_cond_br) // b.gt right
+        } else {
+            emit_a64_cond_br(code, intra_fixups, FIX_B_COND, def_bb, 12, long_cond_br)
+        }
+        // `piv.lo <= rn <= piv.hi` proved: elide redundant range check inside jump table!
+        emit_a64_sw_jtable(code, intra_fixups, plan, piv, rn, def_bb, true, long_cond_br)
+        if has_left {
+            patch_a64_sw_local_br(code, left_site, code.len(), 11, long_cond_br)
+            emit_a64_sw_bst(code, intra_fixups, plan, lo, mid, rn, def_bb, next_bb, is_tail && !has_right, long_cond_br)
+        }
+        if has_right {
+            patch_a64_sw_local_br(code, right_site, code.len(), 12, long_cond_br)
+            emit_a64_sw_bst(code, intra_fixups, plan, mid + 1, hi, rn, def_bb, next_bb, is_tail, long_cond_br)
+        }
+        return
+    }
+
+    // Scalar pivot: `cmp rn, #piv.lo; b.eq target; b.gt right` (fall through to left!)
+    let tbb = plan.targets[piv.start] as Int
+    emit_a64_sw_cmp_imm(code, rn, piv.lo)
+    emit_a64_cond_br(code, intra_fixups, FIX_B_COND, tbb, 0, long_cond_br) // b.eq tbb
+    if has_left && has_right {
+        let right_site = emit_a64_sw_local_br_stub(code, 12, long_cond_br) // b.gt right
+        emit_a64_sw_bst(code, intra_fixups, plan, lo, mid, rn, def_bb, next_bb, false, long_cond_br)
+        patch_a64_sw_local_br(code, right_site, code.len(), 12, long_cond_br)
+        emit_a64_sw_bst(code, intra_fixups, plan, mid + 1, hi, rn, def_bb, next_bb, is_tail, long_cond_br)
+    } else if has_left {
+        emit_a64_cond_br(code, intra_fixups, FIX_B_COND, def_bb, 12, long_cond_br) // b.gt def_bb
+        emit_a64_sw_bst(code, intra_fixups, plan, lo, mid, rn, def_bb, next_bb, is_tail, long_cond_br)
+    } else if has_right {
+        emit_a64_cond_br(code, intra_fixups, FIX_B_COND, def_bb, 11, long_cond_br) // b.lt def_bb
+        emit_a64_sw_bst(code, intra_fixups, plan, mid + 1, hi, rn, def_bb, next_bb, is_tail, long_cond_br)
+    } else {
+        emit_a64_sw_def_jump(code, intra_fixups, def_bb, next_bb, is_tail)
+    }
+}
+
+pure fn emit_a64_switch(
+    inout code Bytes,
+    inout intra_fixups List[PatchSite],
+    f mir.MirFunc,
+    rn aarch64.Reg5,
+    a0 Int,
+    a1 Int,
+    next_bb Int,
+    long_cond_br Bool
+) {
+    let def_bb = f.arg_pool[a0] as Int
+    let plan = mir.build_switch_plan(f.arg_pool, a0, a1)
+    emit_a64_sw_bst(code, intra_fixups, plan, 0, len(plan.clusters), rn, def_bb, next_bb, true, long_cond_br)
+}

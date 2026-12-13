@@ -1,7 +1,9 @@
 // backend/emit/a64/emit_a64_ops.taut — AArch64 32/64-bit Shift/Bitmask/UXTW-ALU & Select Emitters
 
+import ir
 import target
 import target.aarch64
+import backend.mir
 
 pure fn clamp_u3_4(v Int) Int
     ensures result >= 0 && result <= 4
@@ -278,4 +280,220 @@ pure fn patch_a64_intra_fixups(
         pi += 1
     }
     Ok(false)
+}
+
+pure fn a64_swap_icmp_pred(pred Int) Int {
+    match pred {
+        ir.ICMP_SLT => ir.ICMP_SGT
+        ir.ICMP_SLE => ir.ICMP_SGE
+        ir.ICMP_SGT => ir.ICMP_SLT
+        ir.ICMP_SGE => ir.ICMP_SLE
+        ir.ICMP_ULT => ir.ICMP_UGT
+        ir.ICMP_ULE => ir.ICMP_UGE
+        ir.ICMP_UGT => ir.ICMP_ULT
+        ir.ICMP_UGE => ir.ICMP_ULE
+        _ => pred
+    }
+}
+
+// Peephole (P2): fuse scratch `M_MOV_IMM x16/x17, #0` + `M_STORE`/`M_STORE_IDX`/`M_SPILL`/
+// `M_COPY(self)+M_SPILL`/`M_CMP_BR`/`M_ICMP_SET` into `xzr`/`wzr`, `cbz`/`cbnz`, `tbz`/`tbnz`,
+// or `cmp rn, #0` (zero `mov x16, #0` overhead!). Returns MIR instructions consumed (`0`, `2`, `3`, or `4`).
+pure fn try_emit_a64_zero_peephole(
+    inout code Bytes,
+    inout intra_fixups List[PatchSite],
+    f mir.MirFunc,
+    b Int,
+    st Int,
+    ic Int,
+    k Int,
+    spill_base Int,
+    long_cond_br Bool
+) Int {
+    if k + 1 >= ic {
+        return 0
+    }
+    let cur = f.insts[st + k]
+    let z_reg = cur.dst as Int
+    if (z_reg != 16 && z_reg != 17) || f.imms[cur.aux0 as Int] != 0 {
+        return 0
+    }
+    let m1 = f.insts[st + k + 1]
+    let op1 = m1.op as Int
+
+    if op1 == target.M_STORE && (m1.src1 as Int) == z_reg && !mir.mir_mem_is_volatile(m1.aux0 as Int) {
+        let raw_b = m1.src0 as Int
+        if raw_b != z_reg && raw_b >= 0 && raw_b < target.FPR_REG_BASE {
+            let bw = m1.aux0 as Int
+            let off1 = m1.aux1 as Int
+            if a64_mem_off_fits(off1, bw) {
+                let b5 = clamp_reg5(raw_b)
+                if bw == 8 && (off1 % 8) == 0 && k + 3 < ic {
+                    let m2 = f.insts[st + k + 2]
+                    let m3 = f.insts[st + k + 3]
+                    let z2 = m2.dst as Int
+                    if (m2.op as Int) == target.M_MOV_IMM
+                        && (z2 == 16 || z2 == 17)
+                        && f.imms[m2.aux0 as Int] == 0
+                        && (m3.op as Int) == target.M_STORE
+                        && (m3.src0 as Int) == raw_b
+                        && (m3.src1 as Int) == z2
+                        && (m3.aux0 as Int) == 8
+                    {
+                        let off2 = m3.aux1 as Int
+                        if (off2 == off1 + 8 && off1 >= -512 && off1 <= 504)
+                            || (off1 == off2 + 8 && off2 >= -512 && off2 <= 504)
+                        {
+                            let min_off = if off2 == off1 + 8 { off1 } else { off2 }
+                            emit_u32(code, aarch64.enc_stp_off_x(31, 31, b5, min_off / 8))
+                            return 4
+                        }
+                    }
+                }
+                emit_a64_mem_store(code, 31, b5, bw, off1, false)
+                return 2
+            }
+        }
+        return 0
+    }
+
+    if op1 == target.M_STORE_IDX && (m1.aux0 as Int) == z_reg {
+        let raw_b = m1.src0 as Int
+        let raw_i = m1.src1 as Int
+        if raw_b != z_reg && raw_i != z_reg
+            && raw_b >= 0 && raw_b < target.FPR_REG_BASE
+            && raw_i >= 0 && raw_i < target.FPR_REG_BASE
+        {
+            let b5 = clamp_reg5(raw_b)
+            let i5 = clamp_reg5(raw_i)
+            let a1 = m1.aux1 as Int
+            let nb = (a1 >> 4) & 31
+            let scaled = mir.mir_mem_idx_scale(a1) != 0
+            let is_uxtw = mir.mir_mem_idx_is_uxtw(a1)
+            emit_u32(code, enc_a64_str_idx(31, b5, i5, nb, false, scaled, is_uxtw))
+            return 2
+        }
+        return 0
+    }
+
+    if op1 == target.M_SPILL && (m1.src0 as Int) == z_reg {
+        let slot_idx = m1.aux0 as Int
+        let byte_off = spill_base + f.spill_offset(slot_idx, 8)
+        if byte_off >= 0 && f.spill_size(slot_idx, 8) == 8 {
+            emit_sp_store_x(code, 31, byte_off)
+            return 2
+        }
+        return 0
+    }
+
+    if op1 == target.M_COPY && (m1.dst as Int) == z_reg && (m1.src0 as Int) == z_reg && k + 2 < ic {
+        let m2 = f.insts[st + k + 2]
+        if (m2.op as Int) == target.M_SPILL && (m2.src0 as Int) == z_reg {
+            let slot_idx = m2.aux0 as Int
+            let byte_off = spill_base + f.spill_offset(slot_idx, 8)
+            if byte_off >= 0 && f.spill_size(slot_idx, 8) == 8 {
+                emit_sp_store_x(code, 31, byte_off)
+                return 3
+            }
+        }
+        return 0
+    }
+
+    if op1 == target.M_CMP_BR {
+        let s0 = m1.src0 as Int
+        let s1 = m1.src1 as Int
+        if (s0 == z_reg || s1 == z_reg) && s0 != s1 {
+            let other = if s1 == z_reg { s0 } else { s1 }
+            if other >= 0 && other < target.FPR_REG_BASE {
+                let rn = clamp_reg5(other)
+                let a0 = m1.aux0 as Int
+                let a1 = m1.aux1 as Int
+                let t_bb = mir.cmp_br_bb(a0)
+                let raw_pred = mir.cmp_br_meta(a0)
+                let pred = if s1 == z_reg { raw_pred } else { a64_swap_icmp_pred(raw_pred) }
+                let f_bb = mir.cmp_br_bb(a1)
+                let is32 = mir.cmp_br_meta(a1) == 32
+                if pred == ir.ICMP_EQ || pred == ir.ICMP_NE {
+                    let is_eq = pred == ir.ICMP_EQ
+                    let k_cbz = if is32 { FIX_CBZ_W } else { FIX_CBZ }
+                    let k_cbnz = if is32 { FIX_CBNZ_W } else { FIX_CBNZ }
+                    if t_bb == b + 1 && f_bb != b + 1 {
+                        emit_a64_cond_br(code, intra_fixups, if is_eq { k_cbnz } else { k_cbz }, f_bb, rn, long_cond_br)
+                    } else {
+                        emit_a64_cond_br(code, intra_fixups, if is_eq { k_cbz } else { k_cbnz }, t_bb, rn, long_cond_br)
+                        if f_bb != b + 1 {
+                            intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_B, target = f_bb, reg = 0 })
+                            emit_u32(code, aarch64.enc_nop())
+                        }
+                    }
+                    return 2
+                }
+                if pred == ir.ICMP_SLT || pred == ir.ICMP_SGE {
+                    let is_slt = pred == ir.ICMP_SLT
+                    let k_tbz = if is32 { FIX_TBZ31 } else { FIX_TBZ63 }
+                    let k_tbnz = if is32 { FIX_TBNZ31 } else { FIX_TBNZ63 }
+                    if t_bb == b + 1 && f_bb != b + 1 {
+                        emit_a64_cond_br(
+                            code,
+                            intra_fixups,
+                            if is_slt { k_tbz } else { k_tbnz },
+                            f_bb,
+                            rn,
+                            long_cond_br
+                        )
+                    } else {
+                        emit_a64_cond_br(
+                            code,
+                            intra_fixups,
+                            if is_slt { k_tbnz } else { k_tbz },
+                            t_bb,
+                            rn,
+                            long_cond_br
+                        )
+                        if f_bb != b + 1 {
+                            intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_B, target = f_bb, reg = 0 })
+                            emit_u32(code, aarch64.enc_nop())
+                        }
+                    }
+                    return 2
+                }
+                emit_u32(code, if is32 { aarch64.enc_subs_imm_w(31, rn, 0) } else { aarch64.enc_subs_imm_x(31, rn, 0) })
+                if t_bb == b + 1 && f_bb != b + 1 {
+                    let inv_cond = aarch64.icmp_to_arm_cond(mir.invert_icmp_pred(pred))
+                    emit_a64_cond_br(code, intra_fixups, FIX_B_COND, f_bb, inv_cond, long_cond_br)
+                } else {
+                    let cond = aarch64.icmp_to_arm_cond(pred)
+                    emit_a64_cond_br(code, intra_fixups, FIX_B_COND, t_bb, cond, long_cond_br)
+                    if f_bb != b + 1 {
+                        intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_B, target = f_bb, reg = 0 })
+                        emit_u32(code, aarch64.enc_nop())
+                    }
+                }
+                return 2
+            }
+        }
+        return 0
+    }
+
+    if op1 == target.M_ICMP_SET && (m1.src1 as Int) >= 0 {
+        let s0 = m1.src0 as Int
+        let s1 = m1.src1 as Int
+        let rd_raw = m1.dst as Int
+        if (s0 == z_reg || s1 == z_reg) && s0 != s1
+            && rd_raw >= 0 && rd_raw < target.FPR_REG_BASE
+        {
+            let other = if s1 == z_reg { s0 } else { s1 }
+            if other >= 0 && other < target.FPR_REG_BASE {
+                let rn = clamp_reg5(other)
+                let rd = clamp_reg5(rd_raw)
+                let raw_pred = m1.aux0 as Int
+                let pred = if s1 == z_reg { raw_pred } else { a64_swap_icmp_pred(raw_pred) }
+                let is32 = (m1.aux1 as Int) == 32
+                emit_u32(code, if is32 { aarch64.enc_subs_imm_w(31, rn, 0) } else { aarch64.enc_subs_imm_x(31, rn, 0) })
+                emit_u32(code, aarch64.enc_cset_x(rd, aarch64.icmp_to_arm_cond(pred)))
+                return 2
+            }
+        }
+    }
+    0
 }

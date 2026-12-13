@@ -67,7 +67,7 @@ pure fn callee_eligible_pre(
     } else {
         max_blocks
     }
-    if f.is_extern || f.is_variadic() || nb <= 0 || nb > eff_max_blocks || len(f.ret_tys) > 1 {
+    if f.is_extern || f.is_variadic() || nb <= 0 || nb > eff_max_blocks || len(f.ret_tys) > 8 {
         return false
     }
     if (f.sym_flags & (ir.SYM_NO_INLINE | ir.SYM_RETURNS_TWICE | ir.SYM_NAKED)) != 0 || has_eh {
@@ -117,6 +117,8 @@ pure fn callee_eligible_pre(
         }
     }
     var ret_count = 0
+    var slot_count = 0
+    var slot_bytes = 0
     var b = 0
     while b < nb {
         let blk = f.blocks[b]
@@ -130,11 +132,20 @@ pure fn callee_eligible_pre(
             let inst = f.insts[st + k]
             let op = ((inst.op_flags as Int) & 65535)
             let extra = (((inst.ty_extra as Int) >> 16) & 65535)
-            if op == ir.OP_STACK_SLOT
-                || op == ir.OP_TAILCALL
-                || op == ir.OP_RET_VAL
-            {
+            if op == ir.OP_TAILCALL {
                 return false
+            }
+            if op == ir.OP_STACK_SLOT {
+                let ssz = inst.arg0 as Int
+                let sty = ((inst.ty_extra as Int) & 65535)
+                if b != 0 || sty != ir.TY_PTR_AS0 || ssz <= 0 || ssz > 128 {
+                    return false
+                }
+                slot_count += 1
+                slot_bytes += ssz
+                if slot_count > 6 || slot_bytes > 256 {
+                    return false
+                }
             }
             if op == ir.OP_CALL && extra == fn_id {
                 return false
@@ -216,11 +227,92 @@ record InlineMeta {
     fn_nb          List[Int32]
     fn_param_cnt   List[Int32]
     fn_ret_cnt     List[Int32]
+    fn_slot_cnt    List[Int32]
+    fn_slot_bytes  List[Int32]
     fn_is_fast_mk  List[Bool]
     fn_is_tiny     List[Bool]
     fn_is_sm_leaf  List[Bool]
     fn_always_inl  List[Bool]
     has_pgo        Bool
+}
+
+// Move any `OP_STACK_SLOT` emitted into non-entry blocks (`b > 0`) during inlining straight
+// into `bb0` (right after `bb0`'s params) so stack allocation never occurs inside a loop and
+// subsequent `mem2reg` / SROA promotes every inlined local slot into SSA registers!
+pure fn hoist_non_entry_stack_slots(f ir.KirFunc) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb <= 1 || ni == 0 {
+        return f
+    }
+    var to_hoist List[Int32] = []
+    var is_hoisted = List.filled(ni, false)
+    var b = 1
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        var k = blk.param_count as Int
+        while k < ic {
+            let sid = st + k
+            if ((f.insts[sid].op_flags as Int) & 65535) == ir.OP_STACK_SLOT {
+                is_hoisted[sid] = true
+                to_hoist.push(sid as Int32)
+            }
+            k += 1
+        }
+        b += 1
+    }
+    if len(to_hoist) == 0 {
+        return f
+    }
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(ni, -1i32)
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        ir_copy_block_params(f, b, out, remap, true)
+        if b == 0 {
+            var hi = 0
+            while hi < len(to_hoist) {
+                let hsid = to_hoist[hi] as Int
+                remap[hsid] = opt_clone_inst(f, out, hsid, remap, []) as Int32
+                hi += 1
+            }
+        }
+        var k = pc
+        while k < ic {
+            let sid = st + k
+            if !is_hoisted[sid] {
+                remap[sid] = opt_clone_inst(f, out, sid, remap, []) as Int32
+            }
+            k += 1
+        }
+        b += 1
+    }
+    if len(out.dbg_vars) > 0 {
+        var remapped_dbg List[ir.KirDbgVar] = []
+        var dvi = 0
+        while dvi < len(out.dbg_vars) {
+            let dv = out.dbg_vars[dvi]
+            let ov = dv.val_id as Int
+            if ov >= 0 && ov < ni && (remap[ov] as Int) >= 0 {
+                remapped_dbg.push(ir.KirDbgVar {
+                        name = dv.name,
+                        ty = dv.ty,
+                        val_id = remap[ov],
+                        is_param = dv.is_param,
+                        line = dv.line,
+                })
+            }
+            dvi += 1
+        }
+        out.dbg_vars = remapped_dbg
+    }
+    out
 }
 
 pure fn inline_func(
@@ -266,16 +358,16 @@ pure fn inline_func(
         return Ok((f, false))
     }
 
-    var has_ret_val List[Bool] = []
+    var last_rv_of_call List[Int32] = []
     if has_any_ret_val {
-        has_ret_val = List.filled(ni, false)
+        last_rv_of_call = List.filled(ni, -1i32)
         var si = 0
         while si < ni {
             let ins = f.insts[si]
             if ((ins.op_flags as Int) & 65535) == ir.OP_RET_VAL {
                 let cid = ins.arg0 as Int
-                if cid >= 0 && cid < ni {
-                    has_ret_val[cid] = true
+                if cid >= 0 && cid < ni && si > (last_rv_of_call[cid] as Int) {
+                    last_rv_of_call[cid] = si as Int32
                 }
             }
             si += 1
@@ -292,8 +384,15 @@ pure fn inline_func(
     let before_inlined = stats.inlined_calls
     var out_f = ir.KirFunc.new_like(f)
     var vmap = List.filled(ni, -1i32)
+    // Flat side table for inlined multi-return calls: `inlined_rv_start[call_sid]` -> slice in `inlined_rv_pool`
+    var inlined_rv_start = if has_any_ret_val { List.filled(ni, -1i32) } else { [] }
+    var inlined_rv_count = if has_any_ret_val { List.filled(ni, 0i32) } else { [] }
+    var inlined_rv_pool List[Int32] = []
     var caller_bb_entry = List.filled(nb, 0i32)
     var caller_term_idxs List[Int32] = []
+    var has_non_entry_slots = false
+    var hoisted_slot_cnt = 0
+    var hoisted_slot_bytes = 0
     // Per-caller growth budget: hot small functions get generous headroom while huge dispatchers
     // are capped to prevent quadratic `-O2` code bloat across 800+ function modules!
     let caller_add_budget = if ni <= 64 {
@@ -326,10 +425,27 @@ pure fn inline_func(
             k += 1
         }
 
+        var pending_rv_end = -1
         while k < b_cnt {
             let sid = b_st + k
             let inst = f.insts[sid]
             let op = ((inst.op_flags as Int) & 65535)
+
+            // If this `OP_RET_VAL` projects from an inlined multi-return call, resolve directly to its SSA value!
+            if op == ir.OP_RET_VAL && has_any_ret_val {
+                let c_sid = inst.arg0 as Int
+                let r_idx = (((inst.ty_extra as Int) >> 16) & 65535)
+                if c_sid >= 0 && c_sid < ni && (inlined_rv_start[c_sid] as Int) >= 0 {
+                    let r_st = inlined_rv_start[c_sid] as Int
+                    let r_cn = inlined_rv_count[c_sid] as Int
+                    if r_idx >= 0 && r_idx < r_cn {
+                        vmap[sid] = inlined_rv_pool[r_st + r_idx]
+                        k += 1
+                        continue
+                    }
+                }
+            }
+
             var can_inline = false
             var can_inline_tail = false
             var callee_id = -1
@@ -381,13 +497,17 @@ pure fn inline_func(
                         || is_const_bonus
                         || is_hot_edge
                         || is_loop_bonus
+                    let c_slots = meta.fn_slot_cnt[callee_id] as Int
+                    let c_sbytes = meta.fn_slot_bytes[callee_id] as Int
+                    let slots_ok = hoisted_slot_cnt + c_slots <= 16 && hoisted_slot_bytes + c_sbytes <= 1024
                     if callee_ok
+                        && slots_ok
                         && a1 == (meta.fn_param_cnt[callee_id] as Int)
                         && added_insts + callee_sz <= eff_budget
                         && len(out_f.insts) + callee_sz <= max_caller_out
                     {
                         if op == ir.OP_CALL {
-                            let has_rv = has_any_ret_val && has_ret_val[sid]
+                            let splits_pending_rv = (meta.fn_nb[callee_id] as Int) > 1 && sid < pending_rv_end
                             // Register-pressure guard: avoid duplicating general non-leaf multi-block callees into
                             // already-large callers (`ni > 180`), while allowing compact `cc(fast)` fast-path
                             // microkernels (`<= 36` insts) whose cold slow-path call replaces the call site itself!
@@ -400,9 +520,11 @@ pure fn inline_func(
                                 && !is_fast_mk
                                 && !small_const_helper
                                 && !meta.fn_is_leaf[callee_id]
-                            can_inline = !has_rv && !nonleaf_mb_bloat
+                            can_inline = !splits_pending_rv && !nonleaf_mb_bloat
                         } else {
-                            can_inline_tail = (meta.fn_ret_cnt[callee_id] as Int) == len(f.ret_tys)
+                            let splits_pending_rv = (meta.fn_nb[callee_id] as Int) > 1 && sid < pending_rv_end
+                            can_inline_tail = !splits_pending_rv
+                                && (meta.fn_ret_cnt[callee_id] as Int) == len(f.ret_tys)
                         }
                     }
                 }
@@ -411,6 +533,14 @@ pure fn inline_func(
             if can_inline_tail {
                 let callee = m.funcs[callee_id]
                 record_inlined_callee_name(out_f, callee)
+                let c_sc = meta.fn_slot_cnt[callee_id] as Int
+                if c_sc > 0 {
+                    hoisted_slot_cnt += c_sc
+                    hoisted_slot_bytes += meta.fn_slot_bytes[callee_id] as Int
+                    if len(out_f.blocks) > 1 || len(callee.blocks) > 1 {
+                        has_non_entry_slots = true
+                    }
+                }
                 var cargs List[Int32] = []
                 var ai = 0
                 while ai < a1 {
@@ -477,6 +607,14 @@ pure fn inline_func(
             } else if can_inline {
                 let callee = m.funcs[callee_id]
                 record_inlined_callee_name(out_f, callee)
+                let c_sc = meta.fn_slot_cnt[callee_id] as Int
+                if c_sc > 0 {
+                    hoisted_slot_cnt += c_sc
+                    hoisted_slot_bytes += meta.fn_slot_bytes[callee_id] as Int
+                    if len(out_f.blocks) > 1 || len(callee.blocks) > 1 {
+                        has_non_entry_slots = true
+                    }
+                }
                 var cargs List[Int32] = []
                 var ai = 0
                 while ai < a1 {
@@ -487,7 +625,7 @@ pure fn inline_func(
                 var cmap = List.filled(cni, -1i32)
 
                 if len(callee.blocks) == 1 {
-                    // Single-block fast path: zero CFG split!
+                    // Single-block fast path: zero CFG split! Supports 0, 1, and multi-return tuples!
                     var ci = 0
                     while ci < cni {
                         let cinst = callee.insts[ci]
@@ -495,8 +633,20 @@ pure fn inline_func(
                         if cop == ir.OP_PARAM {
                             cmap[ci] = cargs[cinst.arg0 as Int]
                         } else if cop == ir.OP_RET {
-                            if (cinst.arg1 as Int) == 1 {
-                                vmap[sid] = cmap[callee.arg_pool[cinst.arg0 as Int] as Int]
+                            let rcnt = cinst.arg1 as Int
+                            let rp0 = cinst.arg0 as Int
+                            if rcnt >= 1 {
+                                vmap[sid] = cmap[callee.arg_pool[rp0] as Int]
+                                if has_any_ret_val && rcnt >= 2 {
+                                    let pool_st = len(inlined_rv_pool)
+                                    var ri = 0
+                                    while ri < rcnt {
+                                        inlined_rv_pool.push(cmap[callee.arg_pool[rp0 + ri] as Int])
+                                        ri += 1
+                                    }
+                                    inlined_rv_start[sid] = pool_st as Int32
+                                    inlined_rv_count[sid] = rcnt as Int32
+                                }
                             } else {
                                 vmap[sid] = -1i32
                             }
@@ -510,8 +660,8 @@ pure fn inline_func(
                 } else {
                     // Multi-block CFG splicing via Block-Parameter SSA continuation!
                     //   pre_call -> jmp cal_base(cargs...)
-                    //   cal_base .. cal_base + cnb - 1 : remapped callee blocks (OP_RET -> jmp cont_bb(rv))
-                    //   cont_bb([ret_ty]?)             : remaining instructions of caller block `b`
+                    //   cal_base .. cal_base + cnb - 1 : remapped callee blocks (OP_RET -> jmp cont_bb(rv...))
+                    //   cont_bb([ret_tys...])          : remaining instructions of caller block `b`
                     let cnb = len(callee.blocks)
                     let cal_base = len(out_f.blocks)
                     let cont_bb = cal_base + cnb
@@ -546,9 +696,12 @@ pure fn inline_func(
                             let cop = ((cinst.op_flags as Int) & 65535)
                             if cop == ir.OP_RET {
                                 let rcnt = cinst.arg1 as Int
+                                let rp0 = cinst.arg0 as Int
                                 var ret_args List[Int32] = []
-                                if rcnt == 1 {
-                                    ret_args.push(cmap[callee.arg_pool[cinst.arg0 as Int] as Int])
+                                var ri = 0
+                                while ri < rcnt {
+                                    ret_args.push(cmap[callee.arg_pool[rp0 + ri] as Int])
+                                    ri += 1
                                 }
                                 let rps = out_f.push_args(ret_args)
                                 discard out_f.emit6(ir.OP_JMP, 0, ir.TY_VOID, cont_bb, rps, len(ret_args))
@@ -560,15 +713,28 @@ pure fn inline_func(
                         cb += 1
                     }
 
-                    // Continuation block receives call return value (if non-void) as its block parameter!
+                    // Continuation block receives all call return values (0, 1, or N-tuple) as block params!
                     var cont_ptys List[Int32] = []
-                    if len(callee.ret_tys) == 1 {
-                        cont_ptys.push(callee.ret_tys[0])
+                    let nrets = len(callee.ret_tys)
+                    var rti = 0
+                    while rti < nrets {
+                        cont_ptys.push(callee.ret_tys[rti])
+                        rti += 1
                     }
                     let cont_base = len(out_f.insts)
                     discard out_f.add_block(cont_ptys)
-                    if len(callee.ret_tys) == 1 {
+                    if nrets >= 1 {
                         vmap[sid] = cont_base as Int32
+                        if has_any_ret_val && nrets >= 2 {
+                            let pool_st = len(inlined_rv_pool)
+                            var ri2 = 0
+                            while ri2 < nrets {
+                                inlined_rv_pool.push((cont_base + ri2) as Int32)
+                                ri2 += 1
+                            }
+                            inlined_rv_start[sid] = pool_st as Int32
+                            inlined_rv_count[sid] = nrets as Int32
+                        }
                     } else {
                         vmap[sid] = -1i32
                     }
@@ -577,6 +743,12 @@ pure fn inline_func(
                     added_insts += cni
                 }
             } else {
+                if op == ir.OP_CALL && has_any_ret_val {
+                    let lrv = last_rv_of_call[sid] as Int
+                    if lrv > pending_rv_end {
+                        pending_rv_end = lrv
+                    }
+                }
                 let emitted_id = clone_inst_remapped(out_f, f, sid, vmap, 0)?
                 vmap[sid] = emitted_id
                 if op == ir.OP_JMP || op == ir.OP_BR || op == ir.OP_SWITCH || op == ir.OP_INVOKE {
@@ -635,6 +807,9 @@ pure fn inline_func(
         ti += 1
     }
 
+    if has_non_entry_slots {
+        out_f = hoist_non_entry_stack_slots(out_f)
+    }
     stats.after_insts += len(out_f.insts)
     Ok((out_f, true))
 }
@@ -658,6 +833,8 @@ pure fn inline_pass_once(
     var fn_nb = List.filled(nf, 0i32)
     var fn_param_cnt = List.filled(nf, 0i32)
     var fn_ret_cnt = List.filled(nf, 0i32)
+    var fn_slot_cnt = List.filled(nf, 0i32)
+    var fn_slot_bytes = List.filled(nf, 0i32)
     var fn_is_fast_mk = List.filled(nf, false)
     var fn_is_tiny = List.filled(nf, false)
     var fn_is_sm_leaf = List.filled(nf, false)
@@ -679,11 +856,17 @@ pure fn inline_pass_once(
             var is_leaf = true
             var has_eh = f.personality_sym.len() > 0
             var calls_rt = false
+            var sc_cnt = 0
+            var sc_bytes = 0
             var k = 0
             while k < ni {
                 let ins = f.insts[k]
                 let iop = ((ins.op_flags as Int) & 65535)
-                if iop == ir.OP_CALL || iop == ir.OP_TAILCALL {
+                if iop == ir.OP_STACK_SLOT {
+                    sc_cnt += 1
+                    let ssz = ins.arg0 as Int
+                    if ssz > 0 { sc_bytes += ssz }
+                } else if iop == ir.OP_CALL || iop == ir.OP_TAILCALL {
                     if iop == ir.OP_CALL { is_leaf = false }
                     let cid = (((ins.ty_extra as Int) >> 16) & 65535)
                     if cid >= 0 && cid < nf {
@@ -711,6 +894,8 @@ pure fn inline_pass_once(
             fn_is_leaf[i] = is_leaf
             fn_has_eh[i] = has_eh
             fn_calls_rt[i] = calls_rt
+            fn_slot_cnt[i] = sc_cnt as Int32
+            fn_slot_bytes[i] = sc_bytes as Int32
             fn_is_sm_leaf[i] = is_leaf && nb <= 4 && ni <= 36
             fn_eff_cost[i] = callee_effective_cost(f) as Int32
         } else {
@@ -781,6 +966,8 @@ pure fn inline_pass_once(
         fn_nb = fn_nb,
         fn_param_cnt = fn_param_cnt,
         fn_ret_cnt = fn_ret_cnt,
+        fn_slot_cnt = fn_slot_cnt,
+        fn_slot_bytes = fn_slot_bytes,
         fn_is_fast_mk = fn_is_fast_mk,
         fn_is_tiny = fn_is_tiny,
         fn_is_sm_leaf = fn_is_sm_leaf,
