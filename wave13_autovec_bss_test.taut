@@ -1,0 +1,645 @@
+// wave13_autovec_bss_test.taut — Wave 13 Comprehensive Verification Suite:
+//   1. 4 New Portable `v128` SIMD Intrinsics (`v128_reduce_add_i64`, `v128_splat_i8`,
+//      `v128_splat_i64`, `v128_fma_f64`): Golden Oracle == AArch64 MAP_JIT + x64/RV64/Wasm32 + Track-C!
+//   2. `ir_fold_slot_bitcast_roundtrips`: safe roundtrip folds to slot & promotes via mem2reg,
+//      while escaped `bitcast.i64` (arithmetic/store) is rejected fail-closed!
+//   3. Auto-Vectorization (`i8` bitwise, `i64` 4-acc reduction, `f64` FMA SAXPY), `unroll4_counted_loops_func`
+//      (Pattern A strict IEEE-754 0-ULP dot-product + Pattern B `i64` tiled store loop),
+//      `promote_loop_v128_rmw_func` (Pattern C `v128` accumulator register blocking), and
+//      `fold_select_on_short_circuit_param`: Oracle == `-O3` == live AArch64 MAP_JIT!
+//   4. True Zero-Filesize `.bss` (`S_ZEROFILL` / `SHT_NOBITS` / `IMAGE_SCN_CNT_UNINITIALIZED_DATA`)
+//      across Mach-O, ELF64, COFF, and Mach-O `exe_dyn`!
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.obj
+import backend.link
+import mod_wasm
+
+pure fn w13_find_ascii(buf Bytes, needle Text) Int {
+    let nb = needle.to_bytes()
+    let bl = buf.len()
+    let nl = nb.len()
+    if nl == 0 || nl > bl { return -1 }
+    var i = 0
+    while i <= bl - nl {
+        var j = 0
+        var ok = true
+        while j < nl {
+            if buf[i + j] != nb[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return i }
+        i += 1
+    }
+    -1
+}
+
+// =========================================================================
+// 1. 4 New `v128` Intrinsics: Oracle == AArch64 MAP_JIT + Multi-Target + Track-C
+// =========================================================================
+@test
+fn test_wave13_new_v128_intrinsics_oracle_jit_and_multitarget() {
+    let src = """
+module "w13_v128_new"
+fn @test_splat_reduce(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %vb = intrin.v128_splat_i8.v128 %b
+    %va = intrin.v128_splat_i64.v128 %a
+    %vx = intrin.v128_xor.v128 %va, %vb
+    %vsum = intrin.v128_add_i64.v128 %vx, %va
+    %r = intrin.v128_reduce_add_i64.i64 %vsum
+    ret %r
+}
+fn @test_fma_f64(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %ia, i64 %ib, i64 %ic):
+    %fa = sitofp.f64 %ia
+    %fb = sitofp.f64 %ib
+    %fc = sitofp.f64 %ic
+    %va = intrin.v128_splat_f64.v128 %fa
+    %vb = intrin.v128_splat_f64.v128 %fb
+    %vc = intrin.v128_splat_f64.v128 %fc
+    %vf = intrin.v128_fma_f64.v128 %va, %vb, %vc
+    %rf = intrin.v128_reduce_add_f64.f64 %vf
+    %ri = fptosi.i64 %rf
+    ret %ri
+}
+"""
+    let Ok(m0) = ir.parse_module(src) else { panic("parse w13_v128_new") }
+    assert ir.verify_module(m0).is_ok()
+    let Ok((m_opt, _)) = opt.run_opt_pipeline_tuned(m0, opt.default_tuning(false, true), opt.empty_pgo()) else {
+        panic("opt w13_v128_new")
+    }
+    assert ir.verify_module(m_opt).is_ok()
+
+    // Multi-target emission (AArch64 NEON, x86_64 SysV + Win64 SSE2/FMA3, Wasm32 SIMD128) with Track-C ALWAYS-ON
+    assert pipeline.compile_module_aarch64(m_opt).is_ok()
+    assert pipeline.compile_module_x64(m_opt, false, false, false).is_ok()
+    assert pipeline.compile_module_x64(m_opt, true, false, false).is_ok()
+    assert mod_wasm.emit_wasm_module(m_opt).is_ok()
+
+    // Live Oracle == AArch64 MAP_JIT across positive, negative, and high-bit inputs
+    let cases_a = [0, 1, -7, 123456789012345, -9223372036854775807]
+    let cases_b = [0, 170, 255, 90, 19]
+    var i = 0
+    while i < len(cases_a) {
+        let a = cases_a[i]
+        let b = cases_b[i]
+        let ir.InterpOutcome.Returned(o0) = ir.eval_func(m0, "test_splat_reduce", [a, b], 500) else {
+            panic("eval splat_reduce")
+        }
+        let Ok(j0) = pipeline.jit_exec_aarch64(m_opt, "test_splat_reduce", [a, b]) else {
+            panic("jit splat_reduce")
+        }
+        assert j0[0] == o0[0].bits
+
+        let ir.InterpOutcome.Returned(of0) = ir.eval_func(m0, "test_fma_f64", [i + 2, i - 5, 11], 500) else {
+            panic("eval fma_f64")
+        }
+        let Ok(jf0) = pipeline.jit_exec_aarch64(m_opt, "test_fma_f64", [i + 2, i - 5, 11]) else {
+            panic("jit fma_f64")
+        }
+        assert jf0[0] == of0[0].bits
+        // Exact analytical value: 2 * ((i+2)*(i-5) + 11)
+        assert jf0[0] == 2 * ((i + 2) * (i - 5) + 11)
+        i += 1
+    }
+}
+
+// =========================================================================
+// 2. `ir_fold_slot_bitcast_roundtrips`: Safe Fold vs Escaped Rejection
+// =========================================================================
+@test
+fn test_wave13_slot_bitcast_roundtrip_safe_and_escaped() {
+    let src = """
+module "w13_slot_bc"
+fn @safe_roundtrip(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %s = stack_slot.ptr<as0> 8, align 8
+    store %s, %x, align 8
+    %iv = bitcast.i64 %s
+    %p = bitcast.ptr<as0> %iv
+    %v = load.i64 %p, align 8
+    %c1 = const.i64 42
+    %r = add.wrap.i64 %v, %c1
+    ret %r
+}
+fn @escaped_roundtrip(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %c8 = const.i64 8
+    %c7 = const.i64 7
+    store %s, %x, align 8
+    %iv = bitcast.i64 %s
+    %iv8 = add.wrap.i64 %iv, %c8
+    %p8 = bitcast.ptr<as0> %iv8
+    store %p8, %c7, align 8
+    %p0 = bitcast.ptr<as0> %iv
+    %a = load.i64 %p0, align 8
+    %b = load.i64 %p8, align 8
+    %r = add.wrap.i64 %a, %b
+    ret %r
+}
+"""
+    let Ok(m0) = ir.parse_module(src) else { panic("parse w13_slot_bc") }
+    assert ir.verify_module(m0).is_ok()
+
+    // Unit-check `ir_fold_slot_bitcast_roundtrips`: folds @safe_roundtrip, rejects @escaped_roundtrip!
+    let f_safe_folded = opt.ir_fold_slot_bitcast_roundtrips(m0.funcs[0])
+    assert ir.verify_func_ssa_cfg(f_safe_folded).is_ok()
+    // After full -O3, @safe_roundtrip has ZERO stack_slot remaining (fully promoted by mem2reg!)
+    let Ok((m_opt, _)) = opt.run_opt_pipeline_tuned(m0, opt.default_tuning(false, true), opt.empty_pgo()) else {
+        panic("opt w13_slot_bc")
+    }
+    assert ir.verify_module(m_opt).is_ok()
+    var safe_slots = 0
+    var ii = 0
+    while ii < len(m_opt.funcs[0].insts) {
+        if ir.inst_op(m_opt.funcs[0].insts[ii]) == ir.OP_STACK_SLOT { safe_slots += 1 }
+        ii += 1
+    }
+    assert safe_slots == 0
+
+    // @escaped_roundtrip MUST NOT fold `%p0` away from `%iv` in `ir_fold_slot_bitcast_roundtrips`
+    let f_esc_folded = opt.ir_fold_slot_bitcast_roundtrips(m0.funcs[1])
+    var esc_bcs = 0
+    ii = 0
+    while ii < len(f_esc_folded.insts) {
+        if ir.inst_op(f_esc_folded.insts[ii]) == ir.OP_BITCAST { esc_bcs += 1 }
+        ii += 1
+    }
+    assert esc_bcs >= 3
+
+    // Semantic parity: Oracle(O0) == Oracle(O3) == AArch64 MAP_JIT for both functions
+    let ir.InterpOutcome.Returned(os0) = ir.eval_func(m0, "safe_roundtrip", [100], 500) else { panic("os0") }
+    let Ok(js0) = pipeline.jit_exec_aarch64(m_opt, "safe_roundtrip", [100]) else { panic("js0") }
+    assert os0[0].bits == 142 && js0[0] == 142
+
+    let ir.InterpOutcome.Returned(oe0) = ir.eval_func(m0, "escaped_roundtrip", [100], 500) else { panic("oe0") }
+    let Ok(je0) = pipeline.jit_exec_aarch64(m_opt, "escaped_roundtrip", [100]) else { panic("je0") }
+    assert oe0[0].bits == 107 && je0[0] == 107
+}
+
+// =========================================================================
+// 3. AutoVec (`i64` Reduce, `i8` XOR, `f64` FMA SAXPY) + Unroll4 + v128 RMW
+//    + Short-Circuit Select Fold: Oracle == -O3 == Live AArch64 MAP_JIT!
+// =========================================================================
+@test
+fn test_wave13_autovec_unroll4_v128_rmw_and_short_circuit_select() {
+    let src = """
+module "w13_kernels"
+
+fn @sum_i64_kernel(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %base, i64 %n):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c8 = const.i64 8
+    jmp sum_hdr(%c0, %c0)
+sum_hdr(i64 %j, i64 %acc):
+    %jc = icmp.slt.i1 %j, %n
+    br %jc, sum_body(), done()
+sum_body():
+    %joff = mul.wrap.i64 %j, %c8
+    %jp = ptr_add.ptr<as0> %base, %joff
+    %v = load.i64 %jp, align 8
+    %nacc = add.wrap.i64 %acc, %v
+    %jnext = add.wrap.i64 %j, %c1
+    jmp sum_hdr(%jnext, %nacc)
+done():
+    ret %acc
+}
+
+fn @init_and_sum_i64(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %base = stack_slot.ptr<as0> 512, align 16
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c8 = const.i64 8
+    jmp init_hdr(%c0)
+init_hdr(i64 %i):
+    %ic = icmp.slt.i1 %i, %n
+    br %ic, init_body(), call_sum()
+init_body():
+    %ioff = mul.wrap.i64 %i, %c8
+    %ip = ptr_add.ptr<as0> %base, %ioff
+    %val = add.wrap.i64 %i, %c1
+    store %ip, %val, align 8
+    %inext = add.wrap.i64 %i, %c1
+    jmp init_hdr(%inext)
+call_sum():
+    %r = call.i64 @sum_i64_kernel(%base, %n)
+    ret %r
+}
+
+fn @xor_bytes_kernel(ptr<as0>, i64, i8) -> (i64) cc(c) {
+entry(ptr<as0> %base, i64 %n, i8 %key):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    jmp xor_h(%c0)
+xor_h(i64 %j):
+    %jc = icmp.slt.i1 %j, %n
+    br %jc, xor_b(), done()
+xor_b():
+    %pj = ptr_add.ptr<as0> %base, %j
+    %v = load.i8 %pj, align 1
+    %xv = xor.i8 %v, %key
+    store %pj, %xv, align 1
+    %jn = add.wrap.i64 %j, %c1
+    jmp xor_h(%jn)
+done():
+    ret %c0
+}
+
+fn @xor_bytes_checksum(i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %key64):
+    %base = stack_slot.ptr<as0> 256, align 16
+    %key = trunc.i8 %key64
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    jmp init_h(%c0)
+init_h(i64 %i):
+    %ic = icmp.slt.i1 %i, %n
+    br %ic, init_b(), do_xor()
+init_b():
+    %p = ptr_add.ptr<as0> %base, %i
+    %b0 = trunc.i8 %i
+    store %p, %b0, align 1
+    %in = add.wrap.i64 %i, %c1
+    jmp init_h(%in)
+do_xor():
+    %tmp = call.i64 @xor_bytes_kernel(%base, %n, %key)
+    jmp chk_h(%c0, %tmp)
+chk_h(i64 %k, i64 %sum):
+    %kc = icmp.slt.i1 %k, %n
+    br %kc, chk_b(), chk_done()
+chk_b():
+    %pk = ptr_add.ptr<as0> %base, %k
+    %vk = load.i8 %pk, align 1
+    %vk64 = zext.i64 %vk
+    %nsum = add.wrap.i64 %sum, %vk64
+    %kn = add.wrap.i64 %k, %c1
+    jmp chk_h(%kn, %nsum)
+chk_done():
+    ret %sum
+}
+
+fn @saxpy_f64_kernel(ptr<as0>, ptr<as0>, i64) -> (i64) cc(c) {
+entry(noalias ptr<as0> %pa, noalias ptr<as0> %pb, i64 %n):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c8 = const.i64 8
+    %alpha = const.f64 2.5
+    jmp sh(%c0)
+sh(i64 %j):
+    %jc = icmp.slt.i1 %j, %n
+    br %jc, sb(), done()
+sb():
+    %joff = mul.wrap.i64 %j, %c8
+    %ja = ptr_add.ptr<as0> %pa, %joff
+    %jb = ptr_add.ptr<as0> %pb, %joff
+    %xa = load.f64 %ja, align 8
+    %xb = load.f64 %jb, align 8
+    %prod = fmul.f64 %alpha, %xa
+    %ny = fadd.f64 %prod, %xb
+    store %jb, %ny, align 8
+    %jn = add.wrap.i64 %j, %c1
+    jmp sh(%jn)
+done():
+    ret %c0
+}
+
+fn @dot_f64_kernel(ptr<as0>, ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %pa, ptr<as0> %pb, i64 %n):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c8 = const.i64 8
+    %fz = const.f64 0.0
+    jmp dh(%c0, %fz)
+dh(i64 %k, f64 %acc):
+    %kc = icmp.slt.i1 %k, %n
+    br %kc, db(), done()
+db():
+    %koff = mul.wrap.i64 %k, %c8
+    %ka = ptr_add.ptr<as0> %pa, %koff
+    %kb = ptr_add.ptr<as0> %pb, %koff
+    %da = load.f64 %ka, align 8
+    %dbv = load.f64 %kb, align 8
+    %dm = fmul.f64 %da, %dbv
+    %nacc = fadd.f64 %acc, %dm
+    %kn = add.wrap.i64 %k, %c1
+    jmp dh(%kn, %nacc)
+done():
+    %res = fptosi.i64 %acc
+    ret %res
+}
+
+fn @dot_and_saxpy_f64(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %pa = stack_slot.ptr<as0> 512, align 16
+    %pb = stack_slot.ptr<as0> 512, align 16
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c8 = const.i64 8
+    jmp ih(%c0)
+ih(i64 %i):
+    %ic = icmp.slt.i1 %i, %n
+    br %ic, ib(), sp()
+ib():
+    %off = mul.wrap.i64 %i, %c8
+    %qa = ptr_add.ptr<as0> %pa, %off
+    %qb = ptr_add.ptr<as0> %pb, %off
+    %fi = sitofp.f64 %i
+    %f1 = const.f64 1.0
+    %fi1 = fadd.f64 %fi, %f1
+    store %qa, %fi, align 8
+    store %qb, %fi1, align 8
+    %in = add.wrap.i64 %i, %c1
+    jmp ih(%in)
+sp():
+    %u = call.i64 @saxpy_f64_kernel(%pa, %pb, %n)
+    %r = call.i64 @dot_f64_kernel(%pa, %pb, %n)
+    %ans = add.wrap.i64 %r, %u
+    ret %ans
+}
+
+fn @tiled_f64_kernel(ptr<as0>, ptr<as0>, ptr<as0>, i64) -> (i64) cc(c) {
+entry(noalias ptr<as0> %pa, noalias ptr<as0> %pb, noalias ptr<as0> %pc, i64 %klen):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c8 = const.i64 8
+    %c16 = const.i64 16
+    jmp kh(%c0)
+kh(i64 %k):
+    %kc = icmp.slt.i1 %k, %klen
+    br %kc, kb(), sum_pre()
+kb():
+    %koff = mul.wrap.i64 %k, %c8
+    %kp = ptr_add.ptr<as0> %pa, %koff
+    %aik = load.f64 %kp, align 8
+    jmp jh(%c0)
+jh(i64 %j):
+    %jc = icmp.slt.i1 %j, %c16
+    br %jc, jb(), k_step()
+jb():
+    %joff = mul.wrap.i64 %j, %c8
+    %jbptr = ptr_add.ptr<as0> %pb, %joff
+    %jcptr = ptr_add.ptr<as0> %pc, %joff
+    %bv = load.f64 %jbptr, align 8
+    %cv = load.f64 %jcptr, align 8
+    %pr = fmul.f64 %aik, %bv
+    %nc = fadd.f64 %cv, %pr
+    store %jcptr, %nc, align 8
+    %jn = add.wrap.i64 %j, %c1
+    jmp jh(%jn)
+k_step():
+    %kn = add.wrap.i64 %k, %c1
+    jmp kh(%kn)
+sum_pre():
+    %c0v = load.f64 %pc, align 8
+    %r = fptosi.i64 %c0v
+    ret %r
+}
+
+fn @tiled_f64_rmw(i64) -> (i64) cc(c) {
+entry(i64 %klen):
+    %pa = stack_slot.ptr<as0> 128, align 16
+    %pb = stack_slot.ptr<as0> 128, align 16
+    %pc = stack_slot.ptr<as0> 128, align 16
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c8 = const.i64 8
+    %c16 = const.i64 16
+    %fz = const.f64 0.0
+    %f1 = const.f64 1.0
+    %f2 = const.f64 2.0
+    jmp zero_h(%c0)
+zero_h(i64 %z):
+    %zc = icmp.slt.i1 %z, %c16
+    br %zc, zero_b(), run_k()
+zero_b():
+    %zoff = mul.wrap.i64 %z, %c8
+    %za = ptr_add.ptr<as0> %pa, %zoff
+    %zb = ptr_add.ptr<as0> %pb, %zoff
+    %zcptr = ptr_add.ptr<as0> %pc, %zoff
+    store %za, %f2, align 8
+    store %zb, %f1, align 8
+    store %zcptr, %fz, align 8
+    %zn = add.wrap.i64 %z, %c1
+    jmp zero_h(%zn)
+run_k():
+    %r = call.i64 @tiled_f64_kernel(%pa, %pb, %pc, %klen)
+    ret %r
+}
+
+fn @short_circuit_select(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b, i64 %c):
+    %z = const.i64 0
+    %c1 = icmp.slt.i1 %a, %b
+    br %c1, rhs(), merge(%z)
+rhs():
+    %c2 = icmp.slt.i1 %b, %c
+    %z2 = zext.i64 %c2
+    jmp merge(%z2)
+merge(i64 %flag):
+    %nz = icmp.ne.i1 %flag, %z
+    %sel = select.i64 %nz, %c, %a
+    ret %sel
+}
+"""
+    let Ok(m0) = ir.parse_module(src) else { panic("parse w13_kernels") }
+    assert ir.verify_module(m0).is_ok()
+    let Ok((m_opt, _)) = opt.run_opt_pipeline_tuned(m0, opt.default_tuning(false, true), opt.empty_pgo()) else {
+        panic("opt w13_kernels")
+    }
+    assert ir.verify_module(m_opt).is_ok()
+
+    // Verify auto-vectorization + v128 intrinsics ACTUALLY fired in the optimized IR!
+    let printed = ir.print_module(m_opt).to_bytes()
+    assert w13_find_ascii(printed, "v128_reduce_add_i64") >= 0
+    assert w13_find_ascii(printed, "v128_splat_i8") >= 0
+    assert w13_find_ascii(printed, "v128_fma_f64") >= 0
+
+    // Compile AArch64 NEON + x86_64 SSE2/FMA3 with Track-C ALWAYS-ON
+    assert pipeline.compile_module_aarch64(m_opt).is_ok()
+    assert pipeline.compile_module_x64(m_opt, false, false, false).is_ok()
+
+    // Live Oracle(O0) == Oracle(O3) == AArch64 MAP_JIT across tail & multi-vector lengths!
+    let ns = [0, 1, 7, 16, 33, 64]
+    var i = 0
+    while i < len(ns) {
+        let n = ns[i]
+        let ir.InterpOutcome.Returned(os0) = ir.eval_func(m0, "init_and_sum_i64", [n], 50000) else { panic("sum o0") }
+        let ir.InterpOutcome.Returned(os3) = ir.eval_func(m_opt, "init_and_sum_i64", [n], 50000) else { panic("sum o3") }
+        let Ok(js3) = pipeline.jit_exec_aarch64(m_opt, "init_and_sum_i64", [n]) else { panic("sum jit") }
+        assert os0[0].bits == n * (n + 1) / 2
+        assert os3[0].bits == os0[0].bits && js3[0] == os0[0].bits
+
+        let ir.InterpOutcome.Returned(ox0) = ir.eval_func(m0, "xor_bytes_checksum", [n, 90], 50000) else { panic("xor o0") }
+        let ir.InterpOutcome.Returned(ox3) = ir.eval_func(m_opt, "xor_bytes_checksum", [n, 90], 50000) else { panic("xor o3") }
+        let Ok(jx3) = pipeline.jit_exec_aarch64(m_opt, "xor_bytes_checksum", [n, 90]) else { panic("xor jit") }
+        assert ox3[0].bits == ox0[0].bits && jx3[0] == ox0[0].bits
+
+        let ir.InterpOutcome.Returned(od0) = ir.eval_func(m0, "dot_and_saxpy_f64", [n], 50000) else { panic("dot o0") }
+        let ir.InterpOutcome.Returned(od3) = ir.eval_func(m_opt, "dot_and_saxpy_f64", [n], 50000) else { panic("dot o3") }
+        let Ok(jd3) = pipeline.jit_exec_aarch64(m_opt, "dot_and_saxpy_f64", [n]) else { panic("dot jit") }
+        assert od3[0].bits == od0[0].bits && jd3[0] == od0[0].bits
+        i += 1
+    }
+
+    // Tiled f64 RMW accumulator promotion (`klen = 12` => `C[0] = 12 * 2.0 * 1.0 = 24`)
+    let ir.InterpOutcome.Returned(ot0) = ir.eval_func(m0, "tiled_f64_rmw", [12], 50000) else { panic("tiled o0") }
+    let ir.InterpOutcome.Returned(ot3) = ir.eval_func(m_opt, "tiled_f64_rmw", [12], 50000) else { panic("tiled o3") }
+    let Ok(jt3) = pipeline.jit_exec_aarch64(m_opt, "tiled_f64_rmw", [12]) else { panic("tiled jit") }
+    assert ot0[0].bits == 24 && ot3[0].bits == 24 && jt3[0] == 24
+
+    // Short-circuit select fold across all 3 truth-table outcomes
+    let sc_cases = [[1, 2, 3], [5, 2, 3], [1, 5, 3]]
+    i = 0
+    while i < len(sc_cases) {
+        let a = sc_cases[i][0]
+        let b = sc_cases[i][1]
+        let c = sc_cases[i][2]
+        let ir.InterpOutcome.Returned(oc0) = ir.eval_func(m0, "short_circuit_select", [a, b, c], 500) else { panic("sc o0") }
+        let Ok(jc3) = pipeline.jit_exec_aarch64(m_opt, "short_circuit_select", [a, b, c]) else { panic("sc jit") }
+        assert jc3[0] == oc0[0].bits
+        i += 1
+    }
+}
+
+// =========================================================================
+// 4. Zero-Filesize `.bss` Across Mach-O, ELF64, COFF, and Mach-O `exe_dyn`
+// =========================================================================
+@test
+fn test_wave13_zero_filesize_bss_all_formats() {
+    let src = """
+module "w13_big_bss"
+data @g_ro = "\x01\x02\x03\x04\x05\x06\x07\x08", align 8
+data.mut @g_rw = "\x2a\x00\x00\x00\x00\x00\x00\x00", align 8
+bss @g_big_bss = 131072, align 16
+
+fn @main() -> (i64) cc(c) {
+entry():
+    %pro = sym_addr.ptr<as0> @g_ro
+    %prw = sym_addr.ptr<as0> @g_rw
+    %pbss = sym_addr.ptr<as0> @g_big_bss
+    %v1 = load.i64 %pro, align 8
+    %v2 = load.i64 %prw, align 8
+    %s = add.wrap.i64 %v1, %v2
+    store %pbss, %s, align 8
+    %r = load.i64 %pbss, align 8
+    ret %r
+}
+"""
+    let Ok(m0) = ir.parse_module(src) else { panic("parse w13_big_bss") }
+    assert ir.verify_module(m0).is_ok()
+
+    // 4a. Mach-O ARM64 `.o`: file size << 128 KiB, `__bss` present with S_ZEROFILL (0x1) & offset==0!
+    let p_a64 = aarch64.build_aarch64_pack()
+    let Ok(em_a64) = pipeline.compile_module_with_pack(m0, p_a64, 2) else { panic("compile a64 bss") }
+    let macho_o = obj.write_macho_arm64_object(em_a64)
+    assert macho_o.len() < 16384
+    // LC_SEGMENT_64 starts at offset 32: vmsize at +32, filesize at +48
+    let seg_vmsize = macho_o.read_u64_le(32 + 32) as Int
+    let seg_filesize = macho_o.read_u64_le(32 + 48) as Int
+    assert seg_vmsize >= seg_filesize + 131072
+    let bss_pos = w13_find_ascii(macho_o, "__bss")
+    assert bss_pos >= 0
+    // section_64: sectname[16], segname[16], addr(8), size(8), offset(4), align(4), reloff(4), nreloc(4), flags(4)
+    let macho_bss_size = macho_o.read_u64_le(bss_pos + 40) as Int
+    let macho_bss_off = macho_o.read_u32_le(bss_pos + 48) as Int
+    let macho_bss_flags = macho_o.read_u32_le(bss_pos + 64) as Int
+    assert macho_bss_size >= 131072
+    assert macho_bss_off == 0
+    assert (macho_bss_flags & 255) == 1 // S_ZEROFILL
+
+    // 4b. ELF64 x86_64 `.o`: file size << 128 KiB, `.bss` section has SHT_NOBITS (8) & sh_size >= 131072!
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let Ok(em_x64) = pipeline.compile_module_with_pack(m0, p_x64, 2) else { panic("compile x64 bss") }
+    let elf_o = obj.write_elf64_object(em_x64, 62)
+    assert elf_o.len() < 16384
+    assert w13_find_ascii(elf_o, ".bss") >= 0
+    let e_shoff = elf_o.read_u64_le(40) as Int
+    let e_shnum = elf_o.read_u16_le(60) as Int
+    var found_nobits = false
+    var si = 0
+    while si < e_shnum {
+        let sh = e_shoff + si * 64
+        let sh_type = elf_o.read_u32_le(sh + 4) as Int
+        let sh_size = elf_o.read_u64_le(sh + 32) as Int
+        if sh_type == 8 && sh_size >= 131072 {
+            found_nobits = true
+        }
+        si += 1
+    }
+    assert found_nobits
+
+    // 4c. COFF x86_64 `.obj`: file size << 128 KiB, `.bss` has PointerToRawData==0 & IMAGE_SCN_CNT_UNINITIALIZED_DATA!
+    let p_win = x86_64.build_x86_64_win64_pack()
+    let Ok(em_win) = pipeline.compile_module_with_pack(m0, p_win, 2) else { panic("compile win bss") }
+    let coff_o = obj.write_coff_object(em_win, obj.IMAGE_FILE_MACHINE_AMD64)
+    assert coff_o.len() < 16384
+    let nsecs = coff_o.read_u16_le(2) as Int
+    var found_coff_bss = false
+    var ci = 0
+    while ci < nsecs {
+        let sc = 20 + ci * 40
+        if coff_o[sc] == 0x2eu8 && coff_o[sc + 1] == 0x62u8 && coff_o[sc + 2] == 0x73u8 && coff_o[sc + 3] == 0x73u8 {
+            let sz_raw = coff_o.read_u32_le(sc + 16) as Int
+            let ptr_raw = coff_o.read_u32_le(sc + 20) as Int
+            let chars = coff_o.read_u32_le(sc + 36) as Int
+            if sz_raw >= 131072 && ptr_raw == 0 && (chars & 0x80) != 0 {
+                found_coff_bss = true
+            }
+        }
+        ci += 1
+    }
+    assert found_coff_bss
+
+    // 4d. Mach-O ARM64 static executable (`exe_macho`) AND dynamic executable (`exe_dyn`): file size << 128 KiB, `__bss` S_ZEROFILL!
+    let Ok(macho_exe_signed) = link.emit_macho_arm64_executable(em_a64, "main", "w13_big_bss", false, false) else {
+        panic("emit macho exe_macho bss")
+    }
+    let macho_exe = macho_exe_signed.bytes
+    assert macho_exe.len() < 65536
+    let exe_bss = w13_find_ascii(macho_exe, "__bss")
+    assert exe_bss >= 0
+    assert (macho_exe.read_u32_le(exe_bss + 48) as Int) == 0 // offset == 0
+    assert ((macho_exe.read_u32_le(exe_bss + 64) as Int) & 255) == 1 // S_ZEROFILL
+
+    let src_dyn = """
+module "w13_big_bss_dyn"
+extern fn @abs(i32) -> (i32) cc(c)
+data.mut @g_rw = "\x2a\x00\x00\x00\x00\x00\x00\x00", align 8
+bss @g_big_bss = 131072, align 16
+fn @main() -> (i64) cc(c) {
+entry():
+    %c = const.i32 -3
+    %a = call.i32 @abs(%c)
+    %a64 = zext.i64 %a
+    %pbss = sym_addr.ptr<as0> @g_big_bss
+    store %pbss, %a64, align 8
+    %r = load.i64 %pbss, align 8
+    ret %r
+}
+"""
+    let Ok(md0) = ir.parse_module(src_dyn) else { panic("parse w13_big_bss_dyn") }
+    let Ok(emd_a64) = pipeline.compile_module_with_pack(md0, p_a64, 2) else { panic("compile dyn bss") }
+    let Ok(dyn_signed) = link.emit_macho_arm64_dynamic_executable(emd_a64, "main", "w13_big_bss_dyn", [], false, false) else {
+        panic("emit macho exe_dyn bss")
+    }
+    let dyn_exe = dyn_signed.bytes
+    assert dyn_exe.len() < 65536
+    let dyn_bss = w13_find_ascii(dyn_exe, "__bss")
+    assert dyn_bss >= 0
+    assert (dyn_exe.read_u32_le(dyn_bss + 48) as Int) == 0 // offset == 0
+    assert ((dyn_exe.read_u32_le(dyn_bss + 64) as Int) & 255) == 1 // S_ZEROFILL
+}

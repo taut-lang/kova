@@ -344,6 +344,86 @@ entry(i64 %n):
 }
 """,
     ),
+    (
+        "tv_20_wave13_trunc_ashr_shl_peel",
+        "trunc_peel",
+        "-O3",
+        """module "tv_trunc_peel"
+fn @trunc_peel(i32, i32) -> (i32) cc(c) {
+entry(i32 %a, i32 %b):
+    %sa = sext.i64 %a
+    %sb = sext.i64 %b
+    %sum = add.wrap.i64 %sa, %sb
+    %c32 = const.i64 32
+    %sh = shl.i64 %sum, %c32
+    %as = ashr.i64 %sh, %c32
+    %r = trunc.i32 %as
+    ret %r
+}
+""",
+    ),
+    (
+        "tv_21_wave13_sext_zext_i32_icmp_narrow",
+        "ext_icmp",
+        "-O3",
+        """module "tv_ext_icmp"
+fn @ext_icmp(i32, i32) -> (i64) cc(c) {
+entry(i32 %a, i32 %b):
+    %sa = sext.i64 %a
+    %sb = sext.i64 %b
+    %c1 = icmp.slt.i1 %sa, %sb
+    %za = zext.i64 %a
+    %zb = zext.i64 %b
+    %c2 = icmp.ult.i1 %za, %zb
+    %z1 = zext.i64 %c1
+    %z2 = zext.i64 %c2
+    %r = add.wrap.i64 %z1, %z2
+    ret %r
+}
+""",
+    ),
+    (
+        "tv_22_wave13_slot_bitcast_roundtrip_mem2reg",
+        "slot_bc_rt",
+        "-O3",
+        """module "tv_slot_bc_rt"
+fn @slot_bc_rt(i32) -> (i32) cc(c) {
+entry(i32 %x):
+    %s = stack_slot.ptr<as0> 4, align 4
+    %iv = bitcast.i64 %s
+    %p1 = bitcast.ptr<as0> %iv
+    store %p1, %x, align 4
+    %p2 = bitcast.ptr<as0> %iv
+    %v = load.i32 %p2, align 4
+    %c7 = const.i32 7
+    %r = add.wrap.i32 %v, %c7
+    ret %r
+}
+""",
+    ),
+    (
+        "tv_23_wave13_short_circuit_select_fold",
+        "sc_sel",
+        "-O3",
+        """module "tv_sc_sel"
+fn @sc_sel(i32, i32, i32) -> (i32) cc(c) {
+entry(i32 %a, i32 %b, i32 %c):
+    %c0 = const.i32 0
+    %k1 = icmp.slt.i1 %a, %b
+    %z1 = zext.i64 %k1
+    br %k1, bb1(), bb2(%z1)
+bb1():
+    %k2 = icmp.slt.i1 %b, %c
+    %z2 = zext.i64 %k2
+    jmp bb2(%z2)
+bb2(i64 %flag):
+    %z0 = const.i64 0
+    %nz = icmp.ne.i1 %z0, %flag
+    %res = select.i32 %nz, %c, %a
+    ret %res
+}
+""",
+    ),
 ]
 
 PAIR_TV_CASES = [
