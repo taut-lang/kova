@@ -25,7 +25,7 @@ MODULES = [
     ("verify/rule_prover.taut", 720),
     ("ir/abstract_proofs.taut", 10),
     ("opt/proofs/opt_proofs.taut", 135),
-    ("backend/obj/proofs/obj_proofs.taut", 150),
+    ("backend/obj/proofs/obj_proofs.taut", 175),
     ("backend/runtime/proofs/rt_proofs.taut", 35),
     ("backend/emit/a64/proofs/uxtw_proofs.taut", 110),
     ("mod_wasm/proofs/wasm_proofs.taut", 26),
