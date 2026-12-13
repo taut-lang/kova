@@ -246,6 +246,50 @@ def main() -> int:
         assert "push" not in dis_x and "pop" not in dis_x, f"[elf64-x64] unexpected push/pop in naked fn:\n{dis_x}"
         print("  [PASS] Bare-metal ELF64 x86_64 (.text.boot, .rodata.vec, SHF_GNU_RETAIN, naked nop+retq)")
 
+        # 6. Multi-TU weak bss + strong data.mut live host link & run (Apple ld + ELF ld coalescing!)
+        cc = shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
+        host_tgt = None
+        if sys.platform == "darwin" and os.uname().machine == "arm64":
+            host_tgt = "aarch64"
+        elif sys.platform.startswith("linux") and os.uname().machine in ("x86_64", "amd64"):
+            host_tgt = "x86_64-linux"
+        elif sys.platform.startswith("linux") and os.uname().machine in ("aarch64", "arm64"):
+            host_tgt = "aarch64-linux"
+        if cc and host_tgt:
+            wk_a = os.path.join(tmp, "weak_a.kir")
+            wk_b = os.path.join(tmp, "strong_b.kir")
+            with open(wk_a, "w", encoding="utf-8") as f:
+                f.write(
+                    'module "wk_a"\n'
+                    "weak bss @sep_global = 4, align 4\n"
+                    "fn @read_sep() -> (i32) cc(c) {\n"
+                    "entry():\n"
+                    "    %p = sym_addr.ptr<as0> @sep_global\n"
+                    "    %v = load.i32 %p, align 4\n"
+                    "    ret %v\n"
+                    "}\n"
+                )
+            with open(wk_b, "w", encoding="utf-8") as f:
+                f.write(
+                    'module "wk_b"\n'
+                    'data.mut @sep_global = "*\\x00\\x00\\x00", align 4\n'
+                    "extern fn @read_sep() -> (i32) cc(c)\n"
+                    "fn @main() -> (i32) cc(c) {\n"
+                    "entry():\n"
+                    "    %v = call.i32 @read_sep()\n"
+                    "    ret %v\n"
+                    "}\n"
+                )
+            wk_a_o = os.path.join(tmp, "weak_a.o")
+            wk_b_o = os.path.join(tmp, "strong_b.o")
+            wk_exe = os.path.join(tmp, "weak_bss_link_test")
+            run_cmd([kova, "compile", wk_a, host_tgt, wk_a_o, "-O2"])
+            run_cmd([kova, "compile", wk_b, host_tgt, wk_b_o, "-O2"])
+            run_cmd([cc, wk_a_o, wk_b_o, "-o", wk_exe])
+            rc = subprocess.run([wk_exe]).returncode
+            assert rc == 42, f"[weak-bss-link] expected rc=42, got {rc}"
+            print(f"  [PASS] Multi-TU weak bss + strong data.mut live link & exec ({host_tgt}, rc=42)")
+
     print("ALL WAVE 7D DWARF v5 + BARE-METAL + LLDB CHECKS PASSED!")
     return 0
 

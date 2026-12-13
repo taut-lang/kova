@@ -1,0 +1,468 @@
+// opt/cfg_range_opt.taut — Layer 1.5 CFG Range-Check & Bit-Mask Dual-Range Branch Fusion
+// Formally sound 2's-complement & bitwise branch-fusing transforms:
+//   1. Conjunction Range Fusion:
+//        `br (x >= LO), bb2(), F(fa)` + `bb2: br (x <= HI), T(ta), F(fa)`
+//        ==> `d = sub.wrap(x, LO); in = icmp.ule(d, HI - LO); br in, T(ta), F(fa)`
+//      Sound for BOTH unsigned (`uge`/`ule`) and signed (`sge`/`sle`) intervals `[LO, HI]`
+//      whenever `LO <= HI` and `u_span = (HI - LO) < (2^bw - 1)` (exact mod-2^bw theorem!).
+//   2. Single-Bit Dual-Range Disjunction Fusion:
+//        `br ((x - LO1) <=u S), T(ta), bb2()` + `bb2: br ((x - LO2) <=u S), T(ta), F(fa)`
+//        ==> `br (((x | bit) - LO2) <=u S), T(ta), F(fa)`
+//      where `bit = LO1 ^ LO2` is a power of 2, `(LO1 & bit) == 0`, `(LO2 & bit) == bit`,
+//      and `(LO2 & (bit - 1)) + S < bit` (e.g. ASCII `('A'..'Z' || 'a'..'z')` -> `((x | 32) - 97) <=u 25`!).
+
+import ir
+
+pure fn rng_args_eq(f ir.KirFunc, s1 Int, c1 Int, s2 Int, c2 Int) Bool {
+    if c1 != c2 { return false }
+    var i = 0
+    while i < c1 {
+        if f.arg_pool[s1 + i] != f.arg_pool[s2 + i] { return false }
+        i += 1
+    }
+    true
+}
+
+// Extract normalized comparison `(ok, x_vid, ty, is_signed, is_lo_bound, bound_val)` from `OP_ICMP`:
+// - `is_lo_bound == true`:  `x >= bound_val` (when `want_true`), i.e., `uge`/`sge` (or `ugt`/`sgt` normalized to `+1`)
+// - `is_lo_bound == false`: `x <= bound_val` (when `want_true`), i.e., `ule`/`sle` (or `ult`/`slt` normalized to `-1`)
+// Handles operand commutation (`const <= x` == `x >= const`) and `want_true == false` negation!
+pure fn rng_match_bound(f ir.KirFunc, cid Int, want_true Bool) (Bool, Int, Int, Bool, Bool, Int) {
+    if cid < 0 || cid >= len(f.insts) {
+        return (false, -1, 0, false, false, 0)
+    }
+    let ins = f.insts[cid]
+    if ir.inst_op(ins) != ir.OP_ICMP {
+        return (false, -1, 0, false, false, 0)
+    }
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+    if a0 < 0 || a0 >= len(f.insts) || a1 < 0 || a1 >= len(f.insts) {
+        return (false, -1, 0, false, false, 0)
+    }
+    let (k0, v0) = ir_const_int(f, a0)
+    let (k1, v1) = ir_const_int(f, a1)
+    if k0 == k1 {
+        return (false, -1, 0, false, false, 0)
+    }
+    var pred = ir.inst_extra(ins)
+    if !want_true {
+        pred = match pred {
+            ir.ICMP_ULT => ir.ICMP_UGE
+            ir.ICMP_ULE => ir.ICMP_UGT
+            ir.ICMP_UGT => ir.ICMP_ULE
+            ir.ICMP_UGE => ir.ICMP_ULT
+            ir.ICMP_SLT => ir.ICMP_SGE
+            ir.ICMP_SLE => ir.ICMP_SGT
+            ir.ICMP_SGT => ir.ICMP_SLE
+            ir.ICMP_SGE => ir.ICMP_SLT
+            _ => -1
+        }
+    }
+    var x = a0
+    var c = v1
+    if k0 {
+        // Flip `const op x` -> `x swapped_op const`
+        x = a1
+        c = v0
+        pred = match pred {
+            ir.ICMP_ULT => ir.ICMP_UGT
+            ir.ICMP_ULE => ir.ICMP_UGE
+            ir.ICMP_UGT => ir.ICMP_ULT
+            ir.ICMP_UGE => ir.ICMP_ULE
+            ir.ICMP_SLT => ir.ICMP_SGT
+            ir.ICMP_SLE => ir.ICMP_SGE
+            ir.ICMP_SGT => ir.ICMP_SLT
+            ir.ICMP_SGE => ir.ICMP_SLE
+            _ => -1
+        }
+    }
+    let ty = ir.inst_ty(f.insts[x])
+    if ty != ir.TY_I32 && ty != ir.TY_I64 {
+        return (false, -1, 0, false, false, 0)
+    }
+    let is_sig = pred == ir.ICMP_SGE || pred == ir.ICMP_SLE || pred == ir.ICMP_SGT || pred == ir.ICMP_SLT
+    if ty == ir.TY_I32 {
+        c = if is_sig { ae_sext_width(c, 32) } else { c & 4294967295 }
+    }
+    // Keep bounds safely inside non-overflowing signed/unsigned 32-bit/64-bit sub-ranges for clean exact span math
+    match pred {
+        ir.ICMP_UGE => (true, x, ty, false, true, c)
+        ir.ICMP_ULE => (true, x, ty, false, false, c)
+        ir.ICMP_UGT => if c >= 0
+            && c < 2147483647 { (true, x, ty, false, true, c + 1) } else { (false, -1, 0, false, false, 0) }
+        ir.ICMP_ULT => if c > 0
+            && c <= 2147483647 { (true, x, ty, false, false, c - 1) } else { (false, -1, 0, false, false, 0) }
+        ir.ICMP_SGE => (true, x, ty, true, true, c)
+        ir.ICMP_SLE => (true, x, ty, true, false, c)
+        ir.ICMP_SGT => if c >= -2147483647
+            && c < 2147483647 { (true, x, ty, true, true, c + 1) } else { (false, -1, 0, false, false, 0) }
+        ir.ICMP_SLT => if c > -2147483647
+            && c <= 2147483647 { (true, x, ty, true, false, c - 1) } else { (false, -1, 0, false, false, 0) }
+        _ => (false, -1, 0, false, false, 0)
+    }
+}
+
+// Check if `b2` is a pure single-check block with no externally-used definitions.
+pure fn rng_blk_pure_local(f ir.KirFunc, b2 Int, used_out List[Bool]) Bool {
+    let blk = f.blocks[b2]
+    let st = blk.inst_start as Int
+    let ic = blk.inst_count as Int
+    if (blk.param_count as Int) != 0 || ic <= 0 || ic > 8 {
+        return false
+    }
+    var k = 0
+    while k < ic - 1 {
+        let idx = st + k
+        if used_out[idx] { return false }
+        let op = ir.inst_op(f.insts[idx])
+        if op != ir.OP_CONST_INT && op != ir.OP_ICMP && op != ir.OP_SUB && op != ir.OP_ADD
+            && op != ir.OP_OR && op != ir.OP_AND && op != ir.OP_ZEXT
+        {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+// Match normalized unsigned range check `icmp.ule(sub.wrap(x, LO), SPAN)` -> `(ok, x, ty, lo, span)`.
+pure fn rng_match_sub_ule(f ir.KirFunc, cid Int) (Bool, Int, Int, Int, Int) {
+    if cid < 0 || cid >= len(f.insts) {
+        return (false, -1, 0, 0, 0)
+    }
+    let ins = f.insts[cid]
+    if ir.inst_op(ins) != ir.OP_ICMP {
+        return (false, -1, 0, 0, 0)
+    }
+    let pred = ir.inst_extra(ins)
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+    let (k0, v0) = ir_const_int(f, a0)
+    let (k1, v1) = ir_const_int(f, a1)
+    var sub_v = -1
+    var span = -1
+    if pred == ir.ICMP_ULE && !k0 && k1 {
+        sub_v = a0; span = v1
+    } else if pred == ir.ICMP_UGE && k0 && !k1 {
+        sub_v = a1; span = v0
+    } else {
+        return (false, -1, 0, 0, 0)
+    }
+    if sub_v < 0 || sub_v >= len(f.insts) || span < 0 || span > 1073741823 {
+        return (false, -1, 0, 0, 0)
+    }
+    let sins = f.insts[sub_v]
+    if ir.inst_op(sins) != ir.OP_SUB || (ir.inst_flags(sins) & ir.FLAG_OVF) != 0 {
+        return (false, -1, 0, 0, 0)
+    }
+    let ty = ir.inst_ty(sins)
+    if ty != ir.TY_I32 && ty != ir.TY_I64 {
+        return (false, -1, 0, 0, 0)
+    }
+    let (kl, lo) = ir_const_int(f, sins.arg1 as Int)
+    if !kl || lo < 0 || lo > 1073741823 {
+        return (false, -1, 0, 0, 0)
+    }
+    (true, sins.arg0 as Int, ty, lo, span)
+}
+
+// Validate exact single-bit dual-range equivalence:
+//   `((x - lo1) <=u span) || ((x - lo2) <=u span)  <==>  (((x | bit) - hi_lo) <=u span)`
+// iff `bit = lo1 ^ lo2` is a power of 2 (`bit > 0 && (bit & (bit - 1)) == 0`),
+// `lo_a = min(lo1, lo2)`, `lo_b = max(lo1, lo2)` satisfy `(lo_a & bit) == 0 && (lo_b & bit) == bit`,
+// and `(lo_b & (bit - 1)) + span < bit` (zero carry into `bit`).
+pub pure fn rng_dual_bit_valid(lo1 Int, lo2 Int, span Int) (Bool, Int, Int) {
+    if lo1 < 0 || lo2 < 0 || span < 0 || lo1 == lo2 || span > 1073741823 {
+        return (false, 0, 0)
+    }
+    let lo_a = if lo1 < lo2 { lo1 } else { lo2 }
+    let lo_b = if lo1 < lo2 { lo2 } else { lo1 }
+    let bit = lo_a ^ lo_b
+    if bit <= 0 || (bit & (bit - 1)) != 0 {
+        return (false, 0, 0)
+    }
+    if (lo_a & bit) != 0 || (lo_b & bit) != bit {
+        return (false, 0, 0)
+    }
+    if (lo_b & (bit - 1)) + span >= bit {
+        return (false, 0, 0)
+    }
+    (true, bit, lo_b)
+}
+
+// Single-pass CFG range fusion (Pass A: conjunction `[LO, HI]`, Pass B: single-bit dual-range disjunction).
+pure fn fold_range_check_branches_once(f ir.KirFunc, inout stats CfgOptStats) (ir.KirFunc, Bool) {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb < 3 || ni < 4 {
+        return (f, false)
+    }
+    let pcnt = ir_count_preds(f)
+    let used_out = ir_compute_used_outside(f)
+
+    // Mode per block `b`: 0=unchanged, 1=conjunction range `[lo, lo+span]`, 2=dual-range bitmask `(x|bit)-hi_lo <=u span`
+    var f_mode = List.filled(nb, 0i32)
+    var f_x = List.filled(nb, -1i32)
+    var f_ty = List.filled(nb, 0i32)
+    var f_lo = List.filled(nb, 0)
+    var f_span = List.filled(nb, 0)
+    var f_bit = List.filled(nb, 0)
+    var f_b2 = List.filled(nb, -1i32)
+    var f_tb = List.filled(nb, -1i32)
+    var f_tst = List.filled(nb, 0i32)
+    var f_tcn = List.filled(nb, 0i32)
+    var f_fb = List.filled(nb, -1i32)
+    var f_fst = List.filled(nb, 0i32)
+    var f_fcn = List.filled(nb, 0i32)
+    var dead_b = List.filled(nb, false)
+    var any_fused = false
+
+    var b = 0
+    while b < nb {
+        if !dead_b[b] {
+            let blk = f.blocks[b]
+            let ic = blk.inst_count as Int
+            if ic > 0 {
+                let term = f.insts[(blk.inst_start as Int) + ic - 1]
+                if ir.inst_op(term) == ir.OP_BR {
+                    let c1 = term.arg0 as Int
+                    let bp1 = term.arg1 as Int
+                    let tb1 = f.arg_pool[bp1] as Int
+                    let ts1 = f.arg_pool[bp1 + 1] as Int
+                    let tc1 = f.arg_pool[bp1 + 2] as Int
+                    let fb1 = f.arg_pool[bp1 + 3] as Int
+                    let fs1 = f.arg_pool[bp1 + 4] as Int
+                    let fc1 = f.arg_pool[bp1 + 5] as Int
+
+                    // Mode 1: Conjunction `(x >= LO) && (x <= HI)` (or negated first branch `br (x < LO), F, b2`)
+                    var try_conj = 0
+                    while try_conj < 2 && (f_mode[b] as Int) == 0 {
+                        let b2 = if try_conj == 0 { tb1 } else { fb1 }
+                        let f_bb = if try_conj == 0 { fb1 } else { tb1 }
+                        let f_st = if try_conj == 0 { fs1 } else { ts1 }
+                        let f_cn = if try_conj == 0 { fc1 } else { tc1 }
+                        let want1 = try_conj == 0
+                        if b2 > 0 && b2 < nb && b2 != b && b2 != f_bb && !dead_b[b2]
+                            && (pcnt[b2] as Int) == 1 && rng_blk_pure_local(f, b2, used_out)
+                        {
+                            let blk2 = f.blocks[b2]
+                            let term2 = f.insts[(blk2.inst_start as Int) + (blk2.inst_count as Int) - 1]
+                            if ir.inst_op(term2) == ir.OP_BR {
+                                let c2 = term2.arg0 as Int
+                                let bp2 = term2.arg1 as Int
+                                let tb2 = f.arg_pool[bp2] as Int
+                                let ts2 = f.arg_pool[bp2 + 1] as Int
+                                let tc2 = f.arg_pool[bp2 + 2] as Int
+                                let fb2 = f.arg_pool[bp2 + 3] as Int
+                                let fs2 = f.arg_pool[bp2 + 4] as Int
+                                let fc2 = f.arg_pool[bp2 + 5] as Int
+                                var want2 = true
+                                var t_bb = -1
+                                var t_st = 0
+                                var t_cn = 0
+                                if fb2 == f_bb && rng_args_eq(f, fs2, fc2, f_st, f_cn) {
+                                    want2 = true; t_bb = tb2; t_st = ts2; t_cn = tc2
+                                } else if tb2 == f_bb && rng_args_eq(f, ts2, tc2, f_st, f_cn) {
+                                    want2 = false; t_bb = fb2; t_st = fs2; t_cn = fc2
+                                }
+                                if t_bb >= 0 && t_bb != b2 {
+                                    let (ok1, x1, ty1, s1, is_lo1, v1) = rng_match_bound(f, c1, want1)
+                                    let (ok2, x2, ty2, s2, is_lo2, v2) = rng_match_bound(f, c2, want2)
+                                    if ok1 && ok2 && x1 == x2 && ty1 == ty2 && s1 == s2 && is_lo1 != is_lo2 {
+                                        let lo = if is_lo1 { v1 } else { v2 }
+                                        let hi = if is_lo1 { v2 } else { v1 }
+                                        let span = hi - lo
+                                        if span >= 0 && span < 2147483647 && lo >= -1073741824 && hi <= 1073741823 {
+                                            f_mode[b] = 1i32
+                                            f_x[b] = x1 as Int32
+                                            f_ty[b] = ty1 as Int32
+                                            f_lo[b] = lo
+                                            f_span[b] = span
+                                            f_b2[b] = b2 as Int32
+                                            f_tb[b] = t_bb as Int32
+                                            f_tst[b] = t_st as Int32
+                                            f_tcn[b] = t_cn as Int32
+                                            f_fb[b] = f_bb as Int32
+                                            f_fst[b] = f_st as Int32
+                                            f_fcn[b] = f_cn as Int32
+                                            dead_b[b2] = true
+                                            any_fused = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        try_conj += 1
+                    }
+
+                    // Mode 2: Disjunction `((x - LO1) <=u S) || ((x - LO2) <=u S)` -> `(((x | bit) - LO2) <=u S)`
+                    if (f_mode[b] as Int) == 0 && fb1 > 0 && fb1 < nb && fb1 != b && fb1 != tb1 && !dead_b[fb1]
+                        && (pcnt[fb1] as Int) == 1 && rng_blk_pure_local(f, fb1, used_out)
+                    {
+                        let blk2 = f.blocks[fb1]
+                        let term2 = f.insts[(blk2.inst_start as Int) + (blk2.inst_count as Int) - 1]
+                        if ir.inst_op(term2) == ir.OP_BR {
+                            let c2 = term2.arg0 as Int
+                            let bp2 = term2.arg1 as Int
+                            let tb2 = f.arg_pool[bp2] as Int
+                            let ts2 = f.arg_pool[bp2 + 1] as Int
+                            let tc2 = f.arg_pool[bp2 + 2] as Int
+                            let fb2 = f.arg_pool[bp2 + 3] as Int
+                            let fs2 = f.arg_pool[bp2 + 4] as Int
+                            let fc2 = f.arg_pool[bp2 + 5] as Int
+                            if tb2 == tb1 && fb2 != fb1 && rng_args_eq(f, ts2, tc2, ts1, tc1) {
+                                let (r1, x1, ty1, lo1, sp1) = rng_match_sub_ule(f, c1)
+                                let (r2, x2, ty2, lo2, sp2) = rng_match_sub_ule(f, c2)
+                                if r1 && r2 && x1 == x2 && ty1 == ty2 && sp1 == sp2 {
+                                    let (dok, bit, hi_lo) = rng_dual_bit_valid(lo1, lo2, sp1)
+                                    if dok {
+                                        f_mode[b] = 2i32
+                                        f_x[b] = x1 as Int32
+                                        f_ty[b] = ty1 as Int32
+                                        f_lo[b] = hi_lo
+                                        f_span[b] = sp1
+                                        f_bit[b] = bit
+                                        f_b2[b] = fb1 as Int32
+                                        f_tb[b] = tb1 as Int32
+                                        f_tst[b] = ts1 as Int32
+                                        f_tcn[b] = tc1 as Int32
+                                        f_fb[b] = fb2 as Int32
+                                        f_fst[b] = fs2 as Int32
+                                        f_fcn[b] = fc2 as Int32
+                                        dead_b[fb1] = true
+                                        any_fused = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+
+    if !any_fused {
+        return (f, false)
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        ir_copy_block_params(f, b, out, remap, false)
+        if dead_b[b] {
+            discard out.emit6(ir.OP_UNREACHABLE, ir.FLAG_NONE, ir.TY_VOID, 0, 0, 0)
+            b += 1
+            continue
+        }
+        let mode = f_mode[b] as Int
+        let lim = if mode > 0 { ic - 1 } else { ic }
+        var k = pc
+        while k < lim {
+            remap[st + k] = ir_emit_remapped_inst(out, f, st + k, remap, []) as Int32
+            k += 1
+        }
+        if mode > 0 {
+            let rx = ir_remap_val(remap, f_x[b] as Int)
+            let ty = (f_ty[b] as Int) & 65535
+            let lo_val = if ty == ir.TY_I32 { f_lo[b] & 4294967295 } else { f_lo[b] }
+            let lhs = if mode == 2 {
+                let bci = out.add_const(f_bit[b])
+                let bc = out.emit6(ir.OP_CONST_INT, ir.FLAG_NONE, ty, 0, bci, 0)
+                out.emit6(ir.OP_OR, ir.FLAG_NONE, ty, 0, rx, bc)
+            } else {
+                rx
+            }
+            let lci = out.add_const(lo_val)
+            let lc = out.emit6(ir.OP_CONST_INT, ir.FLAG_NONE, ty, 0, lci, 0)
+            let diff = out.emit6(ir.OP_SUB, ir.FLAG_WRAP, ty, 0, lhs, lc)
+            let sci = out.add_const(f_span[b])
+            let sc = out.emit6(ir.OP_CONST_INT, ir.FLAG_NONE, ty, 0, sci, 0)
+            let in_rng = out.emit6(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, diff, sc)
+            let nt_st = ir_remap_slice(f.arg_pool, f_tst[b] as Int, f_tcn[b] as Int, remap, out)
+            let nf_st = ir_remap_slice(f.arg_pool, f_fst[b] as Int, f_fcn[b] as Int, remap, out)
+            let nbp = out.push_args([
+                    f_tb[b], nt_st as Int32, f_tcn[b],
+                    f_fb[b], nf_st as Int32, f_fcn[b],
+            ])
+            remap[st + ic - 1] = out.emit6(ir.OP_BR, ir.FLAG_NONE, ir.TY_VOID, 0, in_rng, nbp) as Int32
+            stats.jumps_threaded += 1
+        }
+        b += 1
+    }
+    match ir.verify_func_ssa_cfg(out) {
+        Ok(_) => (out, true)
+        Err(_) => (f, false)
+    }
+}
+
+pure fn fold_range_check_branches(f ir.KirFunc, inout stats CfgOptStats) ir.KirFunc {
+    var cur = f
+    var iter = 0
+    while iter < 4 {
+        let (nxt, ch) = fold_range_check_branches_once(cur, stats)
+        if !ch { break }
+        cur = prune_and_merge_blocks(nxt, stats)
+        iter += 1
+    }
+    cur
+}
+
+// O(nb) Single-Predecessor Known-Condition Branch Fold:
+// If block `b > 0` has unique predecessor `p != b` ending in `OP_BR(c, pT, pF)` (`pT != pF`)
+// and `b` also ends in `OP_BR(c, bT, bF)` testing the EXACT SAME SSA condition `c`,
+// `c` is provably `true` on `p -> pT` and `false` on `p -> pF`, so fold `b`'s branch directly to `OP_JMP`!
+pure fn fold_known_cond_branches(f ir.KirFunc, inout stats CfgOptStats) ir.KirFunc {
+    let nb = len(f.blocks)
+    if f.is_extern || nb < 2 || func_has_eh(f) {
+        return f
+    }
+    let (pcnt, p0, _) = ir_count_preds_with_p01(f)
+    var out = f
+    var changed = false
+    var b = 1
+    while b < nb {
+        if (pcnt[b] as Int) == 1 {
+            let p = p0[b] as Int
+            let blk = out.blocks[b]
+            let ic = blk.inst_count as Int
+            if p >= 0 && p < nb && p != b && ic > 0 {
+                let pblk = out.blocks[p]
+                let pic = pblk.inst_count as Int
+                if pic > 0 {
+                    let pterm = out.insts[(pblk.inst_start as Int) + pic - 1]
+                    let bterm_idx = (blk.inst_start as Int) + ic - 1
+                    let bterm = out.insts[bterm_idx]
+                    if ir.inst_op(pterm) == ir.OP_BR && ir.inst_op(bterm) == ir.OP_BR
+                        && (pterm.arg0 as Int) == (bterm.arg0 as Int)
+                    {
+                        let pbp = pterm.arg1 as Int
+                        let pt = out.arg_pool[pbp] as Int
+                        let pf = out.arg_pool[pbp + 3] as Int
+                        if pt != pf && (b == pt || b == pf) {
+                            let bbp = bterm.arg1 as Int
+                            let take_true = b == pt
+                            let dst = if take_true { out.arg_pool[bbp] as Int } else { out.arg_pool[bbp + 3] as Int }
+                            let ast = if take_true { out.arg_pool[bbp + 1] as Int } else { out.arg_pool[bbp + 4] as Int }
+                            let acn = if take_true { out.arg_pool[bbp + 2] as Int } else { out.arg_pool[bbp + 5] as Int }
+                            out.insts[bterm_idx] = ir.make_inst(
+                                ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, ir_clamp_u16(dst), ast, acn
+                            )
+                            stats.jumps_threaded += 1
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    if changed { out } else { f }
+}

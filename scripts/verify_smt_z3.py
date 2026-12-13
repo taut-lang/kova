@@ -424,6 +424,94 @@ bb2(i64 %flag):
 }
 """,
     ),
+    (
+        "tv_24_wave14_bool_select_and_range_fold",
+        "is_digit",
+        "-O3",
+        """module "tv_w14_rng"
+fn @is_digit(i32) -> (i32) cc(c) {
+entry(i32 %c):
+    %c48 = const.i32 48
+    %c57 = const.i32 57
+    %c0 = const.i32 0
+    %ge = icmp.sge.i1 %c, %c48
+    %le = icmp.sle.i1 %c, %c57
+    %zle = zext.i32 %le
+    %sel = select.i32 %ge, %zle, %c0
+    ret %sel
+}
+""",
+    ),
+    (
+        "tv_25_wave14_dual_range_ascii_alpha_fold",
+        "is_alpha",
+        "-O3",
+        """module "tv_w14_alpha"
+fn @is_alpha(i32) -> (i32) cc(c) {
+entry(i32 %c):
+    %cA = const.i32 65
+    %cZ = const.i32 90
+    %ca = const.i32 97
+    %cz = const.i32 122
+    %geA = icmp.sge.i1 %c, %cA
+    %leZ = icmp.sle.i1 %c, %cZ
+    %up = and.i1 %geA, %leZ
+    %gea = icmp.sge.i1 %c, %ca
+    %lez = icmp.sle.i1 %c, %cz
+    %lo = and.i1 %gea, %lez
+    %ok = or.i1 %up, %lo
+    %r = zext.i32 %ok
+    ret %r
+}
+""",
+    ),
+    (
+        "tv_26_wave14_ws_bitmask_membership",
+        "is_ws",
+        "-O3",
+        """module "tv_w14_ws"
+fn @is_ws(i32) -> (i32) cc(c) {
+entry(i32 %c):
+    %c32 = const.i32 32
+    %c9 = const.i32 9
+    %c10 = const.i32 10
+    %c13 = const.i32 13
+    %e0 = icmp.eq.i1 %c, %c32
+    %e1 = icmp.eq.i1 %c, %c9
+    %e2 = icmp.eq.i1 %c, %c10
+    %e3 = icmp.eq.i1 %c, %c13
+    %o0 = or.i1 %e0, %e1
+    %o1 = or.i1 %o0, %e2
+    %o2 = or.i1 %o1, %e3
+    %r = zext.i32 %o2
+    ret %r
+}
+""",
+    ),
+    (
+        "tv_27_wave14_known_cond_and_dyn_load_fwd",
+        "known_cond_fwd",
+        "-O3",
+        """module "tv_w14_kc"
+fn @known_cond_fwd(ptr<as0>, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %idx, i64 %v):
+    %c0 = const.i64 0
+    %gt = icmp.sgt.i1 %v, %c0
+    br %gt, b1(), b2()
+b1():
+    br %gt, b3(), b2()
+b3():
+    %c3 = const.i64 3
+    %off = shl.i64 %idx, %c3
+    %ep = ptr_add.ptr<as0> %p, %off
+    store %ep, %v, align 8
+    %ld = load.i64 %ep, align 8
+    ret %ld
+b2():
+    ret %c0
+}
+""",
+    ),
 ]
 
 PAIR_TV_CASES = [
@@ -546,6 +634,68 @@ fn @vol_dse(ptr<as0>, i64, i64) -> (i64) cc(c) {
 entry(ptr<as0> %p, i64 %a, i64 %b):
     store.volatile %p, %b, align 8
     ret %b
+}
+""",
+    ),
+    (
+        "tv_28_wave14_memcmp5_overlap_xor_eq_pair",
+        "eq5",
+        False,
+        """module "tv_eq5_b"
+fn @eq5(ptr<as0>, ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %p, ptr<as0> %q):
+    %c1 = const.i64 1
+    %c2 = const.i64 2
+    %c3 = const.i64 3
+    %c4 = const.i64 4
+    %p1 = ptr_add.ptr<as0> %p, %c1
+    %p2 = ptr_add.ptr<as0> %p, %c2
+    %p3 = ptr_add.ptr<as0> %p, %c3
+    %p4 = ptr_add.ptr<as0> %p, %c4
+    %q1 = ptr_add.ptr<as0> %q, %c1
+    %q2 = ptr_add.ptr<as0> %q, %c2
+    %q3 = ptr_add.ptr<as0> %q, %c3
+    %q4 = ptr_add.ptr<as0> %q, %c4
+    %a0 = load.i8 %p, align 1
+    %b0 = load.i8 %q, align 1
+    %a1 = load.i8 %p1, align 1
+    %b1 = load.i8 %q1, align 1
+    %a2 = load.i8 %p2, align 1
+    %b2 = load.i8 %q2, align 1
+    %a3 = load.i8 %p3, align 1
+    %b3 = load.i8 %q3, align 1
+    %a4 = load.i8 %p4, align 1
+    %b4 = load.i8 %q4, align 1
+    %e0 = icmp.eq.i1 %a0, %b0
+    %e1 = icmp.eq.i1 %a1, %b1
+    %e2 = icmp.eq.i1 %a2, %b2
+    %e3 = icmp.eq.i1 %a3, %b3
+    %e4 = icmp.eq.i1 %a4, %b4
+    %x0 = and.i1 %e0, %e1
+    %x1 = and.i1 %x0, %e2
+    %x2 = and.i1 %x1, %e3
+    %x3 = and.i1 %x2, %e4
+    %r = zext.i64 %x3
+    ret %r
+}
+""",
+        """module "tv_eq5_a"
+fn @eq5(ptr<as0>, ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %p, ptr<as0> %q):
+    %c1 = const.i64 1
+    %c0 = const.i32 0
+    %p1 = ptr_add.ptr<as0> %p, %c1
+    %q1 = ptr_add.ptr<as0> %q, %c1
+    %w0 = load.i32 %p, align 1
+    %v0 = load.i32 %q, align 1
+    %d0 = xor.i32 %w0, %v0
+    %w1 = load.i32 %p1, align 1
+    %v1 = load.i32 %q1, align 1
+    %d1 = xor.i32 %w1, %v1
+    %d = or.i32 %d0, %d1
+    %eq = icmp.eq.i1 %d, %c0
+    %r = zext.i64 %eq
+    ret %r
 }
 """,
     ),

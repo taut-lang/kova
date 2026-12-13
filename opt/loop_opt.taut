@@ -454,9 +454,7 @@ pure fn rotate_one_loop(f ir.KirFunc, max_hdr_insts Int) (Bool, ir.KirFunc) {
         bi += 1
     }
     if b_loop != latch_bb {
-        var chk_m = ir.KirModule.new("rot_chk")
-        discard chk_m.add_func(out)
-        match ir.verify_module(chk_m) {
+        match ir.verify_func_ssa_cfg(out) {
             Ok(_) => (true, out)
             Err(_) => (false, f)
         }
@@ -487,6 +485,27 @@ pure fn lopt_is_mem_clobber(ins ir.InstData) Bool {
         || op == ir.OP_TRAP
         || ir.is_atomic_op(op)
         || (op == ir.OP_INTRIN && !ir.intrin_is_readonly(ex))
+}
+
+// Peel constant `OP_PTR_ADD(cur, const_int)` hops to normalize `(base, const_off)` for loop-carried forwarding.
+pure fn lopt_resolve_const_ptr(f ir.KirFunc, p_in Int) (Int, Int) {
+    var cur = p_in
+    var off = 0
+    var hops = 0
+    while hops < 8 && cur >= 0 && cur < len(f.insts) {
+        let ins = f.insts[cur]
+        if ((ins.op_flags as Int) & 65535) == ir.OP_PTR_ADD {
+            let (ck, cv) = ir_const_int(f, ins.arg1 as Int)
+            if ck && cv >= -1048576 && cv <= 1048576 && off + cv >= -1048576 && off + cv <= 1048576 {
+                off += cv
+                cur = ins.arg0 as Int
+                hops += 1
+                continue
+            }
+        }
+        break
+    }
+    (cur, off)
 }
 
 pure fn forward_loop_carried_load_one(f ir.KirFunc, max_loop_params Int) (Bool, ir.KirFunc) {
@@ -520,6 +539,8 @@ pure fn forward_loop_carried_load_one(f ir.KirFunc, max_loop_params Int) (Bool, 
     var pick_latch = -1
     var pick_ld = -1
     var pick_ptr = -1
+    var pick_off = 0
+    var pick_align = 0
     var pick_st_val = -1
     var pick_ty = -1
 
@@ -592,16 +613,17 @@ pure fn forward_loop_carried_load_one(f ir.KirFunc, max_loop_params Int) (Bool, 
                         }
                         if st_idx >= 0 {
                             let st_ins = f.insts[st_idx]
-                            let st_ptr = st_ins.arg0 as Int
+                            let (st_base, st_off) = lopt_resolve_const_ptr(f, st_ins.arg0 as Int)
                             let st_val = st_ins.arg1 as Int
                             let st_ty = ((f.insts[st_val].ty_extra as Int) & 65535)
                             let scalar_ty = st_ty == ir.TY_I64 || st_ty == ir.TY_I32 || st_ty == ir.TY_F64
                                 || st_ty == ir.TY_F32
-                            if scalar_ty && st_ptr >= 0 && st_ptr < hst
-                                && ((f.insts[st_ptr].ty_extra as Int) & 65535) != ir.TY_PTR_MMIO
-                                && ir.dominates(idom, inst_blk[st_ptr] as Int, pre)
+                            if scalar_ty && st_base >= 0 && st_base < hst
+                                && ir.is_ptr_type((f.insts[st_base].ty_extra as Int) & 65535)
+                                && ((f.insts[st_base].ty_extra as Int) & 65535) != ir.TY_PTR_MMIO
+                                && ir.dominates(idom, inst_blk[st_base] as Int, pre)
                             {
-                                // Scan forward in `h` before any memory clobber for `load.st_ty st_ptr`!
+                                // Scan forward in `h` before any memory clobber for `load.st_ty (st_base + st_off)`!
                                 var hk = hpc
                                 while hk < hic - 1 && pick_h < 0 {
                                     let hins = f.insts[hst + hk]
@@ -610,16 +632,20 @@ pure fn forward_loop_carried_load_one(f ir.KirFunc, max_loop_params Int) (Bool, 
                                     }
                                     if ((hins.op_flags as Int) & 65535) == ir.OP_LOAD
                                         && ((((hins.op_flags as Int) >> 16) & 65535) & ir.FLAG_VOLATILE) == 0
-                                        && (hins.arg0 as Int) == st_ptr
                                         && ((hins.ty_extra as Int) & 65535) == st_ty
                                     {
-                                        pick_h = h
-                                        pick_pre = pre
-                                        pick_latch = latch
-                                        pick_ld = hst + hk
-                                        pick_ptr = st_ptr
-                                        pick_st_val = st_val
-                                        pick_ty = st_ty
+                                        let (ld_base, ld_off) = lopt_resolve_const_ptr(f, hins.arg0 as Int)
+                                        if ld_base == st_base && ld_off == st_off {
+                                            pick_h = h
+                                            pick_pre = pre
+                                            pick_latch = latch
+                                            pick_ld = hst + hk
+                                            pick_ptr = st_base
+                                            pick_off = st_off
+                                            pick_align = (((hins.ty_extra as Int) >> 16) & 65535)
+                                            pick_st_val = st_val
+                                            pick_ty = st_ty
+                                        }
                                     }
                                     hk += 1
                                 }
@@ -655,10 +681,17 @@ pure fn forward_loop_carried_load_one(f ir.KirFunc, max_loop_params Int) (Bool, 
     while b < nb {
         if b == pick_h {
             // Emit split fall-through block `pre_ld` (executes ONLY when loop is entered!):
-            // `%v0 = load.pick_ty %ptr; jmp h_new(saved_pre_args..., %v0)`
+            // `%v0 = load.pick_ty (%ptr + pick_off); jmp h_new(saved_pre_args..., %v0)`
             discard out.add_block([])
-            let r_ptr = ir_remap_val(remap, pick_ptr)
-            let v_ld0 = out.emit6(ir.OP_LOAD, ir.FLAG_NONE, pick_ty & 65535, 0, r_ptr, 0)
+            let r_base = ir_remap_val(remap, pick_ptr)
+            let r_ptr = if pick_off == 0 {
+                r_base
+            } else {
+                let c_off = out.emit6(ir.OP_CONST_INT, ir.FLAG_NONE, ir.TY_I64, 0, out.add_const(pick_off), 0)
+                let pty = (f.insts[pick_ptr].ty_extra as Int) & 65535
+                out.emit6(ir.OP_PTR_ADD, ir.FLAG_NONE, pty, 0, r_base, c_off)
+            }
+            let v_ld0 = out.emit6(ir.OP_LOAD, ir.FLAG_NONE, pick_ty & 65535, pick_align & 65535, r_ptr, 0)
             var jargs = saved_pre_args
             jargs.push(v_ld0 as Int32)
             let jst = out.push_args(jargs)
@@ -829,9 +862,7 @@ pure fn forward_loop_carried_load_one(f ir.KirFunc, max_loop_params Int) (Bool, 
         b += 1
     }
 
-    var chk_m = ir.KirModule.new("fwd_ld_chk")
-    discard chk_m.add_func(out)
-    match ir.verify_module(chk_m) {
+    match ir.verify_func_ssa_cfg(out) {
         Ok(_) => (true, out)
         Err(_) => (false, f)
     }
@@ -1373,7 +1404,7 @@ pub pure fn loop_opt_func_tuned(f ir.KirFunc, t OptTuning, pgo PgoProfile) (ir.K
     let is_hot_fn = pgo_fn_weight(pgo, f.name) >= t.pgo_hot_threshold
     let max_lsr_params = t.lsr_max_loop_params + (if is_hot_fn { 1 } else { 0 })
     var fwd_iters = 0
-    while fwd_iters < 4 {
+    while fwd_iters < 8 {
         let (ok_f, nf_f) = forward_loop_carried_load_one(cur, max_lsr_params)
         if !ok_f { break }
         cur = nf_f
