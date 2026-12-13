@@ -303,6 +303,47 @@ entry(ptr<as0> %p, i64 %v):
 }
 """,
     ),
+    (
+        "tv_18_divconst_u64_big_s64_negpow2_min",
+        "divc_fast",
+        "-O2",
+        """module "tv_divc_fast"
+fn @divc_fast(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %cbig = const.i64 -9223372036854775807
+    %cm8 = const.i64 -8
+    %cmin = const.i64 -9223372036854775808
+    %qbig = udiv.i64 %n, %cbig
+    %rbig = urem.i64 %n, %cbig
+    %qm8 = sdiv.i64 %n, %cm8
+    %qmin = sdiv.i64 %n, %cmin
+    %s1 = add.wrap.i64 %qbig, %rbig
+    %s2 = add.wrap.i64 %s1, %qm8
+    %s3 = add.wrap.i64 %s2, %qmin
+    ret %s3
+}
+""",
+    ),
+    (
+        "tv_19_divconst_u64_pow2_63_and_srem_neg_pow2",
+        "divc_rem",
+        "-O2",
+        """module "tv_divc_rem"
+fn @divc_rem(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %cp63 = const.i64 -9223372036854775808
+    %cm16 = const.i64 -16
+    %qp63 = udiv.i64 %n, %cp63
+    %rp63 = urem.i64 %n, %cp63
+    %rm16 = srem.i64 %n, %cm16
+    %rmin = srem.i64 %n, %cp63
+    %s1 = add.wrap.i64 %qp63, %rp63
+    %s2 = add.wrap.i64 %s1, %rm16
+    %s3 = add.wrap.i64 %s2, %rmin
+    ret %s3
+}
+""",
+    ),
 ]
 
 PAIR_TV_CASES = [

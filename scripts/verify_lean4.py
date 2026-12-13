@@ -31,6 +31,29 @@ MODULES = [
     ("mod_wasm/proofs/wasm_proofs.taut", 26),
 ]
 
+STANDALONE_LEAN_MODULES = [
+    (
+        "opt/proofs/divconst_lean4.lean",
+        "KovaDivConst",
+        [
+            "udiv_pow2_sound",
+            "urem_pow2_sound",
+            "udiv_big_sound",
+            "urem_big_sound",
+            "udiv_magic_sound",
+            "udiv_magic_add_mid",
+            "udiv_magic_add_sound",
+            "urem_from_udiv_sound",
+            "sdiv_int_min_sound",
+            "sdiv_neg_divisor_sound",
+            "sdiv_pow2_sound",
+            "sdiv_magic_pos_sound",
+            "sdiv_magic_neg_sound",
+            "srem_from_sdiv_sound",
+        ],
+    ),
+]
+
 ALLOWED_AXIOMS = {
     "propext",
     "Classical.choice",
@@ -39,8 +62,21 @@ ALLOWED_AXIOMS = {
     "Lean.trustCompiler",
 }
 
+STANDARD_AXIOMS_ONLY = {
+    "propext",
+    "Classical.choice",
+    "Quot.sound",
+}
 
-def audit_axioms(lean_bin: str, spec_path: str, module_name: str, theorems: list[str]) -> int:
+
+def audit_axioms(
+    lean_bin: str,
+    spec_path: str,
+    module_name: str,
+    theorems: list[str],
+    allowed_axioms: set[str] | None = None,
+) -> int:
+    allowed = allowed_axioms if allowed_axioms is not None else ALLOWED_AXIOMS
     src = open(spec_path, "r", encoding="utf-8").read()
     no_block_comments = re.sub(r"/-.*?-/", "", src, flags=re.S)
     code_only = "\n".join(re.sub(r"--.*$", "", line) for line in no_block_comments.splitlines())
@@ -61,7 +97,7 @@ def audit_axioms(lean_bin: str, spec_path: str, module_name: str, theorems: list
     for m in re.finditer(r"^'([^']+)' depends on axioms:\s*\[([^\]]*)\]", proc.stdout, flags=re.M | re.S):
         checked += 1
         axs = [a.strip() for a in m.group(2).split(",") if a.strip()]
-        bad = [a for a in axs if a not in ALLOWED_AXIOMS]
+        bad = [a for a in axs if a not in allowed]
         if bad:
             raise RuntimeError(f"theorem {m.group(1)} uses disallowed axiom(s): {bad}")
     return checked
@@ -130,6 +166,25 @@ def main() -> int:
             print(
                 f"  [Lean 4] {mod_rel:<32} -> PASS ({count}/{count} theorems, "
                 f"{ax_checked} #print axioms clean, 0 sorry)"
+            )
+
+    for lean_rel, mod_ns, thms in STANDALONE_LEAN_MODULES:
+        abs_lean = os.path.join(repo_root, lean_rel)
+        with tempfile.TemporaryDirectory(prefix="kova_lean4_raw_") as tmp:
+            copy_path = os.path.join(tmp, os.path.basename(lean_rel))
+            shutil.copyfile(abs_lean, copy_path)
+            ax_checked = audit_axioms(lean, copy_path, mod_ns, thms, STANDARD_AXIOMS_ONLY)
+            if ax_checked != len(thms):
+                print(
+                    f"FAIL {lean_rel}: axiom audit checked {ax_checked} != {len(thms)} theorems",
+                    file=sys.stderr,
+                )
+                return 2
+            total_theorems += len(thms)
+            total_axiom_checked += ax_checked
+            print(
+                f"  [Lean 4] {lean_rel:<32} -> PASS ({len(thms)}/{len(thms)} theorems, "
+                f"{ax_checked} #print axioms clean [std-only], 0 sorry)"
             )
 
     print(
