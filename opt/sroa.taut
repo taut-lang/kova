@@ -1,0 +1,436 @@
+// opt/sroa.taut — General Field-Level Local Scalar Replacement of Aggregates (SROA)
+// Splits non-escaping `bb0` `OP_STACK_SLOT` aggregates (`2..=256` bytes) into independent
+// scalar slots at every exact non-overlapping `(offset, byte_size)` field accessed by
+// scalar `OP_LOAD`/`OP_STORE` (including Go slices `{ptr, len, cap}`, interfaces `{itab, data}`,
+// `{i32, i32}`, `{ptr, i32, i32}`, `{i64, i8, i8}`), unlocking immediate SSA promotion in `mem2reg`!
+
+import ir
+
+// Pure disjointness check for two SROA field byte intervals `[off_a, off_a+sz_a)` and `[off_b, off_b+sz_b)`.
+// Reuses the formally proved `ir_ranges_overlap` predicate from `opt/ir_utils.taut`.
+pub pure fn sroa_fields_disjoint(off_a Int, sz_a Int, off_b Int, sz_b Int) Bool {
+    !ir_ranges_overlap(off_a, sz_a, off_b, sz_b)
+}
+
+pure fn sroa_resolve_ptr(f ir.KirFunc, v Int, depth Int) (Int, Int) {
+    if depth > 12 || v < 0 || v >= len(f.insts) {
+        return (-1, 0)
+    }
+    let ins = f.insts[v]
+    let op = ((ins.op_flags as Int) & 65535)
+    if op == ir.OP_STACK_SLOT {
+        return (v, 0)
+    }
+    if op == ir.OP_FREEZE {
+        return sroa_resolve_ptr(f, ins.arg0 as Int, depth + 1)
+    }
+    if op == ir.OP_PTR_ADD {
+        let off_v = ins.arg1 as Int
+        if off_v >= 0 && off_v < len(f.insts) && ((f.insts[off_v].op_flags as Int) & 65535) == ir.OP_CONST_INT {
+            let (bs, bo) = sroa_resolve_ptr(f, ins.arg0 as Int, depth + 1)
+            if bs >= 0 {
+                return (bs, bo + f.consts[f.insts[off_v].arg0 as Int])
+            }
+        }
+    }
+    (-1, 0)
+}
+
+pure fn sroa_mark_escape(f ir.KirFunc, v Int, slot_cid List[Int32], inout cand_ok List[Bool]) {
+    let (bs, _) = sroa_resolve_ptr(f, v, 0)
+    if bs >= 0 && bs < len(slot_cid) {
+        let cid = slot_cid[bs] as Int
+        if cid >= 0 && cid < len(cand_ok) {
+            cand_ok[cid] = false
+        }
+    }
+}
+
+pure fn sroa_types_compatible(t1 Int, t2 Int) Bool {
+    if t1 == t2 {
+        return true
+    }
+    (t1 == ir.TY_I64 && t2 == ir.TY_PTR_AS0) || (t1 == ir.TY_PTR_AS0 && t2 == ir.TY_I64)
+}
+
+pure fn sroa_is_scalar_ty(ty Int) Bool {
+    (ir.is_int_type(ty) && ty != ir.TY_I1) || ir.is_float_type(ty) || ty == ir.TY_PTR_AS0
+}
+
+// Register or verify a scalar access at `(bo, bsz, ty)` on candidate slot `cid`.
+// Returns `false` if the access overlaps another field, conflicts in type, or exceeds the 32-field cap.
+pure fn sroa_record_field(
+    cid Int,
+    bo Int,
+    bsz Int,
+    ty Int,
+    csz Int,
+    inout field_cnt List[Int32],
+    inout field_off List[Int32],
+    inout field_sz List[Int32],
+    inout field_ty List[Int32]
+) Bool {
+    if bo < 0 || bsz <= 0 || bo + bsz > csz || !sroa_is_scalar_ty(ty) {
+        return false
+    }
+    let base = cid * 32
+    let cnt = field_cnt[cid] as Int
+    var fi = 0
+    while fi < cnt {
+        let fo = field_off[base + fi] as Int
+        let fs = field_sz[base + fi] as Int
+        if fo == bo && fs == bsz {
+            return sroa_types_compatible(field_ty[base + fi] as Int, ty)
+        }
+        if !sroa_fields_disjoint(bo, bsz, fo, fs) {
+            return false
+        }
+        fi += 1
+    }
+    if cnt >= 32 {
+        return false
+    }
+    field_off[base + cnt] = bo as Int32
+    field_sz[base + cnt] = bsz as Int32
+    field_ty[base + cnt] = ty as Int32
+    field_cnt[cid] = (cnt + 1) as Int32
+    true
+}
+
+pure fn sroa_find_field(
+    cid Int,
+    bo Int,
+    bsz Int,
+    field_cnt List[Int32],
+    field_off List[Int32],
+    field_sz List[Int32]
+) Int {
+    let base = cid * 32
+    let cnt = field_cnt[cid] as Int
+    var fi = 0
+    while fi < cnt {
+        if (field_off[base + fi] as Int) == bo && (field_sz[base + fi] as Int) == bsz {
+            return fi
+        }
+        fi += 1
+    }
+    -1
+}
+
+pure fn sroa_func(f ir.KirFunc) (ir.KirFunc, Bool) {
+    if f.is_extern || len(f.blocks) == 0 || func_has_eh(f) {
+        return (f, false)
+    }
+    let ni = len(f.insts)
+    let nb = len(f.blocks)
+    let bb0 = f.blocks[0]
+    let bb0_st = bb0.inst_start as Int
+    let bb0_ic = bb0.inst_count as Int
+
+    // O(|bb0|) zero-allocation fast-exit before allocating `slot_cid[ni]`!
+    var has_sroa_cand = false
+    var sk = bb0.param_count as Int
+    while sk < bb0_ic {
+        let vid = bb0_st + sk
+        let ins = f.insts[vid]
+        let sz = ins.arg0 as Int
+        if ((ins.op_flags as Int) & 65535) == ir.OP_STACK_SLOT
+            && ((ins.ty_extra as Int) & 65535) == ir.TY_PTR_AS0
+            && sz >= 2
+            && sz <= 256
+            && !m2r_dbg_uses_slot(f, vid)
+        {
+            has_sroa_cand = true
+            break
+        }
+        sk += 1
+    }
+    if !has_sroa_cand {
+        return (f, false)
+    }
+
+    var slot_cid = List.filled(ni, -1i32)
+    var cand_vid List[Int32] = []
+    var cand_size List[Int32] = []
+    var cand_ok List[Bool] = []
+    var k = bb0.param_count as Int
+    while k < bb0_ic {
+        let vid = bb0_st + k
+        let ins = f.insts[vid]
+        let sz = ins.arg0 as Int
+        if ((ins.op_flags as Int) & 65535) == ir.OP_STACK_SLOT
+            && ((ins.ty_extra as Int) & 65535) == ir.TY_PTR_AS0
+            && sz >= 2
+            && sz <= 256
+            && !m2r_dbg_uses_slot(f, vid)
+        {
+            let cid = len(cand_vid)
+            slot_cid[vid] = cid as Int32
+            cand_vid.push(vid as Int32)
+            cand_size.push(sz as Int32)
+            cand_ok.push(true)
+        }
+        k += 1
+    }
+    let nc = len(cand_vid)
+    if nc == 0 {
+        return (f, false)
+    }
+
+    var field_cnt = List.filled(nc, 0i32)
+    var field_off = List.filled(nc * 32, 0i32)
+    var field_sz = List.filled(nc * 32, 0i32)
+    var field_ty = List.filled(nc * 32, 0i32)
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        var j = blk.param_count as Int
+        while j < ic {
+            let idx = st + j
+            let ins = f.insts[idx]
+            let op = ((ins.op_flags as Int) & 65535)
+            let flags = (((ins.op_flags as Int) >> 16) & 65535)
+            let ty = ((ins.ty_extra as Int) & 65535)
+            let extra = (((ins.ty_extra as Int) >> 16) & 65535)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+
+            if op == ir.OP_LOAD {
+                let (bs, bo) = sroa_resolve_ptr(f, a0, 0)
+                if bs >= 0 && bs < ni && (slot_cid[bs] as Int) >= 0 {
+                    let cid = slot_cid[bs] as Int
+                    if cand_ok[cid] {
+                        let bsz = ir.type_byte_size(ty)
+                        if (flags & ir.FLAG_VOLATILE) != 0
+                            || !sroa_record_field(
+                            cid, bo, bsz, ty, cand_size[cid] as Int,
+                            field_cnt, field_off, field_sz, field_ty
+                        )
+                        {
+                            cand_ok[cid] = false
+                        }
+                    }
+                }
+            } else if op == ir.OP_STORE {
+                sroa_mark_escape(f, a1, slot_cid, cand_ok)
+                let (bs, bo) = sroa_resolve_ptr(f, a0, 0)
+                if bs >= 0 && bs < ni && (slot_cid[bs] as Int) >= 0 {
+                    let cid = slot_cid[bs] as Int
+                    if cand_ok[cid] {
+                        let vty = ((f.insts[a1].ty_extra as Int) & 65535)
+                        let bsz = ir.type_byte_size(vty)
+                        if (flags & ir.FLAG_VOLATILE) != 0
+                            || !sroa_record_field(
+                            cid, bo, bsz, vty, cand_size[cid] as Int,
+                            field_cnt, field_off, field_sz, field_ty
+                        )
+                        {
+                            cand_ok[cid] = false
+                        }
+                    }
+                }
+            } else if op == ir.OP_FREEZE {
+                // Transparent through freeze; consumers of this freeze will be audited too.
+            } else if op == ir.OP_PTR_ADD {
+                sroa_mark_escape(f, a1, slot_cid, cand_ok)
+                if !(a1 >= 0 && a1 < ni && ((f.insts[a1].op_flags as Int) & 65535) == ir.OP_CONST_INT) {
+                    sroa_mark_escape(f, a0, slot_cid, cand_ok)
+                }
+            } else if ir.is_binary_val_op(op) {
+                sroa_mark_escape(f, a0, slot_cid, cand_ok)
+                sroa_mark_escape(f, a1, slot_cid, cand_ok)
+            } else if ir.is_unary_val_op(op) {
+                sroa_mark_escape(f, a0, slot_cid, cand_ok)
+            } else if ir.is_pool_args_op(op) {
+                var ai = 0
+                while ai < a1 {
+                    sroa_mark_escape(f, f.arg_pool[a0 + ai] as Int, slot_cid, cand_ok)
+                    ai += 1
+                }
+            } else if op == ir.OP_CALL_INDIRECT {
+                sroa_mark_escape(f, a0, slot_cid, cand_ok)
+                var ai = 0
+                while ai < extra {
+                    sroa_mark_escape(f, f.arg_pool[a1 + ai] as Int, slot_cid, cand_ok)
+                    ai += 1
+                }
+            } else if op == ir.OP_INVOKE {
+                var ai = 0
+                while ai < a1 {
+                    sroa_mark_escape(f, f.arg_pool[a0 + ai] as Int, slot_cid, cand_ok)
+                    ai += 1
+                }
+                let dp = a0 + a1
+                let n_st = f.arg_pool[dp + 1] as Int
+                let n_cn = f.arg_pool[dp + 2] as Int
+                let u_st = f.arg_pool[dp + 4] as Int
+                let u_cn = f.arg_pool[dp + 5] as Int
+                ai = 0
+                while ai < n_cn {
+                    sroa_mark_escape(f, f.arg_pool[n_st + ai] as Int, slot_cid, cand_ok)
+                    ai += 1
+                }
+                ai = 0
+                while ai < u_cn {
+                    sroa_mark_escape(f, f.arg_pool[u_st + ai] as Int, slot_cid, cand_ok)
+                    ai += 1
+                }
+            } else if op == ir.OP_ATOMIC_CAS {
+                sroa_mark_escape(f, a0, slot_cid, cand_ok)
+                sroa_mark_escape(f, f.arg_pool[a1] as Int, slot_cid, cand_ok)
+                sroa_mark_escape(f, f.arg_pool[a1 + 1] as Int, slot_cid, cand_ok)
+            } else if op == ir.OP_SWITCH {
+                sroa_mark_escape(f, a0, slot_cid, cand_ok)
+            } else if op == ir.OP_BR {
+                sroa_mark_escape(f, a0, slot_cid, cand_ok)
+                let t_st = f.arg_pool[a1 + 1] as Int
+                let t_cn = f.arg_pool[a1 + 2] as Int
+                let f_st = f.arg_pool[a1 + 4] as Int
+                let f_cn = f.arg_pool[a1 + 5] as Int
+                var ai = 0
+                while ai < t_cn {
+                    sroa_mark_escape(f, f.arg_pool[t_st + ai] as Int, slot_cid, cand_ok)
+                    ai += 1
+                }
+                ai = 0
+                while ai < f_cn {
+                    sroa_mark_escape(f, f.arg_pool[f_st + ai] as Int, slot_cid, cand_ok)
+                    ai += 1
+                }
+            }
+            j += 1
+        }
+        b += 1
+    }
+
+    var any_ok = false
+    var ci = 0
+    while ci < nc {
+        if cand_ok[ci] {
+            let nf = field_cnt[ci] as Int
+            let csz = cand_size[ci] as Int
+            // Split if aggregate has >= 2 distinct fields, OR has a single field at non-zero offset /
+            // narrower width (e.g. Go struct with only 1 live field accessed via `ptr_add`)!
+            let useful = nf >= 2 || (nf == 1 && ((field_off[ci * 32] as Int) != 0 || (field_sz[ci * 32] as Int) < csz))
+            if useful {
+                any_ok = true
+            } else {
+                cand_ok[ci] = false
+            }
+        }
+        ci += 1
+    }
+    if !any_ok {
+        return (f, false)
+    }
+
+    // Rewrite function: split each surviving aggregate slot into independent exact-size scalar slots!
+    var out_f = ir.KirFunc.new_like(f)
+    var remap = List.filled(ni, -1i32)
+    var sub_slot = List.filled(nc * 32, -1i32)
+
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start as Int
+        let ic = blk.inst_count as Int
+        let pc = blk.param_count as Int
+        ir_copy_block_params(f, b, out_f, remap, false)
+
+        if b == 0 {
+            ci = 0
+            while ci < nc {
+                if cand_ok[ci] {
+                    let nf = field_cnt[ci] as Int
+                    var fi = 0
+                    while fi < nf {
+                        let fsz = field_sz[ci * 32 + fi] as Int
+                        let falign = if fsz <= 1 { 1 } else if fsz <= 2 { 2 } else if fsz <= 4 { 4 } else { 8 }
+                        let sv = out_f.emit(
+                            ir.make_inst(ir.OP_STACK_SLOT, ir.FLAG_NOESCAPE, ir.TY_PTR_AS0, 0, fsz, falign)
+                        )
+                        sub_slot[ci * 32 + fi] = sv as Int32
+                        fi += 1
+                    }
+                }
+                ci += 1
+            }
+        }
+
+        var j = pc
+        while j < ic {
+            let idx = st + j
+            let ins = f.insts[idx]
+            let op = ((ins.op_flags as Int) & 65535)
+            let flags = (((ins.op_flags as Int) >> 16) & 65535)
+            let ty = ((ins.ty_extra as Int) & 65535)
+            let extra = (((ins.ty_extra as Int) >> 16) & 65535)
+            let a0 = ins.arg0 as Int
+            let a1 = ins.arg1 as Int
+
+            let (self_bs, _) = if op == ir.OP_STACK_SLOT || op == ir.OP_FREEZE || op == ir.OP_PTR_ADD {
+                sroa_resolve_ptr(f, idx, 0)
+            } else {
+                (-1, 0)
+            }
+            let is_split_ptr = self_bs >= 0 && self_bs < ni
+                && (slot_cid[self_bs] as Int) >= 0
+                && cand_ok[slot_cid[self_bs] as Int]
+
+            if is_split_ptr {
+                // Original aggregate slot / derived freeze / ptr_add eliminated!
+            } else if op == ir.OP_LOAD {
+                let (bs, bo) = sroa_resolve_ptr(f, a0, 0)
+                if bs >= 0 && bs < ni && (slot_cid[bs] as Int) >= 0 && cand_ok[slot_cid[bs] as Int] {
+                    let cid = slot_cid[bs] as Int
+                    let bsz = ir.type_byte_size(ty)
+                    let fi = sroa_find_field(cid, bo, bsz, field_cnt, field_off, field_sz)
+                    let sslot = sub_slot[cid * 32 + fi] as Int
+                    remap[idx] = out_f.emit6(op, flags, ty, extra, sslot, 0) as Int32
+                } else {
+                    remap[idx] = out_f.emit6(op, flags, ty, extra, remap[a0] as Int, 0) as Int32
+                }
+            } else if op == ir.OP_STORE {
+                let (bs, bo) = sroa_resolve_ptr(f, a0, 0)
+                if bs >= 0 && bs < ni && (slot_cid[bs] as Int) >= 0 && cand_ok[slot_cid[bs] as Int] {
+                    let cid = slot_cid[bs] as Int
+                    let vty = ((f.insts[a1].ty_extra as Int) & 65535)
+                    let bsz = ir.type_byte_size(vty)
+                    let fi = sroa_find_field(cid, bo, bsz, field_cnt, field_off, field_sz)
+                    let sslot = sub_slot[cid * 32 + fi] as Int
+                    remap[idx] = out_f.emit6(op, flags, ty, extra, sslot, remap[a1] as Int) as Int32
+                } else {
+                    remap[idx] = out_f.emit6(op, flags, ty, extra, remap[a0] as Int, remap[a1] as Int) as Int32
+                }
+            } else {
+                remap[idx] = opt_clone_inst(f, out_f, idx, remap, []) as Int32
+            }
+            j += 1
+        }
+        b += 1
+    }
+
+    if len(out_f.dbg_vars) > 0 {
+        var remapped_dbg List[ir.KirDbgVar] = []
+        var dvi = 0
+        while dvi < len(out_f.dbg_vars) {
+            let dv = out_f.dbg_vars[dvi]
+            let ov = dv.val_id as Int
+            if ov >= 0 && ov < ni && (remap[ov] as Int) >= 0 {
+                remapped_dbg.push(ir.KirDbgVar {
+                        name = dv.name,
+                        ty = dv.ty,
+                        val_id = remap[ov],
+                        is_param = dv.is_param,
+                        line = dv.line,
+                })
+            }
+            dvi += 1
+        }
+        out_f.dbg_vars = remapped_dbg
+    }
+    (out_f, true)
+}

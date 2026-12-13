@@ -512,6 +512,115 @@ b2():
 }
 """,
     ),
+    (
+        "tv_29_wave15b_sroa_mixed_struct",
+        "sroa_slice_hdr",
+        "-O2",
+        """module "tv_w15b_sroa"
+fn @sroa_slice_hdr(i64, i32, i16, i8) -> (i64) cc(c) {
+entry(i64 %p, i32 %len, i16 %tag, i8 %fl):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %o8 = const.i64 8
+    %o12 = const.i64 12
+    %o14 = const.i64 14
+    %p8 = ptr_add.ptr<as0> %s, %o8
+    %p12 = ptr_add.ptr<as0> %s, %o12
+    %p14 = ptr_add.ptr<as0> %s, %o14
+    store %s, %p, align 8
+    store %p8, %len, align 4
+    store %p12, %tag, align 2
+    store %p14, %fl, align 1
+    %lp = load.i64 %s, align 8
+    %ll = load.i32 %p8, align 4
+    %lt = load.i16 %p12, align 2
+    %lf = load.i8 %p14, align 1
+    %ll64 = zext.i64 %ll
+    %lt64 = zext.i64 %lt
+    %lf64 = zext.i64 %lf
+    %a = add.wrap.i64 %lp, %ll64
+    %b = add.wrap.i64 %a, %lt64
+    %c = add.wrap.i64 %b, %lf64
+    ret %c
+}
+""",
+    ),
+    (
+        "tv_30_wave15b_switch_mem2reg_and_i32_chain",
+        "sw_mem2reg",
+        "-O2",
+        """module "tv_w15b_sw_m2r"
+fn @sw_mem2reg(i32, i64) -> (i64) cc(c) {
+entry(i32 %op, i64 %x):
+    %acc = stack_slot.ptr<as0> 8, align 8
+    store %acc, %x, align 8
+    %c0 = const.i32 0
+    %e0 = icmp.eq.i1 %op, %c0
+    br %e0, arm0(), chk1()
+chk1():
+    %c1 = const.i32 1
+    %e1 = icmp.eq.i1 %op, %c1
+    br %e1, arm1(), chk2()
+chk2():
+    %c2 = const.i32 2
+    %e2 = icmp.eq.i1 %op, %c2
+    br %e2, arm2(), chk3()
+chk3():
+    %c3 = const.i32 3
+    %e3 = icmp.eq.i1 %op, %c3
+    br %e3, arm3(), arm_def()
+arm0():
+    %v0 = load.i64 %acc, align 8
+    %k1 = const.i64 11
+    %n0 = add.wrap.i64 %v0, %k1
+    store %acc, %n0, align 8
+    jmp done()
+arm1():
+    %v1 = load.i64 %acc, align 8
+    %k2 = const.i64 22
+    %n1 = xor.i64 %v1, %k2
+    store %acc, %n1, align 8
+    jmp done()
+arm2():
+    %v2 = load.i64 %acc, align 8
+    %k3 = const.i64 33
+    %n2 = sub.wrap.i64 %v2, %k3
+    store %acc, %n2, align 8
+    jmp done()
+arm3():
+    %v3 = load.i64 %acc, align 8
+    %k4 = const.i64 44
+    %n3 = add.wrap.i64 %v3, %k4
+    store %acc, %n3, align 8
+    jmp done()
+arm_def():
+    jmp done()
+done():
+    %r = load.i64 %acc, align 8
+    ret %r
+}
+""",
+    ),
+    (
+        "tv_31_wave15b_nil_bitcast_zero_cmp",
+        "nil_check",
+        "-O2",
+        """module "tv_w15b_nil"
+fn @nil_check(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %x):
+    %z = const.i64 0
+    %nil = bitcast.ptr<as0> %z
+    %is_nil = icmp.eq.i1 %p, %nil
+    br %is_nil, t_blk(), f_blk()
+t_blk():
+    %k1 = const.i64 7
+    ret %k1
+f_blk():
+    %k2 = const.i64 1
+    %r = add.wrap.i64 %x, %k2
+    ret %r
+}
+""",
+    ),
 ]
 
 PAIR_TV_CASES = [
@@ -927,6 +1036,72 @@ entry(ptr<as0> %p, i64 %v):
             run_z3(z3, k8_path, expect_sat=is_neg)
             tag = "NEG-CTRL REFUTED (sat)" if is_neg else "PROVED 2^64 (unsat)"
             print(f"  [Z3 K8 BV ] {k8_name:<40} -> {tag}")
+            total += 1
+
+        # Part 5: Wave 15B (P3 + K12) Exhaustive 2^64 QF_BV Multi-Cluster BST vs Linear OP_SWITCH Proof
+        # Proves that partitioning `{0..3, 5, 1000..1003, 0xFC00..0xFC03}` into 3 dense jtable clusters +
+        # 1 scalar cluster with balanced signed BST dispatch returns the EXACT same target as linear
+        # OP_SWITCH for ALL 2^64 signed 64-bit scrutinee values (incl. holes, negative, INT64_MIN/MAX)!
+        def emit_w15b_switch_bst_smt(negative_ctrl: bool = False) -> str:
+            cases = [
+                (-5, 7),
+                (0, 10), (1, 11), (2, 12), (3, 13),
+                (5, 15),
+                (1000, 20), (1001, 21), (1002, 22), (1003, 23),
+                (0xFC00, 30), (0xFC01, 31), (0xFC02, 32), (0xFC03, 33),
+            ]
+            def bv64(v: int) -> str:
+                return f"(_ bv{v & 0xFFFFFFFFFFFFFFFF} 64)"
+            # Linear reference spec
+            lin = "(_ bv99 32)"
+            for k, t in reversed(cases):
+                lin = f"(ite (= x {bv64(k)}) (_ bv{t} 32) {lin})"
+            # Cluster -1: scalar -5; Cluster 0: jtable [0..3]; Cluster 1: scalar 5;
+            # Cluster 2: jtable [1000..1003]; Cluster 3: jtable [0xFC00..0xFC03]
+            cm1 = f"(ite (= x {bv64(-5)}) (_ bv7 32) (_ bv99 32))"
+            c0 = (
+                "(ite (bvult (bvsub x (_ bv0 64)) (_ bv4 64)) "
+                "(ite (= x (_ bv0 64)) (_ bv10 32) "
+                "(ite (= x (_ bv1 64)) (_ bv11 32) "
+                "(ite (= x (_ bv2 64)) (_ bv12 32) (_ bv13 32)))) (_ bv99 32))"
+            )
+            c1 = "(ite (= x (_ bv5 64)) (_ bv15 32) (_ bv99 32))"
+            c2_idx = "(bvsub x (_ bv1000 64))"
+            c2 = (
+                f"(ite (= {c2_idx} (_ bv0 64)) (_ bv20 32) "
+                f"(ite (= {c2_idx} (_ bv1 64)) (_ bv21 32) "
+                f"(ite (= {c2_idx} (_ bv2 64)) (_ bv22 32) (_ bv23 32))))"
+            )
+            c3 = (
+                "(ite (bvult (bvsub x (_ bv64512 64)) (_ bv4 64)) "
+                "(ite (= x (_ bv64512 64)) (_ bv30 32) "
+                "(ite (= x (_ bv64513 64)) (_ bv31 32) "
+                "(ite (= x (_ bv64514 64)) (_ bv32 32) (_ bv33 32)))) (_ bv99 32))"
+            )
+            # Negative control uses UNSIGNED bvult/bvugt instead of signed bvslt/bvsgt -> fails on x = -5!
+            lt_op = "bvult" if negative_ctrl else "bvslt"
+            gt_op = "bvugt" if negative_ctrl else "bvsgt"
+            c0_sub = f"(ite ({lt_op} x (_ bv0 64)) {cm1} {c0})"
+            left_tree = f"(ite (= x (_ bv5 64)) (_ bv15 32) (ite ({lt_op} x (_ bv5 64)) {c0_sub} (_ bv99 32)))"
+            bst = (
+                f"(ite ({lt_op} x (_ bv1000 64)) {left_tree} "
+                f"(ite ({gt_op} x (_ bv1003 64)) {c3} {c2}))"
+            )
+            return (
+                "(set-logic QF_BV)\n"
+                "(declare-const x (_ BitVec 64))\n"
+                f"(assert (distinct {bst} {lin}))\n"
+                "(check-sat)\n"
+            )
+
+        for neg in (False, True):
+            sw_name = "w15b_p3_multicluster_bst" + ("_neg_ctrl" if neg else "")
+            sw_path = os.path.join(tmp, f"{sw_name}.smt2")
+            with open(sw_path, "w", encoding="utf-8") as f:
+                f.write(emit_w15b_switch_bst_smt(neg))
+            run_z3(z3, sw_path, expect_sat=neg)
+            tag = "NEG-CTRL REFUTED (sat)" if neg else "PROVED 2^64 (unsat)"
+            print(f"  [Z3 P3 BST] {sw_name:<40} -> {tag}")
             total += 1
 
     print(f"Z3 64-BIT SMT + LIVE ALIVE2 TV REPLAY PASS: {total}/{total} obligations verified!")
