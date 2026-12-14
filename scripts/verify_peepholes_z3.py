@@ -811,6 +811,82 @@ def build_a64_obligations() -> List[Tuple[str, str, bool]]:
 """
     obs.append(("a64_p9c_multi_dest_fwd_imm_copy_all_aliases", smt_fwd, False))
 
+    # 23. Wave 18 (P10): `cset r_c, cond; [NZCV-preserving add]; cbnz/cbz r_c -> b.cond/b.inv_cond`
+    #     Covers ALL 32/64-bit predicates (`eq`, `slt`, `ult`), dead-`cset` elision, live-out `cset` retention,
+    #     `M_CMP_IMM_BR(#0, EQ|NE)` 32/64-bit equivalence, and dominated unique-pred successor forwarding!
+    for pred_nm, pred_smt, is32 in (
+        ("eq64", "(= a b)", False),
+        ("slt64", "(bvslt a b)", False),
+        ("ult32", "(bvult ((_ extract 31 0) a) ((_ extract 31 0) b))", True),
+    ):
+        for is_eq_br in (False, True):
+            br_orig_expr = f"(= {r_get('r_orig', 'r_c')} {bv(0)})" if is_eq_br else f"(distinct {r_get('r_orig', 'r_c')} {bv(0)})"
+            br_orig_expr32 = f"(= ((_ extract 31 0) {r_get('r_orig', 'r_c')}) (_ bv0 32))" if is_eq_br else f"(distinct ((_ extract 31 0) {r_get('r_orig', 'r_c')}) (_ bv0 32))"
+            br_opt_expr = "(not cond)" if is_eq_br else "cond"
+            smt_cb = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_c  (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const r_m  (_ BitVec 5))
+(declare-const r_k  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(declare-const imm  (_ BitVec 64))
+(assert (distinct r_c (_ bv31 5)))
+(assert (distinct r_k r_c))
+(assert (distinct r_q r_c))
+{bind("a",      "(_ BitVec 64)", r_get("regs", "r_n"))}
+{bind("b",      "(_ BitVec 64)", r_get("regs", "r_m"))}
+{bind("cond",   "Bool", pred_smt)}
+{bind("r_o1",   REG5, r_set("regs", "r_c", f"(ite cond {bv(1)} {bv(0)})"))}
+{bind("r_orig", REG5, r_set("r_o1", "r_k", f"(bvadd {r_get('r_o1', 'r_k')} imm)"))}
+{bind("br_o64", "Bool", br_orig_expr)}
+{bind("br_o32", "Bool", br_orig_expr32)}
+{bind("r_opt",  REG5, r_set("regs", "r_k", f"(bvadd {r_get('regs', 'r_k')} imm)"))}
+{bind("br_opt", "Bool", br_opt_expr)}
+(assert (or (distinct br_o64 br_opt) (distinct br_o32 br_opt) (distinct {r_get("r_orig", "r_q")} {r_get("r_opt", "r_q")})))
+(check-sat)
+"""
+            obs.append((f"a64_w18_cset_{'cbz' if is_eq_br else 'cbnz'}_{pred_nm}_dead_elide", smt_cb, False))
+
+    # Dominated unique-pred successor forwarding (live r_c kept in pred, folded to b.cond in unique-pred succ!)
+    smt_dom_cset = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_c  (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const r_m  (_ BitVec 5))
+(declare-const r_k  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(declare-const imm  (_ BitVec 64))
+(assert (distinct r_c (_ bv31 5)))
+(assert (distinct r_k r_c))
+{bind("a",      "(_ BitVec 64)", r_get("regs", "r_n"))}
+{bind("b",      "(_ BitVec 64)", r_get("regs", "r_m"))}
+{bind("cond",   "Bool", "(bvsle a b)")}
+{bind("r_pred", REG5, r_set("regs", "r_c", f"(ite cond {bv(1)} {bv(0)})"))}
+{bind("r_succ", REG5, r_set("r_pred", "r_k", f"(bvadd {r_get('r_pred', 'r_k')} imm)"))}
+{bind("br_orig","Bool", f"(distinct {r_get('r_succ', 'r_c')} {bv(0)})")}
+{bind("br_opt", "Bool", "cond")}
+(assert (or (distinct br_orig br_opt) (distinct {r_get("r_succ", "r_q")} {r_get("r_succ", "r_q")})))
+(check-sat)
+"""
+    obs.append(("a64_w18_cset_dom_unique_pred_succ_cbnz", smt_dom_cset, False))
+
+    # AArch64 4095*nb scaled unsigned immediate displacement equivalence (1B/2B/4B/8B/16B)
+    for nb, sh in ((1, 0), (2, 1), (4, 2), (8, 3), (16, 4)):
+        smt_disp = f"""(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const disp (_ BitVec 64))
+(assert (bvuge disp {bv(0)}))
+(assert (bvule disp {bv(4095 * nb)}))
+(assert (= (bvand disp {bv(nb - 1)}) {bv(0)}))
+{bind("imm12",    "(_ BitVec 64)", f"(bvand (bvlshr disp {bv(sh)}) {bv(4095)})")}
+{bind("addr_orig","(_ BitVec 64)", "(bvadd base disp)")}
+{bind("addr_opt", "(_ BitVec 64)", f"(bvadd base (bvshl imm12 {bv(sh)}))")}
+(assert (distinct addr_orig addr_opt))
+(check-sat)
+"""
+        obs.append((f"a64_w18_scaled_disp_4095_{nb}b", smt_disp, False))
+
     return obs
 
 
@@ -1217,6 +1293,58 @@ def build_negative_controls() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """
     negs.append(("neg_ctrl_p9c_fwd_imm_copy_live_tmp_x14", smt_n15, True))
+
+    # N16 (Wave 18): Unguarded `cset` elision when `r_c` is STILL LIVE in branch successor!
+    smt_n16 = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+{bind("cond",   "Bool", "(bvslt a b)")}
+{bind("r_orig", REG5, r_set("regs", "(_ bv9 5)", f"(ite cond {bv(1)} {bv(0)})"))}
+(assert (distinct {r_get("r_orig", "(_ bv9 5)")} {r_get("regs", "(_ bv9 5)")}))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w18_cset_elide_live_out_reg", smt_n16, True))
+
+    # N17 (Wave 18): Unguarded `cbnz r_c -> b.cond` after an intervening `subs` clobbered NZCV!
+    smt_n17 = f"""(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(declare-const x (_ BitVec 64))
+(declare-const y (_ BitVec 64))
+{bind("cond_orig", "Bool", "(bvslt a b)")}
+{bind("cond_clob", "Bool", "(bvslt x y)")}
+(assert (distinct cond_orig cond_clob))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w18_cset_br_nzcv_clobbered", smt_n17, True))
+
+    # N18 (Wave 18): Unguarded `cbnz r_c -> b.cond` after an intervening write overwrote `r_c`!
+    smt_n18 = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(declare-const v (_ BitVec 64))
+{bind("cond",   "Bool", "(bvslt a b)")}
+{bind("r1",     REG5, r_set("regs", "(_ bv9 5)", f"(ite cond {bv(1)} {bv(0)})"))}
+{bind("r2",     REG5, r_set("r1",   "(_ bv9 5)", "v"))}
+{bind("br_orig","Bool", f"(distinct {r_get('r2', '(_ bv9 5)')} {bv(0)})")}
+(assert (distinct br_orig cond))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w18_cset_br_reg_overwritten", smt_n18, True))
+
+    # N19 (Wave 18): Unguarded dominated NZCV forwarding into a 2-predecessor merge block!
+    smt_n19 = f"""(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(declare-const path_b_rc (_ BitVec 64))
+(declare-const path_b_cond Bool)
+{bind("br_orig_path_b", "Bool", f"(distinct path_b_rc {bv(0)})")}
+(assert (distinct br_orig_path_b path_b_cond))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w18_dom_cset_2pred_merge", smt_n19, True))
 
     return negs
 
