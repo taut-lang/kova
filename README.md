@@ -246,7 +246,7 @@ Frontend (Taut / Tiny-C / Custom)
   └─► Layer 1.5: OptPipeline    4-stage monotonic passes (AEGraph, VRP, LICM, LSR, Inline, AutoVec, .kpgo)
   └─► Layer 2–4: TargetPack     Out-of-tree .ktpk v4 ISel, Fixed-Reg CFG RA, Post-RA Verifier & Emit
   └─► Layer 4.5: kova-link      In-memory Mach-O / ELF / PE / Wasm static + dynamic linker (zero cc/ld)
-  └─► Ring 2:    Opt-in Mods    mod_wasm · mod_simt (WGSL/MSL/SPIR-V/PTX) · mod_gc (KSM0) · mod_coro
+  └─► Ring 2:    Opt-in Mods    mod_wasm · mod_simt (WGSL/MSL/SPIR-V/PTX) · mod_gc (KSM0) · mod_asm
 ```
 
 **Verification & Quality Gates:**

@@ -159,7 +159,7 @@
   4. **Windows `>= 4KB` 栈探测（`__chkstk` 无 CRT 内联循环探针）**：避免 Windows Guard Page 越页触发 `STATUS_STACK_OVERFLOW`。
   5. **中端核心优化补齐**：支配树跨块 `mem_opt`、自底向上 `InferAttrs`（自动推导 `readonly`/`noalias`/`no_trap`）、计数循环自动向量化（`i32`/`i64`/`f32`/`f64` → `v128`）、CVP/VRP（配合 `intrin.assume` 消检查）、尾递归转循环（TRE）与跨 `.kbc` 内存 LTO。
   6. **原生 TLS（`DataKind.Tls`）、符号可见性与 `-fPIC` 共享库**：支持 Mach-O TLV、ELF Local-Exec/Initial-Exec、PE `.tls`，`Local`/`Hidden`/`Weak` 链接属性、`.init_array`/`__mod_init_func` 构造器段与 `.so`/`.dylib`/`.dll` 直接构建。
-  7. **Ring-2 生产化闭环**：将 `mod_coro` 升级为通用 KIR `OP_CORO_SUSPEND` 自动活跃分析与帧切分 Pass；`--gc-stackmap` 一键嵌入目标文件段。
+  7. **Ring-2 生产化闭环**：落地多方言零外链验证汇编器 `mod_asm`（GAS / Intel / NASM / Plan 9 → ELF64 / Mach-O / PE-COFF）；`--gc-stackmap` 一键嵌入目标文件段（无栈协程状态机归属前端 / `taut-kit/coro_kit`）。
 - **第二梯队（接口预留与按需扩展）**：
   8. **完整调试变量位置与零开销栈展开表**：DWARF `DW_TAG_variable`、Mach-O Compact Unwind、Windows `.pdata`/`.xdata` SEH。
   9. **结构化内联汇编（`OP_INLINE_ASM`）与额外目标**：ARM32 / Thumb-2（Cortex-M）、Windows ARM64、Wasm64 及可选 IR 级 Instrumented PGO / Sanitizer 插桩钩子。
@@ -223,5 +223,5 @@
 ### Phase E：生产级对象/链接、展开/调试与 Ring-2 闭环
 - 贯通 Mach-O / ELF / PE-COFF 与内置链接器的 `DataBlob.relocs`、`DataKind.Tls`、`Local`/`Hidden`/`Weak` 可见性、`.init_array`/`__mod_init_func`、`-fPIC` 与 `.so`/`.dylib`/`.dll` 共享库直出；
 - 补齐 DWARF 局部变量位置（`DW_TAG_variable`）、Mach-O Compact Unwind 与 Windows `.pdata`/`.xdata` SEH；
-- 升级 `mod_coro` 为通用 KIR `OP_CORO_SUSPEND` 自动活跃分析切分 Pass，并打通 `--gc-stackmap` 一键嵌段；
+- 落地多方言验证汇编器 `mod_asm`（GAS / Intel / NASM / Plan 9），并打通 `--gc-stackmap` 一键嵌段；
 - 预留/补齐结构化 `OP_INLINE_ASM`、ARM32 Thumb-2 / Windows ARM64 扩展与全量 10 道门禁终审。

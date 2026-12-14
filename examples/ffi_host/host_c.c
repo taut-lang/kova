@@ -301,6 +301,43 @@ int main(int argc, char** argv) {
         }
         assert(strstr(err_k9, "ir verify failed") != NULL);
         assert(strstr(err_k9, "broken_k9_fn") != NULL);
+
+        // D-68: Pure in-process multi-dialect assembler `kova_assemble` (GAS / Intel / Plan 9 -> ELF64 / Mach-O 64)!
+        const char* asm_a64 =
+            ".text\n"
+            ".globl add_asm\n"
+            "add_asm:\n"
+            "  add x0, x0, x1\n"
+            "  ret\n";
+        mem_ptr = 0; mem_len = 0;
+        rc = kova_assemble(
+            (const uint8_t*)asm_a64, (int64_t)strlen(asm_a64),
+            (const uint8_t*)"gas", (const uint8_t*)"aarch64-macos",
+            &mem_ptr, &mem_len
+        );
+        assert(rc == 0 && mem_ptr != 0 && mem_len > 128);
+        const uint8_t* p_asm_mac = (const uint8_t*)(uintptr_t)mem_ptr;
+        assert(rd_u32_le(p_asm_mac) == 0xfeedfacfU);
+        kova_free_buf(p_asm_mac, mem_len);
+
+        const char* asm_x64_intel =
+            ".text\n"
+            ".globl add_x64\n"
+            "add_x64:\n"
+            "  mov rax, rdi\n"
+            "  add rax, rsi\n"
+            "  ret\n";
+        mem_ptr = 0; mem_len = 0;
+        rc = kova_assemble(
+            (const uint8_t*)asm_x64_intel, (int64_t)strlen(asm_x64_intel),
+            (const uint8_t*)"intel", (const uint8_t*)"x86_64-linux",
+            &mem_ptr, &mem_len
+        );
+        assert(rc == 0 && mem_ptr != 0 && mem_len > 128);
+        const uint8_t* p_asm_elf = (const uint8_t*)(uintptr_t)mem_ptr;
+        assert(p_asm_elf[0] == 0x7f && p_asm_elf[1] == 'E' && p_asm_elf[2] == 'L' && p_asm_elf[3] == 'F');
+        assert((uint16_t)(p_asm_elf[18] | (p_asm_elf[19] << 8)) == 62U);
+        kova_free_buf(p_asm_elf, mem_len);
     }
 
     // Multi-unit sequential in-process compilation: verify deterministic size & bounded steady-state RSS!

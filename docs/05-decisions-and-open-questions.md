@@ -15,7 +15,7 @@
 | **ADR-04** | **Target Pack 逃生钩子与扩展** | 声明式 `.ktpk v4`（128-bit `feat_lo/feat_hi` + KISLE + `CiscEncDesc`）覆盖 95% 架构逻辑；其余走有界 Gas `hooks.wasm` 与 Tier-4 `OP_TARGET_OP` / `@target_dispatch` | 6 大内置架构 + 动态 `--target-pack` 与内置后端 SHA-256 比特一致；`1,744/1,744` Lean 4 编码器证明 |
 | **ADR-05** | **反偏见异构验证组合** | 早期即同步引入 **AArch64 + Xtensa ESP32-S3（窗口寄存器/后向 `L32R`/硬件循环/Harvard）+ RISC-V 32/64GC（16-bit RVC/Overlay）** 并行压测，随后补齐 x86_64 与 Wasm32 | 6/6 真机与 QEMU（RV32/RV64C/Xtensa）+ Wasmtime + DWARF v4 实测全绿 |
 | **ADR-06** | **零外部工具链内置链接器（`kova-link`）** | 内置内存直通静态/动态链接器、`.kplat` 符号桩与纯 KIR `kova-builtins.kbc`，直接产出可执行文件（含 macOS ad-hoc `codesign`）与 `--shared` 共享库（`.dylib`/`.so`/`.dll`） | 5 平台 CI 原生实跑静态/动态可执行与共享库，零 `cc`/`ld` 依赖 |
-| **ADR-07** | **三圈层边界与 Ring-2 优先级** | 严守 Ring 1 核心边界，绝不做第二个 MLIR；将 Wasm、SIMT GPU、精确 GC 安全点栈图、通用多挂起点无栈协程隔离为按需零侵入 Ring-2 模块 | `mod_wasm`、`mod_simt`（WGSL/MSL/SPIR-V 1.3/CUDA PTX）、`mod_gc`（`KSM0`）、`mod_coro` 全部独立验收通过 |
+| **ADR-07** | **三圈层边界与 Ring-2 优先级** | 严守 Ring 1 核心边界，绝不做第二个 MLIR；将 Wasm、SIMT GPU、精确 GC 安全点栈图、多方言零外链汇编器隔离为按需零侵入 Ring-2 模块（无栈协程切分归属语言前端 / `taut-kit/coro_kit`） | `mod_wasm`、`mod_simt`（WGSL/MSL/SPIR-V 1.3/CUDA PTX）、`mod_gc`（`KSM0`）、`mod_asm`（GAS/Intel/NASM/Plan 9）全部独立验收通过 |
 | **ADR-08** | **正交 ABI 与跨语言形式化服务** | 将 ABI 拆为 `CallConv × PreserveMode(most/all) × ctx(0..3) × pinned_regs` 四个正交维度，并开放三档 `kova check`（`off/bugfind/strict`）与 Alive2 风格 `kova verify-equiv` | 7 类 UB（含 Class 6c `load.invariant` 别名矛盾）与 Z3 `QF_BV` 等价证明已全面上线 |
 
 ---

@@ -1,0 +1,448 @@
+// mod_asm/obj_bridge.taut — Target-Neutral Assembled Sections -> `mir.EmittedModule` Bridge (`D-68`)
+// Reuses 100% of Kova's verified ELF64 (`elf.taut` + `elf_verify.taut`), Mach-O 64 (`macho.taut`),
+// and PE-COFF (`coff.taut`) object writers without duplicating a single byte of object serialization!
+
+import ir
+import backend.mir
+import backend.obj
+
+// Raw relocation kinds emitted by `emit_{a64,rv64,x64}.taut` before symbol-domain classification
+pub const ASM_REL_CALL      Int = 1 // call / bl / jal (PC-rel call to code/extern sym)
+pub const ASM_REL_TAIL      Int = 2 // jmp / b / tail (PC-rel jump to code/extern sym)
+pub const ASM_REL_PC_ADDR   Int = 3 // paired address load (`la` auipc+addi on RV64; RIP-rel lea/mov on x64; adrp+add pair on A64)
+pub const ASM_REL_PAGE21    Int = 4 // standalone AArch64 ADRP (`@PAGE` / `R_AARCH64_ADR_PREL_PG_HI21`)
+pub const ASM_REL_PAGEOFF12 Int = 5 // standalone AArch64 ADD/LDR/STR `:lo12:` / `@PAGEOFF` (`R_AARCH64_ADD_ABS_LO12_NC`)
+pub const ASM_REL_DATA64    Int = 6 // 64-bit absolute pointer relocation inside `.rodata`/`.data`
+
+pub record AsmPendingReloc {
+    sec_idx  obj.SecIdx
+    byte_off ir.RelocOff
+    sym_name Text
+    kind     Int // ASM_REL_*
+    addend   Int
+}
+
+pure fn asm_bind_to_sym_flags(b AsmSymBind) Int32 {
+    match b {
+        AsmSymBind.Global => ir.SYM_NONE as Int32
+        AsmSymBind.Weak => ir.SYM_LINK_WEAK as Int32
+        AsmSymBind.Local => ir.SYM_LINK_LOCAL as Int32
+    }
+}
+
+pure fn asm_align_up(v Int, al Int) Int {
+    if al <= 1 { return v }
+    let r = v % al
+    if r == 0 { v } else { v + (al - r) }
+}
+
+pure fn asm_find_str(xs List[Text], name Text) Int {
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == name { return i }
+        i += 1
+    }
+    -1
+}
+
+// Compute byte length of a non-instruction section item (`DataBytes`, `DataZero`, `DataSym64`, `DataExpr`, `Align`)
+pub pure fn asm_data_item_advance(cur_off Int, it AsmItem) Int {
+    match it.kind {
+        AsmItemKind.Align => asm_align_up(cur_off, it.align_bytes)
+        AsmItemKind.DataBytes => cur_off + it.data_bytes.len()
+        AsmItemKind.DataZero => cur_off + it.align_bytes
+        AsmItemKind.DataSym64 => cur_off + 8
+        AsmItemKind.DataExpr => cur_off + it.data_width
+        _ => cur_off
+    }
+}
+
+// Emit a non-instruction section item into `buf` (and record `DataSym64` relocs into `relocs`)
+pub pure fn asm_emit_data_item(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    sec_idx obj.SecIdx,
+    is_bss Bool,
+    it AsmItem,
+    equ_keys List[Text],
+    equ_vals List[Int],
+    lbl_keys List[Text],
+    lbl_vals List[Int],
+    nop_word UInt32,
+    is_text Bool
+) Result[Bool, Text] {
+    match it.kind {
+        AsmItemKind.Align => {
+            let target = asm_align_up(buf.len(), it.align_bytes)
+            if is_text && !is_bss && nop_word != 0u32 {
+                while buf.len() + 4 <= target {
+                    buf.push_u32_le(nop_word as Int)
+                }
+            }
+            while buf.len() < target {
+                buf.push(if is_text && !is_bss && nop_word == 0u32 { 0x90u8 } else { 0u8 })
+            }
+            Ok(true)
+        }
+        AsmItemKind.DataBytes => {
+            buf.append(it.data_bytes)
+            Ok(true)
+        }
+        AsmItemKind.DataZero => {
+            if !is_bss {
+                var k = 0
+                while k < it.align_bytes {
+                    buf.push(0u8)
+                    k += 1
+                }
+            }
+            Ok(true)
+        }
+        AsmItemKind.DataSym64 => {
+            let off = buf.len()
+            buf.push_u64_le(0)
+            relocs.push(AsmPendingReloc {
+                    sec_idx = sec_idx,
+                    byte_off = ir.RelocOff.from_int(off),
+                    sym_name = it.label_name,
+                    kind = ASM_REL_DATA64,
+                    addend = it.sym_addend,
+            })
+            Ok(true)
+        }
+        AsmItemKind.DataExpr => {
+            let v = eval_asm_expr(it.expr_text, equ_keys, equ_vals, lbl_keys, lbl_vals)?
+            if !is_bss {
+                asm_push_int_le(buf, v, it.data_width)
+            }
+            Ok(true)
+        }
+        _ => Ok(true)
+    }
+}
+
+// Resolve all defined symbol offsets in `m` into `(lbl_keys, lbl_vals)` (enables label deltas
+// such as `.quad .Lend - fn_start` inside `.rodata` referencing labels in `.text`!)
+pub pure fn asm_collect_section_labels(
+    m AsmModule,
+    sec_idx Int
+) (List[Text], List[Int]) {
+    discard sec_idx
+    var keys List[Text] = []
+    var vals List[Int] = []
+    var i = 0
+    while i < len(m.symbols) {
+        let s = m.symbols[i]
+        if s.defined {
+            keys.push(s.name)
+            vals.push(s.offset.as_int())
+        }
+        i += 1
+    }
+    (keys, vals)
+}
+
+// Convert assembled per-section bytes + resolved `AsmModule.symbols` + `AsmPendingReloc`s into `mir.EmittedModule`
+pub pure fn asm_build_emitted_module(
+    m AsmModule,
+    sec_bytes List[Bytes],
+    sec_bss_sizes List[Int],
+    relocs List[AsmPendingReloc]
+) Result[mir.EmittedModule, Text] {
+    var em = mir.empty_emitted_module()
+    let n_sec = len(m.sections)
+
+    // Track base byte offset of each AsmSection inside its target EmittedModule stream
+    var sec_base = List.filled(n_sec, 0)
+    var bss_max_align = 16
+
+    // 1. Lay out Text sections into `em.code`
+    var si = 0
+    while si < n_sec {
+        let sec = m.sections[si]
+        if sec.kind == AsmSecKind.Text && sec_bytes[si].len() > 0 {
+            let base = em.code.len()
+            sec_base[si] = base
+            em.code.append(sec_bytes[si])
+            let sec_attr = if sec.name == ".text" { "" } else { sec.name }
+
+            // Collect defined symbols in this text section (skip internal `.Lnum_*` labels!)
+            var s_idxs List[Int] = []
+            var k = 0
+            while k < len(m.symbols) {
+                let sym = m.symbols[k]
+                if sym.defined && sym.sec_idx.as_int() == si && !sym.name.starts_with(".Lnum_") {
+                    s_idxs.push(k)
+                }
+                k += 1
+            }
+            // Insertion-sort symbols by ascending offset (preserves source order on ties!)
+            var a = 1
+            while a < len(s_idxs) {
+                let key = s_idxs[a]
+                let key_off = m.symbols[key].offset.as_int()
+                var b = a - 1
+                while b >= 0 && m.symbols[s_idxs[b]].offset.as_int() > key_off {
+                    s_idxs[b + 1] = s_idxs[b]
+                    b -= 1
+                }
+                s_idxs[b + 1] = key
+                a += 1
+            }
+            // Ensure section starts with a symbol at offset 0 so `custom_sec.taut` slices the full section!
+            let sec_al = if sec.max_align > 4 { sec.max_align } else { 4 }
+            var emitted_first = false
+            if len(s_idxs) == 0 || m.symbols[s_idxs[0]].offset.as_int() > 0 {
+                em.fn_names.push(f".Lsec_text_{si}")
+                em.fn_offsets.push(base as Int32)
+                em.fn_sym_flags.push(ir.SYM_LINK_LOCAL as Int32)
+                em.fn_sections.push(sec_attr)
+                em.fn_aligns.push(sec_al as Int32)
+                emitted_first = true
+            }
+            k = 0
+            while k < len(s_idxs) {
+                let sym = m.symbols[s_idxs[k]]
+                em.fn_names.push(sym.name)
+                em.fn_offsets.push((base + sym.offset.as_int()) as Int32)
+                em.fn_sym_flags.push(asm_bind_to_sym_flags(sym.bind))
+                em.fn_sections.push(sec_attr)
+                // First symbol carries the section alignment (e.g. 2048); subsequent labels use `1` (0 padding!)
+                em.fn_aligns.push(if !emitted_first { emitted_first = true; sec_al as Int32 } else { 1i32 })
+                k += 1
+            }
+        }
+        si += 1
+    }
+
+    // 2. Lay out Rodata sections into `em.rodata`
+    si = 0
+    while si < n_sec {
+        let sec = m.sections[si]
+        if sec.kind == AsmSecKind.Rodata && sec_bytes[si].len() > 0 {
+            let base = em.rodata.len()
+            sec_base[si] = base
+            em.rodata.append(sec_bytes[si])
+            let sec_attr = if sec.name == ".rodata" { "" } else { sec.name }
+            var s_idxs List[Int] = []
+            var k = 0
+            while k < len(m.symbols) {
+                let sym = m.symbols[k]
+                if sym.defined && sym.sec_idx.as_int() == si && !sym.name.starts_with(".Lnum_") {
+                    s_idxs.push(k)
+                }
+                k += 1
+            }
+            if len(s_idxs) == 0 || m.symbols[s_idxs[0]].offset.as_int() > 0 {
+                em.rodata_names.push(f".Lsec_ro_{si}")
+                em.rodata_offsets.push(base as Int32)
+                em.rodata_sym_flags.push(ir.SYM_LINK_LOCAL as Int32)
+                em.rodata_sections.push(sec_attr)
+            }
+            k = 0
+            while k < len(s_idxs) {
+                let sym = m.symbols[s_idxs[k]]
+                em.rodata_names.push(sym.name)
+                em.rodata_offsets.push((base + sym.offset.as_int()) as Int32)
+                em.rodata_sym_flags.push(asm_bind_to_sym_flags(sym.bind))
+                em.rodata_sections.push(sec_attr)
+                k += 1
+            }
+        }
+        si += 1
+    }
+
+    // 3. Lay out initialized Data sections into `em.rwdata`
+    si = 0
+    while si < n_sec {
+        let sec = m.sections[si]
+        if sec.kind == AsmSecKind.Data && sec_bytes[si].len() > 0 {
+            let base = em.rwdata.len()
+            sec_base[si] = base
+            em.rwdata.append(sec_bytes[si])
+            let sec_attr = if sec.name == ".data" { "" } else { sec.name }
+            var s_idxs List[Int] = []
+            var k = 0
+            while k < len(m.symbols) {
+                let sym = m.symbols[k]
+                if sym.defined && sym.sec_idx.as_int() == si && !sym.name.starts_with(".Lnum_") {
+                    s_idxs.push(k)
+                }
+                k += 1
+            }
+            if len(s_idxs) == 0 || m.symbols[s_idxs[0]].offset.as_int() > 0 {
+                em.rwdata_names.push(f".Lsec_rw_{si}")
+                em.rwdata_offsets.push(base as Int32)
+                em.rwdata_sym_flags.push(ir.SYM_LINK_LOCAL as Int32)
+                em.rwdata_sections.push(sec_attr)
+            }
+            k = 0
+            while k < len(s_idxs) {
+                let sym = m.symbols[s_idxs[k]]
+                em.rwdata_names.push(sym.name)
+                em.rwdata_offsets.push((base + sym.offset.as_int()) as Int32)
+                em.rwdata_sym_flags.push(asm_bind_to_sym_flags(sym.bind))
+                em.rwdata_sections.push(sec_attr)
+                k += 1
+            }
+        }
+        si += 1
+    }
+
+    // 4. Lay out BSS sections immediately after aligned `em.rwdata`
+    si = 0
+    while si < n_sec {
+        let sec = m.sections[si]
+        if sec.kind == AsmSecKind.Bss && sec_bss_sizes[si] > 0 {
+            if sec.max_align > bss_max_align { bss_max_align = sec.max_align }
+        }
+        si += 1
+    }
+    let rw_len = em.rwdata.len()
+    if rw_len < 0 || rw_len > 536870912 {
+        return Err("mod_asm: .data section exceeds 512 MiB limit")
+    }
+    let bss_align_norm = obj.bss_norm_align(bss_max_align)
+    let bss_base_start = obj.bss_aligned_base(rw_len, bss_align_norm)
+    var bss_cur = 0
+    si = 0
+    while si < n_sec {
+        let sec = m.sections[si]
+        if sec.kind == AsmSecKind.Bss && sec_bss_sizes[si] > 0 {
+            let al = if sec.max_align > 1 { sec.max_align } else { 8 }
+            bss_cur = asm_align_up(bss_cur, al)
+            let base = bss_base_start + bss_cur
+            sec_base[si] = base
+            bss_cur += sec_bss_sizes[si]
+            let sec_attr = if sec.name == ".bss" { "" } else { sec.name }
+            var k = 0
+            while k < len(m.symbols) {
+                let sym = m.symbols[k]
+                if sym.defined && sym.sec_idx.as_int() == si && !sym.name.starts_with(".Lnum_") {
+                    em.rwdata_names.push(sym.name)
+                    em.rwdata_offsets.push((base + sym.offset.as_int()) as Int32)
+                    em.rwdata_sym_flags.push(asm_bind_to_sym_flags(sym.bind))
+                    em.rwdata_sections.push(sec_attr)
+                }
+                k += 1
+            }
+        }
+        si += 1
+    }
+    if bss_cur > 0 {
+        em.bss_size = (bss_base_start - em.rwdata.len()) + bss_cur
+        em.bss_align = bss_align_norm
+    }
+
+    // 5. Translate all pending relocations into `em.local_relocs`, `em.data_relocs`, `em.relocs`, or data relocs
+    var ri = 0
+    while ri < len(relocs) {
+        let pr = relocs[ri]
+        let psec = pr.sec_idx.as_int()
+        let abs_off = sec_base[psec] + pr.byte_off.as_int()
+        if pr.kind == ASM_REL_DATA64 {
+            let drel = ir.DataReloc {
+                offset = ir.RelocOff.from_int(abs_off),
+                target_sym = pr.sym_name,
+                addend = pr.addend,
+            }
+            if m.sections[psec].kind == AsmSecKind.Rodata {
+                em.rodata_relocs.push(drel)
+            } else {
+                em.rwdata_relocs.push(drel)
+            }
+            // Ensure target symbol exists in `extern_syms` if undefined
+            if asm_find_str(em.fn_names, pr.sym_name) < 0
+                && asm_find_str(em.rodata_names, pr.sym_name) < 0
+                && asm_find_str(em.rwdata_names, pr.sym_name) < 0
+                && asm_find_str(em.extern_syms, pr.sym_name) < 0
+            {
+                em.extern_syms.push(pr.sym_name)
+            }
+            ri += 1
+            continue
+        }
+
+        // Code relocation -> classify target symbol (local code / rodata / rwdata / extern)
+        let fn_i = asm_find_str(em.fn_names, pr.sym_name)
+        if fn_i >= 0 {
+            let rk = if pr.kind == ASM_REL_CALL {
+                mir.RELOC_LOCAL_CALL_PC
+            } else if pr.kind == ASM_REL_TAIL {
+                mir.RELOC_LOCAL_TAIL_PC
+            } else if pr.kind == ASM_REL_PAGE21 {
+                mir.RELOC_LOCAL_PAGE21
+            } else if pr.kind == ASM_REL_PAGEOFF12 {
+                mir.RELOC_LOCAL_PAGEOFF12
+            } else {
+                mir.RELOC_LOCAL_FN_ADDR
+            }
+            em.local_relocs.push(mir.CodeReloc {
+                    byte_off = ir.RelocOff.from_int(abs_off),
+                    sym_idx = ir.SymId.from_int(fn_i),
+                    kind = rk as Int32,
+            })
+            ri += 1
+            continue
+        }
+        let ro_i = asm_find_str(em.rodata_names, pr.sym_name)
+        if ro_i >= 0 {
+            let rk = if pr.kind == ASM_REL_PAGE21 {
+                mir.RELOC_DATA_PAGE21
+            } else if pr.kind == ASM_REL_PAGEOFF12 {
+                mir.RELOC_DATA_PAGEOFF12
+            } else {
+                mir.RELOC_DATA_PC
+            }
+            em.data_relocs.push(mir.CodeReloc {
+                    byte_off = ir.RelocOff.from_int(abs_off),
+                    sym_idx = ir.SymId.from_int(ro_i),
+                    kind = rk as Int32,
+            })
+            ri += 1
+            continue
+        }
+        let rw_i = asm_find_str(em.rwdata_names, pr.sym_name)
+        if rw_i >= 0 {
+            let rk = if pr.kind == ASM_REL_PAGE21 {
+                mir.RELOC_RWDATA_PAGE21
+            } else if pr.kind == ASM_REL_PAGEOFF12 {
+                mir.RELOC_RWDATA_PAGEOFF12
+            } else {
+                mir.RELOC_RWDATA_PC
+            }
+            em.data_relocs.push(mir.CodeReloc {
+                    byte_off = ir.RelocOff.from_int(abs_off),
+                    sym_idx = ir.SymId.from_int(rw_i),
+                    kind = rk as Int32,
+            })
+            ri += 1
+            continue
+        }
+        // Undefined external symbol
+        var ext_i = asm_find_str(em.extern_syms, pr.sym_name)
+        if ext_i < 0 {
+            ext_i = len(em.extern_syms)
+            em.extern_syms.push(pr.sym_name)
+        }
+        let rk = if pr.kind == ASM_REL_CALL {
+            mir.RELOC_CALL_PC
+        } else if pr.kind == ASM_REL_TAIL {
+            mir.RELOC_TAIL_PC
+        } else if pr.kind == ASM_REL_PAGE21 {
+            mir.RELOC_EXT_PAGE21
+        } else if pr.kind == ASM_REL_PAGEOFF12 {
+            mir.RELOC_EXT_PAGEOFF12
+        } else {
+            mir.RELOC_LOCAL_FN_ADDR
+        }
+        em.relocs.push(mir.CodeReloc {
+                byte_off = ir.RelocOff.from_int(abs_off),
+                sym_idx = ir.SymId.from_int(ext_i),
+                kind = rk as Int32,
+        })
+        ri += 1
+    }
+
+    Ok(em)
+}
