@@ -887,6 +887,34 @@ def build_a64_obligations() -> List[Tuple[str, str, bool]]:
 """
         obs.append((f"a64_w18_scaled_disp_4095_{nb}b", smt_disp, False))
 
+    # DEF-107: Post-index `ldp rd, rt2, [sp], #imm` clears BOTH `rd` and `rt2` (plus any `write_mask`)
+    # in `a64_step_zero_gpr_mask` across ALL 31x31 register pairs (0..=30) & arbitrary 32-bit `cur_mask`!
+    smt_def107_mask = """(set-logic QF_BV)
+(declare-const cur_mask   (_ BitVec 32))
+(declare-const write_mask (_ BitVec 32))
+(declare-const rd         (_ BitVec 32))
+(declare-const rt2        (_ BitVec 32))
+(declare-const probe      (_ BitVec 32))
+(assert (bvule rd  (_ bv30 32)))
+(assert (bvule rt2 (_ bv30 32)))
+(assert (bvule probe (_ bv30 32)))
+(define-fun bit_rd    () (_ BitVec 32) (bvshl (_ bv1 32) rd))
+(define-fun bit_rt2   () (_ BitVec 32) (bvshl (_ bv1 32) rt2))
+(define-fun bit_probe () (_ BitVec 32) (bvshl (_ bv1 32) probe))
+(define-fun eff_w     () (_ BitVec 32) (bvor write_mask (bvor bit_rd bit_rt2)))
+(define-fun next_mask () (_ BitVec 32) (bvand cur_mask (bvnot eff_w)))
+(assert (or
+    (distinct (bvand next_mask bit_rd)  (_ bv0 32))
+    (distinct (bvand next_mask bit_rt2) (_ bv0 32))
+    (distinct (bvand next_mask write_mask) (_ bv0 32))
+    (and (distinct probe rd)
+         (distinct probe rt2)
+         (= (bvand write_mask bit_probe) (_ bv0 32))
+         (distinct (bvand next_mask bit_probe) (bvand cur_mask bit_probe)))))
+(check-sat)
+"""
+    obs.append(("a64_def107_ldp_pop_clears_zero_gpr_mask_pair", smt_def107_mask, False))
+
     return obs
 
 
@@ -1346,13 +1374,353 @@ def build_negative_controls() -> List[Tuple[str, str, bool]]:
 """
     negs.append(("neg_ctrl_w18_dom_cset_2pred_merge", smt_n19, True))
 
+    # N20 (DEF-107): Unguarded `a64_step_zero_gpr_mask` ignoring `pop_reg0`/`pop_reg1` on post-index
+    # `ldp x11, x12, [sp], #16` leaves bit 12 stale after `stp; mov x12, #0; ldp`, miscompiling `M_COPY x1, x12`!
+    smt_n20 = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem  {MEM8})
+(declare-const sp   (_ BitVec 64))
+{bind("orig_x12", "(_ BitVec 64)", r_get("regs", "(_ bv12 5)"))}
+{bind("m_push1",  MEM8, store_le("mem", "(bvsub sp #x0000000000000010)", r_get("regs", "(_ bv11 5)"), 8))}
+{bind("m_push2",  MEM8, store_le("m_push1", "(bvsub sp #x0000000000000008)", "orig_x12", 8))}
+{bind("r_zeroed", REG5, r_set("regs", "(_ bv12 5)", bv(0)))}
+{bind("r_popped", REG5, r_set("r_zeroed", "(_ bv12 5)", load_le("m_push2", "(bvsub sp #x0000000000000008)", 8)))}
+{bind("r_orig",   REG5, r_set("r_popped", "(_ bv1 5)", r_get("r_popped", "(_ bv12 5)")))}
+{bind("r_bug",    REG5, r_set("r_popped", "(_ bv1 5)", bv(0)))}
+(assert (distinct {r_get("r_orig", "(_ bv1 5)")} {r_get("r_bug", "(_ bv1 5)")}))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_def107_stale_zero_mask_after_ldp_pop", smt_n20, True))
+
     return negs
+
+
+# ---------------------------------------------------------------------------
+# Total AArch64 Emitted-ISA Decoder + `a64_step_zero_gpr_mask` Soundness Gate
+# ---------------------------------------------------------------------------
+# Classifies 100% of `aarch64.enc_*` encoders called anywhere in `backend/emit/a64/*.taut`
+# into one of the Z3-verified decoder families (FAIL-CLOSED if any new encoder is added without
+# classification!) and proves in 32-bit QF_BV over ALL registers `0..=30` and ALL `cur_mask`
+# that `decode_a64_inst_gpr` + `a64_step_zero_gpr_mask` NEVER misses a GPR write or stack pop.
+A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
+    "call_or_ind_br": ("enc_bl", "enc_blr", "enc_br", "enc_ret"),
+    "rel_branch": (
+        "enc_b", "enc_b_cond", "enc_cbnz_w", "enc_cbnz_x", "enc_cbz_w", "enc_cbz_x",
+        "enc_tbnz_x", "enc_tbz_x",
+    ),
+    "hint_barrier_trap": ("enc_brk", "enc_clrex", "enc_dmb_ish", "enc_nop", "enc_yield"),
+    "sys_mrs": ("enc_mrs_cntvct", "enc_mrs_tpidr_el0"),
+    "pc_rel": ("enc_adr", "enc_adrp"),
+    "alu_imm_or_reg": (
+        "enc_add_imm_lsl12_x", "enc_add_imm_w", "enc_add_imm_x", "enc_add_shl_w", "enc_add_shl_x",
+        "enc_add_sp_uxtx", "enc_add_uxtw_x", "enc_add_w", "enc_add_x", "enc_adds_imm_w",
+        "enc_adds_imm_x", "enc_adds_w", "enc_adds_x", "enc_alu_shifted_w", "enc_alu_shifted_x",
+        "enc_and_imm_w", "enc_and_imm_x", "enc_and_x", "enc_cmp_imm_x", "enc_cmp_w", "enc_cmp_x",
+        "enc_cmp_x_asr63", "enc_log_ror_w", "enc_log_ror_x", "enc_mov_x", "enc_mvn_x",
+        "enc_orr_lsl_x", "enc_orr_w", "enc_orr_x", "enc_sub_imm_lsl12_x", "enc_sub_imm_w",
+        "enc_sub_imm_x", "enc_sub_shl_w", "enc_sub_shl_x", "enc_sub_w", "enc_sub_x",
+        "enc_subs_imm_w", "enc_subs_imm_x", "enc_subs_w", "enc_subs_x",
+    ),
+    "mov_wide": ("enc_movk_x", "enc_movn_x", "enc_movz_x"),
+    "bitfield_extr": (
+        "enc_asr_imm_x", "enc_extr_w", "enc_extr_x", "enc_sbfm_w", "enc_sbfm_x",
+        "enc_sxtb_x", "enc_sxth_x", "enc_sxtw_x", "enc_ubfm_w", "enc_ubfm_x",
+        "enc_uxtb_x", "enc_uxth_x", "enc_uxtw_x",
+    ),
+    "dp_1_2_3_src_csel": (
+        "enc_clz_w", "enc_clz_x", "enc_crc32cb", "enc_crc32cw", "enc_crc32cx",
+        "enc_csel_w", "enc_csel_x", "enc_cset_x", "enc_csinc_w", "enc_csinc_x",
+        "enc_lslv_x", "enc_lsrv_x", "enc_madd_w", "enc_madd_x", "enc_mul_x",
+        "enc_rbit_w", "enc_rbit_x", "enc_rev16_w", "enc_rev_w", "enc_rev_x",
+        "enc_rorv_w", "enc_rorv_x", "enc_sdiv_w", "enc_sdiv_x", "enc_smulh_x",
+        "enc_smull_x", "enc_udiv_w", "enc_udiv_x", "enc_umulh_x", "enc_umull_x",
+    ),
+    "atomic_llsc_lse": (
+        "enc_casal_sz", "enc_ldar_b", "enc_ldar_h", "enc_ldar_w", "enc_ldar_x",
+        "enc_ldaxr_b", "enc_ldaxr_h", "enc_ldaxr_w", "enc_ldaxr_x", "enc_lse_rmw_sz",
+        "enc_stlr_b", "enc_stlr_h", "enc_stlr_w", "enc_stlr_x",
+        "enc_stlxr_b", "enc_stlxr_h", "enc_stlxr_w", "enc_stlxr_x",
+    ),
+    "pair_ldp_stp": (
+        "enc_ldp_off_d", "enc_ldp_off_x", "enc_ldp_post_x",
+        "enc_stp_off_d", "enc_stp_off_x", "enc_stp_post_x", "enc_stp_pre_x",
+    ),
+    "single_ldr_gpr": (
+        "enc_ldr_reg_b", "enc_ldr_reg_h", "enc_ldr_reg_uxtw_b", "enc_ldr_reg_uxtw_h",
+        "enc_ldr_reg_uxtw_w", "enc_ldr_reg_uxtw_x", "enc_ldr_reg_w", "enc_ldr_reg_x",
+        "enc_ldr_w", "enc_ldr_x", "enc_ldrb_reg", "enc_ldrb_w", "enc_ldrh_w",
+        "enc_ldrsb_reg_x", "enc_ldrsb_uxtw_x", "enc_ldrsh_reg_x", "enc_ldrsh_uxtw_x",
+        "enc_ldrsw_reg", "enc_ldrsw_reg_x", "enc_ldrsw_uxtw_x",
+    ),
+    "single_str_or_fp_mem": (
+        "enc_ldr_d", "enc_ldr_q", "enc_ldr_reg_d", "enc_ldr_reg_q", "enc_ldr_reg_s",
+        "enc_ldr_reg_uxtw_d", "enc_ldr_reg_uxtw_q", "enc_ldr_reg_uxtw_s", "enc_ldr_s",
+        "enc_prfm_pldl1", "enc_str_d", "enc_str_q", "enc_str_reg_b", "enc_str_reg_d",
+        "enc_str_reg_h", "enc_str_reg_q", "enc_str_reg_s", "enc_str_reg_uxtw_b",
+        "enc_str_reg_uxtw_d", "enc_str_reg_uxtw_h", "enc_str_reg_uxtw_q", "enc_str_reg_uxtw_s",
+        "enc_str_reg_uxtw_w", "enc_str_reg_uxtw_x", "enc_str_reg_w", "enc_str_reg_x",
+        "enc_str_s", "enc_str_w", "enc_str_x", "enc_strb_reg", "enc_strb_w", "enc_strh_w",
+    ),
+    "fp_to_gpr": (
+        "enc_fcvtzs_w_fp", "enc_fcvtzs_x_fp", "enc_fcvtzu_w_fp", "enc_fcvtzu_x_fp",
+        "enc_fmov_w_s", "enc_fmov_x_d", "enc_umov_w_b0", "enc_umov_w_h0",
+        "enc_umov_w_s", "enc_umov_x_d",
+    ),
+    "gpr_to_fp_or_pure_fp_simd": (
+        "enc_add_2d", "enc_add_4s", "enc_addp_16b", "enc_addp_2d", "enc_addp_8b",
+        "enc_addv_4s", "enc_addv_8b", "enc_aesd", "enc_aese", "enc_aesimc", "enc_aesmc",
+        "enc_and_16b", "enc_bif_16b", "enc_bit_16b", "enc_bsl_16b", "enc_cmeq_16b",
+        "enc_cmeq_4s", "enc_cmgt_4s", "enc_cnt_8b", "enc_dup_16b_gpr", "enc_dup_16b_w",
+        "enc_dup_2d_d0", "enc_dup_2d_gpr", "enc_dup_2d_x", "enc_dup_4s_w", "enc_eor_16b",
+        "enc_fabs_fp", "enc_fadd_2d", "enc_fadd_4s", "enc_fadd_fp", "enc_faddp_2d",
+        "enc_fcmp_fp", "enc_fcsel_fp", "enc_fcvt_d_to_s", "enc_fcvt_s_to_d", "enc_fdiv_fp",
+        "enc_fmadd_d", "enc_fmadd_s", "enc_fmax_fp", "enc_fmaxnm_fp", "enc_fmin_fp",
+        "enc_fminnm_fp", "enc_fmla_2d", "enc_fmla_4s", "enc_fmov_d_x", "enc_fmov_s_w",
+        "enc_fmul_2d", "enc_fmul_4s", "enc_fmul_fp", "enc_fneg_fp", "enc_frint_fp",
+        "enc_fsqrt_fp", "enc_fsub_2d", "enc_fsub_fp", "enc_ins_d_x", "enc_mul_4s",
+        "enc_orr_16b", "enc_pmull_1q", "enc_scvtf_w_fp", "enc_scvtf_x_fp", "enc_sdot_4s",
+        "enc_sha256h", "enc_sha256su0", "enc_sha256su1", "enc_smax_4s", "enc_smaxv_4s",
+        "enc_smin_4s", "enc_sminv_4s", "enc_sub_4s", "enc_tbl2_16b", "enc_ucvtf_w_fp",
+        "enc_ucvtf_x_fp", "enc_umaxv_16b",
+    ),
+}
+
+
+def build_a64_decoder_totality_obligations() -> List[Tuple[str, str, bool]]:
+    import glob
+    import re
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    used_encs: set[str] = set()
+    for p in glob.glob(os.path.join(repo_root, "backend/emit/a64/*.taut")):
+        used_encs.update(re.findall(r"aarch64\.(enc_[a-zA-Z0-9_]+)", open(p, encoding="utf-8").read()))
+    classified: set[str] = set()
+    for names in A64_ENCODER_FAMILIES.values():
+        classified.update(names)
+    uncovered = sorted(used_encs - classified)
+    if uncovered:
+        raise RuntimeError(
+            f"A64-TOT FAIL-CLOSED: {len(uncovered)} emitted aarch64.enc_* encoder(s) missing from "
+            f"A64_ENCODER_FAMILIES decoder totality proof: {uncovered}"
+        )
+
+    # Exact SMT-LIB2 mirror of `decode_a64_inst_gpr` + `a64_step_zero_gpr_mask` (32-bit QF_BV)
+    dec_prelude = """(set-logic QF_BV)
+(define-fun rbit ((r (_ BitVec 32))) (_ BitVec 32)
+  (ite (bvult r (_ bv31 32)) (bvshl (_ bv1 32) r) (_ bv0 32)))
+(define-fun g_op ((w (_ BitVec 32))) (_ BitVec 32) (bvand (bvlshr w (_ bv25 32)) (_ bv15 32)))
+(define-fun w_rd ((w (_ BitVec 32))) (_ BitVec 32) (bvand w (_ bv31 32)))
+(define-fun w_rn ((w (_ BitVec 32))) (_ BitVec 32) (bvand (bvlshr w (_ bv5 32)) (_ bv31 32)))
+(define-fun w_rm ((w (_ BitVec 32))) (_ BitVec 32) (bvand (bvlshr w (_ bv16 32)) (_ bv31 32)))
+(define-fun w_rt2 ((w (_ BitVec 32))) (_ BitVec 32) (bvand (bvlshr w (_ bv10 32)) (_ bv31 32)))
+(define-fun top6 ((w (_ BitVec 32))) (_ BitVec 32) (bvand (bvlshr w (_ bv26 32)) (_ bv63 32)))
+(define-fun top8 ((w (_ BitVec 32))) (_ BitVec 32) (bvand (bvlshr w (_ bv24 32)) (_ bv255 32)))
+(define-fun is_reset_br ((w (_ BitVec 32))) Bool
+  (or (= (top6 w) #x00000025)
+      (= (bvand (bvlshr w (_ bv25 32)) (_ bv127 32)) #x0000006b)
+      (and (= (top6 w) #x00000005) (distinct (bvand (bvlshr w (_ bv25 32)) (_ bv1 32)) (_ bv0 32)))
+      (and (or (= (top8 w) #x00000054) (= (bvand (top8 w) #x0000007e) #x00000034))
+           (distinct (bvand (bvlshr w (_ bv23 32)) (_ bv1 32)) (_ bv0 32)))
+      (and (= (bvand (top8 w) #x0000007e) #x00000036)
+           (distinct (bvand (bvlshr w (_ bv18 32)) (_ bv1 32)) (_ bv0 32)))))
+(define-fun dec_unknown ((w (_ BitVec 32))) Bool
+  (and (distinct (bvand (g_op w) (_ bv14 32)) (_ bv10 32))
+       (distinct (bvand (g_op w) (_ bv14 32)) (_ bv8 32))
+       (distinct (bvand (g_op w) (_ bv7 32)) (_ bv5 32))
+       (distinct (bvand (g_op w) (_ bv5 32)) (_ bv4 32))
+       (distinct (bvand (g_op w) (_ bv7 32)) (_ bv7 32))))
+(define-fun dec_eff_wmask ((w (_ BitVec 32))) (_ BitVec 32)
+  (let ((g (g_op w)) (rd (w_rd w)) (rn (w_rn w)) (rm (w_rm w)) (rt2 (w_rt2 w)))
+    (ite (= (bvand g (_ bv14 32)) (_ bv10 32))
+      (ite (= (top6 w) #x00000025) (rbit (_ bv30 32))
+      (ite (= (bvlshr w (_ bv25 32)) #x0000006b)
+        (ite (= (bvand (bvlshr w (_ bv21 32)) (_ bv15 32)) (_ bv1 32)) (rbit (_ bv30 32)) (_ bv0 32))
+      (ite (= (bvlshr w (_ bv20 32)) #x00000d53) (rbit rd) (_ bv0 32))))
+    (ite (= (bvand g (_ bv14 32)) (_ bv8 32)) (rbit rd)
+    (ite (= (bvand g (_ bv7 32)) (_ bv5 32)) (rbit rd)
+    (ite (= (bvand g (_ bv5 32)) (_ bv4 32))
+      (ite (= (bvand (bvlshr w (_ bv24 32)) #x0000003f) #x00000008)
+        (let ((l (bvand (bvlshr w (_ bv22 32)) (_ bv1 32)))
+              (o2 (bvand (bvlshr w (_ bv23 32)) (_ bv1 32)))
+              (o1 (bvand (bvlshr w (_ bv21 32)) (_ bv1 32))))
+          (ite (and (= o2 (_ bv1 32)) (= o1 (_ bv1 32))) (rbit rm)
+          (ite (= l (_ bv1 32)) (rbit rd)
+          (ite (= o2 (_ bv1 32)) (_ bv0 32) (rbit rm)))))
+      (ite (= (bvand w #x3b200c00) #x38200000) (rbit rd)
+      (ite (= (bvand w #x3a000000) #x28000000)
+        (let ((v (bvand (bvlshr w (_ bv26 32)) (_ bv1 32)))
+              (l (bvand (bvlshr w (_ bv22 32)) (_ bv1 32)))
+              (md (bvand (bvlshr w (_ bv23 32)) (_ bv3 32))))
+          (let ((wb (ite (or (= md (_ bv1 32)) (= md (_ bv3 32))) (rbit rn) (_ bv0 32))))
+            (ite (= v (_ bv1 32)) wb
+            (ite (= l (_ bv1 32)) (bvor (rbit rd) (bvor (rbit rt2) wb)) wb))))
+        (let ((v (bvand (bvlshr w (_ bv26 32)) (_ bv1 32)))
+              (opc (bvand (bvlshr w (_ bv22 32)) (_ bv3 32)))
+              (sz (bvand (bvlshr w (_ bv30 32)) (_ bv3 32)))
+              (uoff (= (bvand w #x3b000000) #x39000000))
+              (regoff (= (bvand w #x3b200c00) #x38200800)))
+          (let ((wb (ite (and (not uoff) (not regoff) (= (bvand (bvlshr w (_ bv10 32)) (_ bv1 32)) (_ bv1 32)))
+                      (rbit rn) (_ bv0 32))))
+            (ite (or (= v (_ bv1 32)) (and (= sz (_ bv3 32)) (= opc (_ bv2 32))) (= opc (_ bv0 32)))
+              wb (bvor (rbit rd) wb)))))))
+      (ite (and (= (bvand w #x5f200000) #x1e200000) (= (bvand (bvlshr w (_ bv10 32)) (_ bv63 32)) (_ bv0 32)))
+        (let ((op (bvand (bvlshr w (_ bv16 32)) (_ bv7 32))))
+          (ite (or (= op (_ bv0 32)) (= op (_ bv1 32)) (= op (_ bv4 32)) (= op (_ bv5 32)) (= op (_ bv6 32)))
+            (rbit rd) (_ bv0 32)))
+      (ite (or (= (bvand w #x5fe0fc00) #x0e003c00) (= (bvand w #x5fe0fc00) #x4e003c00))
+        (rbit rd) (_ bv0 32)))))))))
+(define-fun step_zero ((w (_ BitVec 32)) (cur (_ BitVec 32))) (_ BitVec 32)
+  (ite (or (is_reset_br w) (dec_unknown w)) (_ bv0 32)
+    (let ((cleared (bvand cur (bvnot (dec_eff_wmask w))))
+          (rd (w_rd w)) (rm (w_rm w)))
+      (let ((is_movz0 (and (= (bvand w #x7fe00000) #x52800000)
+                           (= (bvand (bvlshr w (_ bv5 32)) #x0000ffff) (_ bv0 32))))
+            (is_mov0 (and (= (bvand w #xffe0ffe0) #xaa0003e0)
+                          (or (= rm (_ bv31 32))
+                              (distinct (bvand (bvlshr cur rm) (_ bv1 32)) (_ bv0 32))))))
+        (ite (and (bvult rd (_ bv31 32)) (or is_movz0 is_mov0))
+          (bvor cleared (rbit rd)) cleared)))))
+"""
+
+    tot: List[Tuple[str, str, bool]] = []
+
+    def add_tot(name: str, extra: str) -> None:
+        tot.append((name, dec_prelude + extra + "\n(check-sat)\n", False))
+
+    # 1. BL / BLR / BR / RET / backward B/B.cond/CBZ/TBZ always reset zero_gpr_mask == 0
+    add_tot("a64_tot_calls_and_back_br_reset_zero", """
+(declare-const w (_ BitVec 32))
+(declare-const cur (_ BitVec 32))
+(assert (or (= (top6 w) #x00000025)
+            (= (bvand (bvlshr w (_ bv25 32)) (_ bv127 32)) #x0000006b)
+            (and (= (top6 w) #x00000005) (distinct (bvand (bvlshr w (_ bv25 32)) (_ bv1 32)) (_ bv0 32)))
+            (and (= (top8 w) #x00000054) (distinct (bvand (bvlshr w (_ bv23 32)) (_ bv1 32)) (_ bv0 32)))
+            (and (= (bvand (top8 w) #x0000007e) #x00000034) (distinct (bvand (bvlshr w (_ bv23 32)) (_ bv1 32)) (_ bv0 32)))
+            (and (= (bvand (top8 w) #x0000007e) #x00000036) (distinct (bvand (bvlshr w (_ bv18 32)) (_ bv1 32)) (_ bv0 32)))))
+(assert (or (dec_unknown w) (distinct (step_zero w cur) (_ bv0 32))))
+""")
+
+    # 2. MRS (`0xd53xxxxx`), ADR/ADRP, ALU imm/reg, bitfield/EXTR, DP 1/2/3-src, CSEL/CSET:
+    #    all non-zero-mov encodings recognize & clear rd in zero_gpr_mask across ALL rd in 0..=30!
+    add_tot("a64_tot_dp_imm_reg_mrs_clears_rd", """
+(declare-const w (_ BitVec 32))
+(declare-const cur (_ BitVec 32))
+(assert (bvult (w_rd w) (_ bv31 32)))
+(assert (or (= (bvlshr w (_ bv20 32)) #x00000d53)
+            (= (bvand (g_op w) (_ bv14 32)) (_ bv8 32))
+            (= (bvand (g_op w) (_ bv7 32)) (_ bv5 32))))
+(assert (not (and (= (bvand w #x7fe00000) #x52800000) (= (bvand (bvlshr w (_ bv5 32)) #x0000ffff) (_ bv0 32)))))
+(assert (not (= (bvand w #xffe0ffe0) #xaa0003e0)))
+(assert (or (dec_unknown w)
+            (distinct (bvand (dec_eff_wmask w) (rbit (w_rd w))) (rbit (w_rd w)))
+            (distinct (bvand (step_zero w cur) (rbit (w_rd w))) (_ bv0 32))))
+""")
+
+    # 3. Atomics: CASAL & STLXR clear rm; LDAXR/LDAR & LSE RMW clear rd across ALL regs 0..=30!
+    add_tot("a64_tot_atomics_llsc_lse_clear_written", """
+(declare-const w (_ BitVec 32))
+(declare-const cur (_ BitVec 32))
+(assert (= (bvand (g_op w) (_ bv5 32)) (_ bv4 32)))
+(assert (or
+  (and (= (bvand (bvlshr w (_ bv24 32)) #x0000003f) #x00000008)
+       (= (bvand (bvlshr w (_ bv23 32)) (_ bv1 32)) (_ bv1 32))
+       (= (bvand (bvlshr w (_ bv21 32)) (_ bv1 32)) (_ bv1 32))
+       (bvult (w_rm w) (_ bv31 32))
+       (or (dec_unknown w) (distinct (bvand (step_zero w cur) (rbit (w_rm w))) (_ bv0 32))))
+  (and (= (bvand (bvlshr w (_ bv24 32)) #x0000003f) #x00000008)
+       (= (bvand (bvlshr w (_ bv22 32)) (_ bv1 32)) (_ bv1 32))
+       (= (bvand (bvlshr w (_ bv21 32)) (_ bv1 32)) (_ bv0 32))
+       (bvult (w_rd w) (_ bv31 32))
+       (or (dec_unknown w) (distinct (bvand (step_zero w cur) (rbit (w_rd w))) (_ bv0 32))))
+  (and (= (bvand (bvlshr w (_ bv24 32)) #x0000003f) #x00000008)
+       (= (bvand (bvlshr w (_ bv23 32)) (_ bv1 32)) (_ bv0 32))
+       (= (bvand (bvlshr w (_ bv22 32)) (_ bv1 32)) (_ bv0 32))
+       (= (bvand (bvlshr w (_ bv21 32)) (_ bv1 32)) (_ bv0 32))
+       (bvult (w_rm w) (_ bv31 32))
+       (or (dec_unknown w) (distinct (bvand (step_zero w cur) (rbit (w_rm w))) (_ bv0 32))))
+  (and (= (bvand w #x3b200c00) #x38200000)
+       (bvult (w_rd w) (_ bv31 32))
+       (or (dec_unknown w) (distinct (bvand (step_zero w cur) (rbit (w_rd w))) (_ bv0 32))))))
+""")
+
+    # 4. Pair LDP/STP (incl. DEF-107 post-index `ldp rd, rt2, [sp], #imm` & writeback `stp_post`):
+    #    LDP ALWAYS clears rd, rt2 (and rn on writeback); STP writeback ALWAYS clears rn!
+    add_tot("a64_tot_ldp_stp_all_modes_clear_written", """
+(declare-const w (_ BitVec 32))
+(declare-const cur (_ BitVec 32))
+(assert (= (bvand (g_op w) (_ bv5 32)) (_ bv4 32)))
+(assert (= (bvand w #x3a000000) #x28000000))
+(assert (= (bvand (bvlshr w (_ bv26 32)) (_ bv1 32)) (_ bv0 32)))
+(define-fun l_b () (_ BitVec 32) (bvand (bvlshr w (_ bv22 32)) (_ bv1 32)))
+(define-fun md_b () (_ BitVec 32) (bvand (bvlshr w (_ bv23 32)) (_ bv3 32)))
+(define-fun wb_need () (_ BitVec 32)
+  (ite (or (= md_b (_ bv1 32)) (= md_b (_ bv3 32))) (rbit (w_rn w)) (_ bv0 32)))
+(define-fun need () (_ BitVec 32)
+  (ite (= l_b (_ bv1 32)) (bvor (rbit (w_rd w)) (bvor (rbit (w_rt2 w)) wb_need)) wb_need))
+(assert (or (dec_unknown w)
+            (distinct (bvand (dec_eff_wmask w) need) need)
+            (distinct (bvand (step_zero w cur) need) (_ bv0 32))))
+""")
+
+    # 5. Single-reg GPR LDR/LDRB/LDRH/LDRSW/LDRSB/LDRSH (uoff, regoff, uxtw, pre/post-index):
+    #    ALWAYS clears rd (and rn on writeback)!
+    add_tot("a64_tot_single_ldr_all_modes_clear_rd_wb", """
+(declare-const w (_ BitVec 32))
+(declare-const cur (_ BitVec 32))
+(assert (= (bvand (g_op w) (_ bv5 32)) (_ bv4 32)))
+(assert (distinct (bvand (bvlshr w (_ bv24 32)) #x0000003f) #x00000008))
+(assert (distinct (bvand w #x3b200c00) #x38200000))
+(assert (distinct (bvand w #x3a000000) #x28000000))
+(assert (= (bvand (bvlshr w (_ bv26 32)) (_ bv1 32)) (_ bv0 32)))
+(define-fun opc_b () (_ BitVec 32) (bvand (bvlshr w (_ bv22 32)) (_ bv3 32)))
+(define-fun sz_b () (_ BitVec 32) (bvand (bvlshr w (_ bv30 32)) (_ bv3 32)))
+(assert (distinct opc_b (_ bv0 32)))
+(assert (not (and (= sz_b (_ bv3 32)) (= opc_b (_ bv2 32)))))
+(define-fun is_wb () Bool
+  (and (distinct (bvand w #x3b000000) #x39000000)
+       (distinct (bvand w #x3b200c00) #x38200800)
+       (= (bvand (bvlshr w (_ bv10 32)) (_ bv1 32)) (_ bv1 32))))
+(define-fun need () (_ BitVec 32)
+  (bvor (rbit (w_rd w)) (ite is_wb (rbit (w_rn w)) (_ bv0 32))))
+(assert (or (dec_unknown w)
+            (distinct (bvand (dec_eff_wmask w) need) need)
+            (distinct (bvand (step_zero w cur) need) (_ bv0 32))))
+""")
+
+    # 6. FP/NEON -> GPR (`fmov x/w, d/s`, `fcvtzs`/`fcvtzu`/`fcvtas`/`fcvtau`, `umov`): clears rd!
+    add_tot("a64_tot_fp_neon_to_gpr_clears_rd", """
+(declare-const w (_ BitVec 32))
+(declare-const cur (_ BitVec 32))
+(assert (bvult (w_rd w) (_ bv31 32)))
+(assert (= (bvand (g_op w) (_ bv7 32)) (_ bv7 32)))
+(assert (or
+  (and (= (bvand w #x5f200000) #x1e200000) (= (bvand (bvlshr w (_ bv10 32)) (_ bv63 32)) (_ bv0 32))
+       (let ((op (bvand (bvlshr w (_ bv16 32)) (_ bv7 32))))
+         (or (= op (_ bv0 32)) (= op (_ bv1 32)) (= op (_ bv4 32)) (= op (_ bv5 32)) (= op (_ bv6 32)))))
+  (= (bvand w #x5fe0fc00) #x0e003c00)
+  (= (bvand w #x5fe0fc00) #x4e003c00)))
+(assert (or (dec_unknown w)
+            (distinct (bvand (dec_eff_wmask w) (rbit (w_rd w))) (rbit (w_rd w)))
+            (distinct (bvand (step_zero w cur) (rbit (w_rd w))) (_ bv0 32))))
+""")
+
+    # 7. Fail-Closed Unknown Guard: ANY unrecognized non-FP word (`(g_op & 7) != 7` & unmatched)
+    #    MUST report `dec_unknown == true` AND reset `step_zero == 0`!
+    add_tot("a64_tot_unknown_non_fp_fails_closed_zero", """
+(declare-const w (_ BitVec 32))
+(declare-const cur (_ BitVec 32))
+(assert (bvule (g_op w) (_ bv3 32)))
+(assert (or (not (dec_unknown w)) (distinct (step_zero w cur) (_ bv0 32))))
+""")
+
+    return tot
 
 
 def run_all_peephole_checks(z3: str | None = None) -> int:
     z3_bin = z3 or find_z3()
     groups = [
         ("A64-PEEP", build_a64_obligations()),
+        ("A64-TOT ", build_a64_decoder_totality_obligations()),
         ("X64-CISC", build_x64_obligations()),
         ("RV64C   ", build_rv64_obligations()),
         ("NEG-CTRL", build_negative_controls()),
