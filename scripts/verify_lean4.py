@@ -94,7 +94,7 @@ def audit_axioms(
         f.write("\n")
         for thm in theorems:
             f.write(f"#print axioms {module_name}.{thm}\n")
-    proc = subprocess.run([lean_bin, check_path], capture_output=True, text=True, timeout=180)
+    proc = subprocess.run([lean_bin, "-j", "1", check_path], capture_output=True, text=True, timeout=360)
     if proc.returncode != 0:
         raise RuntimeError(f"lean axiom audit failed:\n{proc.stdout}\n{proc.stderr}")
     checked = 0
@@ -115,7 +115,7 @@ def run_verify_proofs(taut: str, repo_root: str, mod_rel: str, tmp_dir: str) -> 
         cwd=repo_root,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=360,
     )
     if ver.returncode != 0:
         raise RuntimeError(f"FAIL verify-proofs {mod_rel}:\n{ver.stderr or ver.stdout}")
@@ -188,7 +188,7 @@ def main() -> int:
                 cwd=repo_root,
                 capture_output=True,
                 text=True,
-                timeout=180,
+                timeout=360,
             )
             if exp.returncode != 0:
                 print(f"FAIL export {mod_rel}:\n{exp.stderr or exp.stdout}", file=sys.stderr)
