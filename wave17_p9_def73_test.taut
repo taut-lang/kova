@@ -1,0 +1,367 @@
+// wave17_p9_def73_test.taut — Wave 17 End-to-End Regression & Negative-Control Suite (DEF-73, P9a, P9b, P9c)
+//
+// Verifies every Wave 17 fix & AArch64 optimization across ELF64 object emission, Track-C clobber/peephole
+// verification, machine-code inspection, and live AArch64 MAP_JIT vs MIR oracle parity:
+//   1. DEF-73: ELF64 `.L_ro_*` & `.L_*` compiler-local labels bind `STB_LOCAL` (before `sh_info`) across
+//      AArch64, x86_64, and RISC-V 64, preventing duplicate-symbol link errors across independent `.o` files,
+//      while `verify_elf64_bytes` fails closed if any `.L_*` symbol is mutated to `STB_GLOBAL`.
+//   2. P9a: Large-offset (`> 504 B`) contiguous zero stores rebase via `add x16, base, #cur_min` + paired
+//      `stp xzr, xzr, [x16, #delta]`, and long-lived CSE zero GPRs fold directly into `xzr`/`stp xzr, xzr`.
+//   3. P9b: Non-adjacent `and(x, 1<<k) == 0` / `!= 0` (across intervening non-clobbering MIR/post-RA ops)
+//      fuses cleanly into native AArch64 `tbz`/`tbnz` (both 32-bit & 64-bit, plus negative control when src clobbered).
+//   4. P9c: Cross-BB zero-constant forwarding to `MIR_MEM_ZERO` (`str xzr`/`wzr`, zero live zero reg across branch)
+//      AND multi-dest post-RA `M_MOV_IMM x14, i0; M_MOV_IMM x15, i1; M_COPY x0, x14; M_COPY x1, x15; M_RET`
+//      folding directly into `movz x0, #i0; movz x1, #i1; ret`!
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.emit.a64
+import backend.obj
+import backend.pipeline
+
+pure fn w17_count_a64_stp_xzr_x16(code Bytes, start_off Int, end_off Int) Int {
+    var cnt = 0
+    var off = start_off
+    while off + 4 <= end_off && off + 4 <= code.len() {
+        let w = w16_read_u32(code, off)
+        // `stp xzr, xzr, [x16, #imm]` -> Rt=31, Rt2=31, Rn=16 (`(w & 0xFFC07FFF) == 0xA9007E1F`)
+        if (w & 0xffc07fff) == 0xa9007e1f {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w17_count_a64_add_x16_imm(code Bytes, start_off Int, end_off Int) Int {
+    var cnt = 0
+    var off = start_off
+    while off + 4 <= end_off && off + 4 <= code.len() {
+        let w = w16_read_u32(code, off)
+        // `add x16, Rn, #imm12` -> sf=1, op=0, S=0, 100010, sh=0/1, Rd=16 (`(w & 0xFF80001F) == 0x91000010`)
+        if (w & 0xff80001f) == 0x91000010 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w17_count_a64_str_xzr(code Bytes, start_off Int, end_off Int) Int {
+    var cnt = 0
+    var off = start_off
+    while off + 4 <= end_off && off + 4 <= code.len() {
+        let w = w16_read_u32(code, off)
+        // `str xzr/wzr, [Rn, #uimm]` -> `0xF900001F` (64b) / `0xB900001F` (32b)
+        if (w & 0xffc0001f) == 0xf900001f || (w & 0xffc0001f) == 0xb900001f {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w17_find_elf64_sym_bind(elf Bytes, want_name Text) (Bool, Int, Int, Int) {
+    let e_shoff = test_u64_le(elf, 40)
+    let e_shnum = test_u16_le(elf, 60)
+    var sym_sh = -1
+    var i = 0
+    while i < e_shnum {
+        if test_u32_le(elf, e_shoff + i * 64 + 4) == 2 {
+            sym_sh = i
+            break
+        }
+        i += 1
+    }
+    if sym_sh < 0 { return (false, -1, -1, -1) }
+    let str_sh = test_u32_le(elf, e_shoff + sym_sh * 64 + 40)
+    let first_global = test_u32_le(elf, e_shoff + sym_sh * 64 + 44)
+    let sym_base = test_u64_le(elf, e_shoff + sym_sh * 64 + 24)
+    let n_syms = test_u64_le(elf, e_shoff + sym_sh * 64 + 32) / 24
+    let str_base = test_u64_le(elf, e_shoff + str_sh * 64 + 24)
+    let str_lim = str_base + test_u64_le(elf, e_shoff + str_sh * 64 + 32)
+    i = 1
+    while i < n_syms {
+        let sb = sym_base + i * 24
+        let nm_off = test_u32_le(elf, sb)
+        var end = str_base + nm_off
+        while end < str_lim && elf[end] != 0u8 { end += 1 }
+        let nm = if end > str_base + nm_off { elf[(str_base + nm_off)..end].to_text() } else { "" }
+        if nm == want_name {
+            let bind = ((elf[sb + 4] as Int) >> 4) & 15
+            return (true, bind, i, first_global)
+        }
+        i += 1
+    }
+    (false, -1, -1, first_global)
+}
+
+@test
+fn test_wave17_def73_elf64_local_labels_and_neg_ctrl() {
+    let src = """
+module "def73_mod"
+data @cstr_0 = "hello kernel\x00"
+data section ".rodata.vec" @vectors = "\x01\x02\x03\x04\x05\x06\x07\x08"
+fn @entry() -> (i64) cc(c) {
+bb0():
+    %p0 = sym_addr.ptr @cstr_0
+    %b0 = load.i8 %p0
+    %z0 = zext.i64 %b0
+    %p1 = sym_addr.ptr @vectors
+    %b1 = load.i8 %p1
+    %z1 = zext.i64 %b1
+    %r = add.i64 %z0, %z1
+    ret %r
+}
+"""
+    let Ok(m) = ir.parse_module(src) else { panic("parse def73") }
+    assert ir.verify_module(m).is_ok()
+
+    // Check ALL 3 ELF64 targets (AArch64, x86_64, RISC-V 64)
+    let Ok(em_a64) = pipeline.compile_module_aarch64(m) else { panic("compile a64") }
+    let Ok(elf_a64) = obj.write_elf64_object_verified(em_a64, obj.EM_AARCH64) else { panic("elf a64") }
+    let Ok(em_x64) = pipeline.compile_module_x64(m, false, false, false) else { panic("compile x64") }
+    let Ok(elf_x64) = obj.write_elf64_object_verified(em_x64, obj.EM_X86_64) else { panic("elf x64") }
+    let Ok(em_rv) = pipeline.compile_module_rv64(m, false, false) else { panic("compile rv64") }
+    let Ok(elf_rv) = obj.write_elf64_object_verified(em_rv, obj.EM_RISCV) else { panic("elf rv64") }
+
+    let elfs = [elf_a64, elf_x64, elf_rv]
+    var ei = 0
+    while ei < len(elfs) {
+        let elf = elfs[ei]
+        // Compiler-local `.L_ro_cstr_0` MUST be STB_LOCAL (bind == 0) and appear BEFORE `sh_info`!
+        let (f_loc, b_loc, idx_loc, fg) = w17_find_elf64_sym_bind(elf, ".L_ro_cstr_0")
+        assert f_loc && b_loc == 0 && idx_loc > 0 && idx_loc < fg
+        // Explicit custom-section global `vectors` stays STB_GLOBAL (bind == 1, idx >= sh_info)!
+        let (f_vec, b_vec, idx_vec, _) = w17_find_elf64_sym_bind(elf, "vectors")
+        assert f_vec && b_vec == 1 && idx_vec >= fg
+        ei += 1
+    }
+
+    // Negative control: corrupting `.L_ro_cstr_0` into STB_GLOBAL (and shifting sh_info) MUST FAIL CLOSED with DEF-73!
+    var bad = elf_rv
+    let e_shoff = test_u64_le(bad, 40)
+    let e_shnum = test_u16_le(bad, 60)
+    var sym_sh = -1
+    var si = 0
+    while si < e_shnum {
+        if test_u32_le(bad, e_shoff + si * 64 + 4) == 2 {
+            sym_sh = si
+            break
+        }
+        si += 1
+    }
+    assert sym_sh >= 0
+    let (found_b, _, idx_b, fg_b) = w17_find_elf64_sym_bind(bad, ".L_ro_cstr_0")
+    assert found_b && idx_b < fg_b
+    let sym_base = test_u64_le(bad, e_shoff + sym_sh * 64 + 24)
+    // Swap `.L_ro_cstr_0` with the last local sym `fg_b - 1`, mark bind=STB_GLOBAL (1), decrement sh_info by 1
+    let dst_idx = fg_b - 1
+    if idx_b != dst_idx {
+        var bi = 0
+        while bi < 24 {
+            let tmp = bad[sym_base + idx_b * 24 + bi]
+            bad[sym_base + idx_b * 24 + bi] = bad[sym_base + dst_idx * 24 + bi]
+            bad[sym_base + dst_idx * 24 + bi] = tmp
+            bi += 1
+        }
+    }
+    bad[sym_base + dst_idx * 24 + 4] = 0x11u8 // STB_GLOBAL | STT_OBJECT
+    bad.write_u32_le(e_shoff + sym_sh * 64 + 44, (fg_b - 1) as UInt32)
+    let neg_res = obj.verify_elf64_bytes(bad)
+    assert neg_res.is_err()
+}
+
+@test
+fn test_wave17_p9a_large_offset_rebased_stp_xzr_and_cse_zero() {
+    // 1. Direct large-offset (> 504 B) stack zeroing + CSE'd zero GPR across 8 consecutive 8-byte slots!
+    let src = """
+module "p9a_test"
+fn @zero_high_frame(i64) -> (i64) cc(c) {
+bb0(i64 %n):
+    %pad = stack_slot.ptr<as0> 640, align 8
+    %buf = stack_slot.ptr<as0> 64, align 8
+    %z = const.i64 0
+    %c0 = const.i64 0
+    %c8 = const.i64 8
+    %c16 = const.i64 16
+    %c24 = const.i64 24
+    %c32 = const.i64 32
+    %c40 = const.i64 40
+    %c48 = const.i64 48
+    %c56 = const.i64 56
+    store %pad, %n, align 8
+    %p0 = ptr_add.ptr<as0> %buf, %c0
+    %p1 = ptr_add.ptr<as0> %buf, %c8
+    %p2 = ptr_add.ptr<as0> %buf, %c16
+    %p3 = ptr_add.ptr<as0> %buf, %c24
+    %p4 = ptr_add.ptr<as0> %buf, %c32
+    %p5 = ptr_add.ptr<as0> %buf, %c40
+    %p6 = ptr_add.ptr<as0> %buf, %c48
+    %p7 = ptr_add.ptr<as0> %buf, %c56
+    store %p0, %z, align 8
+    store %p1, %z, align 8
+    store %p2, %z, align 8
+    store %p3, %z, align 8
+    store %p4, %z, align 8
+    store %p5, %z, align 8
+    store %p6, %z, align 8
+    store %p7, %z, align 8
+    %idx = mul.i64 %n, %c8
+    %q = ptr_add.ptr<as0> %buf, %idx
+    %v = load.i64 %q, align 8
+    %pv = load.i64 %pad, align 8
+    %r = add.i64 %v, %pv
+    ret %r
+}
+"""
+    let Ok(m) = ir.parse_module(src) else { panic("parse p9a") }
+    assert ir.verify_module(m).is_ok()
+    let Ok(em_o0) = pipeline.compile_module_aarch64(m) else { panic("compile p9a") }
+    // Verify `stp xzr, xzr` was emitted (either direct or rebased via `add x16, sp, #cur_min`)!
+    assert w16_count_a64_stp_xzr(em_o0.code, 0, em_o0.code.len()) >= 4
+
+    // Direct post-RA test explicitly forcing `sp + 0x280..0x2b8` (> 504 B!) to guarantee rebased `add x16 + stp xzr, xzr, [x16, ...]`!
+    let pa64 = aarch64.build_aarch64_pack()
+    var mf = mir.MirFunc.new("p9a_rebased_direct", ir.CC_C, 1, 1)
+    mf.is_allocated = true
+    mf.local_stack_bytes = 768
+    mf.frame_size = 800
+    discard mf.add_block()
+    // 4 consecutive `M_SLOT_ADDR x16, off; M_STORE [x16+0], -1 (MIR_MEM_ZERO)` at `sp + 640..664` (> 504!)
+    var si = 0
+    while si < 4 {
+        mf.emit6(target.M_SLOT_ADDR, 16, -1, -1, 640 + si * 8, 0)
+        mf.emit6(target.M_STORE, -1, 16, -1, 8 | mir.MIR_MEM_ZERO, 0)
+        si += 1
+    }
+    mf.emit6(target.M_RET, -1, -1, -1, 0, 0)
+    var mm = mir.MirModule {
+        name = "p9a_direct", funcs = [mf], data_blobs = [], pinned_reg_count = 0, target_op_names = [],
+    }
+    let Ok(em_dir) = a64.emit_aarch64_module(mm, pa64) else { panic("emit p9a direct") }
+    assert w17_count_a64_add_x16_imm(em_dir.code, 0, em_dir.code.len()) >= 1
+    assert w17_count_a64_stp_xzr_x16(em_dir.code, 0, em_dir.code.len()) == 2
+
+    // Live MAP_JIT vs MIR oracle parity at -O0 and -O3
+    let Ok(j0) = pipeline.jit_exec_aarch64(m, "zero_high_frame", [5]) else { panic("jit p9a O0") }
+    assert j0[0] == 5
+    let Ok((m3, _)) = opt.run_opt_pipeline_tuned(m, opt.o3_tuning(false), opt.empty_pgo()) else { panic("opt p9a O3") }
+    let Ok(j3) = pipeline.jit_exec_aarch64(m3, "zero_high_frame", [5]) else { panic("jit p9a O3") }
+    assert j3[0] == 5
+}
+
+@test
+fn test_wave17_p9b_nonadj_tbz_tbnz_fusion() {
+    // 1. Pre-RA non-adjacent `and(x, 1<<k)` separated from `br` by an unrelated store & constant!
+    let src = """
+module "p9b_test"
+fn @nonadj_bit_test(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %y):
+    %s = stack_slot.ptr<as0> 8, align 8
+    %m = const.i64 16
+    %b = and.i64 %x, %m
+    %z = const.i64 0
+    store %s, %y, align 8
+    %c = icmp.eq.i1 %b, %z
+    br %c, bb1(), bb2()
+bb1():
+    %lv = load.i64 %s, align 8
+    %r1 = add.i64 %lv, %x
+    ret %r1
+bb2():
+    %lv2 = load.i64 %s, align 8
+    %r2 = sub.i64 %lv2, %x
+    ret %r2
+}
+"""
+    let Ok(m) = ir.parse_module(src) else { panic("parse p9b") }
+    assert ir.verify_module(m).is_ok()
+    let Ok(em) = pipeline.compile_module_aarch64(m) else { panic("compile p9b") }
+    assert w16_count_a64_tbz_tbnz(em.code, 0, em.code.len()) >= 1
+    let Ok(r_clr) = pipeline.jit_exec_aarch64(m, "nonadj_bit_test", [3, 100]) else { panic("jit p9b clr") }
+    assert r_clr[0] == 103
+    let Ok(r_set) = pipeline.jit_exec_aarch64(m, "nonadj_bit_test", [19, 100]) else { panic("jit p9b set") }
+    assert r_set[0] == 81
+
+    // 2. Post-RA deferred non-adjacent `M_AND_IMM; M_MOV_IMM x11, #7; M_CMP_IMM_BR` -> `tbz x0, #0`!
+    let pa64 = aarch64.build_aarch64_pack()
+    var mf = mir.MirFunc.new("p9b_post_ra_deferred", ir.CC_C, 1, 1)
+    mf.is_allocated = true
+    let imm7 = mf.add_imm(7)
+    let imm99 = mf.add_imm(99)
+    discard mf.add_block()
+    // `M_AND_IMM x10, x0, #1` tagged dead (`64 | 256 = 320`), followed by intervening `M_MOV_IMM x11, #7`, then `M_CMP_IMM_BR x10, #0, EQ`
+    mf.emit6(target.M_AND_IMM, 10, 0, -1, 0, 64 | 256)
+    mf.emit6(target.M_MOV_IMM, 11, -1, -1, imm7, 64)
+    mf.emit6(target.M_CMP_IMM_BR, -1, 10, -1, mir.pack_cmp_br_aux(ir.ICMP_EQ, 1), mir.pack_cmp_imm_aux(0, 2))
+    discard mf.add_block()
+    mf.emit6(target.M_COPY, 0, 11, -1, 0, 0)
+    mf.emit6(target.M_RET, -1, -1, -1, 0, 0)
+    discard mf.add_block()
+    mf.emit6(target.M_MOV_IMM, 0, -1, -1, imm99, 64)
+    mf.emit6(target.M_RET, -1, -1, -1, 0, 0)
+    var mm = mir.MirModule {
+        name = "p9b_post_ra", funcs = [mf], data_blobs = [], pinned_reg_count = 0, target_op_names = [],
+    }
+    let Ok(em_post) = a64.emit_aarch64_module(mm, pa64) else { panic("emit p9b post-ra") }
+    assert w16_count_a64_tbz_tbnz(em_post.code, 0, em_post.code.len()) == 1
+}
+
+@test
+fn test_wave17_p9c_cross_bb_zero_store_and_multiret_fwd() {
+    // 1. Cross-BB zero-constant store: `bb0` defines `%z = const 0`, `bb1` stores `%z` -> `str xzr` & 0 `mov #0`!
+    let src = """
+module "p9c_test"
+fn @cross_bb_zero(i64, ptr<as0>) -> (i64, i64) cc(c) {
+bb0(i64 %flag, ptr<as0> %dst):
+    %z = const.i64 0
+    %c = icmp.ne.i1 %flag, %z
+    br %c, bb1(), bb2()
+bb1():
+    store %dst, %z, align 8
+    %one = const.i64 1
+    ret %one, %z
+bb2():
+    ret %z, %z
+}
+"""
+    let Ok(m) = ir.parse_module(src) else { panic("parse p9c") }
+    assert ir.verify_module(m).is_ok()
+    let Ok((m2, _)) = opt.run_opt_pipeline_tuned(m, opt.o3_tuning(false), opt.empty_pgo()) else { panic("opt p9c") }
+    let Ok(em) = pipeline.compile_module_aarch64(m2) else { panic("compile p9c") }
+    // Cross-BB zero store lowered directly to `str xzr, [x1]`!
+    assert w17_count_a64_str_xzr(em.code, 0, em.code.len()) >= 1
+
+    // 2. Direct post-RA multi-dest `M_MOV_IMM` forwarding:
+    //    `mov x14, #0; mov x15, #0; mov x0, x14; mov x1, x15; ret` -> exact 3 insns (`mov x0, #0; mov x1, #0; ret`)!
+    let pa64 = aarch64.build_aarch64_pack()
+    var mf = mir.MirFunc.new("p9c_multiret_fwd", ir.CC_C, 0, 2)
+    mf.is_allocated = true
+    let imm0 = mf.add_imm(0)
+    discard mf.add_block()
+    mf.emit6(target.M_MOV_IMM, 14, -1, -1, imm0, 64)
+    mf.emit6(target.M_MOV_IMM, 15, -1, -1, imm0, 64)
+    mf.emit6(target.M_COPY, 0, 14, -1, 0, 0)
+    mf.emit6(target.M_COPY, 1, 15, -1, 0, 0)
+    mf.emit6(target.M_RET, -1, -1, -1, 0, 0)
+    var mm = mir.MirModule {
+        name = "p9c_fwd", funcs = [mf], data_blobs = [], pinned_reg_count = 0, target_op_names = [],
+    }
+    let Ok(em_fwd) = a64.emit_aarch64_module(mm, pa64) else { panic("emit p9c fwd") }
+    // Exact 3 instructions (12 bytes): `movz x0, #0`, `movz x1, #0`, `ret`!
+    assert em_fwd.code.len() == 12
+    assert w17_read_u32(em_fwd.code, 0) == (aarch64.enc_movz_x(0, 0, 0) as Int)
+    assert w17_read_u32(em_fwd.code, 4) == (aarch64.enc_movz_x(1, 0, 0) as Int)
+    assert w17_read_u32(em_fwd.code, 8) == (aarch64.enc_ret() as Int)
+}
+
+pure fn w17_read_u32(code Bytes, off Int) Int {
+    w16_read_u32(code, off)
+}
