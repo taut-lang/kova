@@ -1,0 +1,573 @@
+// opt/loop_iv.taut — Layer 1.5 Shared Counted-Loop Header & Affine Induction-Variable Analysis
+// Single canonical implementation shared across `autovec_general`, `autovec_loop`,
+// `autovec_reduce`, `loop_unroll4`, and `loop_rmw` (eliminating 5x duplicated IV/header/stride matchers).
+
+import ir
+
+pub record AffinePtrInfo {
+    pub ok     Bool
+    pub base_v Int // invariant base ptr ValId
+    pub inv_v  Int // invariant base element-index ValId (-1 if 0)
+    pub delta  Int // constant element offset (e.g. -1, 0, +1)
+}
+
+pub record CountedLoop1 {
+    pub ok      Bool
+    pub pre_bb  Int
+    pub hdr_bb  Int
+    pub body_bb Int
+    pub exit_bb Int
+    pub iv_v    Int
+    pub iv_ty   Int
+    pub init_iv Int
+    pub next_iv Int
+    pub lim_v   Int
+    pub h_st    Int
+    pub b_st    Int
+    pub b_ic    Int
+    pub b_end   Int
+}
+
+pub record CountedLoop2 {
+    pub ok       Bool
+    pub pre_bb   Int
+    pub hdr_bb   Int
+    pub body_bb  Int
+    pub exit_bb  Int
+    pub iv_slot  Int
+    pub iv_v     Int
+    pub iv_ty    Int
+    pub init_iv  Int
+    pub next_iv  Int
+    pub lim_v    Int
+    pub acc_slot Int
+    pub acc_v    Int
+    pub acc_ty   Int
+    pub init_acc Int
+    pub next_acc Int
+    pub h_st     Int
+    pub b_st     Int
+    pub b_ic     Int
+    pub b_end    Int
+}
+
+pure fn empty_counted_loop1() CountedLoop1 {
+    CountedLoop1 {
+        ok = false,
+        pre_bb = -1,
+        hdr_bb = -1,
+        body_bb = -1,
+        exit_bb = -1,
+        iv_v = -1,
+        iv_ty = ir.TY_I64,
+        init_iv = -1,
+        next_iv = -1,
+        lim_v = -1,
+        h_st = 0,
+        b_st = 0,
+        b_ic = 0,
+        b_end = 0,
+    }
+}
+
+pure fn empty_counted_loop2() CountedLoop2 {
+    CountedLoop2 {
+        ok = false,
+        pre_bb = -1,
+        hdr_bb = -1,
+        body_bb = -1,
+        exit_bb = -1,
+        iv_slot = 0,
+        iv_v = -1,
+        iv_ty = ir.TY_I64,
+        init_iv = -1,
+        next_iv = -1,
+        lim_v = -1,
+        acc_slot = 1,
+        acc_v = -1,
+        acc_ty = ir.TY_I64,
+        init_acc = -1,
+        next_acc = -1,
+        h_st = 0,
+        b_st = 0,
+        b_ic = 0,
+        b_end = 0,
+    }
+}
+
+// Check `+1` IV increment (`add.wrap`/`add.nsw` with constant `1`).
+pub pure fn iv_is_step1(f ir.KirFunc, next_iv Int, iv Int) Bool {
+    if next_iv < 0 || next_iv >= len(f.insts) { return false }
+    let ins = f.insts[next_iv]
+    if ir.inst_op(ins) != ir.OP_ADD || (ir.inst_flags(ins) & ir.FLAG_OVF) != 0 { return false }
+    let (c1k, c1v) = ir_const_int(f, ins.arg1 as Int)
+    let (c0k, c0v) = ir_const_int(f, ins.arg0 as Int)
+    ((ins.arg0 as Int) == iv && c1k && c1v == 1) || ((ins.arg1 as Int) == iv && c0k && c0v == 1)
+}
+
+// Package-internal alias preserving pinned callers (`promote_one_loop_v128_rmw`).
+pure fn u4_is_step1(f ir.KirFunc, next_iv Int, iv Int) Bool {
+    iv_is_step1(f, next_iv, iv)
+}
+
+// Verify `body_bb` has zero side-effecting calls/traps/atomics/volatile accesses and at most `max_stores` stores.
+// Returns `(ok, last_store_idx)` (or `(true, -1)` when `max_stores == 0`).
+pub pure fn iv_body_side_effects_ok(
+    f ir.KirFunc,
+    b_st Int,
+    b_ic Int,
+    max_stores Int,
+    reject_intrin Bool
+) (Bool, Int) {
+    var st_idx = -1
+    var n_stores = 0
+    var k = 0
+    while k < b_ic - 1 {
+        let ins = f.insts[b_st + k]
+        let op = ir.inst_op(ins)
+        let fl = ir.inst_flags(ins)
+        if op == ir.OP_STORE {
+            if (fl & ir.FLAG_VOLATILE) != 0 { return (false, -1) }
+            n_stores += 1
+            if n_stores > max_stores { return (false, -1) }
+            st_idx = b_st + k
+        } else if (op == ir.OP_LOAD && (fl & ir.FLAG_VOLATILE) != 0)
+            || op == ir.OP_CALL || op == ir.OP_CALL_INDIRECT || op == ir.OP_INVOKE
+            || op == ir.OP_TRAP || op == ir.OP_BARRIER || op == ir.OP_TARGET_OP
+            || op == ir.OP_ASSERT || op == ir.OP_ASSUME || ir.is_atomic_op(op)
+            || (reject_intrin && op == ir.OP_INTRIN)
+        {
+            return (false, -1)
+        }
+        k += 1
+    }
+    (true, st_idx)
+}
+
+// Match an element index expression affine in `iv` with stride +1: `inv_v + iv + delta`
+pub pure fn iv_match_affine_idx(
+    f ir.KirFunc,
+    v Int,
+    iv Int,
+    hdr_st Int,
+    b_st Int,
+    b_end Int,
+    depth Int
+) (Bool, Int, Int) {
+    if depth > 4 || v < 0 || v >= len(f.insts) {
+        return (false, -1, 0)
+    }
+    if v == iv {
+        return (true, -1, 0)
+    }
+    // Allow `sext.i64(iv_i32)` defined in either `hdr` or `body`!
+    if v >= hdr_st && v < b_end && ir.inst_op(f.insts[v]) == ir.OP_SEXT && (f.insts[v].arg0 as Int) == iv {
+        return (true, -1, 0)
+    }
+    if v < b_st || v >= b_end {
+        return (false, -1, 0)
+    }
+    let ins = f.insts[v]
+    let op = ir.inst_op(ins)
+    if (ir.inst_flags(ins) & ir.FLAG_OVF) != 0 {
+        return (false, -1, 0)
+    }
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+    if op == ir.OP_ADD {
+        // Case 1: `x + const` or `const + x`
+        let (c1_ok, c1) = ir_const_int(f, a1)
+        if c1_ok {
+            let (ok, inv, d) = iv_match_affine_idx(f, a0, iv, hdr_st, b_st, b_end, depth + 1)
+            if ok { return (true, inv, d + c1) }
+        }
+        let (c0_ok, c0) = ir_const_int(f, a0)
+        if c0_ok {
+            let (ok, inv, d) = iv_match_affine_idx(f, a1, iv, hdr_st, b_st, b_end, depth + 1)
+            if ok { return (true, inv, d + c0) }
+        }
+        // Case 2: `inv + iv` or `iv + inv` where `inv` is defined strictly outside `{hdr, body}`
+        if a1 == iv && a0 >= 0 && a0 < hdr_st {
+            return (true, a0, 0)
+        }
+        if a0 == iv && a1 >= 0 && a1 < hdr_st {
+            return (true, a1, 0)
+        }
+        // Case 3: `inv + (iv + const)`
+        if a0 >= 0 && a0 < hdr_st {
+            let (ok, sub_inv, d) = iv_match_affine_idx(f, a1, iv, hdr_st, b_st, b_end, depth + 1)
+            if ok && sub_inv < 0 { return (true, a0, d) }
+        }
+        if a1 >= 0 && a1 < hdr_st {
+            let (ok, sub_inv, d) = iv_match_affine_idx(f, a0, iv, hdr_st, b_st, b_end, depth + 1)
+            if ok && sub_inv < 0 { return (true, a1, d) }
+        }
+    } else if op == ir.OP_SUB {
+        let (c1_ok, c1) = ir_const_int(f, a1)
+        if c1_ok {
+            let (ok, inv, d) = iv_match_affine_idx(f, a0, iv, hdr_st, b_st, b_end, depth + 1)
+            if ok { return (true, inv, d - c1) }
+        }
+    }
+    (false, -1, 0)
+}
+
+// Match `ptr_add(base, shl(affine_idx, log2))` or `ptr_add(base, mul(affine_idx, elem_bytes))`
+// (and `elem_bytes == 1` unscaled `ptr_add(base, affine_idx)` or `bitcast.ptr(add(base_i64, off))`)!
+pub pure fn iv_match_affine_ptr(
+    f ir.KirFunc,
+    ptr_v Int,
+    iv Int,
+    hdr_st Int,
+    b_st Int,
+    b_end Int,
+    elem_bytes Int
+) AffinePtrInfo {
+    let fail = AffinePtrInfo { ok = false, base_v = -1, inv_v = -1, delta = 0 }
+    if ptr_v < b_st || ptr_v >= b_end { return fail }
+    let ins = f.insts[ptr_v]
+    var base = -1
+    var off = -1
+    if ir.inst_op(ins) == ir.OP_PTR_ADD {
+        base = ins.arg0 as Int
+        off = ins.arg1 as Int
+    } else if ir.inst_op(ins) == ir.OP_BITCAST && ir.inst_ty(ins) == ir.TY_PTR_AS0 {
+        let av = ins.arg0 as Int
+        if av < b_st || av >= b_end { return fail }
+        let ains = f.insts[av]
+        if ir.inst_op(ains) != ir.OP_ADD || (ir.inst_flags(ains) & ir.FLAG_OVF) != 0 { return fail }
+        let x0 = ains.arg0 as Int
+        let x1 = ains.arg1 as Int
+        if x0 >= 0 && x0 < hdr_st && x1 >= hdr_st && x1 < b_end {
+            base = x0
+            off = x1
+        } else if x1 >= 0 && x1 < hdr_st && x0 >= hdr_st && x0 < b_end {
+            base = x1
+            off = x0
+        } else {
+            return fail
+        }
+    } else {
+        return fail
+    }
+    if off < 0 || off >= len(f.insts) { return fail }
+    // Peel constant byte displacement: `ptr_add(inner_ptr, const_bytes)` where `const_bytes % elem_bytes == 0`!
+    let (cb_ok, cb_val) = ir_const_int(f, off)
+    if cb_ok && elem_bytes > 0 && (cb_val % elem_bytes) == 0 && base >= b_st && base < b_end {
+        let inner = iv_match_affine_ptr(f, base, iv, hdr_st, b_st, b_end, elem_bytes)
+        if inner.ok {
+            return AffinePtrInfo {
+                ok = true,
+                base_v = inner.base_v,
+                inv_v = inner.inv_v,
+                delta = inner.delta + (cb_val / elem_bytes),
+            }
+        }
+    }
+    if elem_bytes == 1 {
+        let (ok1, inv1, d1) = iv_match_affine_idx(f, off, iv, hdr_st, b_st, b_end, 0)
+        if ok1 && base >= 0 && base < hdr_st {
+            return AffinePtrInfo { ok = true, base_v = base, inv_v = inv1, delta = d1 }
+        }
+        return fail
+    }
+    if off < b_st || off >= b_end { return fail }
+    let oins = f.insts[off]
+    let oop = ir.inst_op(oins)
+    if (ir.inst_flags(oins) & ir.FLAG_OVF) != 0 { return fail }
+    let log2 = if elem_bytes == 4 { 2 } else if elem_bytes == 8 { 3 } else { -1 }
+    var idx_v = -1
+    if oop == ir.OP_SHL {
+        let (ck, cv) = ir_const_int(f, oins.arg1 as Int)
+        if log2 > 0 && ck && cv == log2 {
+            idx_v = oins.arg0 as Int
+        }
+    } else if oop == ir.OP_MUL {
+        let (c1k, c1v) = ir_const_int(f, oins.arg1 as Int)
+        let (c0k, c0v) = ir_const_int(f, oins.arg0 as Int)
+        if c1k && c1v == elem_bytes { idx_v = oins.arg0 as Int }
+        else if c0k && c0v == elem_bytes { idx_v = oins.arg1 as Int }
+    }
+    if idx_v < 0 { return fail }
+    let (ok, inv_v, delta) = iv_match_affine_idx(f, idx_v, iv, hdr_st, b_st, b_end, 0)
+    if !ok { return fail }
+    if base >= 0 && base < hdr_st {
+        // Canonicalize LICM-hoisted row base `ptr_add(root_base, shl/mul(row_inv, elem_bytes))`
+        // so taps using `row_a + (j±1)*eb` merge into the EXACT same `(root_base, row_inv)` group!
+        if inv_v < 0 && ir.inst_op(f.insts[base]) == ir.OP_PTR_ADD {
+            let rb = f.insts[base].arg0 as Int
+            let ro = f.insts[base].arg1 as Int
+            if rb >= 0 && rb < hdr_st && ro >= 0 && ro < hdr_st {
+                let roi = f.insts[ro]
+                let roop = ir.inst_op(roi)
+                var rinv = -1
+                if roop == ir.OP_SHL && log2 > 0 {
+                    let (ck, cv) = ir_const_int(f, roi.arg1 as Int)
+                    if ck && cv == log2 && (roi.arg0 as Int) >= 0 && (roi.arg0 as Int) < hdr_st {
+                        rinv = roi.arg0 as Int
+                    }
+                } else if roop == ir.OP_MUL {
+                    let (c1k, c1v) = ir_const_int(f, roi.arg1 as Int)
+                    let (c0k, c0v) = ir_const_int(f, roi.arg0 as Int)
+                    if c1k && c1v == elem_bytes && (roi.arg0 as Int) >= 0 && (roi.arg0 as Int) < hdr_st {
+                        rinv = roi.arg0 as Int
+                    } else if c0k && c0v == elem_bytes && (roi.arg1 as Int) >= 0 && (roi.arg1 as Int) < hdr_st {
+                        rinv = roi.arg1 as Int
+                    }
+                }
+                if rinv >= 0 {
+                    return AffinePtrInfo { ok = true, base_v = rb, inv_v = rinv, delta = delta }
+                }
+            }
+        }
+        return AffinePtrInfo { ok = true, base_v = base, inv_v = inv_v, delta = delta }
+    }
+    // Nested `ptr_add(ptr_add(root_base, shl/mul(row_inv, eb)), shl/mul(iv+d, eb))`
+    if base >= b_st && base < b_end && inv_v < 0 && ir.inst_op(f.insts[base]) == ir.OP_PTR_ADD {
+        let b2 = f.insts[base].arg0 as Int
+        let o2 = f.insts[base].arg1 as Int
+        if b2 >= 0 && b2 < hdr_st && o2 >= b_st && o2 < b_end {
+            let o2i = f.insts[o2]
+            let o2op = ir.inst_op(o2i)
+            var inv2 = -1
+            if o2op == ir.OP_SHL && log2 > 0 {
+                let (ck, cv) = ir_const_int(f, o2i.arg1 as Int)
+                if ck && cv == log2 && (o2i.arg0 as Int) >= 0 && (o2i.arg0 as Int) < hdr_st {
+                    inv2 = o2i.arg0 as Int
+                }
+            } else if o2op == ir.OP_MUL {
+                let (c1k, c1v) = ir_const_int(f, o2i.arg1 as Int)
+                let (c0k, c0v) = ir_const_int(f, o2i.arg0 as Int)
+                if c1k && c1v == elem_bytes && (o2i.arg0 as Int) >= 0 && (o2i.arg0 as Int) < hdr_st {
+                    inv2 = o2i.arg0 as Int
+                } else if c0k && c0v == elem_bytes && (o2i.arg1 as Int) >= 0 && (o2i.arg1 as Int) < hdr_st {
+                    inv2 = o2i.arg1 as Int
+                }
+            }
+            if inv2 >= 0 {
+                return AffinePtrInfo { ok = true, base_v = b2, inv_v = inv2, delta = delta }
+            }
+        }
+    }
+    fail
+}
+
+// Package-internal alias for callers inside `opt/`.
+pure fn avg_match_affine_ptr(
+    f ir.KirFunc,
+    ptr_v Int,
+    iv Int,
+    hdr_st Int,
+    b_st Int,
+    b_end Int,
+    elem_bytes Int
+) AffinePtrInfo {
+    iv_match_affine_ptr(f, ptr_v, iv, hdr_st, b_st, b_end, elem_bytes)
+}
+
+// Simple stride-1 `ptr_add(base, iv * elem_bytes)` matcher (used by `autovec_loop.taut`).
+pub pure fn iv_match_simple_indexed_ptr(
+    f ir.KirFunc,
+    ptr_v Int,
+    iv Int,
+    hdr_st Int,
+    b_st Int,
+    b_end Int,
+    elem_bytes Int
+) (Bool, Int) {
+    if ptr_v < b_st || ptr_v >= b_end || ir.inst_op(f.insts[ptr_v]) != ir.OP_PTR_ADD {
+        return (false, -1)
+    }
+    let info = iv_match_affine_ptr(f, ptr_v, iv, hdr_st, b_st, b_end, elem_bytes)
+    if info.ok && info.inv_v < 0 && info.delta == 0 {
+        return (true, info.base_v)
+    }
+    (false, -1)
+}
+
+// Match canonical 1-parameter counted loop `pre -> hdr(iv) -> body -> hdr` with `iv < lim` (`ICMP_SLT`) and `iv += 1`.
+// Pass `max_body_ic <= 0` to disable upper body size cap.
+pub pure fn iv_match_counted_1param_loop(
+    f ir.KirFunc,
+    h Int,
+    pcnt List[Int32],
+    p0 List[Int32],
+    p1 List[Int32],
+    min_hdr_ic Int,
+    min_body_ic Int,
+    max_body_ic Int,
+    require_exit_no_args Bool
+) CountedLoop1 {
+    let fail = empty_counted_loop1()
+    let nb = len(f.blocks)
+    if h <= 0 || h >= nb { return fail }
+    let hblk = f.blocks[h]
+    let h_st = hblk.inst_start as Int
+    let h_ic = hblk.inst_count as Int
+    let h_pc = hblk.param_count as Int
+    if (pcnt[h] as Int) != 2 || h_pc != 1 || h_ic < min_hdr_ic { return fail }
+    let iv_ty = ir.inst_ty(f.insts[h_st])
+    if iv_ty != ir.TY_I64 && iv_ty != ir.TY_I32 { return fail }
+    let h_term = f.insts[h_st + h_ic - 1]
+    if ir.inst_op(h_term) != ir.OP_BR { return fail }
+    let bp = h_term.arg1 as Int
+    let t_bb = f.arg_pool[bp] as Int
+    let t_cn = f.arg_pool[bp + 2] as Int
+    let f_bb = f.arg_pool[bp + 3] as Int
+    let f_cn = f.arg_pool[bp + 5] as Int
+    if t_cn != 0 || (require_exit_no_args && f_cn != 0) { return fail }
+    if t_bb < 0 || t_bb >= nb || f_bb < 0 || f_bb >= nb || t_bb == h || f_bb == h || t_bb == f_bb {
+        return fail
+    }
+    if (pcnt[t_bb] as Int) != 1 { return fail }
+    let pa = p0[h] as Int
+    let pb = p1[h] as Int
+    let pre_bb = if pa == t_bb { pb } else if pb == t_bb { pa } else { -1 }
+    if pre_bb < 0 || pre_bb >= h { return fail }
+    let pre_blk = f.blocks[pre_bb]
+    let pre_term = f.insts[(pre_blk.inst_start as Int) + (pre_blk.inst_count as Int) - 1]
+    let bblk = f.blocks[t_bb]
+    let b_st = bblk.inst_start as Int
+    let b_ic = bblk.inst_count as Int
+    let b_end = b_st + b_ic
+    if (bblk.param_count as Int) != 0 || b_ic < min_body_ic || (max_body_ic > 0 && b_ic > max_body_ic) {
+        return fail
+    }
+    if ir.inst_op(pre_term) != ir.OP_JMP || ir.inst_extra(pre_term) != h || (pre_term.arg1 as Int) != 1 {
+        return fail
+    }
+    let b_term = f.insts[b_end - 1]
+    let cmp_v = h_term.arg0 as Int
+    if ir.inst_op(b_term) != ir.OP_JMP || ir.inst_extra(b_term) != h || (b_term.arg1 as Int) != 1 {
+        return fail
+    }
+    if cmp_v < h_st + 1 || cmp_v >= h_st + h_ic - 1 { return fail }
+    let cmp_ins = f.insts[cmp_v]
+    let lim_v = cmp_ins.arg1 as Int
+    let init_iv = f.arg_pool[pre_term.arg0 as Int] as Int
+    let next_iv = f.arg_pool[b_term.arg0 as Int] as Int
+    if ir.inst_op(cmp_ins) != ir.OP_ICMP || ir.inst_extra(cmp_ins) != ir.ICMP_SLT || (cmp_ins.arg0 as Int) != h_st {
+        return fail
+    }
+    if lim_v < 0 || lim_v >= h_st || init_iv < 0 || init_iv >= h_st || next_iv < b_st || next_iv >= b_end - 1 {
+        return fail
+    }
+    if !iv_is_step1(f, next_iv, h_st) { return fail }
+    CountedLoop1 {
+        ok = true,
+        pre_bb = pre_bb,
+        hdr_bb = h,
+        body_bb = t_bb,
+        exit_bb = f_bb,
+        iv_v = h_st,
+        iv_ty = iv_ty,
+        init_iv = init_iv,
+        next_iv = next_iv,
+        lim_v = lim_v,
+        h_st = h_st,
+        b_st = b_st,
+        b_ic = b_ic,
+        b_end = b_end,
+    }
+}
+
+// Match canonical 2-parameter counted reduction loop `pre -> hdr(iv, acc) -> body -> hdr`
+// with `iv < lim` (`ICMP_SLT`) and `iv += 1`. Pass `max_body_ic <= 0` to disable upper cap.
+pub pure fn iv_match_counted_2param_loop(
+    f ir.KirFunc,
+    h Int,
+    pcnt List[Int32],
+    p0 List[Int32],
+    p1 List[Int32],
+    allow_i32_iv Bool,
+    max_body_ic Int
+) CountedLoop2 {
+    let fail = empty_counted_loop2()
+    let nb = len(f.blocks)
+    if h <= 0 || h >= nb { return fail }
+    let hblk = f.blocks[h]
+    let h_st = hblk.inst_start as Int
+    let h_ic = hblk.inst_count as Int
+    let h_pc = hblk.param_count as Int
+    if (pcnt[h] as Int) != 2 || h_pc != 2 || h_ic < 4 { return fail }
+    let h_term = f.insts[h_st + h_ic - 1]
+    if ir.inst_op(h_term) != ir.OP_BR { return fail }
+    let bp = h_term.arg1 as Int
+    let t_bb = f.arg_pool[bp] as Int
+    let t_cn = f.arg_pool[bp + 2] as Int
+    let f_bb = f.arg_pool[bp + 3] as Int
+    if t_cn != 0 || t_bb < 0 || t_bb >= nb || f_bb < 0 || f_bb >= nb || t_bb == h || f_bb == h || t_bb == f_bb {
+        return fail
+    }
+    if (pcnt[t_bb] as Int) != 1 { return fail }
+    let pa = p0[h] as Int
+    let pb = p1[h] as Int
+    let pre_bb = if pa == t_bb { pb } else if pb == t_bb { pa } else { -1 }
+    if pre_bb < 0 || pre_bb >= h { return fail }
+    let pre_blk = f.blocks[pre_bb]
+    let pre_term = f.insts[(pre_blk.inst_start as Int) + (pre_blk.inst_count as Int) - 1]
+    let bblk = f.blocks[t_bb]
+    let b_st = bblk.inst_start as Int
+    let b_ic = bblk.inst_count as Int
+    let b_end = b_st + b_ic
+    if (bblk.param_count as Int) != 0 || b_ic < 4 || (max_body_ic > 0 && b_ic > max_body_ic) {
+        return fail
+    }
+    if ir.inst_op(pre_term) != ir.OP_JMP || ir.inst_extra(pre_term) != h || (pre_term.arg1 as Int) != 2 {
+        return fail
+    }
+    let b_term = f.insts[b_end - 1]
+    let cmp_v = h_term.arg0 as Int
+    if ir.inst_op(b_term) != ir.OP_JMP || ir.inst_extra(b_term) != h || (b_term.arg1 as Int) != 2 {
+        return fail
+    }
+    if cmp_v < h_st + 2 || cmp_v >= h_st + h_ic - 1 { return fail }
+    let cmp_ins = f.insts[cmp_v]
+    let iv_cand = cmp_ins.arg0 as Int
+    let lim_v = cmp_ins.arg1 as Int
+    let iv_slot = if iv_cand == h_st {
+        0
+    } else if iv_cand == h_st + 1 {
+        1
+    } else {
+        -1
+    }
+    if iv_slot < 0 || ir.inst_op(cmp_ins) != ir.OP_ICMP || ir.inst_extra(cmp_ins) != ir.ICMP_SLT {
+        return fail
+    }
+    let iv_ty = ir.inst_ty(f.insts[iv_cand])
+    if iv_ty != ir.TY_I64 && !(allow_i32_iv && iv_ty == ir.TY_I32) { return fail }
+    if lim_v < 0 || lim_v >= h_st { return fail }
+    let acc_slot = 1 - iv_slot
+    let acc_v = h_st + acc_slot
+    let acc_ty = ir.inst_ty(f.insts[acc_v])
+    let init_iv = f.arg_pool[(pre_term.arg0 as Int) + iv_slot] as Int
+    let init_acc = f.arg_pool[(pre_term.arg0 as Int) + acc_slot] as Int
+    let next_iv = f.arg_pool[(b_term.arg0 as Int) + iv_slot] as Int
+    let next_acc = f.arg_pool[(b_term.arg0 as Int) + acc_slot] as Int
+    if init_iv < 0 || init_iv >= h_st || init_acc < 0 || init_acc >= h_st { return fail }
+    if next_iv < b_st || next_iv >= b_end - 1 || next_acc < b_st || next_acc >= b_end - 1 { return fail }
+    if !iv_is_step1(f, next_iv, iv_cand) { return fail }
+    CountedLoop2 {
+        ok = true,
+        pre_bb = pre_bb,
+        hdr_bb = h,
+        body_bb = t_bb,
+        exit_bb = f_bb,
+        iv_slot = iv_slot,
+        iv_v = iv_cand,
+        iv_ty = iv_ty,
+        init_iv = init_iv,
+        next_iv = next_iv,
+        lim_v = lim_v,
+        acc_slot = acc_slot,
+        acc_v = acc_v,
+        acc_ty = acc_ty,
+        init_acc = init_acc,
+        next_acc = next_acc,
+        h_st = h_st,
+        b_st = b_st,
+        b_ic = b_ic,
+        b_end = b_end,
+    }
+}

@@ -289,13 +289,17 @@ pub pure fn check_post_ra(post mir.MirFunc, p target.TargetPack) Result[Bool, Te
 }
 
 // =========================================================================
-// Track C: Independent Post-RA Symbolic Value-Flow Checker (Kildall Fixed-Point)
+// Track C: Independent Post-RA Symbolic Value-Set Equivalence Checker
+// (Kildall CFG Fixed-Point over Canonical `ValClass` Equivalence Classes)
+//
 // Proves independently of the allocator's internal tables that:
-//   1. Every physical register read in `post` holds the exact symbolic pre-RA
-//      vreg (or exact single-def rematerialized constant) required by `pre`.
-//   2. Every `M_CALL` clobbers all caller-saved registers (GPR & FPR).
-//   3. Every `M_SPILL` / `M_RELOAD` preserves symbolic vreg identity across CFG edges.
-//   4. Every elided copy-coalesced `M_COPY` preserves exact value identity.
+//   1. Every physical register read in `post` holds the exact canonical `ValClass`
+//      required by `pre` — where identical single-def `(imm_val, bw)` constants,
+//      stack-slot addresses, and non-TLS symbol addresses share one canonical
+//      `ValClass` across duplicate definitions, rematerializations, and CFG joins.
+//   2. Every `M_CALL`/`M_INVOKE` clobbers all non-preserved registers (GPR & FPR).
+//   3. Every `M_SPILL` / `M_RELOAD` preserves exact `ValClass` identity across CFG edges.
+//   4. Every non-rematerializable definition (or mismatched width/value/symbol) FAILS CLOSED.
 // =========================================================================
 const SYM_TOP Int = -2
 const SYM_UNKNOWN Int = -1
@@ -304,6 +308,131 @@ const SYM_RET_BASE Int = -2000
 const SYM_IMM_BASE Int = -1000000
 const SYM_SLOT_BASE Int = -100000000
 const SYM_SYM_BASE Int = -1200000000
+
+// Canonical O(1) intern table mapping `(imm_val, bw_tag)` -> canonical `ValClass` (`SYM_IMM_BASE - id`)
+record ValClassImmTable {
+    vals    List[Int]
+    bws     List[Int32]
+    buckets List[Int32]
+    mask    Int
+}
+
+pure fn vc_hash_imm(v Int, bw Int) Int {
+    let h0 = wrapping { v ^ (bw * 0x9e3779b9) }
+    let h1 = wrapping { h0 ^ (h0 >> 17) }
+    let h2 = wrapping { h1 * 0x45d9f3b }
+    h2 ^ (h2 >> 16)
+}
+
+pure fn vc_table_new(cap_hint Int) ValClassImmTable {
+    var sz = 16
+    let want = cap_hint * 2 + 16
+    while sz < want && sz < 262144 {
+        sz = sz * 2
+    }
+    ValClassImmTable {
+        vals = [],
+        bws = [],
+        buckets = List.filled(sz, -1i32),
+        mask = sz - 1,
+    }
+}
+
+pure fn vc_table_intern(inout tbl ValClassImmTable, v Int, bw Int) Int {
+    let n = len(tbl.vals)
+    // Rehash if load factor exceeds 50%
+    if n * 2 >= len(tbl.buckets) && len(tbl.buckets) < 262144 {
+        let new_sz = len(tbl.buckets) * 2
+        var nb = List.filled(new_sz, -1i32)
+        let nmask = new_sz - 1
+        var i = 0
+        while i < n {
+            var sl = vc_hash_imm(tbl.vals[i], tbl.bws[i] as Int) & nmask
+            while (nb[sl] as Int) >= 0 {
+                sl = (sl + 1) & nmask
+            }
+            nb[sl] = i as Int32
+            i += 1
+        }
+        tbl.buckets = nb
+        tbl.mask = nmask
+    }
+    var sl = vc_hash_imm(v, bw) & tbl.mask
+    while true {
+        let idx = tbl.buckets[sl] as Int
+        if idx < 0 {
+            let id = len(tbl.vals)
+            tbl.vals.push(v)
+            tbl.bws.push(bw as Int32)
+            tbl.buckets[sl] = id as Int32
+            return SYM_IMM_BASE - id
+        }
+        if tbl.vals[idx] == v && (tbl.bws[idx] as Int) == bw {
+            return SYM_IMM_BASE - idx
+        }
+        sl = (sl + 1) & tbl.mask
+    }
+    SYM_UNKNOWN
+}
+
+pure fn vc_table_lookup(tbl ValClassImmTable, v Int, bw Int) Int {
+    if len(tbl.vals) == 0 {
+        return SYM_UNKNOWN
+    }
+    var sl = vc_hash_imm(v, bw) & tbl.mask
+    var probes = 0
+    let lim = len(tbl.buckets)
+    while probes < lim {
+        let idx = tbl.buckets[sl] as Int
+        if idx < 0 {
+            return SYM_UNKNOWN
+        }
+        if tbl.vals[idx] == v && (tbl.bws[idx] as Int) == bw {
+            return SYM_IMM_BASE - idx
+        }
+        sl = (sl + 1) & tbl.mask
+        probes += 1
+    }
+    SYM_UNKNOWN
+}
+
+pure fn vc_intern_imm_inst(inout tbl ValClassImmTable, imms List[Int], aux0 Int, aux1 Int) Int {
+    if aux0 >= 0 && aux0 < len(imms) {
+        vc_table_intern(tbl, imms[aux0], aux1 & 255)
+    } else {
+        vc_table_intern(tbl, aux0, (aux1 & 255) | 256)
+    }
+}
+
+pure fn vc_lookup_imm_inst(tbl ValClassImmTable, imms List[Int], aux0 Int, aux1 Int) Int {
+    if aux0 >= 0 && aux0 < len(imms) {
+        vc_table_lookup(tbl, imms[aux0], aux1 & 255)
+    } else {
+        vc_table_lookup(tbl, aux0, (aux1 & 255) | 256)
+    }
+}
+
+// Compute canonical `ValClass` produced by a pure rematerialization instruction (`M_MOV_IMM`/`M_SLOT_ADDR`/non-TLS `M_SYM_ADDR`),
+// or `SYM_UNKNOWN` if `ins` is not a pure rematerialization instruction.
+pure fn post_remat_vc(ins mir.MirInst, post_imms List[Int], tbl ValClassImmTable) Int {
+    let op = ins.op as Int
+    if op == target.M_MOV_IMM {
+        vc_lookup_imm_inst(tbl, post_imms, ins.aux0 as Int, ins.aux1 as Int)
+    } else if op == target.M_SLOT_ADDR {
+        let off = ins.aux0 as Int
+        if off >= 0 { SYM_SLOT_BASE - off } else { SYM_UNKNOWN }
+    } else if op == target.M_SYM_ADDR {
+        let sidx = ins.aux0 as Int
+        let kind = ins.aux1 as Int
+        if sidx >= 0 && (kind == 0 || kind == 1) {
+            SYM_SYM_BASE - (sidx * 2 + kind)
+        } else {
+            SYM_UNKNOWN
+        }
+    } else {
+        SYM_UNKNOWN
+    }
+}
 
 pure fn sym_meet(a Int, b Int) Int {
     if a == SYM_TOP {
@@ -317,109 +446,47 @@ pure fn sym_meet(a Int, b Int) Int {
     }
 }
 
-pure fn sym_matches_vreg(
-    actual Int,
-    want_v Int,
-    single_imm List[Int32],
-    single_imm_bw List[Int32],
-    single_slot List[Int32],
-    single_sym List[Int32]
-) Bool {
-    if actual == want_v {
-        return true
+// Exact canonical `ValClass` equivalence check (O(1), fail-closed on any value/width/slot/symbol mismatch!)
+pure fn sym_matches_vc(actual Int, want_v Int, vreg_vc List[Int32]) Bool {
+    if want_v < 0 || want_v >= len(vreg_vc) {
+        return false
     }
-    if want_v >= 0 && want_v < len(single_imm) {
-        let im = single_imm[want_v] as Int
-        if im >= 0 {
-            if actual == (SYM_IMM_BASE - im) {
-                return true
-            }
-            if actual >= 0 && actual < len(single_imm)
-                && (single_imm[actual] as Int) == im
-                && (single_imm_bw[actual] as Int) == (single_imm_bw[want_v] as Int)
-            {
-                return true
-            }
-        }
-    }
-    if want_v >= 0 && want_v < len(single_slot) {
-        let sl = single_slot[want_v] as Int
-        if sl >= 0 {
-            if actual == (SYM_SLOT_BASE - sl) {
-                return true
-            }
-            if actual >= 0 && actual < len(single_slot) && (single_slot[actual] as Int) == sl {
-                return true
-            }
-        }
-    }
-    if want_v >= 0 && want_v < len(single_sym) {
-        let sy = single_sym[want_v] as Int
-        if sy >= 0 {
-            if actual == (SYM_SYM_BASE - sy) {
-                return true
-            }
-            if actual >= 0 && actual < len(single_sym) && (single_sym[actual] as Int) == sy {
-                return true
-            }
-        }
-    }
-    false
+    actual == (vreg_vc[want_v] as Int)
 }
 
-pure fn advance_reloads(
+// Advance allocator-inserted pure materializations (`M_RELOAD`, `M_MOV_IMM`, `M_SLOT_ADDR`, non-TLS `M_SYM_ADDR`)
+// before any consumer `stop_op`. Never consumes `M_COPY`, `M_SPILL`, or `stop_op`, and simulates every register
+// overwrite into `phys` so any clobber of a live value immediately fails closed at the consumer check!
+pure fn advance_materializers(
     post mir.MirFunc,
     inout pk Int,
     p_end Int,
-    s0 Int,
-    s1 Int,
-    fs0 Int,
-    fs1 Int,
+    stop_op Int,
+    tbl ValClassImmTable,
     inout phys List[Int32],
     slot List[Int32]
 ) {
     while pk < p_end {
         let ins = post.insts[pk]
         let op = ins.op as Int
+        if op == stop_op {
+            return
+        }
         let d = ins.dst as Int
-        if op == target.M_RELOAD && d >= 0 && d < len(phys) {
+        if d < 0 || d >= len(phys) {
+            return
+        }
+        if op == target.M_RELOAD {
             let sl = ins.aux0 as Int
-            if sl >= 0 && sl < len(slot) {
-                phys[d] = slot[sl]
-            } else {
-                phys[d] = SYM_UNKNOWN as Int32
+            phys[d] = if sl >= 0 && sl < len(slot) { slot[sl] } else { SYM_UNKNOWN as Int32 }
+            pk += 1
+        } else if op == target.M_MOV_IMM || op == target.M_SLOT_ADDR
+            || (op == target.M_SYM_ADDR && ((ins.aux1 as Int) == 0 || (ins.aux1 as Int) == 1))
+        {
+            if pk + 1 < p_end && (post.insts[pk + 1].op as Int) == target.M_SPILL {
+                return
             }
-            pk += 1
-        } else if op == target.M_MOV_IMM && d >= 0 && d < len(phys)
-            && (d == s0 || d == s1 || (fs0 >= 0 && (d == fs0 || d == fs1))
-            || (pk + 1 < p_end
-                && (post.insts[pk + 1].op as Int) == target.M_COPY
-                && (post.insts[pk + 1].dst as Int) == d
-                && (post.insts[pk + 1].src0 as Int) == d))
-            && (pk + 1 >= p_end || (post.insts[pk + 1].op as Int) != target.M_SPILL)
-        {
-            phys[d] = (SYM_IMM_BASE - (ins.aux0 as Int)) as Int32
-            pk += 1
-        } else if op == target.M_SLOT_ADDR && d >= 0 && d < len(phys)
-            && (d == s0 || d == s1
-            || (pk + 1 < p_end
-                && (post.insts[pk + 1].op as Int) == target.M_COPY
-                && (post.insts[pk + 1].dst as Int) == d
-                && (post.insts[pk + 1].src0 as Int) == d))
-            && (pk + 1 >= p_end || (post.insts[pk + 1].op as Int) != target.M_SPILL)
-        {
-            phys[d] = (SYM_SLOT_BASE - (ins.aux0 as Int)) as Int32
-            pk += 1
-        } else if op == target.M_SYM_ADDR && d >= 0 && d < len(phys)
-            && ((ins.aux1 as Int) == 0 || (ins.aux1 as Int) == 1)
-            && (d == s0 || d == s1
-            || (pk + 1 < p_end
-                && (post.insts[pk + 1].op as Int) == target.M_COPY
-                && (post.insts[pk + 1].dst as Int) == d
-                && (post.insts[pk + 1].src0 as Int) == d))
-            && (pk + 1 >= p_end || (post.insts[pk + 1].op as Int) != target.M_SPILL)
-        {
-            phys[d] = (SYM_SYM_BASE - ((ins.aux0 as Int) * 2 + (ins.aux1 as Int))) as Int32
+            phys[d] = post_remat_vc(ins, post.imms, tbl) as Int32
             pk += 1
         } else {
             return
@@ -432,6 +499,7 @@ pure fn advance_abi_setup(
     inout pk Int,
     p_end Int,
     stop_op Int,
+    tbl ValClassImmTable,
     inout phys List[Int32],
     slot List[Int32]
 ) {
@@ -451,28 +519,16 @@ pure fn advance_abi_setup(
         }
         if op == target.M_COPY {
             let sr = ins.src0 as Int
-            if sr >= 0 && sr < len(phys) {
-                phys[d] = phys[sr]
-            } else {
-                phys[d] = SYM_UNKNOWN as Int32
-            }
+            phys[d] = if sr >= 0 && sr < len(phys) { phys[sr] } else { SYM_UNKNOWN as Int32 }
             pk += 1
         } else if op == target.M_RELOAD {
             let sl = ins.aux0 as Int
-            if sl >= 0 && sl < len(slot) {
-                phys[d] = slot[sl]
-            } else {
-                phys[d] = SYM_UNKNOWN as Int32
-            }
+            phys[d] = if sl >= 0 && sl < len(slot) { slot[sl] } else { SYM_UNKNOWN as Int32 }
             pk += 1
-        } else if op == target.M_MOV_IMM {
-            phys[d] = (SYM_IMM_BASE - (ins.aux0 as Int)) as Int32
-            pk += 1
-        } else if op == target.M_SLOT_ADDR {
-            phys[d] = (SYM_SLOT_BASE - (ins.aux0 as Int)) as Int32
-            pk += 1
-        } else if op == target.M_SYM_ADDR && ((ins.aux1 as Int) == 0 || (ins.aux1 as Int) == 1) {
-            phys[d] = (SYM_SYM_BASE - ((ins.aux0 as Int) * 2 + (ins.aux1 as Int))) as Int32
+        } else if op == target.M_MOV_IMM || op == target.M_SLOT_ADDR
+            || (op == target.M_SYM_ADDR && ((ins.aux1 as Int) == 0 || (ins.aux1 as Int) == 1))
+        {
+            phys[d] = post_remat_vc(ins, post.imms, tbl) as Int32
             pk += 1
         } else {
             return
@@ -491,16 +547,81 @@ pure fn find_ctx_reg_slot(abi target.AbiSpec, r Int) Int {
     -1
 }
 
+// Unified verification for rematerialization-eligible defs (`M_MOV_IMM`, `M_SLOT_ADDR`, `M_SYM_ADDR`).
+// Consumes the emitted post-RA instruction (and any immediate `M_SPILL`) when it produces the exact
+// canonical `ValClass`, or permits elision ONLY when `vreg_vc[dst] < 0` (single-def pure remat!).
+pure fn verify_remat_def(
+    pre mir.MirFunc,
+    post mir.MirFunc,
+    b Int,
+    ik Int,
+    pre_st Int,
+    pre_ic Int,
+    op Int,
+    dst Int,
+    a0 Int,
+    a1 Int,
+    vreg_vc List[Int32],
+    tbl ValClassImmTable,
+    inout pk Int,
+    post_end Int,
+    inout phys List[Int32],
+    inout slot List[Int32],
+    check_reads Bool
+) Result[Bool, Text] {
+    let want_vc = if dst >= 0 && dst < len(vreg_vc) { vreg_vc[dst] as Int } else { SYM_UNKNOWN }
+    let is_rematable = want_vc <= SYM_IMM_BASE
+    var emitted = false
+    if pk < post_end {
+        let qi = post.insts[pk]
+        let qop = qi.op as Int
+        let exact_match = if is_rematable {
+            qop == op && post_remat_vc(qi, post.imms, tbl) == want_vc
+        } else {
+            qop == op && (qi.aux0 as Int) == a0
+                && (op == target.M_SLOT_ADDR || (qi.aux1 as Int) == a1)
+        }
+        // Guard against stealing a single emitted def needed by an immediately following non-remat `pre` def
+        var defer_to_next = false
+        if exact_match && is_rematable && ik + 1 < pre_ic {
+            let nxt = pre.insts[pre_st + ik + 1]
+            let nd = nxt.dst as Int
+            if (nxt.op as Int) == op && nd >= 0 && nd < len(vreg_vc) && (vreg_vc[nd] as Int) >= 0 {
+                if pk + 1 >= post_end || (post.insts[pk + 1].op as Int) != op {
+                    defer_to_next = true
+                }
+            }
+        }
+        if exact_match && !defer_to_next {
+            let qd = qi.dst as Int
+            if qd >= 0 && qd < len(phys) {
+                emitted = true
+                phys[qd] = want_vc as Int32
+                pk += 1
+                if pk < post_end
+                    && (post.insts[pk].op as Int) == target.M_SPILL
+                    && (post.insts[pk].src0 as Int) == qd
+                {
+                    slot[post.insts[pk].aux0 as Int] = want_vc as Int32
+                    pk += 1
+                }
+            }
+        }
+    }
+    if !emitted && check_reads && !is_rematable {
+        return Err(f"post-ra sym @{pre.name} bb{b}: dropped op={op} for non-rematerializable v{dst}")
+    }
+    Ok(true)
+}
+
 pure fn simulate_block_symbolic(
     mod_funcs List[mir.MirFunc],
     pre mir.MirFunc,
     post mir.MirFunc,
     b Int,
     p target.TargetPack,
-    single_imm List[Int32],
-    single_imm_bw List[Int32],
-    single_slot List[Int32],
-    single_sym List[Int32],
+    vreg_vc List[Int32],
+    tbl ValClassImmTable,
     inout phys List[Int32],
     inout slot List[Int32],
     check_reads Bool
@@ -512,12 +633,7 @@ pure fn simulate_block_symbolic(
     let post_st = post_blk.inst_start as Int
     let post_end = post_st + (post_blk.inst_count as Int)
     let nregs = len(phys)
-    let nslots = len(slot)
-    let s0 = p.abi.scratch0_reg as Int
-    let s1 = p.abi.scratch1_reg as Int
     let has_fp = (p.abi.fp_phys_reg_count as Int) > 0
-    let fs0 = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch0_reg as Int) } else { -1 }
-    let fs1 = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch1_reg as Int) } else { -1 }
     var pk = post_st
     var last_ret0_reg = -1
     var last_ret0_v = -1
@@ -562,14 +678,14 @@ pure fn simulate_block_symbolic(
                 if check_reads && (phys[abi_r] as Int) != want_arg {
                     return Err(f"post-ra sym @{pre.name} bb{b}: arg reg r{abi_r} clobbered before M_ARG_IN {a0}")
                 }
-                phys[qi.dst as Int] = dst as Int32
+                phys[qi.dst as Int] = vreg_vc[dst]
                 pk += 1
             } else if qop == target.M_SPILL && (qi.src0 as Int) == abi_r {
                 if check_reads && (phys[abi_r] as Int) != want_arg {
                     return Err(f"post-ra sym @{pre.name} bb{b}: arg reg r{abi_r} clobbered before spill")
                 }
-                phys[abi_r] = dst as Int32
-                slot[qi.aux0 as Int] = dst as Int32
+                phys[abi_r] = vreg_vc[dst]
+                slot[qi.aux0 as Int] = vreg_vc[dst]
                 pk += 1
             } else {
                 return Err(f"post-ra sym @{pre.name} bb{b}: unexpected op {qop} for M_ARG_IN")
@@ -602,157 +718,55 @@ pure fn simulate_block_symbolic(
                 if check_reads && !ret_ok {
                     return Err(f"post-ra sym @{pre.name} bb{b}: ret reg r{abi_r} clobbered before M_CALL_RET_IN {a0}")
                 }
-                phys[qi.dst as Int] = dst as Int32
+                phys[qi.dst as Int] = vreg_vc[dst]
                 pk += 1
             } else if qop == target.M_SPILL && (qi.src0 as Int) == abi_r {
                 if check_reads && !ret_ok {
                     return Err(f"post-ra sym @{pre.name} bb{b}: ret reg r{abi_r} clobbered before spill")
                 }
-                phys[abi_r] = dst as Int32
-                slot[qi.aux0 as Int] = dst as Int32
+                phys[abi_r] = vreg_vc[dst]
+                slot[qi.aux0 as Int] = vreg_vc[dst]
                 pk += 1
             } else {
                 return Err(f"post-ra sym @{pre.name} bb{b}: unexpected op {qop} for M_CALL_RET_IN")
             }
-        } else if op == target.M_MOV_IMM {
-            var emitted = false
-            if pk < post_end {
-                let qi = post.insts[pk]
-                if (qi.op as Int) == target.M_MOV_IMM && (qi.aux0 as Int) == a0 && (qi.aux1 as Int) == a1 {
-                    let qd = qi.dst as Int
-                    let is_scratch = qd == s0 || qd == s1 || (has_fp && (qd == fs0 || qd == fs1))
-                    if !is_scratch
-                        || (pk + 1 < post_end
-                        && (post.insts[pk + 1].op as Int) == target.M_SPILL
-                        && (post.insts[pk + 1].src0 as Int) == qd)
-                    {
-                        emitted = true
-                        let imm_tag = if dst >= 0 && dst < len(single_imm) && (single_imm[dst] as Int) >= 0 {
-                            (SYM_IMM_BASE - (single_imm[dst] as Int)) as Int32
-                        } else {
-                            dst as Int32
-                        }
-                        phys[qd] = imm_tag
-                        pk += 1
-                        if pk < post_end
-                            && (post.insts[pk].op as Int) == target.M_SPILL
-                            && (post.insts[pk].src0 as Int) == qd
-                        {
-                            slot[post.insts[pk].aux0 as Int] = imm_tag
-                            pk += 1
-                        }
-                    }
-                }
-            }
-            if !emitted && check_reads {
-                if dst < 0 || dst >= len(single_imm) || (single_imm[dst] as Int) != a0 {
-                    return Err(f"post-ra sym @{pre.name} bb{b}: dropped M_MOV_IMM for non-rematerializable v{dst}")
-                }
-            }
-        } else if op == target.M_SLOT_ADDR {
-            var emitted = false
-            if pk < post_end {
-                let qi = post.insts[pk]
-                if (qi.op as Int) == target.M_SLOT_ADDR && (qi.aux0 as Int) == a0 {
-                    let qd = qi.dst as Int
-                    let is_scratch = qd == s0 || qd == s1
-                    if !is_scratch
-                        || (pk + 1 < post_end
-                        && (post.insts[pk + 1].op as Int) == target.M_SPILL
-                        && (post.insts[pk + 1].src0 as Int) == qd)
-                    {
-                        emitted = true
-                        let sl_tag = if dst >= 0 && dst < len(single_slot) && (single_slot[dst] as Int) >= 0 {
-                            (SYM_SLOT_BASE - (single_slot[dst] as Int)) as Int32
-                        } else {
-                            dst as Int32
-                        }
-                        phys[qd] = sl_tag
-                        pk += 1
-                        if pk < post_end
-                            && (post.insts[pk].op as Int) == target.M_SPILL
-                            && (post.insts[pk].src0 as Int) == qd
-                        {
-                            slot[post.insts[pk].aux0 as Int] = sl_tag
-                            pk += 1
-                        }
-                    }
-                }
-            }
-            if !emitted && check_reads {
-                if dst < 0 || dst >= len(single_slot) || (single_slot[dst] as Int) != a0 {
-                    return Err(f"post-ra sym @{pre.name} bb{b}: dropped M_SLOT_ADDR for non-rematerializable v{dst}")
-                }
-            }
-        } else if op == target.M_SYM_ADDR {
-            var emitted = false
-            if pk < post_end {
-                let qi = post.insts[pk]
-                if (qi.op as Int) == target.M_SYM_ADDR && (qi.aux0 as Int) == a0 && (qi.aux1 as Int) == a1 {
-                    let qd = qi.dst as Int
-                    let is_scratch = qd == s0 || qd == s1
-                    if !is_scratch
-                        || (pk + 1 < post_end
-                        && (post.insts[pk + 1].op as Int) == target.M_SPILL
-                        && (post.insts[pk + 1].src0 as Int) == qd)
-                    {
-                        emitted = true
-                        let sym_tag = if dst >= 0 && dst < len(single_sym) && (single_sym[dst] as Int) >= 0 {
-                            (SYM_SYM_BASE - (single_sym[dst] as Int)) as Int32
-                        } else {
-                            dst as Int32
-                        }
-                        phys[qd] = sym_tag
-                        pk += 1
-                        if pk < post_end
-                            && (post.insts[pk].op as Int) == target.M_SPILL
-                            && (post.insts[pk].src0 as Int) == qd
-                        {
-                            slot[post.insts[pk].aux0 as Int] = sym_tag
-                            pk += 1
-                        }
-                    }
-                }
-            }
-            if !emitted && check_reads {
-                if dst < 0 || dst >= len(single_sym) || (single_sym[dst] as Int) != a0 * 2 + a1 {
-                    return Err(f"post-ra sym @{pre.name} bb{b}: dropped M_SYM_ADDR for non-rematerializable v{dst}")
-                }
-            }
+        } else if op == target.M_MOV_IMM || op == target.M_SLOT_ADDR || op == target.M_SYM_ADDR {
+            discard verify_remat_def(
+                pre, post, b, ik, pre_st, pre_ic, op, dst, a0, a1, vreg_vc, tbl, pk, post_end, phys, slot, check_reads
+            )?
         } else if op == mir.M_STACK_ARG_IN || op == mir.M_BYVAL_ARG_ADDR || op == target.M_PINNED_GET {
             if pk >= post_end || (post.insts[pk].op as Int) != op {
                 return Err(f"post-ra sym @{pre.name} bb{b}: missing op {op}")
             }
             let qd = post.insts[pk].dst as Int
-            phys[qd] = dst as Int32
+            phys[qd] = vreg_vc[dst]
             pk += 1
             if pk < post_end && (post.insts[pk].op as Int) == target.M_SPILL && (post.insts[pk].src0 as Int) == qd {
-                slot[post.insts[pk].aux0 as Int] = dst as Int32
+                slot[post.insts[pk].aux0 as Int] = vreg_vc[dst]
                 pk += 1
             }
         } else if op == target.M_COPY {
-            advance_reloads(post, pk, post_end, s0, s1, fs0, fs1, phys, slot)
+            advance_materializers(post, pk, post_end, target.M_COPY, tbl, phys, slot)
             if pk >= post_end || (post.insts[pk].op as Int) != target.M_COPY {
                 return Err(f"post-ra sym @{pre.name} bb{b}: missing M_COPY witness for v{dst}<-v{src0}")
             }
             let qi = post.insts[pk]
             let qr0 = qi.src0 as Int
             let qd = qi.dst as Int
-            if check_reads
-                && !sym_matches_vreg(phys[qr0] as Int, src0, single_imm, single_imm_bw, single_slot, single_sym) {
+            if check_reads && !sym_matches_vc(phys[qr0] as Int, src0, vreg_vc) {
                 return Err(f"post-ra sym @{pre.name} bb{b}: M_COPY src r{qr0} holds {phys[qr0]}, expected v{src0}")
             }
-            phys[qd] = dst as Int32
+            phys[qd] = vreg_vc[dst]
             pk += 1
             if pk < post_end
                 && (post.insts[pk].op as Int) == target.M_SPILL
                 && (post.insts[pk].src0 as Int) == qd
             {
-                slot[post.insts[pk].aux0 as Int] = dst as Int32
+                slot[post.insts[pk].aux0 as Int] = vreg_vc[dst]
                 pk += 1
             }
         } else if op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_INVOKE {
-            advance_abi_setup(post, pk, post_end, op, phys, slot)
+            advance_abi_setup(post, pk, post_end, op, tbl, phys, slot)
             if pk >= post_end || (post.insts[pk].op as Int) != op {
                 return Err(f"post-ra sym @{pre.name} bb{b}: missing call op {op}")
             }
@@ -764,7 +778,7 @@ pure fn simulate_block_symbolic(
             if check_reads {
                 if op == target.M_CALL_INDIRECT {
                     let fp_reg = post.insts[pk].src1 as Int
-                    if !sym_matches_vreg(phys[fp_reg] as Int, src1, single_imm, single_imm_bw, single_slot, single_sym) {
+                    if !sym_matches_vc(phys[fp_reg] as Int, src1, vreg_vc) {
                         return Err(f"post-ra sym @{pre.name} bb{b}: M_CALL_INDIRECT fn_ptr r{fp_reg} mismatch")
                     }
                 }
@@ -772,13 +786,11 @@ pure fn simulate_block_symbolic(
                 while ci < src0 {
                     let av = pre.arg_pool[a1 + ci] as Int
                     let (tr, bank_i) = mir.abi_assign_call_arg_callee(p, pre, a1, src0, ci, cattrs, cfixed)
-                    if tr >= 0
-                        && !sym_matches_vreg(phys[tr] as Int, av, single_imm, single_imm_bw, single_slot, single_sym) {
+                    if tr >= 0 && !sym_matches_vc(phys[tr] as Int, av, vreg_vc) {
                         return Err(f"post-ra sym @{pre.name} bb{b}: M_CALL arg{ci} in r{tr} holds {phys[tr]}, expected v{av}")
                     }
                     let mg = mir.abi_win64_vararg_gpr_mirror(p, tr, bank_i, cfixed)
-                    if mg >= 0
-                        && !sym_matches_vreg(phys[mg] as Int, av, single_imm, single_imm_bw, single_slot, single_sym) {
+                    if mg >= 0 && !sym_matches_vc(phys[mg] as Int, av, vreg_vc) {
                         return Err(
                             f"post-ra sym @{pre.name} bb{b}: Win64 vararg M_CALL float arg{ci} GPR mirror r{mg} holds {phys[mg]}, expected v{av}"
                         )
@@ -879,24 +891,24 @@ pure fn simulate_block_symbolic(
                 }
                 let valid_ret_src = qsrc == ret0 || (fret0 >= 0 && qsrc == fret0)
                 if (qi.op as Int) == target.M_COPY && valid_ret_src {
-                    phys[qi.dst as Int] = dst as Int32
+                    phys[qi.dst as Int] = vreg_vc[dst]
                     if (qi.dst as Int) == qsrc {
                         last_ret0_reg = qsrc
-                        last_ret0_v = dst
+                        last_ret0_v = vreg_vc[dst] as Int
                     }
                     pk += 1
                 } else if (qi.op as Int) == target.M_SPILL && valid_ret_src {
-                    phys[qsrc] = dst as Int32
-                    slot[qi.aux0 as Int] = dst as Int32
+                    phys[qsrc] = vreg_vc[dst]
+                    slot[qi.aux0 as Int] = vreg_vc[dst]
                     last_ret0_reg = qsrc
-                    last_ret0_v = dst
+                    last_ret0_v = vreg_vc[dst] as Int
                     pk += 1
                 } else {
                     return Err(f"post-ra sym @{pre.name} bb{b}: invalid call ret capture op {qi.op}")
                 }
             }
         } else if op == target.M_TAILCALL {
-            advance_abi_setup(post, pk, post_end, target.M_TAILCALL, phys, slot)
+            advance_abi_setup(post, pk, post_end, target.M_TAILCALL, tbl, phys, slot)
             if pk >= post_end || (post.insts[pk].op as Int) != target.M_TAILCALL {
                 return Err(f"post-ra sym @{pre.name} bb{b}: missing M_TAILCALL")
             }
@@ -907,13 +919,11 @@ pure fn simulate_block_symbolic(
                 while ci < src0 {
                     let av = pre.arg_pool[a1 + ci] as Int
                     let (tr, bank_i) = mir.abi_assign_call_arg_callee(p, pre, a1, src0, ci, tcattrs, tcfixed)
-                    if tr >= 0
-                        && !sym_matches_vreg(phys[tr] as Int, av, single_imm, single_imm_bw, single_slot, single_sym) {
+                    if tr >= 0 && !sym_matches_vc(phys[tr] as Int, av, vreg_vc) {
                         return Err(f"post-ra sym @{pre.name} bb{b}: M_TAILCALL arg{ci} in r{tr} holds {phys[tr]}, expected v{av}")
                     }
                     let mg = mir.abi_win64_vararg_gpr_mirror(p, tr, bank_i, tcfixed)
-                    if mg >= 0
-                        && !sym_matches_vreg(phys[mg] as Int, av, single_imm, single_imm_bw, single_slot, single_sym) {
+                    if mg >= 0 && !sym_matches_vc(phys[mg] as Int, av, vreg_vc) {
                         return Err(
                             f"post-ra sym @{pre.name} bb{b}: Win64 vararg M_TAILCALL float arg{ci} GPR mirror r{mg} holds {phys[mg]}, expected v{av}"
                         )
@@ -923,7 +933,7 @@ pure fn simulate_block_symbolic(
             }
             pk += 1
         } else if op == target.M_RET {
-            advance_abi_setup(post, pk, post_end, target.M_RET, phys, slot)
+            advance_abi_setup(post, pk, post_end, target.M_RET, tbl, phys, slot)
             if pk >= post_end || (post.insts[pk].op as Int) != target.M_RET {
                 return Err(f"post-ra sym @{pre.name} bb{b}: missing M_RET")
             }
@@ -932,7 +942,7 @@ pure fn simulate_block_symbolic(
                 while rj < a1 {
                     let rv = pre.arg_pool[a0 + rj] as Int
                     let (tr, _) = mir.abi_assign_ret_val(p, pre, a0, a1, rj)
-                    if !sym_matches_vreg(phys[tr] as Int, rv, single_imm, single_imm_bw, single_slot, single_sym) {
+                    if !sym_matches_vc(phys[tr] as Int, rv, vreg_vc) {
                         return Err(f"post-ra sym @{pre.name} bb{b}: M_RET val{rj} in r{tr} holds {phys[tr]}, expected v{rv}")
                     }
                     rj += 1
@@ -945,62 +955,16 @@ pure fn simulate_block_symbolic(
             }
             pk += 1
         } else {
-            advance_reloads(post, pk, post_end, s0, s1, fs0, fs1, phys, slot)
-            if mir.mir_has_aux0_vreg(op) && pk < post_end {
-                let fb = p.abi.arg_regs[0] as Int
-                let ffb = if has_fp && len(p.abi.fp_arg_regs) > 0 {
-                    target.FPR_REG_BASE + (p.abi.fp_arg_regs[0] as Int)
-                } else {
-                    fb
-                }
-                let qop = post.insts[pk].op as Int
-                let qdst = post.insts[pk].dst as Int
-                if (qop == target.M_RELOAD
-                    || qop == target.M_MOV_IMM
-                    || qop == target.M_SLOT_ADDR
-                    || (qop == target.M_SYM_ADDR
-                        && ((post.insts[pk].aux1 as Int) == 0 || (post.insts[pk].aux1 as Int) == 1)))
-                    && (qdst == fb || qdst == ffb)
-                {
-                    if qop == target.M_RELOAD {
-                        let sl = post.insts[pk].aux0 as Int
-                        phys[qdst] = if sl >= 0 && sl < nslots { slot[sl] } else { SYM_UNKNOWN as Int32 }
-                    } else if qop == target.M_SLOT_ADDR {
-                        phys[qdst] = (SYM_SLOT_BASE - (post.insts[pk].aux0 as Int)) as Int32
-                    } else if qop == target.M_SYM_ADDR {
-                        let s_id = (post.insts[pk].aux0 as Int) * 2 + (post.insts[pk].aux1 as Int)
-                        phys[qdst] = (SYM_SYM_BASE - s_id) as Int32
-                    } else {
-                        phys[qdst] = (SYM_IMM_BASE - (post.insts[pk].aux0 as Int)) as Int32
-                    }
-                    pk += 1
-                }
-            }
+            advance_materializers(post, pk, post_end, op, tbl, phys, slot)
             if pk >= post_end || (post.insts[pk].op as Int) != op {
                 return Err(f"post-ra sym @{pre.name} bb{b}: op mismatch (pre={op}, post_idx={pk})")
             }
             let qi = post.insts[pk]
             if check_reads {
-                if src0 >= 0
-                    && !sym_matches_vreg(
-                    phys[qi.src0 as Int] as Int,
-                    src0,
-                    single_imm,
-                    single_imm_bw,
-                    single_slot,
-                    single_sym
-                ) {
+                if src0 >= 0 && !sym_matches_vc(phys[qi.src0 as Int] as Int, src0, vreg_vc) {
                     return Err(f"post-ra sym @{pre.name} bb{b} op={op}: src0 r{qi.src0} holds {phys[qi.src0 as Int]}, expected v{src0}")
                 }
-                if src1 >= 0
-                    && !sym_matches_vreg(
-                    phys[qi.src1 as Int] as Int,
-                    src1,
-                    single_imm,
-                    single_imm_bw,
-                    single_slot,
-                    single_sym
-                ) {
+                if src1 >= 0 && !sym_matches_vc(phys[qi.src1 as Int] as Int, src1, vreg_vc) {
                     return Err(f"post-ra sym @{pre.name} bb{b} op={op}: src1 r{qi.src1} holds {phys[qi.src1 as Int]}, expected v{src1}")
                 }
                 if src1 < 0 && op == target.M_ICMP_SET && (qi.src1 as Int) >= 0 {
@@ -1014,29 +978,20 @@ pure fn simulate_block_symbolic(
                 {
                     return Err(f"post-ra sym @{pre.name} bb{b}: M_SELECT corrupted unused operand -1 to physical reg")
                 }
-                if mir.mir_has_aux0_vreg(op)
-                    && !sym_matches_vreg(
-                    phys[qi.aux0 as Int] as Int,
-                    a0,
-                    single_imm,
-                    single_imm_bw,
-                    single_slot,
-                    single_sym
-                )
-                {
+                if mir.mir_has_aux0_vreg(op) && !sym_matches_vc(phys[qi.aux0 as Int] as Int, a0, vreg_vc) {
                     return Err(f"post-ra sym @{pre.name} bb{b} 3-op: aux0 r{qi.aux0} holds {phys[qi.aux0 as Int]}, expected v{a0}")
                 }
             }
             let qd = qi.dst as Int
             if dst >= 0 && qd >= 0 {
-                phys[qd] = dst as Int32
+                phys[qd] = vreg_vc[dst]
             }
             pk += 1
             if dst >= 0 && pk < post_end
                 && (post.insts[pk].op as Int) == target.M_SPILL
                 && (post.insts[pk].src0 as Int) == qd
             {
-                slot[post.insts[pk].aux0 as Int] = dst as Int32
+                slot[post.insts[pk].aux0 as Int] = vreg_vc[dst]
                 pk += 1
             }
         }
@@ -1065,13 +1020,18 @@ pub pure fn check_post_ra_symbolic_mod(
         return Ok(true)
     }
 
-    // Independently discover single-def M_MOV_IMM, M_SLOT_ADDR & non-TLS M_SYM_ADDR vregs from `pre`
+    // Build canonical `ValClass` map for every pre-RA vreg:
+    //   - Single-def pure remat (`M_MOV_IMM`, `M_SLOT_ADDR`, non-TLS `M_SYM_ADDR`) -> shared canonical class (< 0)
+    //   - All other vregs (computed or multi-def) -> unique self class (`v >= 0`)
     let nv = pre.vreg_count
     var def_cnt = List.filled(nv, 0i32)
-    var single_imm = List.filled(nv, -1i32)
-    var single_imm_bw = List.filled(nv, 0i32)
-    var single_slot = List.filled(nv, -1i32)
-    var single_sym = List.filled(nv, -1i32)
+    var vreg_vc = List.filled(nv, 0i32)
+    var vi0 = 0
+    while vi0 < nv {
+        vreg_vc[vi0] = vi0 as Int32
+        vi0 += 1
+    }
+    var tbl = vc_table_new(len(pre.imms))
     var has_invoke = false
     var di = 0
     while di < len(pre.insts) {
@@ -1083,25 +1043,18 @@ pub pure fn check_post_ra_symbolic_mod(
         let d = ins.dst as Int
         if d >= 0 && d < nv
             && (mir.mir_has_dst(op) || op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_INVOKE) {
-            def_cnt[d] = ((def_cnt[d] as Int) + 1) as Int32
-            if op == target.M_MOV_IMM && (def_cnt[d] as Int) == 1 {
-                single_imm[d] = ins.aux0
-                single_imm_bw[d] = ins.aux1
-            } else {
-                single_imm[d] = -1i32
-                single_imm_bw[d] = 0i32
-            }
-            if op == target.M_SLOT_ADDR && (def_cnt[d] as Int) == 1 {
-                single_slot[d] = ins.aux0
-            } else {
-                single_slot[d] = -1i32
-            }
-            if op == target.M_SYM_ADDR && (def_cnt[d] as Int) == 1
+            let dc = (def_cnt[d] as Int) + 1
+            def_cnt[d] = dc as Int32
+            if dc == 1 && op == target.M_MOV_IMM {
+                vreg_vc[d] = vc_intern_imm_inst(tbl, pre.imms, ins.aux0 as Int, ins.aux1 as Int) as Int32
+            } else if dc == 1 && op == target.M_SLOT_ADDR && (ins.aux0 as Int) >= 0 {
+                vreg_vc[d] = (SYM_SLOT_BASE - (ins.aux0 as Int)) as Int32
+            } else if dc == 1 && op == target.M_SYM_ADDR && (ins.aux0 as Int) >= 0
                 && ((ins.aux1 as Int) == 0 || (ins.aux1 as Int) == 1)
             {
-                single_sym[d] = ((ins.aux0 as Int) * 2 + (ins.aux1 as Int)) as Int32
+                vreg_vc[d] = (SYM_SYM_BASE - ((ins.aux0 as Int) * 2 + (ins.aux1 as Int))) as Int32
             } else {
-                single_sym[d] = -1i32
+                vreg_vc[d] = d as Int32
             }
         }
         di += 1
@@ -1183,10 +1136,8 @@ pub pure fn check_post_ra_symbolic_mod(
                     post,
                     b,
                     p,
-                    single_imm,
-                    single_imm_bw,
-                    single_slot,
-                    single_sym,
+                    vreg_vc,
+                    tbl,
                     phys,
                     slot,
                     false
@@ -1328,10 +1279,8 @@ pub pure fn check_post_ra_symbolic_mod(
                 post,
                 b,
                 p,
-                single_imm,
-                single_imm_bw,
-                single_slot,
-                single_sym,
+                vreg_vc,
+                tbl,
                 phys,
                 slot,
                 true
