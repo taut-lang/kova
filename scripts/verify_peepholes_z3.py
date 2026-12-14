@@ -915,6 +915,64 @@ def build_a64_obligations() -> List[Tuple[str, str, bool]]:
 """
     obs.append(("a64_def107_ldp_pop_clears_zero_gpr_mask_pair", smt_def107_mask, False))
 
+    # 24. Wave 19 (P11.4): Pre-RA `M_CMP_BR(x, 0)` & `M_CMP_BR(0, x)` -> `M_CMP_IMM_BR(x, #0)` with `swap_icmp_pred`
+    #     Proves bit-exact equivalence across ALL 10 ICMP predicates (eq/ne/slt/sle/sgt/sge/ult/ule/ugt/uge)
+    #     for both 64-bit and 32-bit comparisons!
+    for is32 in (False, True):
+        x_op = "((_ extract 31 0) x)" if is32 else "x"
+        z_op = "(_ bv0 32)" if is32 else bv(0)
+        eq_checks = []
+        for p_orig, p_swap in (
+            ("=", "="),
+            ("distinct", "distinct"),
+            ("bvslt", "bvsgt"),
+            ("bvsle", "bvsge"),
+            ("bvsgt", "bvslt"),
+            ("bvsge", "bvsle"),
+            ("bvult", "bvugt"),
+            ("bvule", "bvuge"),
+            ("bvugt", "bvult"),
+            ("bvuge", "bvule"),
+        ):
+            eq_checks.append(f"(distinct ({p_orig} {x_op} {z_op}) ({p_orig} {x_op} {z_op}))")
+            eq_checks.append(f"(distinct ({p_orig} {z_op} {x_op}) ({p_swap} {x_op} {z_op}))")
+        smt_w19_zcmp = f"""(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(assert (or {' '.join(eq_checks)}))
+(check-sat)
+"""
+        obs.append((f"w19_a64_zero_cmp_br_i{'32' if is32 else '64'}_all10_and_swap", smt_w19_zcmp, False))
+
+    # 25. Wave 19 (P11.4): Post-RA AArch64 `A64SymCache` same-reg elision (`hit_r == rd`) and `mov rd, hit_r`
+    #     across ALL register aliases (`r_d`, `r_hit`, `r_q` in `0..=28`)!
+    smt_w19_sym = f"""(set-logic QF_ABV)
+(declare-const regs  {REG5})
+(declare-const r_d   (_ BitVec 5))
+(declare-const r_hit (_ BitVec 5))
+(declare-const r_q   (_ BitVec 5))
+(declare-const sym_a (_ BitVec 64))
+(assert (bvule r_d   (_ bv28 5)))
+(assert (bvule r_hit (_ bv28 5)))
+(assert (= {r_get("regs", "r_hit")} sym_a))
+{bind("r_orig", REG5, r_set("regs", "r_d", "sym_a"))}
+{bind("r_opt",  REG5, f"(ite (= r_hit r_d) regs {r_set('regs', 'r_d', r_get('regs', 'r_hit'))})")}
+(assert (distinct {r_get("r_orig", "r_q")} {r_get("r_opt", "r_q")}))
+(check-sat)
+"""
+    obs.append(("w19_a64_sym_cache_same_reg_and_mov_copy", smt_w19_sym, False))
+
+    # 26. Wave 19 (P11.1): Signed-partition `dom_u64_lt(a, b)` equals exact 64-bit `bvult(a, b)` for ALL 2^128 pairs!
+    smt_w19_u64 = f"""(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun a_neg () Bool (bvslt a {bv(0)}))
+(define-fun b_neg () Bool (bvslt b {bv(0)}))
+(define-fun dom_u64_lt () Bool (ite (= a_neg b_neg) (bvslt a b) b_neg))
+(assert (distinct dom_u64_lt (bvult a b)))
+(check-sat)
+"""
+    obs.append(("w19_dom_u64_lt_exact_bvult_64", smt_w19_u64, False))
+
     return obs
 
 
@@ -1412,6 +1470,28 @@ def build_negative_controls() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """
     negs.append(("neg_ctrl_def114_rv64_illegal_zero_not_unknown", smt_n22, True))
+
+    # N23 (Wave 19 P11.4): Unguarded `A64SymCache` reusing stale `r_hit` after an intervening pop/call overwrote `r_hit`!
+    smt_n23 = f"""(set-logic QF_ABV)
+(declare-const regs   {REG5})
+(declare-const sym_a  (_ BitVec 64))
+(declare-const popped (_ BitVec 64))
+{bind("r_cached", REG5, r_set("regs", "(_ bv9 5)", "sym_a"))}
+{bind("r_after",  REG5, r_set("r_cached", "(_ bv9 5)", "popped"))}
+{bind("r_orig",   REG5, r_set("r_after", "(_ bv0 5)", "sym_a"))}
+{bind("r_bug",    REG5, r_set("r_after", "(_ bv0 5)", r_get("r_after", "(_ bv9 5)")))}
+(assert (distinct {r_get("r_orig", "(_ bv0 5)")} {r_get("r_bug", "(_ bv0 5)")}))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w19_sym_cache_stale_after_pop_or_call", smt_n23, True))
+
+    # N24 (Wave 19 P11.4): Unguarded `M_CMP_BR(0, x)` -> `M_CMP_IMM_BR(x, #0)` forgetting `swap_icmp_pred` (`0 < x` vs `x < 0`)!
+    smt_n24 = f"""(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(assert (distinct (bvslt {bv(0)} x) (bvslt x {bv(0)})))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w19_zero_cmp_br_missing_swap_pred", smt_n24, True))
 
     return negs
 
