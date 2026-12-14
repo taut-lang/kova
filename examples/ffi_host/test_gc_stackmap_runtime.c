@@ -1,4 +1,4 @@
-/* examples/ffi_host/test_gc_coro_runtime.c
+/* examples/ffi_host/test_gc_stackmap_runtime.c
  * Real C Runtime Demonstration for Kova Ring-2 `KSM0` Precise Moving GC StackMap Table:
  *   1. Parses & validates the binary `KSM\0` v1 wire format emitted by `kova emit-stackmap`
  *      Header (12B LE): magic=0x004D534B ("KSM\0"), version=1, count>=1

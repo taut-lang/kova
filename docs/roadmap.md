@@ -30,7 +30,7 @@
 - **架构地基与便携原语**：16B `InstData` 锁定 `OP_INTRIN` / `OP_TARGET_OP` / `OP_ASSUME` / `OP_ASSERT`；`.ktpk v4` 升级 128-bit `feat_lo/feat_hi` + `CiscEncDesc`；落地 Tier-1 ~25 项便携原语 + Core Legalizer 回退、**正交 4 维 ABI（`CallConv × PreserveMode(most/all) × ctx(0..3) × pinned_regs`）**、C 可变参数与 HFA/SysV 聚合分类。
 - **现代 SIMD / 密码学与全架构扩展**：原生 `REG_CLASS_VEC`（`v0..v31`/`xmm0..xmm15`）；AArch64 NEON/AES/PMULL/SHA256/CRC32C/DotProd + `LDP`/`STP`；x86_64 22 项 `CiscEncDesc`（SSE4.2/AVX2/FMA3/BMI2/AES-NI/PCLMULQDQ/SHA-NI/CRC32C）；RV64 `+zba`/`+zbb`/`+zbc`/`+zbs`/`+zkn`/`+rvv 1.0`；Xtensa `+mac16`/`+fp`/`+esp-pie`；全 4 架构 `OP_TARGET_OP` 与 `@target_dispatch`（含 x86_64 内联 `CPUID`）。
 - **跨语言 3 档形式化验证与 LTO**：共享抽象域引擎 `ir/abstract.taut` 同时驱动 VRP 优化与 **`kova check --mode=off|bugfind|strict`**（7 类 UB 审计）；落地 Alive2 风格 64-bit `QF_BV` **`kova verify-equiv`**、跨 `.kbc` 内存 LTO（`--lto`）、TRE 尾递归转循环与计数循环自动向量化。
-- **生产级链接、调试与 Ring-2 闭环**：全 3 OS `DataReloc`（vtable）、原生 TLS、符号可见性、构造器段、**零 `cc`/`ld` 共享库直出（`--shared`：`.dylib`/`.so`/`.dll`）**、DWARF `DW_TAG_variable` + `DW_OP_fbreg`、Mach-O `__compact_unwind`、Win64 SEH、通用多挂起点 `mod_coro.split_coro_func` 与 `--gc-stackmap`。
+- **生产级链接、调试与 Ring-2 闭环**：全 3 OS `DataReloc`（vtable）、原生 TLS、符号可见性、构造器段、**零 `cc`/`ld` 共享库直出（`--shared`：`.dylib`/`.so`/`.dll`）**、DWARF `DW_TAG_variable` + `DW_OP_fbreg`、Mach-O `__compact_unwind`、Win64 SEH、多方言零外链验证汇编器 `mod_asm`（GAS/Intel/NASM/Plan 9）与 `--gc-stackmap`。
 
 ### 2. 中端/RA/NEON 深度性能优化与形式化加固（`v1.3.1 – v1.3.3`）
 - **Class 6c `load.invariant` 别名矛盾静检**：在 `verify/checker.taut` 中捕获写别名冲突，彻底杜绝前端错误标注导致的静默误优化。
