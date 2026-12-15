@@ -294,68 +294,140 @@ def _strip_line_comments(text: str) -> str:
     return "\n".join(re.sub(r"//.*", "", ln) for ln in text.splitlines())
 
 
-def _parse_bank_set(expr: str, var_name: str) -> FrozenSet[int]:
-    """Parse `var == REG_BANK_* || ...` disjunction directly into a set of bank IDs."""
+def _parse_bank_set(expr: str, var_name: str, ctx: str) -> FrozenSet[int]:
+    """Strictly parse `var == REG_BANK_* || ...` disjunction via `re.fullmatch`, failing closed on `&&` or extra ops!"""
+    s = _strip_line_comments(expr).strip()
+    if s.startswith("{") and s.endswith("}"):
+        s = s[1:-1].strip()
+    norm = " ".join(s.split())
+    pat = rf"{re.escape(var_name)} == REG_BANK_[A-Z]+(?: \|\| {re.escape(var_name)} == REG_BANK_[A-Z]+)*"
+    if not re.fullmatch(pat, norm):
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected bank-set expression in `{ctx}`: {norm!r}")
     found = set()
-    for m in re.finditer(rf"\b{re.escape(var_name)}\s*==\s*(REG_BANK_[A-Z]+)\b", expr):
-        nm = m.group(1)
-        if nm in BANK_CONST_MAP:
-            found.add(BANK_CONST_MAP[nm])
+    for term in norm.split(" || "):
+        nm = term.split(" == ", 1)[1].strip()
+        if nm not in BANK_CONST_MAP:
+            raise RuntimeError(f"[PROD_EXTRACT FAIL] unknown bank constant `{nm}` in `{ctx}`")
+        found.add(BANK_CONST_MAP[nm])
     return frozenset(found)
 
 
 def _parse_mov_banks_fn(body: str) -> Tuple[FrozenSet[int], FrozenSet[int], bool, bool, bool]:
-    """Parse ALL guards AND the exact trailing return expression of `a64_mov_reg_banks_valid`."""
+    """Strictly parse the ENTIRE `a64_mov_reg_banks_valid` body via `re.fullmatch`, rejecting any unmodeled clauses!"""
     clean = _strip_line_comments(body).strip()
-    assert clean.startswith("{") and clean.endswith("}")
-    inner = clean[1:-1].strip()
-    m_d = re.search(r"let\s+d_ok\s*=\s*([^\n]+)", inner)
-    m_s = re.search(r"let\s+s_ok\s*=\s*([^\n]+)", inner)
-    d_banks = _parse_bank_set(m_d.group(1), "dst_bank") if m_d else frozenset()
-    s_banks = _parse_bank_set(m_s.group(1), "src_bank") if m_s else frozenset()
-    if "if !d_ok || !s_ok { return false }" not in inner:
-        d_banks = frozenset(range(8))
-        s_banks = frozenset(range(8))
-    forbids_sp_zr = bool(re.search(
-        r"dst_bank\s*==\s*REG_BANK_SP\s*&&\s*src_bank\s*==\s*REG_BANK_ZR[^{]*\{\s*return\s+false\s*\}",
-        inner, re.S,
-    ))
-    forbids_zr_sp = bool(re.search(
-        r"dst_bank\s*==\s*REG_BANK_ZR\s*&&\s*src_bank\s*==\s*REG_BANK_SP[^{]*\{\s*return\s+false\s*\}",
-        inner, re.S,
-    ))
-    lines = [ln.strip() for ln in inner.splitlines() if ln.strip()]
-    tail = lines[-1] if lines else ""
-    if tail in ("true", "return true"):
-        trailing_ret = True
-    elif tail in ("false", "return false"):
-        trailing_ret = False
-    else:
-        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected trailing return `{tail}` in a64_mov_reg_banks_valid")
+    if not (clean.startswith("{") and clean.endswith("}")):
+        raise RuntimeError("[PROD_EXTRACT FAIL] malformed body in `a64_mov_reg_banks_valid`")
+    norm = " ".join(clean[1:-1].strip().split())
+    m = re.fullmatch(
+        r"let d_ok = (?P<d_expr>[^{}]+?) "
+        r"let s_ok = (?P<s_expr>[^{}]+?) "
+        r"if !d_ok \|\| !s_ok \{ return false \} "
+        r"(?:if (?P<forbid_cond>[^{}]+?) \{ return false \} )?"
+        r"(?:return )?(?P<tail>true|false)",
+        norm,
+    )
+    if not m:
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected statement/clause in `a64_mov_reg_banks_valid`: {norm!r}")
+    d_banks = _parse_bank_set(m.group("d_expr"), "dst_bank", "a64_mov_reg_banks_valid d_ok")
+    s_banks = _parse_bank_set(m.group("s_expr"), "src_bank", "a64_mov_reg_banks_valid s_ok")
+    forbids_sp_zr = False
+    forbids_zr_sp = False
+    fcond = m.group("forbid_cond")
+    if fcond is not None:
+        for raw_disj in fcond.split(" || "):
+            disj = raw_disj.strip()
+            mp = re.fullmatch(
+                r"\(?\s*dst_bank == (REG_BANK_[A-Z]+) && src_bank == (REG_BANK_[A-Z]+)\s*\)?",
+                disj,
+            )
+            if not mp:
+                raise RuntimeError(
+                    f"[PROD_EXTRACT FAIL] unexpected forbid clause `{disj}` in `a64_mov_reg_banks_valid`"
+                )
+            d_nm, s_nm = mp.group(1), mp.group(2)
+            if d_nm == "REG_BANK_SP" and s_nm == "REG_BANK_ZR":
+                forbids_sp_zr = True
+            elif d_nm == "REG_BANK_ZR" and s_nm == "REG_BANK_SP":
+                forbids_zr_sp = True
+            else:
+                raise RuntimeError(
+                    f"[PROD_EXTRACT FAIL] unexpected forbidden bank pair `({d_nm}, {s_nm})` in `a64_mov_reg_banks_valid`"
+                )
+    trailing_ret = m.group("tail") == "true"
     return (d_banks, s_banks, forbids_sp_zr, forbids_zr_sp, trailing_ret)
 
 
 def _parse_bank_helper(expr: str) -> str:
-    if "a64_bank_is_gpr_or_sp" in expr:
+    if expr == "a64_bank_is_gpr_or_sp" or expr == "a64_bank_is_gpr_or_sp(dst_bank)":
         return "gpr_or_sp"
-    if "a64_bank_is_gpr_or_zr" in expr:
+    if expr == "a64_bank_is_gpr_or_zr" or expr == "a64_bank_is_gpr_or_zr(dst_bank)":
         return "gpr_or_zr"
-    return "false"
+    if expr == "false":
+        return "false"
+    raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected A64 bank helper expression: {expr!r}")
 
 
-def _parse_a64_bank_fn(body: str) -> Tuple[str, str, str]:
-    """Parse `(rn_pred, flag_dst_pred, noflag_dst_pred)` directly from `a64_{addsub,logical}_imm_banks_valid`."""
-    m_rn = re.search(r"if\s+!([a-zA-Z0-9_]+)\(rn_bank\)\s*\{\s*return\s+false\s*\}", body)
-    rn_pred = _parse_bank_helper(m_rn.group(1)) if m_rn else "false"
-    m_if = re.search(r"if\s+is_flag\s*\{\s*([^}]+)\}\s*else\s*\{\s*([^}]+)\}", body)
-    if not m_if:
-        return (rn_pred, "false", "false")
-    return (rn_pred, _parse_bank_helper(m_if.group(1)), _parse_bank_helper(m_if.group(2)))
+def _parse_a64_bank_fn(body: str, fn_name: str) -> Tuple[str, str, str]:
+    """Strictly `re.fullmatch` the ENTIRE body of `a64_{addsub,logical}_imm_banks_valid`."""
+    clean = _strip_line_comments(body).strip()
+    if not (clean.startswith("{") and clean.endswith("}")):
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] malformed body in `{fn_name}`")
+    norm = " ".join(clean[1:-1].strip().split())
+    m = re.fullmatch(
+        r"if !(?P<rn_fn>a64_bank_is_gpr_or_(?:sp|zr))\(rn_bank\) \{ return false \} "
+        r"if is_flag \{ (?P<f_dst>a64_bank_is_gpr_or_(?:sp|zr)\(dst_bank\)|false) \} "
+        r"else \{ (?P<nf_dst>a64_bank_is_gpr_or_(?:sp|zr)\(dst_bank\)|false) \}",
+        norm,
+    )
+    if not m:
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected body in `{fn_name}`: {norm!r}")
+    return (
+        _parse_bank_helper(m.group("rn_fn")),
+        _parse_bank_helper(m.group("f_dst")),
+        _parse_bank_helper(m.group("nf_dst")),
+    )
 
 
-def _parse_u_mask(body: str, fn_name: str) -> int:
-    """Parse `let u = <var> & <mask>` directly from `enc_{s,b,j}`."""
-    return _extract_one(body, r"let\s+u\s*=\s*[a-zA-Z0-9_]+\s*&\s*(0x[0-9a-fA-F]+|\d+)", f"{fn_name} `u` mask")
+def _parse_u_mask(body: str, fn_name: str, expected_var: str) -> int:
+    """Strictly `re.fullmatch` the ENTIRE `let u = <var> & <mask>` line in `enc_{s,b,j}`, rejecting trailing ops!"""
+    clean = _strip_line_comments(body).strip()
+    if not (clean.startswith("{") and clean.endswith("}")):
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] malformed body in `{fn_name}`")
+    u_lines = [ln.strip() for ln in clean[1:-1].splitlines() if re.match(r"let\s+u\s*=", ln.strip())]
+    if len(u_lines) != 1:
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] expected exactly one `let u = ...` line in `{fn_name}`, found {len(u_lines)}")
+    m = re.fullmatch(rf"let\s+u\s*=\s*{re.escape(expected_var)}\s*&\s*(0x[0-9a-fA-F]+|\d+)", u_lines[0])
+    if not m:
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected `let u = ...` expression in `{fn_name}`: {u_lines[0]!r}")
+    return int(m.group(1), 0)
+
+
+def _parse_x64_imm_width_bounds(body: str) -> Tuple[int, int, int, int, int, int, bool, bool]:
+    """Strictly `re.fullmatch` the ENTIRE `if / else if / else` chain of `x64_check_imm_width_bounds`."""
+    clean = _strip_line_comments(body).strip()
+    if not (clean.startswith("{") and clean.endswith("}")):
+        raise RuntimeError("[PROD_EXTRACT FAIL] malformed body in `x64_check_imm_width_bounds`")
+    norm = " ".join(clean[1:-1].strip().split())
+    m = re.fullmatch(
+        r"if w == 1 \{ v >= (-?\d+) && v <= (-?\d+) \} "
+        r"else if w == 2 \{ v >= (-?\d+) && v <= (-?\d+) \} "
+        r"else if w == 4 \{ v >= (-?\d+) && v <= (-?\d+) \} "
+        r"else if w == 8 \{ (x64_check_simm32_bounds\(v\)|false) \} "
+        r"else \{ (true|false) \}",
+        norm,
+    )
+    if not m:
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected branch structure in `x64_check_imm_width_bounds`: {norm!r}")
+    return (
+        int(m.group(1), 0),
+        int(m.group(2), 0),
+        int(m.group(3), 0),
+        int(m.group(4), 0),
+        int(m.group(5), 0),
+        int(m.group(6), 0),
+        m.group(7) == "x64_check_simm32_bounds(v)",
+        m.group(8) == "true",
+    )
 
 
 def _parse_pack_bits_u_slices(body: str, fn_name: str) -> Tuple[BitSliceArm, ...]:
@@ -401,18 +473,19 @@ def _parse_pack_bits_u_slices(body: str, fn_name: str) -> Tuple[BitSliceArm, ...
     return tuple(arms)
 
 
-def _parse_single_result_expr(expr: str, ctx: str) -> bool:
-    """Strictly parse a single `Ok(true)` or `Err(...)` (with optional leading `return`), rejecting extra statements!"""
+def _parse_single_result_expr(expr: str, ctx: str, require_return: bool) -> bool:
+    """Strictly parse a SINGLE `Ok(true)` or `Err(f?"...")` statement via `re.fullmatch`, rejecting trailing statements or non-returning `Err(...)`!"""
     s = expr.strip()
-    if s.startswith("return "):
+    has_ret = s.startswith("return ")
+    if require_return and not has_ret:
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] missing `return` in `{ctx}`: {s!r}")
+    if has_ret:
         s = s[7:].strip()
-    if re.search(r"\b(if|while|match|return)\b", s):
-        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected extra branch/return in `{ctx}`: {s!r}")
     if s == "Ok(true)":
         return True
-    if re.fullmatch(r"Err\(.*\)", s, re.S):
+    if re.fullmatch(r'Err\(\s*f?"(?:[^"\\]|\\.)*"\s*\)', s, re.S):
         return False
-    raise RuntimeError(f"[PROD_EXTRACT FAIL] unrecognized result expression in `{ctx}`: {s!r}")
+    raise RuntimeError(f"[PROD_EXTRACT FAIL] unrecognized or multi-statement result expression in `{ctx}`: {s!r}")
 
 
 def _split_if_block(inner: str, cond_pat: str) -> Tuple[bool, str, str]:
@@ -443,20 +516,20 @@ def _parse_two_pass_fn_outcomes(body: str, lhs_var: str, rhs_var: str, fn_name: 
     if not (clean.startswith("{") and clean.endswith("}")):
         raise RuntimeError(f"[PROD_EXTRACT FAIL] malformed body in `{fn_name}`")
     inner = clean[1:-1].strip()
-    # Exact guarded form: ZERO statements before `if lhs != rhs`, single return in mismatch block, single tail expression!
+    # Exact guarded form: ZERO statements before `if lhs != rhs`, explicit `return` in mismatch block, single tail expression!
     ok_cmp, mis_blk, mat_tail = _split_if_block(inner, rf"{re.escape(lhs_var)}\s*!=\s*{re.escape(rhs_var)}")
     if ok_cmp:
-        mis_ok = _parse_single_result_expr(mis_blk, f"{fn_name} mismatch branch")
-        mat_ok = _parse_single_result_expr(mat_tail, f"{fn_name} match tail")
+        mis_ok = _parse_single_result_expr(mis_blk, f"{fn_name} mismatch branch", require_return=True)
+        mat_ok = _parse_single_result_expr(mat_tail, f"{fn_name} match tail", require_return=False)
         return (mis_ok, mat_ok)
     # Dropped-comparison form: `if false { ... } <tail>` -> BOTH match and mismatch execute `<tail>`!
     ok_false, _dead_blk, false_tail = _split_if_block(inner, r"false")
     if ok_false:
-        tail_ok = _parse_single_result_expr(false_tail, f"{fn_name} dropped-cmp tail")
+        tail_ok = _parse_single_result_expr(false_tail, f"{fn_name} dropped-cmp tail", require_return=False)
         return (tail_ok, tail_ok)
     # Bare single-expression body (comparison completely removed): faithfully returns `(tail_ok, tail_ok)`!
-    if "\n" not in inner and "{" not in inner:
-        tail_ok = _parse_single_result_expr(inner, f"{fn_name} bare body")
+    if "{" not in inner:
+        tail_ok = _parse_single_result_expr(inner, f"{fn_name} bare body", require_return=False)
         return (tail_ok, tail_ok)
     # Any unexpected extra `return Err(...)` or unmodeled control-flow -> fail closed!
     raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected extra statement or branch in `{fn_name}`")
@@ -518,8 +591,8 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
     a64_addsub_imm12_max = _extract_one(fn_addsub_val, r"iv\s*>=\s*0\s*&&\s*iv\s*<=\s*(\d+)", "a64_validate_addsub_imm max")
     a64_mov32_min = _extract_one(fn_mov_w, r"v\s*>=\s*(-?\d+)", "a64_check_mov_imm_width min")
     a64_mov32_max = _extract_one(fn_mov_w, r"v\s*<=\s*(\d+)", "a64_check_mov_imm_width max")
-    a64_bank_gpr_or_zr = _parse_bank_set(fn_bank_zr, "bank")
-    a64_bank_gpr_or_sp = _parse_bank_set(fn_bank_sp, "bank")
+    a64_bank_gpr_or_zr = _parse_bank_set(fn_bank_zr, "bank", "a64_bank_is_gpr_or_zr")
+    a64_bank_gpr_or_sp = _parse_bank_set(fn_bank_sp, "bank", "a64_bank_is_gpr_or_sp")
     (
         a64_mov_d_banks,
         a64_mov_s_banks,
@@ -527,8 +600,8 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
         a64_mov_forbids_zr_sp,
         a64_mov_trailing_ret,
     ) = _parse_mov_banks_fn(fn_mov_banks)
-    as_rn, as_fd, as_nfd = _parse_a64_bank_fn(fn_addsub_banks)
-    lg_rn, lg_fd, lg_nfd = _parse_a64_bank_fn(fn_log_banks)
+    as_rn, as_fd, as_nfd = _parse_a64_bank_fn(fn_addsub_banks, "a64_addsub_imm_banks_valid")
+    lg_rn, lg_fd, lg_nfd = _parse_a64_bank_fn(fn_log_banks, "a64_logical_imm_banks_valid")
 
     # 2. x86_64 production bodies
     fn_rex = _extract_fn_body(tgt_x64, "x64_rex", "target/x86_64/x86_64.taut")
@@ -551,15 +624,16 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
     x64_vex3_lead = _extract_one(fn_vpaddd, r"code\.push\((0x[0-9a-fA-F]+)u8\)", "x64_emit_vpaddd_ymm VEX3 lead")
     x64_simm32_min = _extract_one(fn_simm32, r"v\s*>=\s*(-?\d+)", "x64_check_simm32_bounds min")
     x64_simm32_max = _extract_one(fn_simm32, r"v\s*<=\s*(-?\d+)", "x64_check_simm32_bounds max")
-    x64_imm8_min = _extract_one(fn_imm_w, r"w\s*==\s*1\s*\{\s*v\s*>=\s*(-?\d+)", "x64_check_imm_width_bounds w=1 min")
-    x64_imm8_max = _extract_one(fn_imm_w, r"w\s*==\s*1\s*\{[^}]*v\s*<=\s*(-?\d+)", "x64_check_imm_width_bounds w=1 max")
-    x64_imm16_min = _extract_one(fn_imm_w, r"w\s*==\s*2\s*\{\s*v\s*>=\s*(-?\d+)", "x64_check_imm_width_bounds w=2 min")
-    x64_imm16_max = _extract_one(fn_imm_w, r"w\s*==\s*2\s*\{[^}]*v\s*<=\s*(-?\d+)", "x64_check_imm_width_bounds w=2 max")
-    x64_imm32_min = _extract_one(fn_imm_w, r"w\s*==\s*4\s*\{\s*v\s*>=\s*(-?\d+)", "x64_check_imm_width_bounds w=4 min")
-    x64_imm32_max = _extract_one(fn_imm_w, r"w\s*==\s*4\s*\{[^}]*v\s*<=\s*(-?\d+)", "x64_check_imm_width_bounds w=4 max")
-    x64_imm_w8_uses_simm32 = bool(re.search(r"w\s*==\s*8\s*\{\s*x64_check_simm32_bounds\(v\)\s*\}", fn_imm_w))
-    m_else_w = re.search(r"else\s*\{\s*([^}]+)\}\s*\}$", fn_imm_w.strip(), re.S)
-    x64_imm_invalid_w_ok = not (m_else_w is not None and m_else_w.group(1).strip() == "false")
+    (
+        x64_imm8_min,
+        x64_imm8_max,
+        x64_imm16_min,
+        x64_imm16_max,
+        x64_imm32_min,
+        x64_imm32_max,
+        x64_imm_w8_uses_simm32,
+        x64_imm_invalid_w_ok,
+    ) = _parse_x64_imm_width_bounds(fn_imm_w)
     x64_shift8_max = _extract_one(fn_sh8, r"v\s*<=\s*(\d+)", "x64_check_shift_imm8_bounds max")
     x64_sib_allow_rsp = "idx_reg == 4" not in fn_sib_val
     x64_lock_requires_mem = bool(re.search(r"ops\[0\]\.kind\s*!=\s*AsmOpKind\.Mem\s*\{\s*return\s+false\s*\}", fn_lockable))
@@ -579,9 +653,9 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
 
     rv64_b_opcode = _extract_one(fn_rv_b, r"6\.\.0:\s*(0x[0-9a-fA-F]+|\d+)", "enc_b opcode")
     rv64_j_opcode = _extract_one(fn_rv_j, r"6\.\.0:\s*(0x[0-9a-fA-F]+|\d+)", "enc_j opcode")
-    rv64_s_umask = _parse_u_mask(fn_rv_s, "enc_s")
-    rv64_b_umask = _parse_u_mask(fn_rv_b, "enc_b")
-    rv64_j_umask = _parse_u_mask(fn_rv_j, "enc_j")
+    rv64_s_umask = _parse_u_mask(fn_rv_s, "enc_s", "imm12")
+    rv64_b_umask = _parse_u_mask(fn_rv_b, "enc_b", "imm_bytes")
+    rv64_j_umask = _parse_u_mask(fn_rv_j, "enc_j", "imm_bytes")
     rv64_s_slices = _parse_pack_bits_u_slices(fn_rv_s, "enc_s")
     rv64_b_slices = _parse_pack_bits_u_slices(fn_rv_b, "enc_b")
     rv64_j_slices = _parse_pack_bits_u_slices(fn_rv_j, "enc_j")
@@ -1265,7 +1339,7 @@ def build_x64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 15. x86_64 `simm32`, FULL `x64_check_imm_width_bounds(v, w)` (`w in {1,2,4,8}` + invalid-width reject!), and `shift_imm8`!
+    # 15. x86_64 `simm32`, FULL `x64_check_imm_width_bounds(v, w)` over FULL 64-bit `w` (`w in {1,2,4,8}` + invalid-width reject!), and `shift_imm8`!
     w8_branch = "(prod_simm32_ok x)" if spec.x64_imm_w8_uses_simm32 else "false"
     invalid_w_branch = "true" if spec.x64_imm_invalid_w_ok else "false"
     obs.append((
@@ -1273,31 +1347,34 @@ def build_x64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
         f"""(set-logic QF_BV)
 (declare-const iv (_ BitVec 64))
 (declare-const sh (_ BitVec 64))
-(declare-const w (_ BitVec 4))
+(declare-const w (_ BitVec 64))
 (define-fun prod_simm32_ok ((x (_ BitVec 64))) Bool
     (and (bvsge x {bv(spec.x64_simm32_min, 64)}) (bvsle x {bv(spec.x64_simm32_max, 64)})))
-(define-fun prod_imm_width_ok ((x (_ BitVec 64)) (wb (_ BitVec 4))) Bool
-    (ite (= wb {bv(1, 4)}) (and (bvsge x {bv(spec.x64_imm8_min, 64)}) (bvsle x {bv(spec.x64_imm8_max, 64)}))
-    (ite (= wb {bv(2, 4)}) (and (bvsge x {bv(spec.x64_imm16_min, 64)}) (bvsle x {bv(spec.x64_imm16_max, 64)}))
-    (ite (= wb {bv(4, 4)}) (and (bvsge x {bv(spec.x64_imm32_min, 64)}) (bvsle x {bv(spec.x64_imm32_max, 64)}))
-    (ite (= wb {bv(8, 4)}) {w8_branch} {invalid_w_branch})))))
-(define-fun isa_imm_width_ok ((x (_ BitVec 64)) (wb (_ BitVec 4))) Bool
-    (ite (= wb {bv(1, 4)}) (or (= {sext(extr(7, 0, 'x'), 56)} x) (= {zext(extr(7, 0, 'x'), 56)} x))
-    (ite (= wb {bv(2, 4)}) (or (= {sext(extr(15, 0, 'x'), 48)} x) (= {zext(extr(15, 0, 'x'), 48)} x))
-    (ite (= wb {bv(4, 4)}) (or (= {sext(extr(31, 0, 'x'), 32)} x) (= {zext(extr(31, 0, 'x'), 32)} x))
-    (ite (= wb {bv(8, 4)}) (= {sext(extr(31, 0, 'x'), 32)} x) false)))))
+(define-fun prod_imm_width_ok ((x (_ BitVec 64)) (wb (_ BitVec 64))) Bool
+    (ite (= wb {bv(1, 64)}) (and (bvsge x {bv(spec.x64_imm8_min, 64)}) (bvsle x {bv(spec.x64_imm8_max, 64)}))
+    (ite (= wb {bv(2, 64)}) (and (bvsge x {bv(spec.x64_imm16_min, 64)}) (bvsle x {bv(spec.x64_imm16_max, 64)}))
+    (ite (= wb {bv(4, 64)}) (and (bvsge x {bv(spec.x64_imm32_min, 64)}) (bvsle x {bv(spec.x64_imm32_max, 64)}))
+    (ite (= wb {bv(8, 64)}) {w8_branch} {invalid_w_branch})))))
+(define-fun isa_imm_width_ok ((x (_ BitVec 64)) (wb (_ BitVec 64))) Bool
+    (ite (= wb {bv(1, 64)}) (or (= {sext(extr(7, 0, 'x'), 56)} x) (= {zext(extr(7, 0, 'x'), 56)} x))
+    (ite (= wb {bv(2, 64)}) (or (= {sext(extr(15, 0, 'x'), 48)} x) (= {zext(extr(15, 0, 'x'), 48)} x))
+    (ite (= wb {bv(4, 64)}) (or (= {sext(extr(31, 0, 'x'), 32)} x) (= {zext(extr(31, 0, 'x'), 32)} x))
+    (ite (= wb {bv(8, 64)}) (= {sext(extr(31, 0, 'x'), 32)} x) false)))))
 (define-fun prod_shift8_ok ((x (_ BitVec 64))) Bool
     (and (bvsge x {bv(0, 64)}) (bvsle x {bv(spec.x64_shift8_max, 64)})))
 (assert (not (and
     (= (prod_simm32_ok iv) (= {sext(extr(31, 0, 'iv'), 32)} iv))
     (= (prod_imm_width_ok iv w) (isa_imm_width_ok iv w))
     (= (prod_shift8_ok sh) (= {zext(extr(7, 0, 'sh'), 56)} sh))
-    (not (prod_imm_width_ok iv {bv(0, 4)}))
-    (not (prod_imm_width_ok iv {bv(3, 4)}))
-    (not (prod_imm_width_ok {bv(0x80000000, 64)} {bv(8, 4)}))
-    (not (prod_imm_width_ok {bv(0x100000000, 64)} {bv(4, 4)}))
-    (not (prod_imm_width_ok {bv(65536, 64)} {bv(2, 4)}))
-    (not (prod_imm_width_ok {bv(256, 64)} {bv(1, 4)}))
+    (not (prod_imm_width_ok iv {bv(0, 64)}))
+    (not (prod_imm_width_ok iv {bv(3, 64)}))
+    (not (prod_imm_width_ok iv {bv(16, 64)}))
+    (not (prod_imm_width_ok iv {bv(17, 64)}))
+    (not (prod_imm_width_ok iv {bv(-1, 64)}))
+    (not (prod_imm_width_ok {bv(0x80000000, 64)} {bv(8, 64)}))
+    (not (prod_imm_width_ok {bv(0x100000000, 64)} {bv(4, 64)}))
+    (not (prod_imm_width_ok {bv(65536, 64)} {bv(2, 64)}))
+    (not (prod_imm_width_ok {bv(256, 64)} {bv(1, 64)}))
     (not (prod_shift8_ok {bv(256, 64)}))
     (not (prod_shift8_ok {bv(-1, 64)}))
 )))
@@ -1677,23 +1754,63 @@ def build_source_mutation_controls(sources: Dict[str, str]) -> List[Tuple[str, s
 
 
 def verify_extractor_fail_closed_mutations(sources: Dict[str, str]) -> int:
-    """Verify unexpected extra branches/returns in two-pass verifier fail closed during live extraction!"""
-    extra_err_src = _mutate_src(
-        sources,
-        "mod_asm/obj_bridge.taut",
-        "    if pred_len != actual_len {",
-        '    return Err("extra_unmodeled_branch")\n    if pred_len != actual_len {',
-    )
-    caught = False
-    try:
-        extract_production_spec_from_sources(extra_err_src)
-    except RuntimeError as e:
-        if "PROD_EXTRACT FAIL" in str(e):
-            caught = True
-    if not caught:
-        raise RuntimeError("[MOD_ASM_Z3 FAIL] extractor failed to reject unexpected extra branch in two-pass verifier")
-    print("  [EXTRACT-FAIL-CLOSED] mut_src_two_pass_extra_err_branch (rejected fail-closed by extractor)")
-    return 1
+    """Verify unexpected extra branches, trailing ops, non-returning `Err(...)`, or conjunctions fail closed during live extraction!"""
+    cases: List[Tuple[str, str, str, str]] = [
+        (
+            "mut_src_two_pass_extra_err_branch",
+            "mod_asm/obj_bridge.taut",
+            "    if pred_len != actual_len {",
+            '    return Err("extra_unmodeled_branch")\n    if pred_len != actual_len {',
+        ),
+        (
+            "mut_src_two_pass_nonreturning_err",
+            "mod_asm/obj_bridge.taut",
+            "        return Err(\n            f\"{arch_tag} line",
+            "        Err(\n            f\"{arch_tag} line",
+        ),
+        (
+            "mut_src_two_pass_double_err_stmt",
+            "mod_asm/obj_bridge.taut",
+            "    Ok(true)\n}\n\n// Fail-closed check enforcing that every non-BSS label",
+            '    Err("first")\n    Err("second")\n}\n\n// Fail-closed check enforcing that every non-BSS label',
+        ),
+        (
+            "mut_src_rv64_enc_b_trailing_mask",
+            "target/riscv32/riscv32.taut",
+            "imm_bytes & 8191",
+            "imm_bytes & 8191 & 8189",
+        ),
+        (
+            "mut_src_a64_bank_helper_conjunction",
+            "mod_asm/regs.taut",
+            "bank == REG_BANK_GPR || bank == REG_BANK_SP",
+            "bank == REG_BANK_GPR && bank == REG_BANK_SP",
+        ),
+        (
+            "mut_src_a64_mov_banks_extra_if",
+            "mod_asm/regs.taut",
+            "    true\n}\n\n// ARMv8 UAL `add`/`sub`",
+            "    if dst_bank == REG_BANK_GPR { return false }\n    true\n}\n\n// ARMv8 UAL `add`/`sub`",
+        ),
+        (
+            "mut_src_x64_imm_width_extra_w16_branch",
+            "mod_asm/emit_x64.taut",
+            "    else { false }\n}",
+            "    else if w == 16 { true }\n    else { false }\n}",
+        ),
+    ]
+    for name, rel_path, old_s, new_s in cases:
+        mut_src = _mutate_src(sources, rel_path, old_s, new_s)
+        caught = False
+        try:
+            extract_production_spec_from_sources(mut_src)
+        except RuntimeError as e:
+            if "PROD_EXTRACT FAIL" in str(e):
+                caught = True
+        if not caught:
+            raise RuntimeError(f"[MOD_ASM_Z3 FAIL] extractor failed to reject `{name}` fail-closed")
+        print(f"  [EXTRACT-FAIL-CLOSED] {name} (rejected fail-closed by extractor)")
+    return len(cases)
 
 
 def main() -> int:
