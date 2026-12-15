@@ -406,4 +406,360 @@ theorem srem_from_sdiv_sound (n d : Int) :
   have hm : (Int.tdiv n d) * d = d * (Int.tdiv n d) := Int.mul_comm _ _
   omega
 
+/-- Machine 64-bit signed high-multiply (`INTRIN_SMULH`): upper 64 bits of 128-bit signed product. -/
+def smulh64 (n m : BitVec 64) : BitVec 64 :=
+  BitVec.ofInt 64 (Int.fdiv (n.toInt * m.toInt) (2 ^ 64))
+
+private theorem bv64_toInt_ofInt_exact (x : Int) (hlo : -(2 ^ 63 : Int) ≤ x) (hhi : x < 2 ^ 63) :
+    (BitVec.ofInt 64 x).toInt = x := by
+  rw [BitVec.toInt_ofInt, Int.bmod_def]
+  have hcast : ((2 ^ 64 : Nat) : Int) = (2 ^ 64 : Int) := by rfl
+  rw [hcast]
+  have hmod : x % (2 ^ 64 : Int) = if 0 ≤ x then x else x + 2 ^ 64 := by
+    split
+    · rename_i hge
+      exact Int.emod_eq_of_lt hge (by omega)
+    · rename_i hlt
+      have h1 : (x + 2 ^ 64) % (2 ^ 64 : Int) = x % (2 ^ 64 : Int) := Int.add_emod_right x (2 ^ 64)
+      rw [← h1]
+      exact Int.emod_eq_of_lt (by omega) (by omega)
+  rw [hmod]
+  split <;> split <;> omega
+
+private theorem int_ediv_pow64_pow (x : Int) (s : Nat) :
+    x / (2 ^ 64 : Int) / ((2 ^ s : Nat) : Int) = x / ((2 ^ (64 + s) : Nat) : Int) := by
+  have h1 := @Int.ediv_ediv x (2 ^ 64 : Int) ((2 ^ s : Nat) : Int)
+  have hnn : ¬((2 ^ 64 : Int) < 0) := by omega
+  have hif : ((2 ^ 64 : Int) < 0 ∧ ¬((2 ^ s : Nat) : Int) ∣ x / (2 ^ 64 : Int)) ↔ False := by
+    constructor
+    · intro h; exact hnn h.1
+    · intro h; exact False.elim h
+  rw [h1]
+  simp only [hif, ↓reduceIte, Int.sub_zero]
+  have hpow : (2 ^ 64 : Int) * ((2 ^ s : Nat) : Int) = ((2 ^ (64 + s) : Nat) : Int) := by
+    rw [Nat.pow_add, Int.natCast_mul]
+    rfl
+  rw [hpow]
+
+private theorem bv64_lshr63_toInt (t : BitVec 64) :
+    (t >>> (63 : Nat)).toInt = if t.toInt < 0 then 1 else 0 := by
+  have hlt : t.toNat < 2 ^ 64 := t.isLt
+  have hmsb : (t >>> (63 : Nat)).toNat = if t.toNat < 2 ^ 63 then 0 else 1 := by
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+    split <;> omega
+  have htoint_t : t.toInt = if t.toNat < 2 ^ 63 then (t.toNat : Int) else (t.toNat : Int) - 2 ^ 64 := by
+    rw [BitVec.toInt_eq_toNat_cond]
+    split <;> split <;> omega
+  have htoint_s : (t >>> (63 : Nat)).toInt = ((t >>> (63 : Nat)).toNat : Int) := by
+    rw [BitVec.toInt_eq_toNat_cond]
+    have hle1 : (t >>> (63 : Nat)).toNat ≤ 1 := by rw [hmsb]; split <;> omega
+    split
+    · rfl
+    · omega
+  rw [htoint_s, hmsb, htoint_t]
+  split <;> split <;> omega
+
+private theorem bv64_ofInt_sub_eq (a b : Int) :
+    BitVec.ofInt 64 (a - b) = BitVec.ofInt 64 a - BitVec.ofInt 64 b := by
+  rw [BitVec.sub_eq_add_neg, ← BitVec.ofInt_neg, ← BitVec.ofInt_add]
+  rfl
+
+/-- 10a. P2-04 Machine-level 64-bit `BitVec 64` correspondence for `DIVC_S64_MAGIC` (`d ≥ 3`):
+    Matches `opt/divconst.taut::try_emit_divconst_i64` (`smulh` + optional wrapping `+ n`
+    when `M ≥ 2^63` + `ashr s` + `lshr 63` + wrapping `+ sbit`), proving exact bit-for-bit
+    equivalence to `Int.tdiv n.toInt d` with zero intermediate overflow! -/
+theorem sdiv_magic_pos_machine_sound (d M s : Nat) (n : BitVec 64)
+    (hd : 3 ≤ d) (hM_lo : 0 < M) (hM_hi : M < 2 ^ 64) (_hs : s < 64)
+    (hlo : 2 ^ (64 + s) < d * M)
+    (hhi : (d * M - 2 ^ (64 + s)) * (2 ^ 63) ≤ 2 ^ (64 + s)) :
+    let m : BitVec 64 := BitVec.ofNat 64 M
+    let t0 : BitVec 64 := smulh64 n m
+    let t : BitVec 64 := if M ≥ 2 ^ 63 then t0 + n else t0
+    let q : BitVec 64 := BitVec.sshiftRight t s + (t >>> (63 : Nat))
+    q.toInt = Int.tdiv n.toInt (d : Int) := by
+  intro m t0 t q
+  have hn_lo : -(2 ^ 63 : Int) ≤ n.toInt := by simpa using n.le_toInt
+  have hn_hi : n.toInt < 2 ^ 63 := by simpa using n.toInt_lt
+  have hP_pos : 0 < 2 ^ (64 + s) := Nat.pow_pos (by omega)
+  have hm_toInt : m.toInt = if M ≥ 2 ^ 63 then (M : Int) - 2 ^ 64 else (M : Int) := by
+    have hm_nat : m.toNat = M := by
+      show (BitVec.ofNat 64 M).toNat = M
+      rw [BitVec.toNat_ofNat]
+      exact Nat.mod_eq_of_lt hM_hi
+    rw [BitVec.toInt_eq_toNat_cond, hm_nat]
+    split <;> split <;> omega
+  have ht_exact : t = BitVec.ofInt 64 ((n.toInt * (M : Int)) / (2 ^ 64 : Int)) := by
+    change (if M ≥ 2 ^ 63 then smulh64 n m + n else smulh64 n m) = _
+    split
+    · rename_i hge
+      have hm_eq : m.toInt = (M : Int) - 2 ^ 64 := by rw [hm_toInt]; simp [hge]
+      have hprod : n.toInt * m.toInt = n.toInt * (M : Int) + (-n.toInt) * (2 ^ 64 : Int) := by
+        rw [hm_eq, Int.mul_sub, Int.neg_mul]; omega
+      have hfd : Int.fdiv (n.toInt * m.toInt) (2 ^ 64) = (n.toInt * (M : Int)) / (2 ^ 64 : Int) + (-n.toInt) := by
+        rw [Int.fdiv_eq_ediv_of_nonneg _ (by omega), hprod, Int.add_mul_ediv_right _ _ (by omega)]
+      unfold smulh64
+      rw [hfd]
+      have hadd := BitVec.ofInt_add (n := 64) ((n.toInt * (M : Int)) / (2 ^ 64 : Int) + (-n.toInt)) n.toInt
+      rw [BitVec.ofInt_toInt] at hadd
+      rw [← hadd]
+      congr 1; omega
+    · rename_i hlt
+      have hm_eq : m.toInt = (M : Int) := by rw [hm_toInt]; simp [hlt]
+      unfold smulh64
+      rw [hm_eq, Int.fdiv_eq_ediv_of_nonneg _ (by omega)]
+  have ht_bounds : -(2 ^ 63 : Int) ≤ (n.toInt * (M : Int)) / (2 ^ 64 : Int)
+      ∧ (n.toInt * (M : Int)) / (2 ^ 64 : Int) < 2 ^ 63 := by
+    have hmul_lo : -(2 ^ 63 : Int) * (2 ^ 64 : Int) ≤ n.toInt * (M : Int) := by
+      have h1 : -(2 ^ 63 : Int) * (M : Int) ≤ n.toInt * (M : Int) :=
+        Int.mul_le_mul_of_nonneg_right hn_lo (by omega)
+      have h2 : -(2 ^ 63 : Int) * (2 ^ 64 : Int) ≤ -(2 ^ 63 : Int) * (M : Int) := by
+        have := Int.mul_le_mul_of_nonneg_left (by omega : (M : Int) ≤ 2 ^ 64) (by omega : (0 : Int) ≤ 2 ^ 63)
+        rw [Int.neg_mul, Int.neg_mul]; omega
+      omega
+    have hmul_hi : n.toInt * (M : Int) < (2 ^ 63 : Int) * (2 ^ 64 : Int) := by
+      by_cases hnn : 0 ≤ n.toInt
+      · have h1 : n.toInt * (M : Int) ≤ (2 ^ 63 - 1 : Int) * (M : Int) :=
+          Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+        have h2 : (2 ^ 63 - 1 : Int) * (M : Int) ≤ (2 ^ 63 - 1 : Int) * (2 ^ 64 : Int) :=
+          Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+        omega
+      · have : n.toInt * (M : Int) ≤ 0 := Int.mul_nonpos_of_nonpos_of_nonneg (by omega) (by omega)
+        omega
+    have hfd := Int.mul_ediv_add_emod (n.toInt * (M : Int)) (2 ^ 64 : Int)
+    have hfm_lo := Int.emod_nonneg (n.toInt * (M : Int)) (by omega : (2 ^ 64 : Int) ≠ 0)
+    have hfm_hi := Int.emod_lt_of_pos (n.toInt * (M : Int)) (by omega : (0 : Int) < 2 ^ 64)
+    constructor
+    · by_cases hok : -(2 ^ 63 : Int) ≤ (n.toInt * (M : Int)) / (2 ^ 64 : Int)
+      · exact hok
+      · have := Int.mul_le_mul_of_nonneg_left (by omega : (n.toInt * (M : Int)) / (2 ^ 64 : Int) ≤ -(2 ^ 63 : Int) - 1)
+          (by omega : (0 : Int) ≤ 2 ^ 64)
+        omega
+    · by_cases hok : (n.toInt * (M : Int)) / (2 ^ 64 : Int) < 2 ^ 63
+      · exact hok
+      · have := Int.mul_le_mul_of_nonneg_left (by omega : (2 ^ 63 : Int) ≤ (n.toInt * (M : Int)) / (2 ^ 64 : Int))
+          (by omega : (0 : Int) ≤ 2 ^ 64)
+        omega
+  have ht_toInt : t.toInt = (n.toInt * (M : Int)) / (2 ^ 64 : Int) := by
+    rw [ht_exact]; exact bv64_toInt_ofInt_exact _ ht_bounds.1 ht_bounds.2
+  have hsh_toInt : (BitVec.sshiftRight t s).toInt = Int.fdiv (n.toInt * (M : Int)) ((2 ^ (64 + s) : Nat) : Int) := by
+    rw [BitVec.toInt_sshiftRight, ht_toInt, Int.shiftRight_eq_div_pow, int_ediv_pow64_pow,
+        Int.fdiv_eq_ediv_of_nonneg _ (by omega)]
+  have hsgn : (t.toInt < 0) ↔ (n.toInt < 0) := by
+    rw [ht_toInt]
+    have hfd := Int.mul_ediv_add_emod (n.toInt * (M : Int)) (2 ^ 64 : Int)
+    have hfm_lo := Int.emod_nonneg (n.toInt * (M : Int)) (by omega : (2 ^ 64 : Int) ≠ 0)
+    have hfm_hi := Int.emod_lt_of_pos (n.toInt * (M : Int)) (by omega : (0 : Int) < 2 ^ 64)
+    constructor
+    · intro hneg
+      by_cases hok : n.toInt < 0
+      · exact hok
+      · have hprod_nn : 0 ≤ n.toInt * (M : Int) := Int.mul_nonneg (by omega) (by omega)
+        have := Int.mul_le_mul_of_nonneg_left (by omega : (n.toInt * (M : Int)) / (2 ^ 64 : Int) ≤ -1)
+          (by omega : (0 : Int) ≤ 2 ^ 64)
+        omega
+    · intro hn_neg
+      have hprod_neg : n.toInt * (M : Int) < 0 := Int.mul_neg_of_neg_of_pos hn_neg (by omega)
+      by_cases hok : (n.toInt * (M : Int)) / (2 ^ 64 : Int) < 0
+      · exact hok
+      · have := Int.mul_le_mul_of_nonneg_left (by omega : 0 ≤ (n.toInt * (M : Int)) / (2 ^ 64 : Int))
+          (by omega : (0 : Int) ≤ 2 ^ 64)
+        omega
+  have hsbit_toInt : (t >>> (63 : Nat)).toInt = if n.toInt < 0 then 1 else 0 := by
+    rw [bv64_lshr63_toInt]
+    by_cases h : n.toInt < 0
+    · have ht_neg : t.toInt < 0 := hsgn.mpr h
+      simp [ht_neg, h]
+    · have ht_nn : ¬(t.toInt < 0) := fun ht => h (hsgn.mp ht)
+      simp [ht_nn, h]
+  have hmath : Int.fdiv (n.toInt * (M : Int)) ((2 ^ (64 + s) : Nat) : Int) + (if n.toInt < 0 then 1 else 0) =
+      Int.tdiv n.toInt (d : Int) :=
+    sdiv_magic_pos_sound d M (2 ^ (64 + s)) n.toInt hd hP_pos hM_lo hlo hhi hn_lo (by omega)
+  have hsum_eq : (BitVec.sshiftRight t s).toInt + (t >>> (63 : Nat)).toInt = Int.tdiv n.toInt (d : Int) := by
+    rw [hsh_toInt, hsbit_toInt]; exact hmath
+  have h1 : (d : Int) * Int.tdiv n.toInt (d : Int) + Int.tmod n.toInt (d : Int) = n.toInt :=
+    Int.mul_tdiv_add_tmod n.toInt (d : Int)
+  have h2_lo : -(d : Int) < Int.tmod n.toInt (d : Int) := by
+    have := Int.tmod_lt_of_pos (-n.toInt) (by omega : (0 : Int) < (d : Int))
+    rw [Int.neg_tmod] at this; omega
+  have h2_hi : Int.tmod n.toInt (d : Int) < (d : Int) := Int.tmod_lt_of_pos n.toInt (by omega : (0 : Int) < (d : Int))
+  have htd_lo : -(2 ^ 63 : Int) ≤ Int.tdiv n.toInt (d : Int) := by
+    by_cases hok : -(2 ^ 63 : Int) ≤ Int.tdiv n.toInt (d : Int)
+    · exact hok
+    · have hm1 := Int.mul_le_mul_of_nonneg_left (by omega : Int.tdiv n.toInt (d : Int) ≤ -(2 ^ 63 : Int) - 1)
+        (by omega : (0 : Int) ≤ (d : Int))
+      have hm2 := Int.mul_le_mul_of_nonneg_right (by omega : (1 : Int) ≤ (d : Int)) (by omega : (0 : Int) ≤ 2 ^ 63)
+      have hexp : (d : Int) * (-(2 ^ 63 : Int) - 1) = -((d : Int) * (2 ^ 63 : Int)) - (d : Int) := by
+        rw [Int.mul_sub, Int.mul_neg, Int.mul_one]
+      omega
+  have htd_hi : Int.tdiv n.toInt (d : Int) < 2 ^ 63 := by
+    by_cases hok : Int.tdiv n.toInt (d : Int) < 2 ^ 63
+    · exact hok
+    · have hm1 := Int.mul_le_mul_of_nonneg_left (by omega : (2 ^ 63 : Int) ≤ Int.tdiv n.toInt (d : Int))
+        (by omega : (0 : Int) ≤ (d : Int))
+      have hm2 := Int.mul_le_mul_of_nonneg_right (by omega : (2 : Int) ≤ (d : Int)) (by omega : (0 : Int) ≤ 2 ^ 63)
+      omega
+  have hadd_ofInt : q = BitVec.ofInt 64 ((BitVec.sshiftRight t s).toInt + (t >>> (63 : Nat)).toInt) := by
+    change BitVec.sshiftRight t s + (t >>> (63 : Nat)) = _
+    rw [BitVec.ofInt_add, BitVec.ofInt_toInt, BitVec.ofInt_toInt]
+  rw [hadd_ofInt, hsum_eq]
+  exact bv64_toInt_ofInt_exact _ htd_lo htd_hi
+
+/-- 10b. P2-04 Machine-level 64-bit `BitVec 64` correspondence for `DIVC_S64_NEG_MAGIC` (`d = -a ≤ -3`):
+    Matches `opt/divconst.taut::try_emit_divconst_i64` (`smulh` + optional wrapping `- n`
+    when `M > 2^63` + `ashr s` + `lshr 63` + wrapping `+ sbit`), proving exact bit-for-bit
+    equivalence to `Int.tdiv n.toInt (-a)` with zero intermediate overflow! -/
+theorem sdiv_magic_neg_machine_sound (a M s : Nat) (n : BitVec 64)
+    (ha : 3 ≤ a) (hM_lo : 0 < M) (hM_hi : M < 2 ^ 64) (_hs : s < 64)
+    (hlo : 2 ^ (64 + s) < a * M)
+    (hhi : (a * M - 2 ^ (64 + s)) * (2 ^ 63) < 2 ^ (64 + s)) :
+    let m : BitVec 64 := BitVec.ofInt 64 (-(M : Int))
+    let t0 : BitVec 64 := smulh64 n m
+    let t : BitVec 64 := if M > 2 ^ 63 then t0 - n else t0
+    let q : BitVec 64 := BitVec.sshiftRight t s + (t >>> (63 : Nat))
+    q.toInt = Int.tdiv n.toInt (-(a : Int)) := by
+  intro m t0 t q
+  have hn_lo : -(2 ^ 63 : Int) ≤ n.toInt := by simpa using n.le_toInt
+  have hn_hi : n.toInt < 2 ^ 63 := by simpa using n.toInt_lt
+  have hP_pos : 0 < 2 ^ (64 + s) := Nat.pow_pos (by omega)
+  have hm_toInt : m.toInt = if M > 2 ^ 63 then (2 ^ 64 : Int) - (M : Int) else -(M : Int) := by
+    split
+    · rename_i hgt
+      have hwrap : BitVec.ofInt 64 (-(M : Int)) = BitVec.ofInt 64 ((2 ^ 64 : Int) - (M : Int)) := by
+        apply BitVec.eq_of_toInt_eq
+        rw [BitVec.toInt_ofInt, BitVec.toInt_ofInt, Int.bmod_def, Int.bmod_def]
+        have hcast : ((2 ^ 64 : Nat) : Int) = (2 ^ 64 : Int) := by rfl
+        rw [hcast]
+        have heq : (-(M : Int)) % (2 ^ 64 : Int) = ((2 ^ 64 : Int) - (M : Int)) % (2 ^ 64 : Int) := by
+          have := Int.add_emod_right (-(M : Int)) (2 ^ 64)
+          have hsw : -(M : Int) + (2 ^ 64 : Int) = (2 ^ 64 : Int) - (M : Int) := by omega
+          rw [hsw] at this; exact this.symm
+        rw [heq]
+      show (BitVec.ofInt 64 (-(M : Int))).toInt = _
+      rw [hwrap]
+      exact bv64_toInt_ofInt_exact _ (by omega) (by omega)
+    · rename_i hle
+      exact bv64_toInt_ofInt_exact _ (by omega) (by omega)
+  have ht_exact : t = BitVec.ofInt 64 ((n.toInt * (-(M : Int))) / (2 ^ 64 : Int)) := by
+    change (if M > 2 ^ 63 then smulh64 n m - n else smulh64 n m) = _
+    split
+    · rename_i hgt
+      have hm_eq : m.toInt = (2 ^ 64 : Int) - (M : Int) := by rw [hm_toInt]; simp [hgt]
+      have hprod : n.toInt * m.toInt = n.toInt * (-(M : Int)) + n.toInt * (2 ^ 64 : Int) := by
+        rw [hm_eq, Int.mul_sub, Int.mul_neg]; omega
+      have hfd : Int.fdiv (n.toInt * m.toInt) (2 ^ 64) = (n.toInt * (-(M : Int))) / (2 ^ 64 : Int) + n.toInt := by
+        rw [Int.fdiv_eq_ediv_of_nonneg _ (by omega), hprod, Int.add_mul_ediv_right _ _ (by omega)]
+      unfold smulh64
+      rw [hfd]
+      have hsub := bv64_ofInt_sub_eq ((n.toInt * (-(M : Int))) / (2 ^ 64 : Int) + n.toInt) n.toInt
+      rw [BitVec.ofInt_toInt] at hsub
+      rw [← hsub]
+      congr 1; omega
+    · rename_i hle
+      have hm_eq : m.toInt = -(M : Int) := by rw [hm_toInt]; simp [hle]
+      unfold smulh64
+      rw [hm_eq, Int.fdiv_eq_ediv_of_nonneg _ (by omega)]
+  have ht_bounds : -(2 ^ 63 : Int) ≤ (n.toInt * (-(M : Int))) / (2 ^ 64 : Int)
+      ∧ (n.toInt * (-(M : Int))) / (2 ^ 64 : Int) < 2 ^ 63 := by
+    have hmul_lo : -(2 ^ 63 : Int) * (2 ^ 64 : Int) ≤ n.toInt * (-(M : Int)) := by
+      by_cases hnn : 0 ≤ n.toInt
+      · have ha1 : n.toInt * (M : Int) ≤ (2 ^ 63 : Int) * (M : Int) :=
+          Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+        have ha2 : (2 ^ 63 : Int) * (M : Int) ≤ (2 ^ 63 : Int) * (2 ^ 64 : Int) :=
+          Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+        rw [Int.mul_neg]; omega
+      · have : 0 ≤ n.toInt * (-(M : Int)) := Int.mul_nonneg_of_nonpos_of_nonpos (by omega) (by omega)
+        omega
+    have hmul_hi : n.toInt * (-(M : Int)) < (2 ^ 63 : Int) * (2 ^ 64 : Int) := by
+      by_cases hnn : 0 ≤ n.toInt
+      · have : n.toInt * (-(M : Int)) ≤ 0 := Int.mul_nonpos_of_nonneg_of_nonpos hnn (by omega)
+        omega
+      · have h1 : (-n.toInt) * (M : Int) ≤ (2 ^ 63 : Int) * (M : Int) :=
+          Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+        have h2 : (2 ^ 63 : Int) * (M : Int) < (2 ^ 63 : Int) * (2 ^ 64 : Int) :=
+          Int.mul_lt_mul_of_pos_left (by omega) (by omega)
+        have h3 : n.toInt * (-(M : Int)) = (-n.toInt) * (M : Int) := by rw [Int.mul_neg, Int.neg_mul]
+        omega
+    have hfd := Int.mul_ediv_add_emod (n.toInt * (-(M : Int))) (2 ^ 64 : Int)
+    have hfm_lo := Int.emod_nonneg (n.toInt * (-(M : Int))) (by omega : (2 ^ 64 : Int) ≠ 0)
+    have hfm_hi := Int.emod_lt_of_pos (n.toInt * (-(M : Int))) (by omega : (0 : Int) < 2 ^ 64)
+    constructor
+    · by_cases hok : -(2 ^ 63 : Int) ≤ (n.toInt * (-(M : Int))) / (2 ^ 64 : Int)
+      · exact hok
+      · have := Int.mul_le_mul_of_nonneg_left
+          (by omega : (n.toInt * (-(M : Int))) / (2 ^ 64 : Int) ≤ -(2 ^ 63 : Int) - 1)
+          (by omega : (0 : Int) ≤ 2 ^ 64)
+        omega
+    · by_cases hok : (n.toInt * (-(M : Int))) / (2 ^ 64 : Int) < 2 ^ 63
+      · exact hok
+      · have := Int.mul_le_mul_of_nonneg_left
+          (by omega : (2 ^ 63 : Int) ≤ (n.toInt * (-(M : Int))) / (2 ^ 64 : Int))
+          (by omega : (0 : Int) ≤ 2 ^ 64)
+        omega
+  have ht_toInt : t.toInt = (n.toInt * (-(M : Int))) / (2 ^ 64 : Int) := by
+    rw [ht_exact]; exact bv64_toInt_ofInt_exact _ ht_bounds.1 ht_bounds.2
+  have hsh_toInt : (BitVec.sshiftRight t s).toInt = Int.fdiv (n.toInt * (-(M : Int))) ((2 ^ (64 + s) : Nat) : Int) := by
+    rw [BitVec.toInt_sshiftRight, ht_toInt, Int.shiftRight_eq_div_pow, int_ediv_pow64_pow,
+        Int.fdiv_eq_ediv_of_nonneg _ (by omega)]
+  have hsgn : (t.toInt < 0) ↔ (0 < n.toInt) := by
+    rw [ht_toInt]
+    have hfd := Int.mul_ediv_add_emod (n.toInt * (-(M : Int))) (2 ^ 64 : Int)
+    have hfm_lo := Int.emod_nonneg (n.toInt * (-(M : Int))) (by omega : (2 ^ 64 : Int) ≠ 0)
+    have hfm_hi := Int.emod_lt_of_pos (n.toInt * (-(M : Int))) (by omega : (0 : Int) < 2 ^ 64)
+    constructor
+    · intro hneg
+      by_cases hok : 0 < n.toInt
+      · exact hok
+      · have hprod_nn : 0 ≤ n.toInt * (-(M : Int)) := Int.mul_nonneg_of_nonpos_of_nonpos (by omega) (by omega)
+        have := Int.mul_le_mul_of_nonneg_left (by omega : (n.toInt * (-(M : Int))) / (2 ^ 64 : Int) ≤ -1)
+          (by omega : (0 : Int) ≤ 2 ^ 64)
+        omega
+    · intro hn_pos
+      have hprod_neg : n.toInt * (-(M : Int)) < 0 := Int.mul_neg_of_pos_of_neg hn_pos (by omega)
+      by_cases hok : (n.toInt * (-(M : Int))) / (2 ^ 64 : Int) < 0
+      · exact hok
+      · have := Int.mul_le_mul_of_nonneg_left (by omega : 0 ≤ (n.toInt * (-(M : Int))) / (2 ^ 64 : Int))
+          (by omega : (0 : Int) ≤ 2 ^ 64)
+        omega
+  have hsbit_toInt : (t >>> (63 : Nat)).toInt = if 0 < n.toInt then 1 else 0 := by
+    rw [bv64_lshr63_toInt]
+    by_cases h : 0 < n.toInt
+    · have ht_neg : t.toInt < 0 := hsgn.mpr h
+      simp [ht_neg, h]
+    · have ht_nn : ¬(t.toInt < 0) := fun ht => h (hsgn.mp ht)
+      simp [ht_nn, h]
+  have hmath : Int.fdiv (n.toInt * (-(M : Int))) ((2 ^ (64 + s) : Nat) : Int) + (if 0 < n.toInt then 1 else 0) =
+      Int.tdiv n.toInt (-(a : Int)) :=
+    sdiv_magic_neg_sound a M (2 ^ (64 + s)) n.toInt ha hP_pos hM_lo hlo hhi hn_lo (by omega)
+  have hsum_eq : (BitVec.sshiftRight t s).toInt + (t >>> (63 : Nat)).toInt = Int.tdiv n.toInt (-(a : Int)) := by
+    rw [hsh_toInt, hsbit_toInt]; exact hmath
+  have htd_neg : Int.tdiv n.toInt (-(a : Int)) = -(Int.tdiv n.toInt (a : Int)) := Int.tdiv_neg n.toInt (a : Int)
+  have h1 : (a : Int) * Int.tdiv n.toInt (a : Int) + Int.tmod n.toInt (a : Int) = n.toInt :=
+    Int.mul_tdiv_add_tmod n.toInt (a : Int)
+  have h2_lo : -(a : Int) < Int.tmod n.toInt (a : Int) := by
+    have := Int.tmod_lt_of_pos (-n.toInt) (by omega : (0 : Int) < (a : Int))
+    rw [Int.neg_tmod] at this; omega
+  have h2_hi : Int.tmod n.toInt (a : Int) < (a : Int) := Int.tmod_lt_of_pos n.toInt (by omega : (0 : Int) < (a : Int))
+  have htd_lo : -(2 ^ 63 : Int) ≤ Int.tdiv n.toInt (-(a : Int)) := by
+    rw [htd_neg]
+    by_cases hok : -(2 ^ 63 : Int) ≤ -Int.tdiv n.toInt (a : Int)
+    · exact hok
+    · have hm1 := Int.mul_le_mul_of_nonneg_left (by omega : (2 ^ 63 : Int) + 1 ≤ Int.tdiv n.toInt (a : Int))
+        (by omega : (0 : Int) ≤ (a : Int))
+      have hm2 := Int.mul_le_mul_of_nonneg_right (by omega : (1 : Int) ≤ (a : Int))
+        (by omega : (0 : Int) ≤ (2 ^ 63 : Int) + 1)
+      omega
+  have htd_hi : Int.tdiv n.toInt (-(a : Int)) < 2 ^ 63 := by
+    rw [htd_neg]
+    by_cases hok : -Int.tdiv n.toInt (a : Int) < 2 ^ 63
+    · exact hok
+    · have hm1 := Int.mul_le_mul_of_nonneg_left (by omega : Int.tdiv n.toInt (a : Int) ≤ -(2 ^ 63 : Int))
+        (by omega : (0 : Int) ≤ (a : Int))
+      have hm2 := Int.mul_le_mul_of_nonneg_right (by omega : (2 : Int) ≤ (a : Int)) (by omega : (0 : Int) ≤ 2 ^ 63)
+      rw [Int.mul_neg] at hm1; omega
+  have hadd_ofInt : q = BitVec.ofInt 64 ((BitVec.sshiftRight t s).toInt + (t >>> (63 : Nat)).toInt) := by
+    change BitVec.sshiftRight t s + (t >>> (63 : Nat)) = _
+    rw [BitVec.ofInt_add, BitVec.ofInt_toInt, BitVec.ofInt_toInt]
+  rw [hadd_ofInt, hsum_eq]
+  exact bv64_toInt_ofInt_exact _ htd_lo htd_hi
+
 end KovaDivConst

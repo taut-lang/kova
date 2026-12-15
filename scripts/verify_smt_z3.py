@@ -819,9 +819,64 @@ entry(i32 %x):
 }
 """,
     ),
+    (
+        "tv_43_wave21_p06_ptr_add_wrap_preserve",
+        "ptr_add_wrap_cmp",
+        "-O3",
+        """module "tv_w21_p06"
+fn @ptr_add_wrap_cmp(ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %p):
+    %z = const.i64 0
+    %nil = bitcast.ptr<as0> %z
+    %c0 = icmp.eq.i1 %p, %nil
+    br %c0, is_null(), non_null()
+is_null():
+    %c9 = const.i64 9
+    ret %c9
+non_null():
+    %c1 = const.i64 1
+    %q = ptr_add.ptr<as0> %p, %c1
+    %c1b = icmp.eq.i1 %q, %nil
+    %r = zext.i64 %c1b
+    ret %r
+}
+""",
+    ),
+    (
+        "tv_44_wave21_def155_rotr32_fusion",
+        "rotr32_fuse",
+        "-O3",
+        """module "tv_w21_rotr32"
+fn @rotr32_fuse(i32) -> (i32) cc(c) {
+entry(i32 %x):
+    %c7 = const.i32 7
+    %c25 = const.i32 25
+    %lo = lshr.i32 %x, %c7
+    %hi = shl.i32 %x, %c25
+    %r = or.i32 %lo, %hi
+    ret %r
+}
+""",
+    ),
+    (
+        "tv_45_wave21_def155_rotr64_fusion",
+        "rotr64_fuse",
+        "-O3",
+        """module "tv_w21_rotr64"
+fn @rotr64_fuse(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c13 = const.i64 13
+    %c51 = const.i64 51
+    %hi = shl.i64 %x, %c51
+    %lo = lshr.i64 %x, %c13
+    %r = add.wrap.i64 %hi, %lo
+    ret %r
+}
+""",
+    ),
 ]
 
-# Pass-specific structural assertions proving the targeted Wave 20 transformation actually fired
+# Pass-specific structural assertions proving the targeted Wave 20/21 transformation actually fired
 # (not vacuously subsumed by an earlier pass!).
 LIVE_TV_IR_CHECKS = {
     "tv_32_wave20_select_i1_range_fold": (["icmp.ule.i1"], ["select.i1"]),
@@ -830,6 +885,9 @@ LIVE_TV_IR_CHECKS = {
     "tv_35_wave20_p03_select_i1_poison_preserve": (["select.i1"], ["or.i1"]),
     "tv_40_wave20_p03_select_i1_param_poison_preserve": (["select.i1"], ["or.i1"]),
     "tv_42_wave20_r3_dual_range_sub_nuw_poison": (["sub.nuw.i32"], []),
+    "tv_43_wave21_p06_ptr_add_wrap_preserve": (["icmp.eq.i1"], []),
+    "tv_44_wave21_def155_rotr32_fusion": (["intrin.rotr.i32"], ["lshr.i32", "shl.i32"]),
+    "tv_45_wave21_def155_rotr64_fusion": (["intrin.rotr.i64"], ["lshr.i64", "shl.i64"]),
 }
 
 PAIR_TV_CASES = [
