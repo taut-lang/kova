@@ -79,17 +79,23 @@ pure fn emit_a64_one_func(
         let saved_relocs_len = len(relocs)
         let saved_local_relocs_len = len(local_relocs)
         let saved_data_relocs_len = len(data_relocs)
+        let is_loop_hdr = mir.find_loop_headers(f)
+        let uniq_pred = a64_compute_unique_preds(f)
+        let nb_f = len(f.blocks)
         var long_cond_br = false
+        var long_tbz_all = false
+        var long_tbz_bb List[Bool] = []
+        var tbz_retries = 0
         var fn_done = false
         while !fn_done {
-            var blk_offsets = List.filled(len(f.blocks), 0i32)
+            var blk_offsets = List.filled(nb_f, 0i32)
             var intra_fixups List[PatchSite] = []
             var fn_call_sites List[mir.CallSiteInfo] = []
             var fn_invoke_lpad_bbs List[Int32] = []
             var prologue_len = 0
             let use_cold_traps = cold_traps && !long_cond_br && len(f.insts) < 32768
-            let ovf_trap_bb = len(f.blocks)
-            let div0_trap_bb = len(f.blocks) + 1
+            let ovf_trap_bb = nb_f
+            let div0_trap_bb = nb_f + 1
             var has_ovf_trap = false
             var has_div0_trap = false
 
@@ -103,13 +109,11 @@ pure fn emit_a64_one_func(
                 prologue_len = code.len() - f_off
             }
 
-            // Shared target-neutral loop-header detection (`backend/mir/post_ra_opt.taut`) for 16B fetch alignment
-            let is_loop_hdr = mir.find_loop_headers(f)
-            let uniq_pred = a64_compute_unique_preds(f)
-            var bb_exit_cset_reg = List.filled(len(f.blocks), -1i32)
-            var bb_exit_cset_cond = List.filled(len(f.blocks), 0i32)
+            var bb_exit_cset_reg = List.filled(nb_f, -1i32)
+            var bb_exit_cset_cond = List.filled(nb_f, 0i32)
+            var bb_exit_spill = List.filled(nb_f, a64_spill_cache_empty())
 
-            while b < len(f.blocks) {
+            while b < nb_f {
                 if b > 0 && is_loop_hdr[b] {
                     while (code.len() % 16) != 0 {
                         emit_u32(code, aarch64.enc_nop())
@@ -123,9 +127,9 @@ pure fn emit_a64_one_func(
                 let blk = f.blocks[b]
                 let st = blk.inst_start as Int
                 let ic = blk.inst_count as Int
+                let tbz_long = long_cond_br || long_tbz_all || (len(long_tbz_bb) > b && long_tbz_bb[b])
 
-                // Intra-block + dominated-successor live NZCV flag tracker: eliminates redundant
-                // `CMP rc, #0`, dead `CSET`, and `cbnz`/`cbz` -> `b.cond` across unique-pred edges!
+                // Intra-block + dominated-successor live NZCV flag & spill-slot cache trackers
                 let up_b = uniq_pred[b] as Int
                 var nzcv_cset_reg = if up_b >= 0 { bb_exit_cset_reg[up_b] as Int } else { -1 }
                 var nzcv_cset_cond = if up_b >= 0 { bb_exit_cset_cond[up_b] as Int } else { 0 }
@@ -140,15 +144,15 @@ pure fn emit_a64_one_func(
                 var tbz_elided_rd = -1
                 var fwd_imm = a64_fwd_empty()
                 var sym_cache = a64_sym_cache_empty()
+                var spill_cache = if up_b >= 0 { bb_exit_spill[up_b] } else { a64_spill_cache_empty() }
                 var last_sym_code_pos = code.len()
 
                 var k = 0
                 while k < ic {
                     if code.len() > last_sym_code_pos {
-                        a64_sym_cache_invalidate(
-                            sym_cache,
-                            codegen.a64_step_written_gpr_mask(code, last_sym_code_pos, code.len())
-                        )
+                        let step_wmask = codegen.a64_step_written_gpr_mask(code, last_sym_code_pos, code.len())
+                        a64_sym_cache_invalidate(sym_cache, step_wmask)
+                        a64_spill_cache_invalidate_regs(spill_cache, step_wmask)
                         last_sym_code_pos = code.len()
                     }
                     var op = f.insts[st + k].op as Int
@@ -225,7 +229,7 @@ pure fn emit_a64_one_func(
                         if tbz_elided_rd == 16 || tbz_elided_rd == 17 {
                             elided_scratch = elided_scratch & (~(1 << tbz_elided_rd))
                         }
-                        emit_a64_tbz_branch(code, intra_fixups, op, a0, a1, b, tbz_src_reg, tbz_bit, long_cond_br)
+                        emit_a64_tbz_branch(code, intra_fixups, op, a0, a1, b, tbz_src_reg, tbz_bit, tbz_long)
                         discard codegen.verify_a64_inst_clobbers_tracked(
                             code, inst_code_start, code.len(), op, -1, tbz_src_reg, -1, a0, a1, p, live_scratch
                         )?
@@ -280,6 +284,14 @@ pure fn emit_a64_one_func(
                         || op == target.M_EXT_OP || op == target.M_SWITCH
                     {
                         sym_cache = a64_sym_cache_empty()
+                        spill_cache = a64_spill_cache_empty()
+                    }
+                    if op == target.M_INTRIN || op == target.M_INTRIN3 || op == target.M_BARRIER
+                        || op == target.M_ATOMIC_LOAD || op == target.M_ATOMIC_STORE
+                        || op == target.M_ATOMIC_CAS || op == target.M_ATOMIC_ADD
+                        || op == target.M_ATOMIC_XCHG || op == target.M_ATOMIC_AND || op == target.M_ATOMIC_OR
+                    {
+                        spill_cache = a64_spill_cache_empty()
                     }
                     match op {
                         target.M_NOP => emit_u32(code, aarch64.enc_nop())
@@ -295,7 +307,7 @@ pure fn emit_a64_one_func(
                                 if cons == 0 {
                                     let (c2, e2) = try_emit_a64_zero_peephole(
                                         code, intra_fixups, f, b, st, ic, eff_ic, k,
-                                        spill_base, local_base, live_scratch, long_cond_br
+                                        spill_base, local_base, live_scratch, long_cond_br, tbz_long
                                     )
                                     cons = c2
                                     elided_m = e2
@@ -316,6 +328,7 @@ pure fn emit_a64_one_func(
                                     if raw_rd == nzcv_cmp0_reg { nzcv_cmp0_reg = -1 }
                                     elided_scratch = elided_scratch | elided_m
                                     a64_sym_cache_invalidate(sym_cache, elided_m)
+                                    a64_spill_cache_invalidate_regs(spill_cache, elided_m)
                                     live_scratch = codegen.advance_live_scratch_range(
                                         f, st + k, cons, p, true, live_scratch
                                     ) & (~elided_m)
@@ -333,6 +346,7 @@ pure fn emit_a64_one_func(
                                     let fj = find_a64_fwd_imm_copy(f, st, ic, tbz_lim, k, raw_rd, fwd_imm)
                                     if fj >= 0 {
                                         a64_fwd_insert(fwd_imm, fj, f.imms[a0])
+                                        a64_spill_cache_invalidate_regs(spill_cache, 1 << raw_rd)
                                         k += 1
                                         continue
                                     }
@@ -384,19 +398,27 @@ pure fn emit_a64_one_func(
                             if byte_off < 0 {
                                 return Err(f"emit_a64 @{f.name}: spill offset out of range")
                             }
+                            let spill_is_zv = !rn_fp && raw_rn >= 0 && raw_rn < 31 && raw_rn != 16 && raw_rn != 17
+                                && ((zero_gpr_mask >> raw_rn) & 1) != 0
                             if rn_fp {
                                 if f.spill_size(a0, 8) >= 16 {
                                     emit_sp_store_q(code, rn, byte_off)
                                 } else {
                                     emit_sp_store_d(code, rn, byte_off)
                                 }
-                            } else if raw_rn >= 0 && raw_rn < 31 && raw_rn != 16 && raw_rn != 17
-                                && ((zero_gpr_mask >> raw_rn) & 1) != 0
-                            {
+                            } else if spill_is_zv {
                                 emit_sp_store_x(code, 31, byte_off)
                                 chk_rn = -1
                             } else {
                                 emit_sp_store_x(code, rn, byte_off)
+                            }
+                            let sp_wm = codegen.a64_step_written_gpr_mask(code, last_sym_code_pos, code.len())
+                            a64_sym_cache_invalidate(sym_cache, sp_wm)
+                            a64_spill_cache_invalidate_regs(spill_cache, sp_wm)
+                            a64_spill_cache_invalidate_slot(spill_cache, a0)
+                            last_sym_code_pos = code.len()
+                            if !rn_fp && raw_rn >= 0 && raw_rn <= 28 && sp_wm >= 0 && ((sp_wm >> raw_rn) & 1) == 0 {
+                                a64_spill_cache_put(spill_cache, raw_rn, a0)
                             }
                             // Back-to-back `M_SPILL rn, slot; M_RELOAD rd, slot` peephole: avoid store-to-load stall!
                             if extra_skip == 0 && k + 1 < eff_ic {
@@ -416,6 +438,17 @@ pure fn emit_a64_one_func(
                                         if !nrd_fp {
                                             if nrd_raw == nzcv_cset_reg { nzcv_cset_reg = -1 }
                                             if nrd_raw == nzcv_cmp0_reg { nzcv_cmp0_reg = -1 }
+                                            let r_wm = codegen.a64_step_written_gpr_mask(
+                                                code,
+                                                last_sym_code_pos,
+                                                code.len()
+                                            )
+                                            a64_sym_cache_invalidate(sym_cache, r_wm)
+                                            a64_spill_cache_invalidate_regs(spill_cache, r_wm)
+                                            last_sym_code_pos = code.len()
+                                            if nrd_raw >= 0 && nrd_raw <= 28 && r_wm >= 0 {
+                                                a64_spill_cache_put(spill_cache, nrd_raw, a0)
+                                            }
                                         }
                                         discard codegen.check_elided_scratch_step(
                                             nxt.op as Int, nxt.dst as Int, nxt.src0 as Int, nxt.src1 as Int,
@@ -450,6 +483,27 @@ pure fn emit_a64_one_func(
                                 } else {
                                     emit_sp_load_d(code, rd, byte_off)
                                 }
+                            } else if raw_rd >= 0 && raw_rd <= 28 {
+                                let hit_r = a64_spill_cache_find_pref(spill_cache, a0, raw_rd)
+                                if hit_r == raw_rd {
+                                    // P12a: `raw_rd` already holds exact value of spill slot `a0` -> 0 insns!
+                                    zero_gpr_mask = zero_gpr_mask & (~(1 << raw_rd))
+                                } else if hit_r >= 0 && hit_r <= 28 {
+                                    emit_u32(code, aarch64.enc_mov_x(rd, clamp_reg5(hit_r)))
+                                    chk_rn = hit_r
+                                    let r_wm = codegen.a64_step_written_gpr_mask(code, last_sym_code_pos, code.len())
+                                    a64_sym_cache_invalidate(sym_cache, r_wm)
+                                    a64_spill_cache_invalidate_regs(spill_cache, r_wm)
+                                    last_sym_code_pos = code.len()
+                                    a64_spill_cache_put(spill_cache, raw_rd, a0)
+                                } else {
+                                    emit_sp_load_x(code, rd, byte_off)
+                                    let r_wm = codegen.a64_step_written_gpr_mask(code, last_sym_code_pos, code.len())
+                                    a64_sym_cache_invalidate(sym_cache, r_wm)
+                                    a64_spill_cache_invalidate_regs(spill_cache, r_wm)
+                                    last_sym_code_pos = code.len()
+                                    a64_spill_cache_put(spill_cache, raw_rd, a0)
+                                }
                             } else {
                                 emit_sp_load_x(code, rd, byte_off)
                             }
@@ -476,6 +530,7 @@ pure fn emit_a64_one_func(
                                     if raw_rd == nzcv_cmp0_reg { nzcv_cmp0_reg = -1 }
                                     elided_scratch = elided_scratch | elided_m
                                     a64_sym_cache_invalidate(sym_cache, elided_m)
+                                    a64_spill_cache_invalidate_regs(spill_cache, elided_m)
                                     live_scratch = codegen.advance_live_scratch_range(
                                         f, st + k, cons, p, true, live_scratch
                                     ) & (~elided_m)
@@ -509,9 +564,11 @@ pure fn emit_a64_one_func(
                                 if nk < eff_ic && (f.insts[st + nk].op as Int) == target.M_CMP_IMM_BR {
                                     let br_ins = f.insts[st + nk]
                                     let br_is32 = mir.cmp_imm_is32(br_ins.aux0 as Int)
+                                    let br_neg = mir.cmp_imm_is_neg(br_ins.aux0 as Int)
                                     let br_pred = mir.cmp_imm_pred(br_ins.aux0 as Int)
                                     let br_imm = mir.cmp_imm_val(br_ins.aux1 as Int)
                                     if (br_ins.src0 as Int) == raw_rd
+                                        && !br_neg
                                         && br_is32 == (a1 == 32)
                                         && br_imm == 0
                                         && (br_pred == ir.ICMP_NE || br_pred == ir.ICMP_EQ)
@@ -590,11 +647,11 @@ pure fn emit_a64_one_func(
                                 long_cond_br
                             )
                         }
-                        target.M_AND_IMM | target.M_UBFX => {
+                        target.M_AND_IMM | target.M_UBFX | target.M_LSHR_IMM => {
                             if extra_skip == 0 && tbz_target_k < 0 {
                                 let (cons, elided_m) = if eff_ic == ic {
                                     try_emit_a64_tbz_peephole(
-                                        code, intra_fixups, f, b, st, ic, k, long_cond_br
+                                        code, intra_fixups, f, b, st, ic, k, tbz_long
                                     )
                                 } else {
                                     (0, 0)
@@ -608,6 +665,7 @@ pure fn emit_a64_one_func(
                                     if raw_rd == nzcv_cmp0_reg { nzcv_cmp0_reg = -1 }
                                     elided_scratch = elided_scratch | elided_m
                                     a64_sym_cache_invalidate(sym_cache, elided_m)
+                                    a64_spill_cache_invalidate_regs(spill_cache, elided_m)
                                     live_scratch = codegen.advance_live_scratch_range(
                                         f, st + k, cons, p, true, live_scratch
                                     ) & (~elided_m)
@@ -628,6 +686,7 @@ pure fn emit_a64_one_func(
                                     let em = if raw_rd == 16 || raw_rd == 17 { 1 << raw_rd } else { 0 }
                                     elided_scratch = elided_scratch | em
                                     a64_sym_cache_invalidate(sym_cache, em)
+                                    a64_spill_cache_invalidate_regs(spill_cache, em)
                                     live_scratch = codegen.advance_live_scratch_range(
                                         f, st + k, 1, p, true, live_scratch
                                     ) & (~em)
@@ -643,7 +702,6 @@ pure fn emit_a64_one_func(
                         target.M_ADD_SHL
                             | target.M_SUB_SHL
                             | target.M_SHL_IMM
-                            | target.M_LSHR_IMM
                             | target.M_ASHR_IMM
                             | target.M_ALU_SHIFT => {
                             emit_a64_shift_bit_op(code, op, rd, rn, rm, a0, a1)
@@ -1170,28 +1228,36 @@ pure fn emit_a64_one_func(
                             }
                         }
                         target.M_ATOMIC_LOAD => {
-                            let w = if a0 == 1 {
-                                aarch64.enc_ldar_b(rd, rn)
-                            } else if a0 == 2 {
-                                aarch64.enc_ldar_h(rd, rn)
-                            } else if a0 == 4 {
-                                aarch64.enc_ldar_w(rd, rn)
+                            if a1 == ir.ORD_RELAXED && (a0 == 1 || a0 == 2 || a0 == 4 || a0 == 8) {
+                                emit_a64_mem_load(code, rd, rn, a0, 0, false, false)
                             } else {
-                                aarch64.enc_ldar_x(rd, rn)
+                                let w = if a0 == 1 {
+                                    aarch64.enc_ldar_b(rd, rn)
+                                } else if a0 == 2 {
+                                    aarch64.enc_ldar_h(rd, rn)
+                                } else if a0 == 4 {
+                                    aarch64.enc_ldar_w(rd, rn)
+                                } else {
+                                    aarch64.enc_ldar_x(rd, rn)
+                                }
+                                emit_u32(code, w)
                             }
-                            emit_u32(code, w)
                         }
                         target.M_ATOMIC_STORE => {
-                            let w = if a0 == 1 {
-                                aarch64.enc_stlr_b(rm, rn)
-                            } else if a0 == 2 {
-                                aarch64.enc_stlr_h(rm, rn)
-                            } else if a0 == 4 {
-                                aarch64.enc_stlr_w(rm, rn)
+                            if a1 == ir.ORD_RELAXED && (a0 == 1 || a0 == 2 || a0 == 4 || a0 == 8) {
+                                emit_a64_mem_store(code, rm, rn, a0, 0, false)
                             } else {
-                                aarch64.enc_stlr_x(rm, rn)
+                                let w = if a0 == 1 {
+                                    aarch64.enc_stlr_b(rm, rn)
+                                } else if a0 == 2 {
+                                    aarch64.enc_stlr_h(rm, rn)
+                                } else if a0 == 4 {
+                                    aarch64.enc_stlr_w(rm, rn)
+                                } else {
+                                    aarch64.enc_stlr_x(rm, rn)
+                                }
+                                emit_u32(code, w)
                             }
-                            emit_u32(code, w)
                         }
                         target.M_ATOMIC_ADD
                             | target.M_ATOMIC_XCHG
@@ -1324,7 +1390,7 @@ pure fn emit_a64_one_func(
                         target.M_CMP_IMM_BR => {
                             if !emit_a64_cmp_imm_br(
                                 code, intra_fixups, b, rn, raw_rn, a0, a1,
-                                nzcv_cset_reg, nzcv_cset_cond, long_cond_br
+                                nzcv_cset_reg, nzcv_cset_cond, long_cond_br, tbz_long
                             ) {
                                 nzcv_cset_reg = -1
                                 nzcv_cmp0_reg = -1
@@ -1376,6 +1442,11 @@ pure fn emit_a64_one_func(
                     bb_exit_cset_reg[b] = nzcv_cset_reg as Int32
                     bb_exit_cset_cond[b] = nzcv_cset_cond as Int32
                 }
+                if code.len() > last_sym_code_pos {
+                    let end_wm = codegen.a64_step_written_gpr_mask(code, last_sym_code_pos, code.len())
+                    a64_spill_cache_invalidate_regs(spill_cache, end_wm)
+                }
+                bb_exit_spill[b] = spill_cache
                 b += 1
             }
 
@@ -1391,15 +1462,24 @@ pure fn emit_a64_one_func(
             }
             blk_offsets.push(div0_off as Int32)
 
-            // Post-Emit Intra-Function Branch Patcher + Automatic >1 MiB Long-Branch Relaxation!
-            let needs_long_br = patch_a64_intra_fixups(code, f.name, intra_fixups, blk_offsets, long_cond_br)?
-            if needs_long_br {
+            // Post-Emit Intra-Function Branch Patcher + Split ±32 KiB TBZ / ±1 MiB Long-Branch Relaxation!
+            let retry_kind = patch_a64_intra_fixups(
+                code, f.name, intra_fixups, blk_offsets, nb_f, long_cond_br, long_tbz_all, long_tbz_bb
+            )?
+            if retry_kind > 0 {
                 code = truncate_a64_code(code, f_off)
                 while len(inter_fixups) > saved_inter_len { discard inter_fixups.pop() }
                 while len(relocs) > saved_relocs_len { discard relocs.pop() }
                 while len(local_relocs) > saved_local_relocs_len { discard local_relocs.pop() }
                 while len(data_relocs) > saved_data_relocs_len { discard data_relocs.pop() }
-                long_cond_br = true
+                if retry_kind == 1 {
+                    tbz_retries += 1
+                    if tbz_retries >= 2 {
+                        long_tbz_all = true
+                    }
+                } else {
+                    long_cond_br = true
+                }
             } else {
                 record_a64_func_eh_and_unwind(
                     f, blk_offsets, fn_call_sites, fn_invoke_lpad_bbs, prologue_len, leaf, call_sites, fn_unwind

@@ -621,6 +621,86 @@ f_blk():
 }
 """,
     ),
+    (
+        "tv_32_wave20_select_i1_range_fold",
+        "in_opcode_range",
+        "-O3",
+        """module "tv_w20_sel1"
+fn @in_opcode_range(i32) -> (i64) cc(c) {
+entry(i32 %op):
+    %lo = const.i32 69
+    %hi = const.i32 196
+    %f = const.i1 0
+    %ge = icmp.uge.i1 %op, %lo
+    %le = icmp.ule.i1 %op, %hi
+    %both = select.i1 %ge, %le, %f
+    %res = zext.i64 %both
+    ret %res
+}
+""",
+    ),
+    (
+        "tv_33_wave20_pre_escape_slot_dse",
+        "pre_esc_dse",
+        "-O3",
+        """module "tv_w20_dse"
+fn @pre_esc_dse(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %out, i64 %v):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %z = const.i64 0
+    %c8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %s, %c8
+    store %s, %z, align 8
+    store %p8, %z, align 8
+    jmp bb1()
+bb1():
+    store %s, %v, align 8
+    %c1 = const.i64 1
+    %v2 = add.wrap.i64 %v, %c1
+    store %p8, %v2, align 8
+    store %out, %s, align 8
+    %r0 = load.i64 %s, align 8
+    %r1 = load.i64 %p8, align 8
+    %sum = add.wrap.i64 %r0, %r1
+    ret %sum
+}
+""",
+    ),
+    (
+        "tv_34_wave20_dead_slot_load_and_npred_fwd",
+        "npred_fwd",
+        "-O3",
+        """module "tv_w20_npred"
+fn @npred_fwd(i32, i64) -> (i64) cc(c) {
+entry(i32 %k, i64 %x):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %c8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %s, %c8
+    store %s, %x, align 8
+    store %p8, %x, align 8
+    %dead = load.i64 %p8, align 8
+    switch %k, def(), [0 => a0(), 1 => a1(), 2 => a2()]
+a0():
+    %c1 = const.i64 1
+    %r0 = add.wrap.i64 %x, %c1
+    jmp join(%r0)
+a1():
+    %c2 = const.i64 2
+    %r1 = add.wrap.i64 %x, %c2
+    jmp join(%r1)
+a2():
+    %c3 = const.i64 3
+    %r2 = add.wrap.i64 %x, %c3
+    jmp join(%r2)
+def():
+    jmp join(%x)
+join(i64 %acc):
+    %ld = load.i64 %s, align 8
+    %res = add.wrap.i64 %acc, %ld
+    ret %res
+}
+""",
+    ),
 ]
 
 PAIR_TV_CASES = [
