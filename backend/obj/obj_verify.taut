@@ -1,0 +1,496 @@
+// backend/obj/obj_verify.taut — Fail-Closed Post-Emit Mach-O 64 & PE-COFF Structural/Relocation Validators
+// Extends `elf_verify.taut` across all 3 native object formats (ELF64, Mach-O 64, PE-COFF) so BOTH
+// KIR codegen and `kova as` multi-dialect assembly outputs pass identical fail-closed post-emit checks:
+//   - Mach-O 64 (`MH_OBJECT`): magic, cputype, load-command bounds, section file/zerofill bounds,
+//     `LC_SYMTAB` `nlist_64` string-table & section-index bounds, and every `relocation_info` bounds!
+//   - PE-COFF (`.obj`): machine tag, section table bounds, raw data & overflow-aware relocation table
+//     bounds, symbol table bounds, and every COFF relocation offset + symbol-table index bounds!
+
+import backend.mir
+
+// =========================================================================
+// 1. Mach-O 64 (`MH_OBJECT`) Binary Structural & Relocation Verifier
+// =========================================================================
+
+// Validate Mach-O 64 relocation `(r_length, r_pcrel, r_extern)` attributes per Apple/LLVM `lld/MachO` spec!
+pure fn macho64_reloc_attrs_valid(is_arm64 Bool, r_type Int, r_len Int, r_pcrel Int, r_ext Int) Bool {
+    if is_arm64 {
+        match r_type {
+            0 => (r_len == 2 || r_len == 3) && r_pcrel == 0 // ARM64_RELOC_UNSIGNED
+            1 => (r_len == 2 || r_len == 3) && r_pcrel == 0 && r_ext == 1 // ARM64_RELOC_SUBTRACTOR
+            2 | 3 | 5 | 8 => r_len == 2 && r_pcrel == 1 && r_ext == 1 // BRANCH26, PAGE21, GOT_LOAD_PAGE21, TLVP_LOAD_PAGE21
+            4 | 6 | 9 => r_len == 2 && r_pcrel == 0 && r_ext == 1 // PAGEOFF12, GOT_LOAD_PAGEOFF12, TLVP_LOAD_PAGEOFF12
+            7 => ((r_len == 2 && r_pcrel == 1) || (r_len == 3 && r_pcrel == 0)) && r_ext == 1 // POINTER_TO_GOT
+            10 => r_len == 2 && r_pcrel == 0 && r_ext == 0 // ARM64_RELOC_ADDEND
+            _ => false
+        }
+    } else {
+        match r_type {
+            0 => (r_len == 2 || r_len == 3) && r_pcrel == 0 // X86_64_RELOC_UNSIGNED
+            1 | 6 | 7 | 8 => r_len == 2 && r_pcrel == 1 // SIGNED, SIGNED_1, SIGNED_2, SIGNED_4
+            2 => (r_len == 0 || r_len == 2) && r_pcrel == 1 // BRANCH (1B rel8 or 4B rel32)
+            3 | 4 | 9 => r_len == 2 && r_pcrel == 1 && r_ext == 1 // GOT_LOAD, GOT, TLV
+            5 => (r_len == 2 || r_len == 3) && r_pcrel == 0 && r_ext == 1 // SUBTRACTOR
+            _ => false
+        }
+    }
+}
+
+pure fn obj_interval_overlaps(starts List[Int], ends List[Int], lo Int, hi Int) Bool {
+    var i = 0
+    while i < len(starts) {
+        if lo < ends[i] && starts[i] < hi { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn verify_macho64_bytes_core(bs Bytes, expect_cputype Int) Result[Int, Text] {
+    if bs.len() < 32 {
+        return Err("macho64-verify: truncated Mach-O 64 header")
+    }
+    let magic = elfv_u32(bs, 0)
+    if magic != MH_MAGIC_64 {
+        return Err(f"macho64-verify: invalid magic 0x{magic:x} (expected 0xfeedfacf)")
+    }
+    let cputype = elfv_u32(bs, 4)
+    if expect_cputype != 0 && cputype != expect_cputype {
+        return Err(f"macho64-verify: cputype mismatch 0x{cputype:x} != expected 0x{expect_cputype:x}")
+    }
+    if cputype != CPU_TYPE_ARM64 && cputype != CPU_TYPE_X86_64 {
+        return Err(f"macho64-verify: unsupported cputype 0x{cputype:x}")
+    }
+    let filetype = elfv_u32(bs, 12)
+    if filetype != MH_OBJECT {
+        return Err(f"macho64-verify: expected MH_OBJECT (1), got {filetype}")
+    }
+    let ncmds = elfv_u32(bs, 16)
+    let sizeofcmds = elfv_u32(bs, 20)
+    if ncmds <= 0 || sizeofcmds < 0 || 32 + sizeofcmds > bs.len() {
+        return Err("macho64-verify: load commands exceed object file bounds")
+    }
+
+    var total_sects = 0
+    var total_code_bytes = 0
+    var exec_starts List[Int] = []
+    var exec_ends List[Int] = []
+    var sect_sizes List[Int] = []
+    var sect_reloffs List[Int] = []
+    var sect_nrelocs List[Int] = []
+    var has_symtab = false
+    var symoff = 0
+    var nsyms = 0
+    var stroff = 0
+    var strsize = 0
+
+    var pos = 32
+    let lc_end = 32 + sizeofcmds
+    var ci = 0
+    while ci < ncmds {
+        if pos + 8 > lc_end {
+            return Err(f"macho64-verify: load command {ci} truncated")
+        }
+        let cmd = elfv_u32(bs, pos)
+        let cmdsize = elfv_u32(bs, pos + 4)
+        if cmdsize < 8 || pos + cmdsize > lc_end {
+            return Err(f"macho64-verify: load command {ci} has invalid cmdsize={cmdsize}")
+        }
+        if cmd == LC_SEGMENT_64 {
+            if cmdsize < 72 {
+                return Err("macho64-verify: LC_SEGMENT_64 header truncated")
+            }
+            let nsects = elfv_u32(bs, pos + 64)
+            if nsects < 0 || 72 + nsects * 80 > cmdsize {
+                return Err(f"macho64-verify: LC_SEGMENT_64 nsects={nsects} exceeds cmdsize={cmdsize}")
+            }
+            var si = 0
+            while si < nsects {
+                let sb = pos + 72 + si * 80
+                let s_size = elfv_u64(bs, sb + 40)
+                let s_off = elfv_u32(bs, sb + 48)
+                let s_reloff = elfv_u32(bs, sb + 56)
+                let s_nreloc = elfv_u32(bs, sb + 60)
+                let s_flags = elfv_u32(bs, sb + 64)
+                let s_type = s_flags & 255
+                if s_type != 1 && s_size > 0 {
+                    // Non-S_ZEROFILL section payload MUST lie strictly past Mach-O header + load commands!
+                    if s_off < lc_end || s_off + s_size > bs.len() {
+                        return Err(
+                            f"macho64-verify: section {total_sects + 1} data [{s_off}..{s_off + s_size}) overlaps headers ({lc_end}) or exceeds file {bs.len()}"
+                        )
+                    }
+                    // Sum actual non-overlapping executable instruction section bytes (`S_ATTR_PURE_INSTRUCTIONS` | `S_ATTR_SOME_INSTRUCTIONS`)
+                    if (s_flags & 0x80000400) != 0 {
+                        if obj_interval_overlaps(exec_starts, exec_ends, s_off, s_off + s_size) {
+                            return Err(
+                                f"macho64-verify: executable section {total_sects + 1} [{s_off}..{s_off + s_size}) overlaps another executable section"
+                            )
+                        }
+                        exec_starts.push(s_off)
+                        exec_ends.push(s_off + s_size)
+                        total_code_bytes += s_size
+                    }
+                }
+                if s_nreloc > 0 {
+                    if s_reloff < lc_end || s_reloff + s_nreloc * 8 > bs.len() {
+                        return Err(
+                            f"macho64-verify: section {total_sects + 1} relocations overlap headers or exceed file bounds"
+                        )
+                    }
+                }
+                sect_sizes.push(s_size)
+                sect_reloffs.push(s_reloff)
+                sect_nrelocs.push(s_nreloc)
+                total_sects += 1
+                si += 1
+            }
+        } else if cmd == LC_SYMTAB {
+            if has_symtab {
+                return Err("macho64-verify: duplicate LC_SYMTAB")
+            }
+            if cmdsize < 24 {
+                return Err("macho64-verify: LC_SYMTAB truncated")
+            }
+            has_symtab = true
+            symoff = elfv_u32(bs, pos + 8)
+            nsyms = elfv_u32(bs, pos + 12)
+            stroff = elfv_u32(bs, pos + 16)
+            strsize = elfv_u32(bs, pos + 20)
+        }
+        pos += cmdsize
+        ci += 1
+    }
+
+    if total_sects == 0 {
+        return Err("macho64-verify: object contains 0 sections")
+    }
+    if !has_symtab {
+        return Err("macho64-verify: missing LC_SYMTAB")
+    }
+    if nsyms < 0 || symoff < 0 || (nsyms > 0 && symoff < lc_end) || symoff + nsyms * 16 > bs.len() {
+        return Err("macho64-verify: nlist_64 table overlaps headers or out of file bounds")
+    }
+    if strsize < 0 || stroff < 0 || (strsize > 0 && stroff < lc_end) || stroff + strsize > bs.len() {
+        return Err("macho64-verify: string table overlaps headers or out of file bounds")
+    }
+
+    // Validate every `nlist_64` entry
+    var sym_i = 0
+    while sym_i < nsyms {
+        let nb = symoff + sym_i * 16
+        let n_strx = elfv_u32(bs, nb)
+        let n_type = bs[nb + 4] as Int
+        let n_sect = bs[nb + 5] as Int
+        if n_strx < 0 || n_strx >= strsize {
+            return Err(f"macho64-verify: sym {sym_i} n_strx={n_strx} out of strtab bounds {strsize}")
+        }
+        let kind = n_type & 0x0e
+        if kind == 0x0e {
+            // N_SECT: must point to a valid 1-based section index
+            if n_sect < 1 || n_sect > total_sects {
+                return Err(f"macho64-verify: sym {sym_i} has invalid n_sect={n_sect} (total_sects={total_sects})")
+            }
+        }
+        sym_i += 1
+    }
+
+    // Validate every relocation entry in every section (full width, arch type, and ARM64 ADDEND pairing!)
+    let is_arm64 = cputype == CPU_TYPE_ARM64
+    var sec_i = 0
+    while sec_i < total_sects {
+        let nrel = sect_nrelocs[sec_i]
+        let roff = sect_reloffs[sec_i]
+        let ssz = sect_sizes[sec_i]
+        var ri = 0
+        while ri < nrel {
+            let eb = roff + ri * 8
+            let r_addr = elfv_u32(bs, eb)
+            let r_info = elfv_u32(bs, eb + 4)
+            let r_sym = r_info & 0xffffff
+            let r_pcrel = (r_info >> 24) & 1
+            let r_len = (r_info >> 25) & 3
+            let r_ext = (r_info >> 27) & 1
+            let r_type = (r_info >> 28) & 15
+            let r_bytes = 1 << r_len
+            if !macho64_reloc_attrs_valid(is_arm64, r_type, r_len, r_pcrel, r_ext) {
+                return Err(
+                    f"macho64-verify: sec {sec_i + 1} reloc {ri} illegal attrs (type={r_type}, len={r_len}, pcrel={r_pcrel}, ext={r_ext})"
+                )
+            }
+            if is_arm64 && r_type == 10 {
+                // ARM64_RELOC_ADDEND MUST precede a paired BRANCH26/PAGE21/PAGEOFF12 at the SAME r_addr with valid attrs!
+                if ri + 1 >= nrel {
+                    return Err(f"macho64-verify: sec {sec_i + 1} reloc {ri} trailing unpaired ARM64_RELOC_ADDEND")
+                }
+                let next_addr = elfv_u32(bs, eb + 8)
+                let next_info = elfv_u32(bs, eb + 12)
+                let next_pcrel = (next_info >> 24) & 1
+                let next_len = (next_info >> 25) & 3
+                let next_ext = (next_info >> 27) & 1
+                let next_type = (next_info >> 28) & 15
+                let next_ok = next_addr == r_addr
+                    && next_len == 2
+                    && next_ext == 1
+                    && (((next_type == 2 || next_type == 3) && next_pcrel == 1)
+                    || (next_type == 4 && next_pcrel == 0))
+                if !next_ok {
+                    return Err(
+                        f"macho64-verify: sec {sec_i + 1} reloc {ri} ARM64_RELOC_ADDEND paired with malformed companion reloc"
+                    )
+                }
+            }
+            if r_addr < 0 || r_addr + r_bytes > ssz {
+                return Err(
+                    f"macho64-verify: sec {sec_i + 1} reloc {ri} [{r_addr}..{r_addr + r_bytes}) exceeds section size {ssz}"
+                )
+            }
+            if r_ext == 1 {
+                if r_sym >= nsyms {
+                    return Err(
+                        f"macho64-verify: sec {sec_i + 1} reloc {ri} r_symbolnum={r_sym} out of nsyms={nsyms}"
+                    )
+                }
+            } else if !(is_arm64 && r_type == 10) {
+                // Non-extern non-ADDEND relocation references 1-based section index
+                if r_sym < 1 || r_sym > total_sects {
+                    return Err(
+                        f"macho64-verify: sec {sec_i + 1} reloc {ri} local section index {r_sym} out of 1..{total_sects}"
+                    )
+                }
+            }
+            ri += 1
+        }
+        sec_i += 1
+    }
+
+    Ok(total_code_bytes)
+}
+
+pub pure fn verify_macho64_bytes(bs Bytes, expect_cputype Int) Result[Bool, Text] {
+    discard verify_macho64_bytes_core(bs, expect_cputype)?
+    Ok(true)
+}
+
+pub pure fn verify_macho64_object(
+    bs Bytes,
+    em mir.EmittedModule,
+    expect_cputype Int
+) Result[Bool, Text] {
+    let text_bytes = verify_macho64_bytes_core(bs, expect_cputype)?
+    if em.code.len() > 0 && text_bytes < em.code.len() {
+        return Err(
+            f"macho64-verify: executable text section bytes ({text_bytes}) smaller than emitted code ({em.code.len()})"
+        )
+    }
+    Ok(true)
+}
+
+pub pure fn write_macho_arm64_object_verified(em mir.EmittedModule) Result[Bytes, Text] {
+    let bs = write_macho_arm64_object_checked(em)?
+    discard verify_macho64_object(bs, em, CPU_TYPE_ARM64)?
+    Ok(bs)
+}
+
+pub pure fn write_macho_x86_64_object_verified(em mir.EmittedModule) Result[Bytes, Text] {
+    let bs = write_macho_x86_64_object_checked(em)?
+    discard verify_macho64_object(bs, em, CPU_TYPE_X86_64)?
+    Ok(bs)
+}
+
+// =========================================================================
+// 2. PE-COFF (`.obj`) Binary Structural & Relocation Verifier
+// =========================================================================
+
+pure fn coff_reloc_field_bytes(machine Int, r_type Int) Int {
+    if machine == IMAGE_FILE_MACHINE_AMD64 {
+        match r_type {
+            0 => 0
+            1 => 8
+            2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 11 => 4
+            10 => 2
+            _ => -1
+        }
+    } else if machine == IMAGE_FILE_MACHINE_ARM64 {
+        match r_type {
+            0 => 0
+            14 => 8
+            1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 15 | 16 => 4
+            13 => 2
+            _ => -1
+        }
+    } else {
+        -1
+    }
+}
+
+pure fn verify_coff_bytes_core(bs Bytes, expect_machine Int) Result[Int, Text] {
+    if bs.len() < 20 {
+        return Err("coff-verify: truncated COFF file header")
+    }
+    let machine = elfv_u16(bs, 0)
+    if expect_machine != 0 && machine != expect_machine {
+        return Err(f"coff-verify: machine mismatch 0x{machine:x} != expected 0x{expect_machine:x}")
+    }
+    if machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_ARM64 {
+        return Err(f"coff-verify: unsupported COFF machine 0x{machine:x}")
+    }
+    let nsects = elfv_u16(bs, 2)
+    let sym_ptr = elfv_u32(bs, 8)
+    let nsyms = elfv_u32(bs, 12)
+    let opt_sz = elfv_u16(bs, 16)
+    if opt_sz != 0 {
+        return Err(f"coff-verify: relocatable .obj must have SizeOfOptionalHeader==0, got {opt_sz}")
+    }
+    let hdr_end = 20 + opt_sz + nsects * 40
+    if nsects <= 0 || hdr_end > bs.len() {
+        return Err(f"coff-verify: invalid NumberOfSections={nsects}")
+    }
+    if sym_ptr < hdr_end || nsyms < 0 || sym_ptr + nsyms * 18 + 4 > bs.len() {
+        return Err("coff-verify: symbol table overlaps headers or exceeds object file bounds")
+    }
+    let strtab_off = sym_ptr + nsyms * 18
+    let strtab_sz = elfv_u32(bs, strtab_off)
+    if strtab_sz < 4 || strtab_off + strtab_sz > bs.len() {
+        return Err(f"coff-verify: invalid COFF string table size={strtab_sz}")
+    }
+
+    // Validate every section header + raw data + overflow-aware relocations + non-overlapping code payload!
+    var total_code_bytes = 0
+    var exec_starts List[Int] = []
+    var exec_ends List[Int] = []
+    var si = 0
+    while si < nsects {
+        let sh = 20 + si * 40
+        let raw_sz = elfv_u32(bs, sh + 16)
+        let raw_ptr = elfv_u32(bs, sh + 20)
+        let rel_ptr = elfv_u32(bs, sh + 24)
+        let raw_nrel = elfv_u16(bs, sh + 32)
+        let chars = elfv_u32(bs, sh + 36)
+        let is_uninit_bss = (chars & 0x00000080) != 0
+        if raw_sz > 0 && !is_uninit_bss {
+            // Non-BSS initialized section payload MUST lie strictly past COFF file + section headers!
+            if raw_ptr < hdr_end || raw_ptr + raw_sz > bs.len() {
+                return Err(
+                    f"coff-verify: initialized section {si + 1} raw data [{raw_ptr}..{raw_ptr + raw_sz}) overlaps headers ({hdr_end}) or exceeds file {bs.len()}"
+                )
+            }
+            if (chars & 0x20000020) != 0 {
+                // IMAGE_SCN_CNT_CODE (0x20) or IMAGE_SCN_MEM_EXECUTE (0x20000000): reject overlapping executable sections!
+                if obj_interval_overlaps(exec_starts, exec_ends, raw_ptr, raw_ptr + raw_sz) {
+                    return Err(
+                        f"coff-verify: executable section {si + 1} [{raw_ptr}..{raw_ptr + raw_sz}) overlaps another executable section"
+                    )
+                }
+                exec_starts.push(raw_ptr)
+                exec_ends.push(raw_ptr + raw_sz)
+                total_code_bytes += raw_sz
+            }
+        } else if raw_ptr > 0 {
+            if raw_ptr < hdr_end || raw_ptr + raw_sz > bs.len() {
+                return Err(f"coff-verify: section {si + 1} raw data overlaps headers or exceeds file bounds")
+            }
+        }
+        let has_ovfl = (chars & IMAGE_SCN_LNK_NRELOC_OVFL) != 0
+        if has_ovfl && raw_nrel != 65535 {
+            return Err(
+                f"coff-verify: section {si + 1} sets IMAGE_SCN_LNK_NRELOC_OVFL with NumberOfRelocations={raw_nrel} != 0xffff"
+            )
+        }
+        var eff_nrel = raw_nrel
+        var start_ri = 0
+        if has_ovfl {
+            if rel_ptr < hdr_end || rel_ptr + 10 > bs.len() {
+                return Err(f"coff-verify: section {si + 1} overflow relocation header out of bounds")
+            }
+            eff_nrel = elfv_u32(bs, rel_ptr)
+            if eff_nrel < 65536 {
+                return Err(
+                    f"coff-verify: section {si + 1} overflow relocation count {eff_nrel} < 65536 (malformed NRELOC_OVFL)"
+                )
+            }
+            start_ri = 1
+        }
+        if eff_nrel > 0 {
+            if rel_ptr < hdr_end || rel_ptr + eff_nrel * 10 > bs.len() {
+                return Err(f"coff-verify: section {si + 1} relocations overlap headers or exceed file bounds")
+            }
+            var ri = start_ri
+            while ri < eff_nrel {
+                let rb = rel_ptr + ri * 10
+                let r_vaddr = elfv_u32(bs, rb)
+                let r_sym = elfv_u32(bs, rb + 4)
+                let r_type = elfv_u16(bs, rb + 8)
+                let r_bytes = coff_reloc_field_bytes(machine, r_type)
+                if r_bytes < 0 {
+                    return Err(
+                        f"coff-verify: section {si + 1} reloc {ri} unsupported r_type={r_type} for machine 0x{machine:x}"
+                    )
+                }
+                let ok_bounds = if r_bytes == 0 { r_vaddr >= 0 && r_vaddr <= raw_sz }
+                else { r_vaddr >= 0 && r_vaddr + r_bytes <= raw_sz }
+                if !ok_bounds {
+                    return Err(
+                        f"coff-verify: section {si + 1} reloc {ri} [{r_vaddr}..{r_vaddr + r_bytes}) exceeds raw size {raw_sz}"
+                    )
+                }
+                if r_sym < 0 || r_sym >= nsyms {
+                    return Err(
+                        f"coff-verify: section {si + 1} reloc {ri} SymbolTableIndex={r_sym} out of nsyms={nsyms}"
+                    )
+                }
+                ri += 1
+            }
+        }
+        si += 1
+    }
+
+    // Validate every COFF symbol table entry (respecting aux records)
+    var sym_i = 0
+    while sym_i < nsyms {
+        let sb = sym_ptr + sym_i * 18
+        let name_lo = elfv_u32(bs, sb)
+        let name_hi = elfv_u32(bs, sb + 4)
+        let sec_raw = elfv_u16(bs, sb + 12)
+        let sec_num = if sec_raw >= 32768 { sec_raw - 65536 } else { sec_raw }
+        let n_aux = bs[sb + 17] as Int
+        if name_lo == 0 {
+            if name_hi < 4 || name_hi >= strtab_sz {
+                return Err(f"coff-verify: sym {sym_i} strtab offset {name_hi} out of bounds {strtab_sz}")
+            }
+        }
+        if sec_num < -2 || sec_num > nsects {
+            return Err(f"coff-verify: sym {sym_i} invalid SectionNumber={sec_num} (nsects={nsects})")
+        }
+        if sym_i + 1 + n_aux > nsyms {
+            return Err(f"coff-verify: sym {sym_i} aux count {n_aux} exceeds nsyms={nsyms}")
+        }
+        sym_i += 1 + n_aux
+    }
+
+    Ok(total_code_bytes)
+}
+
+pub pure fn verify_coff_bytes(bs Bytes, expect_machine Int) Result[Bool, Text] {
+    discard verify_coff_bytes_core(bs, expect_machine)?
+    Ok(true)
+}
+
+pub pure fn verify_coff_object(
+    bs Bytes,
+    em mir.EmittedModule,
+    expect_machine Int
+) Result[Bool, Text] {
+    let text_bytes = verify_coff_bytes_core(bs, expect_machine)?
+    if em.code.len() > 0 && text_bytes < em.code.len() {
+        return Err(
+            f"coff-verify: .text section bytes ({text_bytes}) smaller than emitted code ({em.code.len()})"
+        )
+    }
+    Ok(true)
+}
+
+pub pure fn write_coff_object_verified(em mir.EmittedModule, machine Int) Result[Bytes, Text] {
+    let bs = write_coff_object_checked(em, machine)?
+    discard verify_coff_object(bs, em, machine)?
+    Ok(bs)
+}

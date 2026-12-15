@@ -27,6 +27,7 @@ extern const uint8_t* kova_last_error(void);
 extern void kova_free_buf(const uint8_t* ptr, int64_t len);
 extern int64_t kova_compile_kbc_mem(const uint8_t* kbc_ptr, int64_t kbc_len, const uint8_t* target_cstr, int64_t opt_level, int64_t* out_ptr_slot, int64_t* out_len_slot);
 extern int64_t kova_assemble(const uint8_t* src_ptr, int64_t src_len, const uint8_t* dialect_cstr, const uint8_t* target_cstr, int64_t* out_ptr_slot, int64_t* out_len_slot);
+extern int64_t kova_targets_json(int64_t* out_ptr_slot, int64_t* out_len_slot);
 
 #ifdef __cplusplus
 }

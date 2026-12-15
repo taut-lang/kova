@@ -338,6 +338,26 @@ int main(int argc, char** argv) {
         assert(p_asm_elf[0] == 0x7f && p_asm_elf[1] == 'E' && p_asm_elf[2] == 'L' && p_asm_elf[3] == 'F');
         assert((uint16_t)(p_asm_elf[18] | (p_asm_elf[19] << 8)) == 62U);
         kova_free_buf(p_asm_elf, mem_len);
+
+        // Wave 22: Canonical hardware targets JSON discovery via C-ABI (`kova_targets_json`)
+        int64_t tgt_ptr = 0, tgt_len = 0;
+        // Negative controls: null slots & aliased `&slot, &slot` MUST fail closed without leaking!
+        assert(kova_targets_json(NULL, &tgt_len) == -1);
+        assert(kova_targets_json(&tgt_ptr, NULL) == -1);
+        int64_t alias_slot = 0x1234;
+        assert(kova_targets_json(&alias_slot, &alias_slot) == -1 && alias_slot == 0);
+        assert(kova_last_error() != NULL && strstr((const char*)kova_last_error(), "aliased") != NULL);
+
+        rc = kova_targets_json(&tgt_ptr, &tgt_len);
+        assert(rc == 0 && tgt_ptr != 0 && tgt_len > 256);
+        const char* tgt_json = (const char*)(uintptr_t)tgt_ptr;
+        assert(tgt_json[tgt_len] == '\0');
+        assert(strstr(tgt_json, "\"aarch64-macos\"") != NULL);
+        assert(strstr(tgt_json, "\"x86_64-linux\"") != NULL);
+        assert(strstr(tgt_json, "\"riscv64\"") != NULL);
+        assert(strstr(tgt_json, "\"wasm32\"") != NULL);
+        assert(strstr(tgt_json, "\"ktpk_contract_version\"") != NULL);
+        kova_free_buf((const uint8_t*)tgt_json, tgt_len);
     }
 
     // Multi-unit sequential in-process compilation: verify deterministic size & bounded steady-state RSS!
