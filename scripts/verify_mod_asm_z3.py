@@ -159,7 +159,13 @@ class ProdSpec:
     a64_mov32_max: int
     a64_shift64_max: int
     a64_shift32_max: int
-    a64_mov_allow_sp_zr: bool
+    a64_bank_gpr_or_zr: FrozenSet[int]
+    a64_bank_gpr_or_sp: FrozenSet[int]
+    a64_mov_d_banks: FrozenSet[int]
+    a64_mov_s_banks: FrozenSet[int]
+    a64_mov_forbids_sp_zr: bool
+    a64_mov_forbids_zr_sp: bool
+    a64_mov_trailing_ret: bool
     a64_addsub_rn_pred: str    # "gpr_or_sp" | "gpr_or_zr" | "false"
     a64_addsub_flag_dst: str
     a64_addsub_noflag_dst: str
@@ -171,15 +177,24 @@ class ProdSpec:
     x64_vex3_lead: int
     x64_simm32_min: int
     x64_simm32_max: int
+    x64_imm8_min: int
+    x64_imm8_max: int
     x64_imm16_min: int
     x64_imm16_max: int
+    x64_imm32_min: int
+    x64_imm32_max: int
+    x64_imm_w8_uses_simm32: bool
+    x64_imm_invalid_w_ok: bool
     x64_shift8_max: int
     x64_sib_allow_rsp: bool
     x64_lock_requires_mem: bool
     x64_lockable_ops: FrozenSet[str]
-    # RISC-V 64 live-extracted constants, bit-scattering slices & bounds
+    # RISC-V 64 live-extracted constants, `u` masks, bit-scattering slices & bounds
     rv64_b_opcode: int
     rv64_j_opcode: int
+    rv64_s_umask: int
+    rv64_b_umask: int
+    rv64_j_umask: int
     rv64_s_slices: Tuple[BitSliceArm, ...]
     rv64_b_slices: Tuple[BitSliceArm, ...]
     rv64_j_slices: Tuple[BitSliceArm, ...]
@@ -268,6 +283,58 @@ def _extract_one(text: str, pattern: str, desc: str) -> int:
     return int(m.group(1), 0)
 
 
+BANK_CONST_MAP: Dict[str, int] = {
+    "REG_BANK_GPR": 0,
+    "REG_BANK_SP": 1,
+    "REG_BANK_ZR": 2,
+}
+
+
+def _strip_line_comments(text: str) -> str:
+    return "\n".join(re.sub(r"//.*", "", ln) for ln in text.splitlines())
+
+
+def _parse_bank_set(expr: str, var_name: str) -> FrozenSet[int]:
+    """Parse `var == REG_BANK_* || ...` disjunction directly into a set of bank IDs."""
+    found = set()
+    for m in re.finditer(rf"\b{re.escape(var_name)}\s*==\s*(REG_BANK_[A-Z]+)\b", expr):
+        nm = m.group(1)
+        if nm in BANK_CONST_MAP:
+            found.add(BANK_CONST_MAP[nm])
+    return frozenset(found)
+
+
+def _parse_mov_banks_fn(body: str) -> Tuple[FrozenSet[int], FrozenSet[int], bool, bool, bool]:
+    """Parse ALL guards AND the exact trailing return expression of `a64_mov_reg_banks_valid`."""
+    clean = _strip_line_comments(body).strip()
+    assert clean.startswith("{") and clean.endswith("}")
+    inner = clean[1:-1].strip()
+    m_d = re.search(r"let\s+d_ok\s*=\s*([^\n]+)", inner)
+    m_s = re.search(r"let\s+s_ok\s*=\s*([^\n]+)", inner)
+    d_banks = _parse_bank_set(m_d.group(1), "dst_bank") if m_d else frozenset()
+    s_banks = _parse_bank_set(m_s.group(1), "src_bank") if m_s else frozenset()
+    if "if !d_ok || !s_ok { return false }" not in inner:
+        d_banks = frozenset(range(8))
+        s_banks = frozenset(range(8))
+    forbids_sp_zr = bool(re.search(
+        r"dst_bank\s*==\s*REG_BANK_SP\s*&&\s*src_bank\s*==\s*REG_BANK_ZR[^{]*\{\s*return\s+false\s*\}",
+        inner, re.S,
+    ))
+    forbids_zr_sp = bool(re.search(
+        r"dst_bank\s*==\s*REG_BANK_ZR\s*&&\s*src_bank\s*==\s*REG_BANK_SP[^{]*\{\s*return\s+false\s*\}",
+        inner, re.S,
+    ))
+    lines = [ln.strip() for ln in inner.splitlines() if ln.strip()]
+    tail = lines[-1] if lines else ""
+    if tail in ("true", "return true"):
+        trailing_ret = True
+    elif tail in ("false", "return false"):
+        trailing_ret = False
+    else:
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected trailing return `{tail}` in a64_mov_reg_banks_valid")
+    return (d_banks, s_banks, forbids_sp_zr, forbids_zr_sp, trailing_ret)
+
+
 def _parse_bank_helper(expr: str) -> str:
     if "a64_bank_is_gpr_or_sp" in expr:
         return "gpr_or_sp"
@@ -284,6 +351,11 @@ def _parse_a64_bank_fn(body: str) -> Tuple[str, str, str]:
     if not m_if:
         return (rn_pred, "false", "false")
     return (rn_pred, _parse_bank_helper(m_if.group(1)), _parse_bank_helper(m_if.group(2)))
+
+
+def _parse_u_mask(body: str, fn_name: str) -> int:
+    """Parse `let u = <var> & <mask>` directly from `enc_{s,b,j}`."""
+    return _extract_one(body, r"let\s+u\s*=\s*[a-zA-Z0-9_]+\s*&\s*(0x[0-9a-fA-F]+|\d+)", f"{fn_name} `u` mask")
 
 
 def _parse_pack_bits_u_slices(body: str, fn_name: str) -> Tuple[BitSliceArm, ...]:
@@ -329,18 +401,65 @@ def _parse_pack_bits_u_slices(body: str, fn_name: str) -> Tuple[BitSliceArm, ...
     return tuple(arms)
 
 
-def _parse_two_pass_fn_outcomes(body: str, lhs_var: str, rhs_var: str) -> Tuple[bool, bool]:
-    """Parse BOTH `(mismatch_ok, match_ok)` directly from `if lhs != rhs { return ... } <tail>`."""
-    pat = rf"if\s+{re.escape(lhs_var)}\s*!=\s*{re.escape(rhs_var)}\s*\{{([^}}]*)\}}(.*)\}}$"
-    m = re.search(pat, body.strip(), re.S)
+def _parse_single_result_expr(expr: str, ctx: str) -> bool:
+    """Strictly parse a single `Ok(true)` or `Err(...)` (with optional leading `return`), rejecting extra statements!"""
+    s = expr.strip()
+    if s.startswith("return "):
+        s = s[7:].strip()
+    if re.search(r"\b(if|while|match|return)\b", s):
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected extra branch/return in `{ctx}`: {s!r}")
+    if s == "Ok(true)":
+        return True
+    if re.fullmatch(r"Err\(.*\)", s, re.S):
+        return False
+    raise RuntimeError(f"[PROD_EXTRACT FAIL] unrecognized result expression in `{ctx}`: {s!r}")
+
+
+def _split_if_block(inner: str, cond_pat: str) -> Tuple[bool, str, str]:
+    """Match a leading `if <cond> { <blk> } <tail>` using balanced braces (handling `{var}` inside f-strings)."""
+    m = re.match(rf"if\s+{cond_pat}\s*\{{", inner)
     if not m:
-        # Comparison dropped or structurally broken -> fails both checks in Z3
-        return (True, False)
-    mismatch_blk = m.group(1)
-    match_tail = m.group(2)
-    mismatch_ok = ("Ok(" in mismatch_blk) and ("Err(" not in mismatch_blk)
-    match_ok = ("Ok(true)" in match_tail) and ("Err(" not in match_tail)
-    return (mismatch_ok, match_ok)
+        return (False, "", "")
+    i = m.end()
+    depth = 1
+    end = -1
+    while i < len(inner):
+        if inner[i] == "{":
+            depth += 1
+        elif inner[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+        i += 1
+    if end < 0:
+        return (False, "", "")
+    return (True, inner[m.end() : end].strip(), inner[end + 1 :].strip())
+
+
+def _parse_two_pass_fn_outcomes(body: str, lhs_var: str, rhs_var: str, fn_name: str) -> Tuple[bool, bool]:
+    """Strictly parse `(mismatch_ok, match_ok)` from `asm_verify_pass2_*`, failing closed on extra statements/branches!"""
+    clean = _strip_line_comments(body).strip()
+    if not (clean.startswith("{") and clean.endswith("}")):
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] malformed body in `{fn_name}`")
+    inner = clean[1:-1].strip()
+    # Exact guarded form: ZERO statements before `if lhs != rhs`, single return in mismatch block, single tail expression!
+    ok_cmp, mis_blk, mat_tail = _split_if_block(inner, rf"{re.escape(lhs_var)}\s*!=\s*{re.escape(rhs_var)}")
+    if ok_cmp:
+        mis_ok = _parse_single_result_expr(mis_blk, f"{fn_name} mismatch branch")
+        mat_ok = _parse_single_result_expr(mat_tail, f"{fn_name} match tail")
+        return (mis_ok, mat_ok)
+    # Dropped-comparison form: `if false { ... } <tail>` -> BOTH match and mismatch execute `<tail>`!
+    ok_false, _dead_blk, false_tail = _split_if_block(inner, r"false")
+    if ok_false:
+        tail_ok = _parse_single_result_expr(false_tail, f"{fn_name} dropped-cmp tail")
+        return (tail_ok, tail_ok)
+    # Bare single-expression body (comparison completely removed): faithfully returns `(tail_ok, tail_ok)`!
+    if "\n" not in inner and "{" not in inner:
+        tail_ok = _parse_single_result_expr(inner, f"{fn_name} bare body")
+        return (tail_ok, tail_ok)
+    # Any unexpected extra `return Err(...)` or unmodeled control-flow -> fail closed!
+    raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected extra statement or branch in `{fn_name}`")
 
 
 def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
@@ -362,6 +481,8 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
     fn_sh = _extract_fn_body(emit_a64, "a64_check_shift_bounds", "mod_asm/emit_a64.taut")
     fn_addsub_val = _extract_fn_body(emit_a64, "a64_validate_addsub_imm", "mod_asm/emit_a64.taut")
     fn_mov_w = _extract_fn_body(emit_a64, "a64_check_mov_imm_width", "mod_asm/emit_a64.taut")
+    fn_bank_zr = _extract_fn_body(regs_src, "a64_bank_is_gpr_or_zr", "mod_asm/regs.taut")
+    fn_bank_sp = _extract_fn_body(regs_src, "a64_bank_is_gpr_or_sp", "mod_asm/regs.taut")
     fn_mov_banks = _extract_fn_body(regs_src, "a64_mov_reg_banks_valid", "mod_asm/regs.taut")
     fn_addsub_banks = _extract_fn_body(regs_src, "a64_addsub_imm_banks_valid", "mod_asm/regs.taut")
     fn_log_banks = _extract_fn_body(regs_src, "a64_logical_imm_banks_valid", "mod_asm/regs.taut")
@@ -397,10 +518,15 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
     a64_addsub_imm12_max = _extract_one(fn_addsub_val, r"iv\s*>=\s*0\s*&&\s*iv\s*<=\s*(\d+)", "a64_validate_addsub_imm max")
     a64_mov32_min = _extract_one(fn_mov_w, r"v\s*>=\s*(-?\d+)", "a64_check_mov_imm_width min")
     a64_mov32_max = _extract_one(fn_mov_w, r"v\s*<=\s*(\d+)", "a64_check_mov_imm_width max")
-    a64_mov_allow_sp_zr = not (
-        "dst_bank == REG_BANK_SP && src_bank == REG_BANK_ZR" in fn_mov_banks
-        and "dst_bank == REG_BANK_ZR && src_bank == REG_BANK_SP" in fn_mov_banks
-    )
+    a64_bank_gpr_or_zr = _parse_bank_set(fn_bank_zr, "bank")
+    a64_bank_gpr_or_sp = _parse_bank_set(fn_bank_sp, "bank")
+    (
+        a64_mov_d_banks,
+        a64_mov_s_banks,
+        a64_mov_forbids_sp_zr,
+        a64_mov_forbids_zr_sp,
+        a64_mov_trailing_ret,
+    ) = _parse_mov_banks_fn(fn_mov_banks)
     as_rn, as_fd, as_nfd = _parse_a64_bank_fn(fn_addsub_banks)
     lg_rn, lg_fd, lg_nfd = _parse_a64_bank_fn(fn_log_banks)
 
@@ -425,8 +551,15 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
     x64_vex3_lead = _extract_one(fn_vpaddd, r"code\.push\((0x[0-9a-fA-F]+)u8\)", "x64_emit_vpaddd_ymm VEX3 lead")
     x64_simm32_min = _extract_one(fn_simm32, r"v\s*>=\s*(-?\d+)", "x64_check_simm32_bounds min")
     x64_simm32_max = _extract_one(fn_simm32, r"v\s*<=\s*(-?\d+)", "x64_check_simm32_bounds max")
+    x64_imm8_min = _extract_one(fn_imm_w, r"w\s*==\s*1\s*\{\s*v\s*>=\s*(-?\d+)", "x64_check_imm_width_bounds w=1 min")
+    x64_imm8_max = _extract_one(fn_imm_w, r"w\s*==\s*1\s*\{[^}]*v\s*<=\s*(-?\d+)", "x64_check_imm_width_bounds w=1 max")
     x64_imm16_min = _extract_one(fn_imm_w, r"w\s*==\s*2\s*\{\s*v\s*>=\s*(-?\d+)", "x64_check_imm_width_bounds w=2 min")
     x64_imm16_max = _extract_one(fn_imm_w, r"w\s*==\s*2\s*\{[^}]*v\s*<=\s*(-?\d+)", "x64_check_imm_width_bounds w=2 max")
+    x64_imm32_min = _extract_one(fn_imm_w, r"w\s*==\s*4\s*\{\s*v\s*>=\s*(-?\d+)", "x64_check_imm_width_bounds w=4 min")
+    x64_imm32_max = _extract_one(fn_imm_w, r"w\s*==\s*4\s*\{[^}]*v\s*<=\s*(-?\d+)", "x64_check_imm_width_bounds w=4 max")
+    x64_imm_w8_uses_simm32 = bool(re.search(r"w\s*==\s*8\s*\{\s*x64_check_simm32_bounds\(v\)\s*\}", fn_imm_w))
+    m_else_w = re.search(r"else\s*\{\s*([^}]+)\}\s*\}$", fn_imm_w.strip(), re.S)
+    x64_imm_invalid_w_ok = not (m_else_w is not None and m_else_w.group(1).strip() == "false")
     x64_shift8_max = _extract_one(fn_sh8, r"v\s*<=\s*(\d+)", "x64_check_shift_imm8_bounds max")
     x64_sib_allow_rsp = "idx_reg == 4" not in fn_sib_val
     x64_lock_requires_mem = bool(re.search(r"ops\[0\]\.kind\s*!=\s*AsmOpKind\.Mem\s*\{\s*return\s+false\s*\}", fn_lockable))
@@ -446,6 +579,9 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
 
     rv64_b_opcode = _extract_one(fn_rv_b, r"6\.\.0:\s*(0x[0-9a-fA-F]+|\d+)", "enc_b opcode")
     rv64_j_opcode = _extract_one(fn_rv_j, r"6\.\.0:\s*(0x[0-9a-fA-F]+|\d+)", "enc_j opcode")
+    rv64_s_umask = _parse_u_mask(fn_rv_s, "enc_s")
+    rv64_b_umask = _parse_u_mask(fn_rv_b, "enc_b")
+    rv64_j_umask = _parse_u_mask(fn_rv_j, "enc_j")
     rv64_s_slices = _parse_pack_bits_u_slices(fn_rv_s, "enc_s")
     rv64_b_slices = _parse_pack_bits_u_slices(fn_rv_b, "enc_b")
     rv64_j_slices = _parse_pack_bits_u_slices(fn_rv_j, "enc_j")
@@ -467,11 +603,11 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
     rv64_req_reg_min = _extract_one(fn_rv_req, r"r\s*<\s*(-?\d+)", "rv64_require_reg min")
     rv64_req_reg_max = _extract_one(fn_rv_req, r"r\s*>\s*(-?\d+)", "rv64_require_reg max")
 
-    # 4. Two-pass size check: parse BOTH mismatch AND match return outcomes from BOTH production verifiers!
+    # 4. Two-pass size check: strictly parse BOTH mismatch AND match return outcomes from BOTH production verifiers!
     fn_p2_item = _extract_fn_body(bridge_src, "asm_verify_pass2_item_len", "mod_asm/obj_bridge.taut")
     fn_p2_sec = _extract_fn_body(bridge_src, "asm_verify_pass2_sec_len", "mod_asm/obj_bridge.taut")
-    item_mis_ok, item_mat_ok = _parse_two_pass_fn_outcomes(fn_p2_item, "pred_len", "actual_len")
-    sec_mis_ok, sec_mat_ok = _parse_two_pass_fn_outcomes(fn_p2_sec, "pass1_len", "pass2_len")
+    item_mis_ok, item_mat_ok = _parse_two_pass_fn_outcomes(fn_p2_item, "pred_len", "actual_len", "asm_verify_pass2_item_len")
+    sec_mis_ok, sec_mat_ok = _parse_two_pass_fn_outcomes(fn_p2_sec, "pass1_len", "pass2_len", "asm_verify_pass2_sec_len")
     two_pass_mismatch_ok = item_mis_ok or sec_mis_ok
     two_pass_match_ok = item_mat_ok and sec_mat_ok
 
@@ -499,7 +635,13 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
         a64_mov32_max=a64_mov32_max,
         a64_shift64_max=a64_shift64_max,
         a64_shift32_max=a64_shift32_max,
-        a64_mov_allow_sp_zr=a64_mov_allow_sp_zr,
+        a64_bank_gpr_or_zr=a64_bank_gpr_or_zr,
+        a64_bank_gpr_or_sp=a64_bank_gpr_or_sp,
+        a64_mov_d_banks=a64_mov_d_banks,
+        a64_mov_s_banks=a64_mov_s_banks,
+        a64_mov_forbids_sp_zr=a64_mov_forbids_sp_zr,
+        a64_mov_forbids_zr_sp=a64_mov_forbids_zr_sp,
+        a64_mov_trailing_ret=a64_mov_trailing_ret,
         a64_addsub_rn_pred=as_rn,
         a64_addsub_flag_dst=as_fd,
         a64_addsub_noflag_dst=as_nfd,
@@ -510,14 +652,23 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
         x64_vex3_lead=x64_vex3_lead,
         x64_simm32_min=x64_simm32_min,
         x64_simm32_max=x64_simm32_max,
+        x64_imm8_min=x64_imm8_min,
+        x64_imm8_max=x64_imm8_max,
         x64_imm16_min=x64_imm16_min,
         x64_imm16_max=x64_imm16_max,
+        x64_imm32_min=x64_imm32_min,
+        x64_imm32_max=x64_imm32_max,
+        x64_imm_w8_uses_simm32=x64_imm_w8_uses_simm32,
+        x64_imm_invalid_w_ok=x64_imm_invalid_w_ok,
         x64_shift8_max=x64_shift8_max,
         x64_sib_allow_rsp=x64_sib_allow_rsp,
         x64_lock_requires_mem=x64_lock_requires_mem,
         x64_lockable_ops=x64_lockable_ops,
         rv64_b_opcode=rv64_b_opcode,
         rv64_j_opcode=rv64_j_opcode,
+        rv64_s_umask=rv64_s_umask,
+        rv64_b_umask=rv64_b_umask,
+        rv64_j_umask=rv64_j_umask,
         rv64_s_slices=rv64_s_slices,
         rv64_b_slices=rv64_b_slices,
         rv64_j_slices=rv64_j_slices,
@@ -541,18 +692,25 @@ def extract_production_spec(repo_root: str) -> ProdSpec:
     return extract_production_spec_from_sources(load_production_sources(repo_root))
 
 
+def _bank_set_smt(banks: FrozenSet[int], var: str) -> str:
+    if not banks:
+        return "false"
+    terms = [f"(= {var} {bv(b, 3)})" for b in sorted(banks)]
+    return terms[0] if len(terms) == 1 else "(or " + " ".join(terms) + ")"
+
+
 def _bank_pred_smt(kind: str, var: str) -> str:
     if kind == "gpr_or_sp":
-        return f"(is_gpr_or_sp {var})"
+        return f"(prod_is_gpr_or_sp {var})"
     if kind == "gpr_or_zr":
-        return f"(is_gpr_or_zr {var})"
+        return f"(prod_is_gpr_or_zr {var})"
     return "false"
 
 
-def _emit_u_slice_fields(src_var: str, src_bits: int, arms: Tuple[BitSliceArm, ...]) -> List[str]:
-    """Translate live-parsed `pack_bits` arms `(u >> shift) & mask` at `[dst_hi:dst_lo]` into exact 32-bit SMT BV fields."""
+def _emit_u_slice_fields(src_var: str, src_bits: int, umask: int, arms: Tuple[BitSliceArm, ...]) -> List[str]:
+    """Translate live-parsed `let u = imm & umask` + `pack_bits` arms into exact 32-bit SMT BV fields."""
     fields: List[str] = []
-    u32 = zext(src_var, 32 - src_bits)
+    u32 = f"(bvand {zext(src_var, 32 - src_bits)} {bv(umask, 32)})"
     for arm in arms:
         dst_w = arm.dst_hi - arm.dst_lo + 1
         dst_mask = (1 << dst_w) - 1
@@ -635,8 +793,14 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 3. ARM64 register-bank separation: FULL bi-directional `iff` for ALL THREE production bank validators!
-    mov_sp_branch = "true" if spec.a64_mov_allow_sp_zr else "(and (is_gpr_or_sp d) (is_gpr_or_sp s))"
+    # 3. ARM64 register-bank separation: FULL body parsing of `a64_bank_is_gpr_or_{zr,sp}`,
+    #    `a64_mov_reg_banks_valid` (including trailing return!), `a64_addsub_imm_banks_valid`, and `a64_logical_imm_banks_valid`!
+    prod_mov_body = (
+        f"(and {_bank_set_smt(spec.a64_mov_d_banks, 'd')} {_bank_set_smt(spec.a64_mov_s_banks, 's')} "
+        f"{f'(not (and (= d {bv(1, 3)}) (= s {bv(2, 3)})))' if spec.a64_mov_forbids_sp_zr else 'true'} "
+        f"{f'(not (and (= d {bv(2, 3)}) (= s {bv(1, 3)})))' if spec.a64_mov_forbids_zr_sp else 'true'} "
+        f"{'true' if spec.a64_mov_trailing_ret else 'false'})"
+    )
     prod_as = (
         f"(and {_bank_pred_smt(spec.a64_addsub_rn_pred, 'n')} "
         f"(ite (= sf {bv(1, 1)}) {_bank_pred_smt(spec.a64_addsub_flag_dst, 'd')} {_bank_pred_smt(spec.a64_addsub_noflag_dst, 'd')}))"
@@ -651,21 +815,22 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 (declare-const dst (_ BitVec 3))
 (declare-const src (_ BitVec 3))
 (declare-const set_flags (_ BitVec 1))
-(define-fun is_gpr_or_zr ((b (_ BitVec 3))) Bool (or (= b {bv(0, 3)}) (= b {bv(2, 3)})))
-(define-fun is_gpr_or_sp ((b (_ BitVec 3))) Bool (or (= b {bv(0, 3)}) (= b {bv(1, 3)})))
-(define-fun prod_mov_ok ((d (_ BitVec 3)) (s (_ BitVec 3))) Bool
-    (ite (or (= d {bv(1, 3)}) (= s {bv(1, 3)}))
-         {mov_sp_branch}
-         (and (is_gpr_or_zr d) (is_gpr_or_zr s))))
+; Production helper bodies parsed directly from `mod_asm/regs.taut`:
+(define-fun prod_is_gpr_or_zr ((b (_ BitVec 3))) Bool {_bank_set_smt(spec.a64_bank_gpr_or_zr, 'b')})
+(define-fun prod_is_gpr_or_sp ((b (_ BitVec 3))) Bool {_bank_set_smt(spec.a64_bank_gpr_or_sp, 'b')})
+; Independent ARMv8 ISA bank specifications:
+(define-fun spec_is_gpr_or_zr ((b (_ BitVec 3))) Bool (or (= b {bv(0, 3)}) (= b {bv(2, 3)})))
+(define-fun spec_is_gpr_or_sp ((b (_ BitVec 3))) Bool (or (= b {bv(0, 3)}) (= b {bv(1, 3)})))
+(define-fun prod_mov_ok ((d (_ BitVec 3)) (s (_ BitVec 3))) Bool {prod_mov_body})
 (define-fun spec_mov_ok ((d (_ BitVec 3)) (s (_ BitVec 3))) Bool
-    (or (and (is_gpr_or_sp d) (is_gpr_or_sp s))
-        (and (is_gpr_or_zr d) (is_gpr_or_zr s))))
+    (or (and (spec_is_gpr_or_sp d) (spec_is_gpr_or_sp s))
+        (and (spec_is_gpr_or_zr d) (spec_is_gpr_or_zr s))))
 (define-fun prod_addsub_ok ((d (_ BitVec 3)) (n (_ BitVec 3)) (sf (_ BitVec 1))) Bool {prod_as})
 (define-fun spec_addsub_ok ((d (_ BitVec 3)) (n (_ BitVec 3)) (sf (_ BitVec 1))) Bool
-    (and (is_gpr_or_sp n) (ite (= sf {bv(1, 1)}) (is_gpr_or_zr d) (is_gpr_or_sp d))))
+    (and (spec_is_gpr_or_sp n) (ite (= sf {bv(1, 1)}) (spec_is_gpr_or_zr d) (spec_is_gpr_or_sp d))))
 (define-fun prod_logical_ok ((d (_ BitVec 3)) (n (_ BitVec 3)) (sf (_ BitVec 1))) Bool {prod_lg})
 (define-fun spec_logical_ok ((d (_ BitVec 3)) (n (_ BitVec 3)) (sf (_ BitVec 1))) Bool
-    (and (is_gpr_or_zr n) (ite (= sf {bv(1, 1)}) (is_gpr_or_zr d) (is_gpr_or_sp d))))
+    (and (spec_is_gpr_or_zr n) (ite (= sf {bv(1, 1)}) (spec_is_gpr_or_zr d) (spec_is_gpr_or_sp d))))
 (assert (not (and
     ; Full bi-directional iff over ALL (dst, src, set_flags) — rules out both over-permissive AND always-reject!
     (= (prod_mov_ok dst src) (spec_mov_ok dst src))
@@ -1100,24 +1265,39 @@ def build_x64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 15. x86_64 `simm32`, 16-bit `imm16` (`imulw`), and `shift_imm8` over UNRESTRICTED 64-bit inputs!
+    # 15. x86_64 `simm32`, FULL `x64_check_imm_width_bounds(v, w)` (`w in {1,2,4,8}` + invalid-width reject!), and `shift_imm8`!
+    w8_branch = "(prod_simm32_ok x)" if spec.x64_imm_w8_uses_simm32 else "false"
+    invalid_w_branch = "true" if spec.x64_imm_invalid_w_ok else "false"
     obs.append((
         "x64_imm_width_and_shift8_unrestricted_iff",
         f"""(set-logic QF_BV)
 (declare-const iv (_ BitVec 64))
 (declare-const sh (_ BitVec 64))
+(declare-const w (_ BitVec 4))
 (define-fun prod_simm32_ok ((x (_ BitVec 64))) Bool
     (and (bvsge x {bv(spec.x64_simm32_min, 64)}) (bvsle x {bv(spec.x64_simm32_max, 64)})))
-(define-fun prod_imm16_ok ((x (_ BitVec 64))) Bool
-    (and (bvsge x {bv(spec.x64_imm16_min, 64)}) (bvsle x {bv(spec.x64_imm16_max, 64)})))
+(define-fun prod_imm_width_ok ((x (_ BitVec 64)) (wb (_ BitVec 4))) Bool
+    (ite (= wb {bv(1, 4)}) (and (bvsge x {bv(spec.x64_imm8_min, 64)}) (bvsle x {bv(spec.x64_imm8_max, 64)}))
+    (ite (= wb {bv(2, 4)}) (and (bvsge x {bv(spec.x64_imm16_min, 64)}) (bvsle x {bv(spec.x64_imm16_max, 64)}))
+    (ite (= wb {bv(4, 4)}) (and (bvsge x {bv(spec.x64_imm32_min, 64)}) (bvsle x {bv(spec.x64_imm32_max, 64)}))
+    (ite (= wb {bv(8, 4)}) {w8_branch} {invalid_w_branch})))))
+(define-fun isa_imm_width_ok ((x (_ BitVec 64)) (wb (_ BitVec 4))) Bool
+    (ite (= wb {bv(1, 4)}) (or (= {sext(extr(7, 0, 'x'), 56)} x) (= {zext(extr(7, 0, 'x'), 56)} x))
+    (ite (= wb {bv(2, 4)}) (or (= {sext(extr(15, 0, 'x'), 48)} x) (= {zext(extr(15, 0, 'x'), 48)} x))
+    (ite (= wb {bv(4, 4)}) (or (= {sext(extr(31, 0, 'x'), 32)} x) (= {zext(extr(31, 0, 'x'), 32)} x))
+    (ite (= wb {bv(8, 4)}) (= {sext(extr(31, 0, 'x'), 32)} x) false)))))
 (define-fun prod_shift8_ok ((x (_ BitVec 64))) Bool
     (and (bvsge x {bv(0, 64)}) (bvsle x {bv(spec.x64_shift8_max, 64)})))
 (assert (not (and
     (= (prod_simm32_ok iv) (= {sext(extr(31, 0, 'iv'), 32)} iv))
-    (= (prod_imm16_ok iv) (or (= {sext(extr(15, 0, 'iv'), 48)} iv) (= {zext(extr(15, 0, 'iv'), 48)} iv)))
+    (= (prod_imm_width_ok iv w) (isa_imm_width_ok iv w))
     (= (prod_shift8_ok sh) (= {zext(extr(7, 0, 'sh'), 56)} sh))
-    (not (prod_simm32_ok {bv(0x80000000, 64)}))
-    (not (prod_imm16_ok {bv(65536, 64)}))
+    (not (prod_imm_width_ok iv {bv(0, 4)}))
+    (not (prod_imm_width_ok iv {bv(3, 4)}))
+    (not (prod_imm_width_ok {bv(0x80000000, 64)} {bv(8, 4)}))
+    (not (prod_imm_width_ok {bv(0x100000000, 64)} {bv(4, 4)}))
+    (not (prod_imm_width_ok {bv(65536, 64)} {bv(2, 4)}))
+    (not (prod_imm_width_ok {bv(256, 64)} {bv(1, 4)}))
     (not (prod_shift8_ok {bv(256, 64)}))
     (not (prod_shift8_ok {bv(-1, 64)}))
 )))
@@ -1339,12 +1519,12 @@ def build_rv64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 21. RV64 S/B/U/J scrambled immediates: bit-scattering built DIRECTLY from live-parsed `enc_s`/`enc_b`/`enc_j`!
-    s_fields = [f_opc, f_f3, f_rs1, f_rs2] + _emit_u_slice_fields("simm", 12, spec.rv64_s_slices)
+    # 21. RV64 S/B/U/J scrambled immediates: `u` masks + bit-scattering built DIRECTLY from live-parsed `enc_{s,b,j}`!
+    s_fields = [f_opc, f_f3, f_rs1, f_rs2] + _emit_u_slice_fields("simm", 12, spec.rv64_s_umask, spec.rv64_s_slices)
     w_s = bvor_all(s_fields)
 
     f_b_opc = bv(spec.rv64_b_opcode, 32)
-    b_fields = [f_b_opc, f_f3, f_rs1, f_rs2] + _emit_u_slice_fields("bimm", 13, spec.rv64_b_slices)
+    b_fields = [f_b_opc, f_f3, f_rs1, f_rs2] + _emit_u_slice_fields("bimm", 13, spec.rv64_b_umask, spec.rv64_b_slices)
     w_b = bvor_all(b_fields)
 
     f_u_hi = shl32(zext("uimm20", 12), 12)
@@ -1352,7 +1532,7 @@ def build_rv64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
     w_u = bvor_all(u_fields)
 
     f_j_opc = bv(spec.rv64_j_opcode, 32)
-    j_fields = [f_j_opc, f_rd] + _emit_u_slice_fields("jimm", 21, spec.rv64_j_slices)
+    j_fields = [f_j_opc, f_rd] + _emit_u_slice_fields("jimm", 21, spec.rv64_j_umask, spec.rv64_j_slices)
     w_j = bvor_all(j_fields)
 
     obs.append((
@@ -1466,10 +1646,15 @@ def build_source_mutation_controls(sources: Dict[str, str]) -> List[Tuple[str, s
         ("mut_src_a64_addsub_imm12_4097", "mod_asm/emit_a64.taut", "iv >= 0 && iv <= 4095", "iv >= 0 && iv <= 4097", "a64_addsub_imm_unrestricted_iff"),
         ("mut_src_a64_shift64_relax_64", "mod_asm/emit_a64.taut", "    if is64 { sh >= 0 && sh <= 63 }", "    if is64 { sh >= 0 && sh <= 64 }", "a64_shift_bounds_unrestricted_iff"),
         ("mut_src_a64_addsub_banks_always_false", "mod_asm/regs.taut", "if is_flag { a64_bank_is_gpr_or_zr(dst_bank) } else { a64_bank_is_gpr_or_sp(dst_bank) }", "if is_flag { false } else { false }", "a64_reg_bank_separation"),
+        ("mut_src_a64_mov_banks_trailing_false", "mod_asm/regs.taut", "    true\n}\n\n// ARMv8 UAL `add`/`sub`", "    false\n}\n\n// ARMv8 UAL `add`/`sub`", "a64_reg_bank_separation"),
+        ("mut_src_a64_bank_helper_gpr_or_sp", "mod_asm/regs.taut", "bank == REG_BANK_GPR || bank == REG_BANK_SP", "bank == REG_BANK_GPR || bank == REG_BANK_ZR", "a64_reg_bank_separation"),
         ("mut_src_a64_svc_uimm16_65536", "mod_asm/emit_a64.taut", "    v >= 0 && v <= 65535", "    v >= 0 && v <= 65536", "a64_svc_uimm16_unrestricted_iff"),
         ("mut_src_x64_sib_allow_rsp", "mod_asm/emit_x64.taut", "idx_reg == 4", "idx_reg == 99", "x64_rex_modrm_sib_unrestricted_iff"),
+        ("mut_src_x64_imm_width_w4_relax", "mod_asm/emit_x64.taut", "v <= 4294967295", "v <= 4294967296", "x64_imm_width_and_shift8_unrestricted_iff"),
+        ("mut_src_x64_imm_width_else_accept", "mod_asm/emit_x64.taut", "    else { false }\n}", "    else { true }\n}", "x64_imm_width_and_shift8_unrestricted_iff"),
         ("mut_src_x64_lock_allow_mov", "mod_asm/emit_x64.taut", '"xadd" |', '"mov" | "xadd" |', "x64_lock_legality_unrestricted_iff"),
         ("mut_src_rv64_req_allow_fp_bank", "mod_asm/emit_rv64.taut", "|| op.reg_bank != REG_BANK_GPR", "", "rv64_require_reg_unrestricted_iff"),
+        ("mut_src_rv64_enc_b_umask_8189", "target/riscv32/riscv32.taut", "imm_bytes & 8191", "imm_bytes & 8189", "rv64_s_b_u_j_scrambled_imm_unrestricted_iff"),
         ("mut_src_rv64_enc_b_imm_scatter", "target/riscv32/riscv32.taut", "11..8: (u >> 1) & 15", "11..8: (u >> 2) & 15", "rv64_s_b_u_j_scrambled_imm_unrestricted_iff"),
         ("mut_src_rv64_enc_j_imm_scatter", "target/riscv32/riscv32.taut", "20: (u >> 11) & 1", "20: (u >> 12) & 1", "rv64_s_b_u_j_scrambled_imm_unrestricted_iff"),
         ("mut_src_two_pass_always_reject", "mod_asm/obj_bridge.taut", "    Ok(true)\n}\n\n// Fail-closed check enforcing that every non-BSS label", '    Err("always")\n}\n\n// Fail-closed check enforcing that every non-BSS label', "two_pass_size_invariant_unrestricted_iff"),
@@ -1479,6 +1664,9 @@ def build_source_mutation_controls(sources: Dict[str, str]) -> List[Tuple[str, s
     for mut_name, rel_path, old_s, new_s, ob_name in controls:
         mut_sources = _mutate_src(sources, rel_path, old_s, new_s)
         mut_spec = extract_production_spec_from_sources(mut_sources)
+        if mut_name == "mut_src_two_pass_drop_eq_check":
+            # Verify dropped-comparison fallback faithfully extracts `(mismatch_ok=True, match_ok=True)`!
+            assert mut_spec.two_pass_mismatch_ok and mut_spec.two_pass_match_ok
         all_obs = (
             build_a64_obligations(mut_spec)
             + build_x64_obligations(mut_spec)
@@ -1486,6 +1674,26 @@ def build_source_mutation_controls(sources: Dict[str, str]) -> List[Tuple[str, s
         )
         out.append((mut_name, _find_ob(all_obs, ob_name)))
     return out
+
+
+def verify_extractor_fail_closed_mutations(sources: Dict[str, str]) -> int:
+    """Verify unexpected extra branches/returns in two-pass verifier fail closed during live extraction!"""
+    extra_err_src = _mutate_src(
+        sources,
+        "mod_asm/obj_bridge.taut",
+        "    if pred_len != actual_len {",
+        '    return Err("extra_unmodeled_branch")\n    if pred_len != actual_len {',
+    )
+    caught = False
+    try:
+        extract_production_spec_from_sources(extra_err_src)
+    except RuntimeError as e:
+        if "PROD_EXTRACT FAIL" in str(e):
+            caught = True
+    if not caught:
+        raise RuntimeError("[MOD_ASM_Z3 FAIL] extractor failed to reject unexpected extra branch in two-pass verifier")
+    print("  [EXTRACT-FAIL-CLOSED] mut_src_two_pass_extra_err_branch (rejected fail-closed by extractor)")
+    return 1
 
 
 def main() -> int:
@@ -1516,9 +1724,11 @@ def main() -> int:
         run_z3(z3, smt, name, expect_sat=True)
         print(f"  [SAT-SRC-MUT] {name} (source mutation caught via live extraction + Z3)")
 
+    ext_muts = verify_extractor_fail_closed_mutations(sources)
+
     print(
         f"MOD_ASM Z3 QF_BV VERIFIER PASS: {len(pos_obs)}/{len(pos_obs)} live-source-tethered "
-        f"obligations UNSAT + {len(neg_obs)}/{len(neg_obs)} end-to-end source-text mutation controls SAT!"
+        f"obligations UNSAT + {len(neg_obs) + ext_muts}/{len(neg_obs) + ext_muts} end-to-end source-text mutation controls caught!"
     )
     return 0
 
