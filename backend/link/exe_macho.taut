@@ -118,13 +118,17 @@ pub pure fn build_unsigned_macho_arm64_executable(
     entry_returns_unit Bool
 ) Result[UnsignedMachoExe, Text] {
     let text_fileoff = 1024
-    let linked = build_a64_executable_text(
+    // P0-14: On macOS ARM64 PIE, pointers in `.rodata` (`rodata_relocs`) MUST live in writable `__DATA`
+    // so `dyld` can rebase them at load time (macOS refuses `VM_PROT_WRITE` on `__TEXT`!).
+    let rodata_in_data = len(em.rodata_relocs) > 0 && em.rodata.len() > 0
+    let linked = build_a64_executable_text_opts(
         em,
         entry_fn,
         true,
         text_fileoff,
         print_main_ret,
         entry_returns_unit,
+        rodata_in_data,
     )?
     var text_bytes = linked.text_bytes
     let code_size = text_bytes.len()
@@ -133,7 +137,13 @@ pub pure fn build_unsigned_macho_arm64_executable(
         return Err("exe_link(macho): __TEXT segment exceeds 512 MiB limit")
     }
     let text_seg_size = align_up_16k(raw_text_end)
-    let rw_file_len = em.rwdata.len()
+    let data_align = if em.bss_align > 16 { em.bss_align } else { 16 }
+    let rw_off_in_data = if rodata_in_data {
+        link_align_up_pow2(em.rodata.len(), data_align)
+    } else {
+        0
+    }
+    let rw_file_len = rw_off_in_data + em.rwdata.len()
     let rw_raw_size = rw_file_len + em.bss_size
     let has_rw = rw_raw_size > 0
     let has_data_file = rw_file_len > 0
@@ -148,28 +158,37 @@ pub pure fn build_unsigned_macho_arm64_executable(
         var di = 0
         while di < len(em.data_relocs) {
             let dr = em.data_relocs[di]
-            let dk = dr.kind as Int
-            if dk == mir.RELOC_RWDATA_PC
+            let dk = mir.reloc_kind_base(dr.kind as Int)
+            let is_rw_r = dk == mir.RELOC_RWDATA_PC
                 || dk == mir.RELOC_RWDATA_PAGE21
                 || dk == mir.RELOC_RWDATA_PAGEOFF12
-            {
+            let is_ro_r = rodata_in_data
+                && (dk == mir.RELOC_DATA_PC || dk == mir.RELOC_DATA_PAGE21 || dk == mir.RELOC_DATA_PAGEOFF12)
+            if is_rw_r || is_ro_r {
                 let bidx = dr.sym_idx.as_int()
-                if bidx < 0 || bidx >= len(em.rwdata_offsets) {
-                    return Err(f"exe_link(macho): rwdata reloc index {bidx} out of range")
+                let target_va = if is_rw_r {
+                    if bidx < 0 || bidx >= len(em.rwdata_offsets) {
+                        return Err(f"exe_link(macho): rwdata reloc index {bidx} out of range")
+                    }
+                    text_seg_size + rw_off_in_data + (em.rwdata_offsets[bidx] as Int)
+                } else {
+                    if bidx < 0 || bidx >= len(em.rodata_offsets) {
+                        return Err(f"exe_link(macho): rodata reloc index {bidx} out of range")
+                    }
+                    text_seg_size + (em.rodata_offsets[bidx] as Int)
                 }
                 let patch_pos = linked.user_code_base + dr.byte_off.as_int()
                 let pc_va = text_fileoff + patch_pos
-                let target_va = text_seg_size + (em.rwdata_offsets[bidx] as Int)
                 let rel_pages = (target_va >> 12) - (pc_va >> 12)
                 if rel_pages < -1048576 || rel_pages > 1048575 {
                     return Err("exe_link(macho): ADRP __DATA page delta out of range")
                 }
                 let page_off = target_va & 4095
-                if dk == mir.RELOC_RWDATA_PC {
+                if dk == mir.RELOC_RWDATA_PC || dk == mir.RELOC_DATA_PC {
                     let rd = (text_bytes.read_u32_le(patch_pos) as Int) & 31
                     text_bytes.write_u32_le(patch_pos, aarch64.enc_adrp(rd, rel_pages))
                     discard patch_a64_pageoff12(text_bytes, patch_pos + 4, page_off)?
-                } else if dk == mir.RELOC_RWDATA_PAGE21 {
+                } else if dk == mir.RELOC_RWDATA_PAGE21 || dk == mir.RELOC_DATA_PAGE21 {
                     let rd = (text_bytes.read_u32_le(patch_pos) as Int) & 31
                     text_bytes.write_u32_le(patch_pos, aarch64.enc_adrp(rd, rel_pages))
                 } else {
@@ -180,7 +199,59 @@ pub pure fn build_unsigned_macho_arm64_executable(
         }
     }
 
-    let sig_fileoff = text_seg_size + data_seg_filesize
+    // P0-14: Assemble `__DATA` payload + patch ALL `rodata_relocs`/`rwdata_relocs` + emit dyld rebase opcodes!
+    var data_file_buf = Bytes.new(0)
+    if rodata_in_data {
+        data_file_buf.append(em.rodata)
+        push_zeros(data_file_buf, rw_off_in_data - data_file_buf.len())
+    }
+    data_file_buf.append(em.rwdata)
+    let text_user_va = 4294967296 + text_fileoff + linked.user_code_base
+    let rodata_va = if rodata_in_data {
+        4294967296 + text_seg_size
+    } else if linked.rodata_base >= 0 {
+        4294967296 + text_fileoff + linked.rodata_base
+    } else {
+        0
+    }
+    let rwdata_va = 4294967296 + text_seg_size + rw_off_in_data
+    var rebase_offs List[Int] = []
+    var patched_ro = 0
+    var rri = 0
+    while rri < len(em.rodata_relocs) {
+        let dr = em.rodata_relocs[rri]
+        let target_va = exe_resolve_data_reloc_va(
+            em, dr.target_sym, dr.addend, text_user_va, rodata_va, rwdata_va, "macho"
+        )?
+        let seg_off = dr.offset.as_int()
+        discard exe_patch_u64_le(data_file_buf, seg_off, target_va, "macho")?
+        rebase_offs.push(seg_off)
+        patched_ro += 1
+        rri += 1
+    }
+    var patched_rw = 0
+    var wri = 0
+    while wri < len(em.rwdata_relocs) {
+        let dr = em.rwdata_relocs[wri]
+        let target_va = exe_resolve_data_reloc_va(
+            em, dr.target_sym, dr.addend, text_user_va, rodata_va, rwdata_va, "macho"
+        )?
+        let seg_off = rw_off_in_data + dr.offset.as_int()
+        discard exe_patch_u64_le(data_file_buf, seg_off, target_va, "macho")?
+        rebase_offs.push(seg_off)
+        patched_rw += 1
+        wri += 1
+    }
+    discard verify_data_relocs_consumed(em, patched_ro, patched_rw, "macho")?
+    let rebase_ops = build_macho_rebase_ops(rebase_offs)
+    let rebase_raw_len = rebase_ops.len()
+    if rebase_raw_len < 0 || rebase_raw_len > 536870912 {
+        return Err("exe_link(macho): rebase table size overflow")
+    }
+    let rebase_padded = if rebase_raw_len > 0 { align_up_4k(rebase_raw_len) } else { 0 }
+
+    let linkedit_fileoff = text_seg_size + data_seg_filesize
+    let sig_fileoff = linkedit_fileoff + rebase_padded
     let linkedit_vmaddr = 4294967296 + text_seg_size + data_seg_vmsize
     let n_slots = sig_fileoff / 4096
     let ident_len = ident.to_bytes().len() + 1
@@ -189,7 +260,11 @@ pub pure fn build_unsigned_macho_arm64_executable(
         return Err("exe_link(macho): signature size overflow")
     }
     let sig_size = align_up_16(raw_sig_size)
-    let linkedit_vmsize = align_up_16k(sig_size)
+    let linkedit_filesize = rebase_padded + sig_size
+    if linkedit_filesize < 0 || linkedit_filesize > 536870912 {
+        return Err("exe_link(macho): __LINKEDIT size overflow")
+    }
+    let linkedit_vmsize = align_up_16k(linkedit_filesize)
     let code_sha = crypto.crypto_sha256_bytes(text_bytes)
 
     let data_nsects = (if has_data_file { 1 } else { 0 }) + (if has_bss { 1 } else { 0 })
@@ -242,19 +317,19 @@ pub pure fn build_unsigned_macho_arm64_executable(
             push_fixed_str16(out, "__data")
             push_fixed_str16(out, "__DATA")
             out.push_u64_le(4294967296 + text_seg_size)
-            out.push_u64_le(em.rwdata.len())
+            out.push_u64_le(data_file_buf.len())
             out.push_u32_le(text_seg_size)
-            out.push_u32_le(3)
+            out.push_u32_le(link_align_log2(data_align))
             out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0)
             out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0)
         }
         if has_bss {
             push_fixed_str16(out, "__bss")
             push_fixed_str16(out, "__DATA")
-            out.push_u64_le(4294967296 + text_seg_size + em.rwdata.len())
+            out.push_u64_le(4294967296 + text_seg_size + data_file_buf.len())
             out.push_u64_le(em.bss_size)
             out.push_u32_le(0)
-            out.push_u32_le(3)
+            out.push_u32_le(link_align_log2(data_align))
             out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(1) // S_ZEROFILL
             out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0)
         }
@@ -264,13 +339,15 @@ pub pure fn build_unsigned_macho_arm64_executable(
     push_fixed_str16(out, "__LINKEDIT")
     out.push_u64_le(linkedit_vmaddr)
     out.push_u64_le(linkedit_vmsize)
-    out.push_u64_le(sig_fileoff)
-    out.push_u64_le(sig_size)
+    out.push_u64_le(linkedit_fileoff)
+    out.push_u64_le(linkedit_filesize)
     out.push_u32_le(1); out.push_u32_le(1)
     out.push_u32_le(0); out.push_u32_le(0)
 
     out.push_u32_le(0x80000022); out.push_u32_le(48)
-    push_zeros(out, 40)
+    out.push_u32_le(if rebase_raw_len > 0 { linkedit_fileoff } else { 0 })
+    out.push_u32_le(rebase_raw_len)
+    push_zeros(out, 32)
 
     out.push_u32_le(0x02); out.push_u32_le(24)
     out.push_u32_le(sig_fileoff); out.push_u32_le(0)
@@ -318,7 +395,11 @@ pub pure fn build_unsigned_macho_arm64_executable(
     out.append(text_bytes)
     push_zeros(out, text_seg_size - out.len())
     if has_data_file {
-        out.append(em.rwdata)
+        out.append(data_file_buf)
+        push_zeros(out, linkedit_fileoff - out.len())
+    }
+    if rebase_raw_len > 0 {
+        out.append(rebase_ops)
         push_zeros(out, sig_fileoff - out.len())
     }
 
