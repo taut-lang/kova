@@ -675,8 +675,8 @@ join():
         "npred_fwd",
         "-O3",
         """module "tv_w20_npred"
-fn @npred_fwd(i32, i64) -> (i64) cc(c) {
-entry(i32 %k, i64 %x):
+fn @npred_fwd(ptr<as0>, i32, i64) -> (i64) cc(c) {
+entry(ptr<as0> %out, i32 %k, i64 %x):
     %s = stack_slot.ptr<as0> 16, align 8
     %c8 = const.i64 8
     %p8 = ptr_add.ptr<as0> %s, %c8
@@ -699,6 +699,7 @@ def():
     jmp join(%x)
 join(i64 %acc):
     %ld = load.i64 %s, align 8
+    store %out, %s, align 8
     %res = add.wrap.i64 %acc, %ld
     ret %res
 }
@@ -756,6 +757,47 @@ arm1():
 }
 """,
     ),
+    (
+        "tv_40_wave20_p03_select_i1_param_poison_preserve",
+        "sel_param_poison",
+        "-O3",
+        """module "tv_w20_p03_param"
+fn @sel_param_poison(i1, i1) -> (i64) cc(c) {
+entry(i1 %c, i1 %x):
+    %t = const.i1 1
+    %r = select.i1 %c, %t, %x
+    br %r, yes(), no()
+yes():
+    %c42 = const.i64 42
+    ret %c42
+no():
+    %c7 = const.i64 7
+    ret %c7
+}
+""",
+    ),
+    (
+        "tv_41_wave20_p11_ptr_add_i8_100_plus_100",
+        "reassoc_i8_200",
+        "-O3",
+        """module "tv_w20_p11_i8_200"
+fn @reassoc_i8_200(i8, i8) -> (i64) cc(c) {
+entry(i8 %v0, i8 %v200):
+    %s = stack_slot.ptr<as0> 256, align 8
+    %c200 = const.i64 200
+    %p200 = ptr_add.ptr<as0> %s, %c200
+    store %s, %v0, align 1
+    store %p200, %v200, align 1
+    %c100a = const.i8 100
+    %c100b = const.i8 100
+    %p100 = ptr_add.ptr<as0> %s, %c100a
+    %p_end = ptr_add.ptr<as0> %p100, %c100b
+    %ld = load.i8 %p_end, align 1
+    %res = zext.i64 %ld
+    ret %res
+}
+""",
+    ),
 ]
 
 # Pass-specific structural assertions proving the targeted Wave 20 transformation actually fired
@@ -763,8 +805,9 @@ arm1():
 LIVE_TV_IR_CHECKS = {
     "tv_32_wave20_select_i1_range_fold": (["icmp.ule.i1"], ["select.i1"]),
     "tv_33_wave20_pre_escape_slot_dse": (["store %"], []),
-    "tv_34_wave20_dead_slot_load_and_npred_fwd": ([], ["load.i64"]),
+    "tv_34_wave20_dead_slot_load_and_npred_fwd": (["stack_slot.ptr<as0>", "store %v0, %v3"], ["load.i64"]),
     "tv_35_wave20_p03_select_i1_poison_preserve": (["select.i1"], ["or.i1"]),
+    "tv_40_wave20_p03_select_i1_param_poison_preserve": (["select.i1"], ["or.i1"]),
 }
 
 PAIR_TV_CASES = [

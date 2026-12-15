@@ -1053,13 +1053,14 @@ def build_a64_obligations() -> List[Tuple[str, str, bool]]:
         obs.append((f"w20_a64_cmn_neg_imm_all10_i{bits}", smt_cmn, False))
 
     # 30. Wave 20 (P12b / P0.3): Poison-aware `select.i1` -> `and.i1` / `or.i1` equivalence (4 forms)
-    # Soundness strictly requires `px = false` (the newly unconditionally-evaluated operand is non-poison)!
+    # Soundness holds iff `px => pc` (`(or (not px) pc)`): either `x` is non-poison (`ae_val_is_non_poison`)
+    # OR `poison(x)` already implies `poison(c)` (`ae_poison_implied_by`)!
     smt_sel1 = """(set-logic QF_BV)
 (declare-const c (_ BitVec 1))
 (declare-const x (_ BitVec 1))
 (declare-const pc Bool)
 (declare-const px Bool)
-(assert (not px))
+(assert (or (not px) pc))
 (define-fun s_and0_v () (_ BitVec 1) (ite (= c (_ bv1 1)) x (_ bv0 1)))
 (define-fun s_and0_p () Bool (or pc (ite (= c (_ bv1 1)) px false)))
 (define-fun s_andc_v () (_ BitVec 1) (ite (= c (_ bv1 1)) x c))
@@ -1079,12 +1080,16 @@ def build_a64_obligations() -> List[Tuple[str, str, bool]]:
     obs.append(("w20_select_i1_nonpoison_and_or_bool", smt_sel1, False))
 
     # 31. Wave 20 (P1.1): Narrow integer `ptr_add` offset truncation + sign-extension (`i8`/`i16`/`i32`)
+    #     AND `i8 100 + i8 100` combined in `i64` (`+200`, distinct from wrapped `sext8(200) == -56`)!
     smt_narrow_off = """(set-logic QF_BV)
 (declare-const base (_ BitVec 64))
 (define-fun c_raw () (_ BitVec 64) (_ bv255 64))
 (define-fun d_i8  () (_ BitVec 64) ((_ sign_extend 56) ((_ extract 7 0) c_raw)))
 (define-fun p_orig () (_ BitVec 64) (bvadd (bvadd base (_ bv1 64)) d_i8))
-(assert (distinct p_orig base))
+(define-fun c100  () (_ BitVec 64) ((_ sign_extend 56) ((_ extract 7 0) (_ bv100 64))))
+(define-fun p_200_orig () (_ BitVec 64) (bvadd (bvadd base c100) c100))
+(define-fun p_200_opt  () (_ BitVec 64) (bvadd base (_ bv200 64)))
+(assert (or (distinct p_orig base) (distinct p_200_orig p_200_opt)))
 (check-sat)
 """
     obs.append(("w20_narrow_i8_ptr_add_sext_exact", smt_narrow_off, False))
