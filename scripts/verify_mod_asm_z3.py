@@ -389,16 +389,27 @@ def _parse_a64_bank_fn(body: str, fn_name: str) -> Tuple[str, str, str]:
 
 
 def _parse_u_mask(body: str, fn_name: str, expected_var: str) -> int:
-    """Strictly `re.fullmatch` the ENTIRE `let u = <var> & <mask>` line in `enc_{s,b,j}`, rejecting trailing ops!"""
+    """Strictly parse the ENTIRE body `{ let u = <var> & <mask>; pack_bits[UInt32](...) }` of `enc_{s,b,j}`, rejecting extra/shadowing statements!"""
     clean = _strip_line_comments(body).strip()
     if not (clean.startswith("{") and clean.endswith("}")):
         raise RuntimeError(f"[PROD_EXTRACT FAIL] malformed body in `{fn_name}`")
-    u_lines = [ln.strip() for ln in clean[1:-1].splitlines() if re.match(r"let\s+u\s*=", ln.strip())]
-    if len(u_lines) != 1:
-        raise RuntimeError(f"[PROD_EXTRACT FAIL] expected exactly one `let u = ...` line in `{fn_name}`, found {len(u_lines)}")
-    m = re.fullmatch(rf"let\s+u\s*=\s*{re.escape(expected_var)}\s*&\s*(0x[0-9a-fA-F]+|\d+)", u_lines[0])
+    norm = " ".join(clean[1:-1].strip().split())
+    m = re.match(rf"let u = {re.escape(expected_var)} & (0x[0-9a-fA-F]+|\d+) pack_bits\[UInt32\]\(", norm)
     if not m:
-        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected `let u = ...` expression in `{fn_name}`: {u_lines[0]!r}")
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected body structure in `{fn_name}`: {norm!r}")
+    i = m.end()
+    depth = 1
+    while i < len(norm) and depth > 0:
+        ch = norm[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch in "{};":
+            raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected block/statement inside `pack_bits` in `{fn_name}`: {norm!r}")
+        i += 1
+    if depth != 0 or i != len(norm):
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected trailing tokens after `pack_bits` in `{fn_name}`: {norm!r}")
     return int(m.group(1), 0)
 
 
@@ -1779,6 +1790,12 @@ def verify_extractor_fail_closed_mutations(sources: Dict[str, str]) -> int:
             "target/riscv32/riscv32.taut",
             "imm_bytes & 8191",
             "imm_bytes & 8191 & 8189",
+        ),
+        (
+            "mut_src_rv64_enc_b_shadow_u",
+            "target/riscv32/riscv32.taut",
+            "    let u = imm_bytes & 8191",
+            "    if false { let u = imm_bytes & 8191 }\n    var u = 0",
         ),
         (
             "mut_src_a64_bank_helper_conjunction",
