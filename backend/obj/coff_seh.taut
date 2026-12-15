@@ -1,9 +1,13 @@
 // backend/obj/coff_seh.taut — Wave 21 P1-09 Real Windows ARM64 & AMD64 SEH `.xdata`/`.pdata` Builder
 // Generates accurate unwind metadata from per-function `FuncUnwindInfo` & `SYM_NAKED` flags:
-//   - ARM64 (`0xAA64`): packed `.pdata` (`Flag=1`) for frameless leaf (`CR=0, FrameSize=0`) & small frames,
-//                       AND expanded `.xdata` (`Flag=0`) for functions > 2047 words, frames > 8176B, or callee saves!
-//   - AMD64 (`0x8664`): real `UNWIND_INFO` v1 with `UWOP_PUSH_NONVOL`, `UWOP_SET_FPREG`, `UWOP_ALLOC_SMALL/LARGE`,
+//   - ARM64 (`0xAA64`): packed `.pdata` (`Flag=1`) for frameless leaf (`CR=0, FrameSize=0`) & exact 16B frames,
+//                       AND expanded `.xdata` (`Flag=0`) with full callee-saved GPR/FPR (`save_reg`/`save_freg`)
+//                       and split-alloc FP/LR restoration (`save_fplr`) for arbitrary frames > 520B!
+//   - AMD64 (`0x8664`): real `UNWIND_INFO` v1 with exact prologue instruction offsets (`28`B stack probe +
+//                       per-register store offsets), `UWOP_PUSH_NONVOL`, `UWOP_ALLOC_SMALL/LARGE`,
 //                       `UWOP_SAVE_NONVOL[_FAR]`, `UWOP_SAVE_XMM128[_FAR]` (Win64 XMM6..XMM15!), and 0-code naked frames!
+//   - Custom sections: emits `.pdata`/`.xdata` for EVERY function (including custom sections like `.text.boot`)!
+//   - VF-13 P0-15: exact section, raw-byte, and per-relocation `(vaddr, sym_name, type)` COFF debug parity verifier!
 
 import ir
 import target
@@ -21,11 +25,49 @@ pure fn seh_clamp_u8(v Int) Int {
     if v < 0 { 0 } else if v > 255 { 255 } else { v }
 }
 
+pure fn seh_arm64_push_alloc(inout ucodes Bytes, nbytes Int) {
+    let f16 = nbytes / 16
+    if f16 > 0 && f16 < 32 {
+        // `alloc_s`: `000xxxxx` (allocates `x * 16` bytes, 16..496B)
+        ucodes.push((f16 & 31) as UInt8)
+    } else if f16 >= 32 && f16 < 2048 {
+        // `alloc_m`: `11000xxx xxxxxxxx` (11-bit * 16 bytes, 512..32752B)
+        ucodes.push((0xc0 | ((f16 >> 8) & 7)) as UInt8)
+        ucodes.push((f16 & 255) as UInt8)
+    } else if f16 >= 2048 {
+        // `alloc_l`: `11100000` + 24-bit big-endian `size / 16`
+        ucodes.push(0xe0u8)
+        ucodes.push(((f16 >> 16) & 255) as UInt8)
+        ucodes.push(((f16 >> 8) & 255) as UInt8)
+        ucodes.push((f16 & 255) as UInt8)
+    }
+}
+
+pure fn seh_arm64_push_save_reg(inout ucodes Bytes, reg Int, off8 Int) {
+    // `save_reg`: `110100xx xxzzzzzz` (`str x(19+x), [sp, #z*8]`, x in 0..11, z in 0..63)
+    if reg < 19 || reg > 30 || off8 < 0 || off8 > 63 {
+        return
+    }
+    let x = reg - 19
+    ucodes.push((0xd0 | ((x >> 2) & 3)) as UInt8)
+    ucodes.push((((x & 3) << 6) | (off8 & 63)) as UInt8)
+}
+
+pure fn seh_arm64_push_save_freg(inout ucodes Bytes, dreg Int, off8 Int) {
+    // `save_freg`: `1101110x xxzzzzzz` (`str d(8+x), [sp, #z*8]`, x in 0..7, z in 0..63)
+    if dreg < 8 || dreg > 15 || off8 < 0 || off8 > 63 {
+        return
+    }
+    let x = dreg - 8
+    ucodes.push((0xdc | ((x >> 2) & 1)) as UInt8)
+    ucodes.push((((x & 3) << 6) | (off8 & 63)) as UInt8)
+}
+
 pure fn seh_append_arm64_expanded_xdata(
     inout xdata Bytes,
     fn_words Int,
     uw mir.FuncUnwindInfo,
-    is_naked Bool
+    is_frameless Bool
 ) Int {
     // Ensure 4-byte alignment so `.pdata` word1 (`xdata_off`) has `Flag = bits[1:0] == 0`!
     while (xdata.len() % 4) != 0 {
@@ -34,31 +76,119 @@ pure fn seh_append_arm64_expanded_xdata(
     let xdata_off = xdata.len()
     var ucodes = Bytes.new(0)
     let fsz = uw.frame_size as Int
-    if !is_naked && fsz > 0 {
-        // ARM64 `.xdata` unwind codes are ordered in REVERSE prologue order (epilog execution order):
-        //   1. undo `stp x29, x30, [sp, #(fsz - 16)]` (`save_fplr`),
-        //   2. undo `sub sp, sp, #fsz` (`alloc_s`/`alloc_m`/`alloc_l`).
-        if !uw.is_leaf && fsz >= 16 {
-            let fp_off8 = (fsz - 16) / 8
-            if fp_off8 >= 0 && fp_off8 <= 63 {
-                // `save_fplr`: `01zzzzzz` (`stp x29, x30, [sp, #z*8]`)
-                ucodes.push((0x40 | (fp_off8 & 63)) as UInt8)
+    if !is_frameless && fsz > 0 {
+        let fp_off = if fsz >= 16 { fsz - 16 } else { 0 }
+        let callee_bytes = ((len(uw.used_callee_regs) * 8 + 15) / 16) * 16
+        let pair_mask = mir.a64_compact_unwind_pair_mask(uw.used_callee_regs, callee_bytes)
+
+        // Collect all saved nonvolatile registers with exact `[sp + off]` matching `emit_a64_frame.taut:643-691`!
+        var sv_is_fp List[Bool] = []
+        var sv_reg List[Int] = []
+        var sv_off List[Int] = []
+        if pair_mask > 0 {
+            // `emit_a64_cu_pairs` stores `stp r_hi, r_lo, [x29, #slot*8]` where `x29 == sp + fp_off`!
+            var slot = -2
+            let gpr_bits = [0x001, 0x002, 0x004, 0x008, 0x010]
+            let gpr_lo = [19, 21, 23, 25, 27]
+            var gi = 0
+            while gi < 5 {
+                if (pair_mask & gpr_bits[gi]) != 0 {
+                    let base_off = fp_off + slot * 8
+                    if base_off >= 0 {
+                        sv_is_fp.push(false); sv_reg.push(gpr_lo[gi] + 1); sv_off.push(base_off)
+                        sv_is_fp.push(false); sv_reg.push(gpr_lo[gi]); sv_off.push(base_off + 8)
+                    }
+                    slot -= 2
+                }
+                gi += 1
+            }
+            let fp_bits = [0x100, 0x200, 0x400, 0x800]
+            let fp_lo = [8, 10, 12, 14]
+            var fi = 0
+            while fi < 4 {
+                if (pair_mask & fp_bits[fi]) != 0 {
+                    let base_off = fp_off + slot * 8
+                    if base_off >= 0 {
+                        sv_is_fp.push(true); sv_reg.push(fp_lo[fi] + 1); sv_off.push(base_off)
+                        sv_is_fp.push(true); sv_reg.push(fp_lo[fi]); sv_off.push(base_off + 8)
+                    }
+                    slot -= 2
+                }
+                fi += 1
+            }
+        } else if pair_mask < 0 {
+            let save_base = if fp_off >= callee_bytes { fp_off - callee_bytes } else { 0 }
+            var c = 0
+            while c < len(uw.used_callee_regs) {
+                let raw = uw.used_callee_regs[c].as_int()
+                let off = save_base + c * 8
+                if raw >= target.FPR_REG_BASE {
+                    let d = raw - target.FPR_REG_BASE
+                    if d >= 8 && d <= 15 {
+                        sv_is_fp.push(true); sv_reg.push(d); sv_off.push(off)
+                    }
+                } else if raw >= 19 && raw <= 28 {
+                    sv_is_fp.push(false); sv_reg.push(raw); sv_off.push(off)
+                }
+                c += 1
             }
         }
-        let f16 = fsz / 16
-        if f16 > 0 && f16 < 32 {
-            // `alloc_s`: `000xxxxx` (allocates `x * 16` bytes, 16..496B)
-            ucodes.push((f16 & 31) as UInt8)
-        } else if f16 >= 32 && f16 < 2048 {
-            // `alloc_m`: `11000xxx xxxxxxxx` (11-bit * 16 bytes, 512..32752B)
-            ucodes.push((0xc0 | ((f16 >> 8) & 7)) as UInt8)
-            ucodes.push((f16 & 255) as UInt8)
-        } else if f16 >= 2048 {
-            // `alloc_l`: `11100000` + 24-bit big-endian `size / 16`
-            ucodes.push(0xe0u8)
-            ucodes.push(((f16 >> 16) & 255) as UInt8)
-            ucodes.push(((f16 >> 8) & 255) as UInt8)
-            ucodes.push((f16 & 255) as UInt8)
+
+        // Compute offset envelope across all saves + FP/LR so frames > 520B (`fp_off > 504`) split `alloc` cleanly!
+        let has_fplr = !uw.is_leaf && fsz >= 16
+        var min_off = if has_fplr { fp_off } else { fsz }
+        var max_off = if has_fplr { fp_off } else { 0 }
+        var si = 0
+        while si < len(sv_off) {
+            if sv_off[si] < min_off { min_off = sv_off[si] }
+            if sv_off[si] > max_off { max_off = sv_off[si] }
+            si += 1
+        }
+        // Advance virtual SP by `pre_alloc` (16B-aligned) when any save exceeds 504B (`63 * 8`),
+        // bringing every callee-saved register AND FP/LR strictly within `[0, 504]` of virtual SP!
+        var cur_sp = 0
+        if max_off > 504 && min_off > 0 {
+            cur_sp = (min_off / 16) * 16
+            seh_arm64_push_alloc(ucodes, cur_sp)
+        }
+        // Emit callee-saved register restores in reverse prologue order (`[virtual_SP + (off - cur_sp)]`).
+        si = len(sv_off) - 1
+        while si >= 0 {
+            let off = sv_off[si]
+            if off - cur_sp > 504 {
+                let step = ((off - cur_sp) / 16) * 16
+                if step > 0 {
+                    seh_arm64_push_alloc(ucodes, step)
+                    cur_sp += step
+                }
+            }
+            let rel8 = (off - cur_sp) / 8
+            if sv_is_fp[si] {
+                seh_arm64_push_save_freg(ucodes, sv_reg[si], rel8)
+            } else {
+                seh_arm64_push_save_reg(ucodes, sv_reg[si], rel8)
+            }
+            si -= 1
+        }
+        // Restore FP/LR (`x29, x30`) at `[sp + fp_off]` (NEVER suppressed even for frames > 520B!).
+        if has_fplr {
+            if fp_off - cur_sp > 504 {
+                let step = ((fp_off - cur_sp) / 16) * 16
+                if step > 0 {
+                    seh_arm64_push_alloc(ucodes, step)
+                    cur_sp += step
+                }
+            }
+            let fp_rel8 = (fp_off - cur_sp) / 8
+            if fp_rel8 >= 0 && fp_rel8 <= 63 {
+                // `save_fplr`: `01zzzzzz` (`stp x29, x30, [sp, #z*8]`)
+                ucodes.push((0x40 | (fp_rel8 & 63)) as UInt8)
+            }
+        }
+        // Undo remaining stack allocation so virtual SP reaches caller's SP exactly (`cur_sp + rem == fsz`)!
+        let rem = fsz - cur_sp
+        if rem > 0 {
+            seh_arm64_push_alloc(ucodes, rem)
         }
     }
     // `end` opcode (`0xE4`) + pad to 4-byte word boundary with `0xE4` (`end`)
@@ -80,6 +210,17 @@ pure fn seh_append_arm64_expanded_xdata(
     coff_u32(xdata, hdr)
     xdata.append(ucodes)
     xdata_off
+}
+
+// Exact encoded byte length of `[rsp + disp]` ModRM + SIB(0x24) + disp8/disp32 matching `emit_x64_helpers.taut:201-215`.
+pure fn seh_x64_rsp_mem_len(disp Int) Int {
+    if disp == 0 {
+        2 // ModRM + SIB
+    } else if disp >= -128 && disp <= 127 {
+        3 // ModRM + SIB + disp8
+    } else {
+        6 // ModRM + SIB + disp32
+    }
 }
 
 pure fn seh_append_amd64_xdata(
@@ -105,7 +246,7 @@ pure fn seh_append_amd64_xdata(
         return xdata_off
     }
 
-    // Build unwind codes in prologue order (each entry is a small list of u16 slots), then emit in reverse order
+    // Build unwind codes in prologue order (each entry is 1..3 u16 slots), then emit in reverse order
     // (descending CodeOffset per Microsoft x64 UNWIND_INFO specification!).
     var ent_s0 List[Int] = []
     var ent_s1 List[Int] = []
@@ -113,20 +254,20 @@ pure fn seh_append_amd64_xdata(
     var ent_cnt List[Int] = []
 
     // 1. `push rbp` (1B -> offset 1): UWOP_PUSH_NONVOL(5).
-    // Note: `emit_x64_helpers` sets `rbp = rsp` BEFORE `sub rsp, fsz` and saves callee-saved GPR/XMM
-    // relative to post-alloc `RSP` (`[rsp + out_arg_bytes + 16 + ...]`), so `FrameRegister` stays `0`
-    // (RSP-based fixed allocation) and `UWOP_PUSH_NONVOL(RBP)` restores caller `RBP` cleanly!
+    // `emit_x64_helpers` sets `rbp = rsp` BEFORE `sub rsp, fsz` and saves callee-saved GPR/XMM
+    // relative to post-alloc `RSP` (`[rsp + out_arg_bytes + 16 + ...]`), so `FrameRegister = 0`.
     ent_s0.push(proofs.pack_win_x64_unwind_code(1, 0, 5) as Int)
     ent_s1.push(0); ent_s2.push(0); ent_cnt.push(1)
 
-    // 2. `[optional >=4KB stack probe (35B)] + sub rsp, fsz` (after `push rbp` 1B + `mov rbp, rsp` 3B = offset 4)
+    // 2. `[optional >=4KB stack probe (exact 28B matching emit_x64_helpers.taut:365-377)] + sub rsp, fsz`
+    //    (after `push rbp` 1B + `mov rbp, rsp` 3B = offset 4; for fsz=4096 -> 4 + 28 + 7 = 39!)
     var cur_off = 4
     if fsz >= 4096 {
-        cur_off += 35
+        cur_off += 28
     }
     if fsz > 0 {
         cur_off += if fsz <= 127 { 4 } else { 7 }
-        let coff = seh_clamp_u8(cur_off)
+        let coff = seh_clamp_u8(if cur_off <= plen { cur_off } else { plen })
         if fsz >= 8 && fsz <= 128 && (fsz % 8) == 0 {
             // UWOP_ALLOC_SMALL (op=2, info=(size/8)-1)
             ent_s0.push(proofs.pack_win_x64_unwind_code(coff, 2, ((fsz / 8) - 1) & 15) as Int)
@@ -142,14 +283,18 @@ pure fn seh_append_amd64_xdata(
         }
     }
 
-    // 4. Saved callee-saved GPRs & Win64 128-bit XMM6..XMM15 at `[rsp + out_arg_bytes + 16 + ...]`!
+    // 3. Saved callee-saved GPRs & Win64 128-bit XMM6..XMM15 at `[rsp + out_arg_bytes + 16 + ...]`
+    //    with EXACT per-instruction end offsets matching `emit_x64_helpers.taut:390-405`!
     var save_off = out_args + 16
     var ci = 0
     while ci < len(uw.used_callee_regs) {
         let raw = uw.used_callee_regs[ci].as_int()
-        let coff = seh_clamp_u8(plen)
+        let mlen = seh_x64_rsp_mem_len(save_off)
         if raw >= target.FPR_REG_BASE {
             let xr = (raw - target.FPR_REG_BASE) & 15
+            // `x64_store_xmm128`: `0xF3` + optional REX (if xr>=8) + `0x0F 0x7F` + ModRM/SIB/disp
+            cur_off += 3 + (if xr >= 8 { 1 } else { 0 }) + mlen
+            let coff = seh_clamp_u8(if cur_off <= plen { cur_off } else { plen })
             if (save_off % 16) == 0 && (save_off / 16) <= 65535 {
                 // UWOP_SAVE_XMM128 (op=8, info=xr) + 1 u16 slot (offset / 16)
                 ent_s0.push(proofs.pack_win_x64_unwind_code(coff, 8, xr) as Int)
@@ -162,6 +307,9 @@ pure fn seh_append_amd64_xdata(
             save_off += 16
         } else {
             let gr = raw & 15
+            // `x64_store_m64`: REX.W (1B) + `0x89` (1B) + ModRM/SIB/disp
+            cur_off += 2 + mlen
+            let coff = seh_clamp_u8(if cur_off <= plen { cur_off } else { plen })
             if (save_off % 8) == 0 && (save_off / 8) <= 65535 {
                 // UWOP_SAVE_NONVOL (op=4, info=gr) + 1 u16 slot (offset / 8)
                 ent_s0.push(proofs.pack_win_x64_unwind_code(coff, 4, gr) as Int)
@@ -214,25 +362,16 @@ pure fn build_coff_seh_sections(
     var pdata_relocs = Bytes.new(0)
     var n_prel = 0
 
-    // Collect indices of `.text` functions (those with `plan.fn_csec[i] < 0`) so next_off is exact!
-    var text_fns List[Int] = []
-    var i = 0
-    while i < n_def {
-        if plan.fn_csec[i].as_int() < 0 {
-            text_fns.push(i)
-        }
-        i += 1
-    }
-
-    var ti = 0
-    while ti < len(text_fns) {
-        let fi = text_fns[ti]
-        let fn_off = plan.fn_off[fi]
-        let next_off = if ti + 1 < len(text_fns) {
-            plan.fn_off[text_fns[ti + 1]]
-        } else {
-            plan.text_bytes.len()
-        }
+    // R2 P1-09: Emit SEH `.pdata`/`.xdata` for EVERY defined function (including custom sections like `.text.boot`)!
+    // Functions in `.text` relocate against `sym_text_sec` at `plan.fn_off[fi]`;
+    // functions in custom sections relocate against their own COFF function symbol `1 + fi` at offset `0`!
+    var fi = 0
+    while fi < n_def {
+        let is_csec = plan.fn_csec[fi].as_int() >= 0
+        let fn_bytes = if fi < len(plan.fn_size) && plan.fn_size[fi] > 0 { plan.fn_size[fi] } else { 4 }
+        let rel_sym = if is_csec { 1 + fi } else { sym_text_sec }
+        let begin_val = if is_csec { 0 } else { plan.fn_off[fi] }
+        let end_val = begin_val + fn_bytes
         let is_naked = (mir.em_fn_sym_flag(em, fi) & ir.SYM_NAKED) != 0
         let uw = if fi < len(em.fn_unwind) {
             em.fn_unwind[fi]
@@ -250,45 +389,50 @@ pure fn build_coff_seh_sections(
         }
         let p_base = pdata.len()
         if is_arm64 {
-            let fn_bytes = if next_off > fn_off { next_off - fn_off } else { 4 }
             let fn_words = if fn_bytes / 4 < 1 { 1 } else { fn_bytes / 4 }
             let fsz = uw.frame_size as Int
             let no_saves = len(uw.used_callee_regs) == 0
-            let is_frameless = is_naked || (uw.is_leaf && fsz == 0 && no_saves)
+            // R2 P1-09: Match `emit_a64.taut:103-110` — true ARM64 leaf skips prologue (`prologue_len == 0`)
+            // even when `regalloc_split` left nominal `frame_size == 16`!
+            let is_frameless = is_naked || (uw.is_leaf && no_saves && (fsz == 0 || (uw.prologue_len as Int) == 0))
+            // Packed ARM64 `.pdata` `CR=3` assumes FP/LR at `[sp, #0]` (true only when `fsz == 16`);
+            // non-leaf frames with `fsz > 16` store FP/LR at `[sp, #(fsz - 16)]` -> emit exact expanded `.xdata`!
             let can_pack = fn_words <= 2047
-                && (is_frameless || (no_saves && fsz >= 0 && fsz <= 8176 && (fsz % 16) == 0))
+                && (is_frameless
+                || (uw.is_leaf && no_saves && fsz >= 0 && fsz <= 8176 && (fsz % 16) == 0)
+                || (!uw.is_leaf && no_saves && fsz == 16))
             if can_pack {
                 let cr = if is_frameless || uw.is_leaf { 0 } else { 3 }
                 let f16 = if is_frameless { 0 } else { fsz / 16 }
                 let packed = proofs.pack_win_arm64_pdata_word(fn_words, 0, 0, 0, cr, f16)
-                coff_u32(pdata, fn_off)
+                coff_u32(pdata, begin_val)
                 coff_u32(pdata, packed as Int)
-                coff_u32(pdata_relocs, p_base + 0); coff_u32(pdata_relocs, sym_text_sec); coff_u16(pdata_relocs, 0x0002)
+                coff_u32(pdata_relocs, p_base + 0); coff_u32(pdata_relocs, rel_sym); coff_u16(pdata_relocs, 0x0002)
                 n_prel += 1
             } else {
                 // Expanded ARM64 `.xdata` (`Flag = 0`, 2 ADDR32NB relocs: BeginAddress + UnwindDataRVA)!
-                let x_off = seh_append_arm64_expanded_xdata(xdata, fn_words, uw, is_naked)
-                coff_u32(pdata, fn_off)
+                let x_off = seh_append_arm64_expanded_xdata(xdata, fn_words, uw, is_frameless)
+                coff_u32(pdata, begin_val)
                 coff_u32(pdata, x_off)
-                coff_u32(pdata_relocs, p_base + 0); coff_u32(pdata_relocs, sym_text_sec); coff_u16(pdata_relocs, 0x0002)
+                coff_u32(pdata_relocs, p_base + 0); coff_u32(pdata_relocs, rel_sym); coff_u16(pdata_relocs, 0x0002)
                 coff_u32(pdata_relocs, p_base + 4); coff_u32(pdata_relocs, sym_xdata_sec); coff_u16(pdata_relocs, 0x0002)
                 n_prel += 2
             }
-            if xdata.len() == 0 {
-                coff_u32(xdata, 0)
-            }
         } else {
             let x_off = seh_append_amd64_xdata(xdata, uw, is_naked)
-            coff_u32(pdata, fn_off)
-            coff_u32(pdata, next_off)
+            coff_u32(pdata, begin_val)
+            coff_u32(pdata, end_val)
             coff_u32(pdata, x_off)
             // Relocation type 0x0003 = IMAGE_REL_AMD64_ADDR32NB
-            coff_u32(pdata_relocs, p_base + 0); coff_u32(pdata_relocs, sym_text_sec); coff_u16(pdata_relocs, 0x0003)
-            coff_u32(pdata_relocs, p_base + 4); coff_u32(pdata_relocs, sym_text_sec); coff_u16(pdata_relocs, 0x0003)
+            coff_u32(pdata_relocs, p_base + 0); coff_u32(pdata_relocs, rel_sym); coff_u16(pdata_relocs, 0x0003)
+            coff_u32(pdata_relocs, p_base + 4); coff_u32(pdata_relocs, rel_sym); coff_u16(pdata_relocs, 0x0003)
             coff_u32(pdata_relocs, p_base + 8); coff_u32(pdata_relocs, sym_xdata_sec); coff_u16(pdata_relocs, 0x0003)
             n_prel += 3
         }
-        ti += 1
+        fi += 1
+    }
+    if is_arm64 && xdata.len() == 0 {
+        coff_u32(xdata, 0)
     }
     CoffSehSections {
         xdata = xdata,
@@ -296,4 +440,166 @@ pure fn build_coff_seh_sections(
         pdata_relocs = pdata_relocs,
         n_pdata_relocs = n_prel,
     }
+}
+
+// =========================================================================
+// VF-13 / P0-15: Exact COFF Debug Section, Byte & Relocation Parity Verifier
+// =========================================================================
+
+pure fn coff_v_u16(b Bytes, off Int) Int {
+    (b[off] as Int) | ((b[off + 1] as Int) << 8)
+}
+
+pure fn coff_v_cstr(b Bytes, off Int) Text {
+    var end = off
+    while end < b.len() && (b[end] as Int) != 0 {
+        end += 1
+    }
+    if end <= off { "" } else { b[off..end].to_text() }
+}
+
+pure fn coff_v_sec_name(b Bytes, sh_off Int, strtab_off Int) Text {
+    var end = sh_off
+    while end < sh_off + 8 && end < b.len() && (b[end] as Int) != 0 {
+        end += 1
+    }
+    let raw_nm = if end <= sh_off { "" } else { b[sh_off..end].to_text() }
+    if raw_nm.len() >= 2 && (b[sh_off] as Int) == 47 && strtab_off > 0 {
+        var acc = 0
+        var i = 1
+        var ok = true
+        while i < raw_nm.len() {
+            let ch = b[sh_off + i] as Int
+            if ch >= 48 && ch <= 57 {
+                acc = acc * 10 + (ch - 48)
+            } else {
+                ok = false
+                break
+            }
+            i += 1
+        }
+        if ok && strtab_off + acc < b.len() {
+            return coff_v_cstr(b, strtab_off + acc)
+        }
+    }
+    raw_nm
+}
+
+pure fn coff_v_sym_name(b Bytes, symtab_off Int, num_syms Int, strtab_off Int, sym_idx Int) Result[Text, Text] {
+    if sym_idx < 0 || sym_idx >= num_syms || symtab_off <= 0 || symtab_off + (sym_idx + 1) * 18 > b.len() {
+        return Err(f"VF-13 coff: relocation symbol index {sym_idx} out of bounds (num_syms={num_syms})")
+    }
+    let e = symtab_off + sym_idx * 18
+    if (b.read_u32_le(e) as Int) == 0 {
+        let soff = b.read_u32_le(e + 4) as Int
+        if strtab_off <= 0 || strtab_off + soff >= b.len() {
+            return Err(f"VF-13 coff: symbol {sym_idx} string-table offset {soff} out of bounds")
+        }
+        return Ok(coff_v_cstr(b, strtab_off + soff))
+    }
+    var end = e
+    while end < e + 8 && (b[end] as Int) != 0 {
+        end += 1
+    }
+    Ok(if end <= e { "" } else { b[e..end].to_text() })
+}
+
+// VF-13 P0-15: Verify Debug COFF preserves EVERY section, raw byte, AND exact relocation entry
+// `(r_vaddr, resolved_sym_name, r_type)` from plain COFF!
+pub pure fn verify_coff_debug_section_parity(plain_obj Bytes, dbg_obj Bytes) Result[Bool, Text] {
+    if plain_obj.len() < 20 || dbg_obj.len() < 20 {
+        return Err("VF-13 coff: object truncated (< 20B COFF header)")
+    }
+    let pn = coff_v_u16(plain_obj, 2)
+    let dn = coff_v_u16(dbg_obj, 2)
+    let p_sym_off = plain_obj.read_u32_le(8) as Int
+    let p_nsyms = plain_obj.read_u32_le(12) as Int
+    let p_str_off = if p_sym_off > 0 && p_nsyms > 0 { p_sym_off + p_nsyms * 18 } else { 0 }
+    let d_sym_off = dbg_obj.read_u32_le(8) as Int
+    let d_nsyms = dbg_obj.read_u32_le(12) as Int
+    let d_str_off = if d_sym_off > 0 && d_nsyms > 0 { d_sym_off + d_nsyms * 18 } else { 0 }
+
+    var pi = 0
+    while pi < pn {
+        let ph = 20 + pi * 40
+        if ph + 40 > plain_obj.len() {
+            return Err("VF-13 coff: plain section header out of bounds")
+        }
+        let pname = coff_v_sec_name(plain_obj, ph, p_str_off)
+        let psz = plain_obj.read_u32_le(ph + 16) as Int
+        let p_raw_off = plain_obj.read_u32_le(ph + 20) as Int
+        let p_rel_off = plain_obj.read_u32_le(ph + 24) as Int
+        let pnrel = coff_v_u16(plain_obj, ph + 32)
+        var found = false
+        var di = 0
+        while di < dn {
+            let dh = 20 + di * 40
+            if dh + 40 <= dbg_obj.len() && coff_v_sec_name(dbg_obj, dh, d_str_off) == pname {
+                let dsz = dbg_obj.read_u32_le(dh + 16) as Int
+                let d_raw_off = dbg_obj.read_u32_le(dh + 20) as Int
+                let d_rel_off = dbg_obj.read_u32_le(dh + 24) as Int
+                let dnrel = coff_v_u16(dbg_obj, dh + 32)
+                if dsz != psz {
+                    return Err(
+                        f"VF-13 coff: debug COFF section `{pname}` size {dsz} != plain {psz} (P0-15!)"
+                    )
+                }
+                if dnrel != pnrel {
+                    return Err(
+                        f"VF-13 coff: debug COFF section `{pname}` relocs {dnrel} != plain {pnrel} (P0-15!)"
+                    )
+                }
+                if psz > 0 && p_raw_off > 0 {
+                    if p_raw_off + psz > plain_obj.len() || d_raw_off <= 0 || d_raw_off + dsz > dbg_obj.len() {
+                        return Err(f"VF-13 coff: section `{pname}` raw data out of bounds")
+                    }
+                    var bi = 0
+                    while bi < psz {
+                        if plain_obj[p_raw_off + bi] != dbg_obj[d_raw_off + bi] {
+                            return Err(
+                                f"VF-13 coff: debug COFF section `{pname}` byte mismatch at +{bi} (P0-15!)"
+                            )
+                        }
+                        bi += 1
+                    }
+                }
+                if pnrel > 0 {
+                    if p_rel_off <= 0 || p_rel_off + pnrel * 10 > plain_obj.len()
+                        || d_rel_off <= 0 || d_rel_off + dnrel * 10 > dbg_obj.len()
+                    {
+                        return Err(f"VF-13 coff: section `{pname}` relocation table out of bounds")
+                    }
+                    var ri = 0
+                    while ri < pnrel {
+                        let pr = p_rel_off + ri * 10
+                        let dr = d_rel_off + ri * 10
+                        let p_va = plain_obj.read_u32_le(pr) as Int
+                        let d_va = dbg_obj.read_u32_le(dr) as Int
+                        let p_si = plain_obj.read_u32_le(pr + 4) as Int
+                        let d_si = dbg_obj.read_u32_le(dr + 4) as Int
+                        let p_ty = coff_v_u16(plain_obj, pr + 8)
+                        let d_ty = coff_v_u16(dbg_obj, dr + 8)
+                        let p_sn = coff_v_sym_name(plain_obj, p_sym_off, p_nsyms, p_str_off, p_si)?
+                        let d_sn = coff_v_sym_name(dbg_obj, d_sym_off, d_nsyms, d_str_off, d_si)?
+                        if p_va != d_va || p_ty != d_ty || p_sn != d_sn {
+                            return Err(
+                                f"VF-13 coff: debug COFF section `{pname}` reloc#{ri} mismatch: ({d_va}, `{d_sn}`, 0x{d_ty:x}) != plain ({p_va}, `{p_sn}`, 0x{p_ty:x}) (P0-15!)"
+                            )
+                        }
+                        ri += 1
+                    }
+                }
+                found = true
+                break
+            }
+            di += 1
+        }
+        if !found {
+            return Err(
+                f"VF-13 coff: debug COFF dropped section `{pname}` present in plain COFF (P0-15!)"
+            )
+        }
+        pi += 1
+    }
+    Ok(true)
 }
