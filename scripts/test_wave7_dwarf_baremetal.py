@@ -135,6 +135,18 @@ def run_cmd(cmd: list[str]) -> str:
     return p.stdout
 
 
+def disasm_inst_lines(dis_out: str) -> str:
+    """Keep only disassembled instruction lines (`<hex-addr>: ...`), stripping `<path>: file format ...`
+    header lines so random temp directory names (e.g. `/tmp/kova_wave7_*pop*`) can never falsely match."""
+    lines = []
+    for line in dis_out.splitlines():
+        s = line.lstrip()
+        colon = s.find(":")
+        if colon > 0 and all(ch in "0123456789abcdefABCDEF" for ch in s[:colon]):
+            lines.append(s[colon + 1 :])
+    return "\n".join(lines)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--kova", default="kova", help="Path to kova binary")
@@ -207,7 +219,7 @@ def main() -> int:
                 assert tok in ot_m, f"[macho-a64] missing `{tok}` in otool -l:\n{ot_m}"
             for tok in ["(__TEXT,__text_boot)", "(__TEXT,__rodata_vec)", "[no dead strip]", "_boot_entry", "_vectors"]:
                 assert tok in nm_m, f"[macho-a64] missing `{tok}` in nm -m:\n{nm_m}"
-        dis_m = run_cmd(objdump + ["-d", "--section=__text_boot", bm_macho])
+        dis_m = disasm_inst_lines(run_cmd(objdump + ["-d", "--section=__text_boot", bm_macho]))
         assert "nop" in dis_m and "yield" in dis_m and "ret" in dis_m, f"[macho-a64] bad naked disasm:\n{dis_m}"
         assert "stp" not in dis_m and "ldp" not in dis_m, f"[macho-a64] unexpected prologue/epilogue:\n{dis_m}"
         print("  [PASS] Bare-metal Mach-O ARM64 (custom sections, NoDeadStrip, naked nop+yield+ret)")
@@ -224,7 +236,7 @@ def main() -> int:
             for tok in [".text.boot", ".rodata.vec", "boot_entry", "vectors"]:
                 assert tok in ht_e, f"[elf64-a64] missing `{tok}` in llvm-objdump -h -t:\n{ht_e}"
         verify_elf64_gnu_retain(bm_elf_a64, [".text.boot", ".rodata.vec"])
-        dis_e = run_cmd(objdump + ["-d", "--section=.text.boot", bm_elf_a64])
+        dis_e = disasm_inst_lines(run_cmd(objdump + ["-d", "--section=.text.boot", bm_elf_a64]))
         assert "nop" in dis_e and "yield" in dis_e and "ret" in dis_e, f"[elf64-a64] bad naked disasm:\n{dis_e}"
         assert "stp" not in dis_e and "ldp" not in dis_e, f"[elf64-a64] unexpected prologue/epilogue:\n{dis_e}"
         print("  [PASS] Bare-metal ELF64 AArch64 (.text.boot, .rodata.vec, SHF_GNU_RETAIN, naked nop+yield+ret)")
@@ -241,7 +253,7 @@ def main() -> int:
             for tok in [".text.boot", ".rodata.vec", "boot_entry", "vectors"]:
                 assert tok in ht_x, f"[elf64-x64] missing `{tok}` in llvm-objdump -h -t:\n{ht_x}"
         verify_elf64_gnu_retain(bm_elf_x64, [".text.boot", ".rodata.vec"])
-        dis_x = run_cmd(objdump + ["-d", "--section=.text.boot", bm_elf_x64])
+        dis_x = disasm_inst_lines(run_cmd(objdump + ["-d", "--section=.text.boot", bm_elf_x64]))
         assert "nop" in dis_x and "ret" in dis_x, f"[elf64-x64] bad naked disasm:\n{dis_x}"
         assert "push" not in dis_x and "pop" not in dis_x, f"[elf64-x64] unexpected push/pop in naked fn:\n{dis_x}"
         print("  [PASS] Bare-metal ELF64 x86_64 (.text.boot, .rodata.vec, SHF_GNU_RETAIN, naked nop+retq)")

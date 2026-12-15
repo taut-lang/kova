@@ -1,0 +1,1153 @@
+// backend/codegen/asm_abi_verify.taut — Wave 22 Bare-Metal HAL Machine-Code ABI Scanner
+// Reuses Wave 21 `post_ra_abi_verify.taut`, `emit_clobber_verify.taut`, and `emit_clobber_rv64.taut`
+// machine-code decoders to verify hand-written assembly functions (`kova as --verify-abi <arch-abi>`):
+//   - 16-byte stack alignment at every call site AND exact stack balance (`sp_delta == 0`) at every `ret`
+//   - Callee-saved GPR & FPR save/restore symmetry across arbitrary CFG diamonds/loops/early returns:
+//       * `aapcs64`: `x19..x30` + `d8..d15` (`v8..v15`)
+//       * `rv64`   : `ra`, `s0..s11` + `fs0..fs11`
+//       * `win64`  : `rbx`, `rbp`, `rsi`, `rdi`, `r12..r15` + `XMM6..XMM15`
+//       * `sysv64` : `rbx`, `rbp`, `r12..r15`
+//   - Sound fail-closed slot tracking using SP-independent canonical frame offsets (`frame_off = sp + disp`):
+//     restoring from the wrong stack slot or overwriting a saved slot before restore fails closed!
+
+import ir
+import target
+import backend.mir
+
+pub const ASM_ABI_AAPCS64 Int = 1
+pub const ASM_ABI_RV64    Int = 2
+pub const ASM_ABI_WIN64   Int = 3
+pub const ASM_ABI_SYSV64  Int = 4
+
+pub pure fn parse_asm_abi_name(raw Text) Int {
+    match raw {
+        "aapcs64" | "aarch64" | "arm64" | "aapcs64-darwin" => ASM_ABI_AAPCS64
+        "rv64" | "riscv64" | "lp64d" => ASM_ABI_RV64
+        "win64" | "x86_64-win64" | "x64-win64" => ASM_ABI_WIN64
+        "sysv64" | "sysv" | "x86_64-sysv" => ASM_ABI_SYSV64
+        _ => 0
+    }
+}
+
+pub pure fn asm_abi_name(abi_id Int) Text {
+    if abi_id == ASM_ABI_AAPCS64 { "aapcs64" }
+    else if abi_id == ASM_ABI_RV64 { "rv64" }
+    else if abi_id == ASM_ABI_WIN64 { "win64" }
+    else if abi_id == ASM_ABI_SYSV64 { "sysv64" }
+    else { "unknown" }
+}
+
+pure fn abi_callee_gpr_mask(abi_id Int) Int {
+    if abi_id == ASM_ABI_AAPCS64 {
+        0x7ff80000 // x19..x30
+    } else if abi_id == ASM_ABI_RV64 {
+        (1 << 1) | (1 << 8) | (1 << 9) | (0x3ff << 18) // ra, s0, s1, s2..s11
+    } else if abi_id == ASM_ABI_WIN64 {
+        (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (0xf << 12) // rbx, rbp, rsi, rdi, r12..r15
+    } else {
+        (1 << 3) | (1 << 5) | (0xf << 12) // SysV64: rbx, rbp, r12..r15
+    }
+}
+
+pure fn abi_callee_fpr_mask(abi_id Int) Int {
+    if abi_id == ASM_ABI_AAPCS64 {
+        0xff00 // d8..d15 (v8..v15)
+    } else if abi_id == ASM_ABI_RV64 {
+        (1 << 8) | (1 << 9) | (0x3ff << 18) // fs0, fs1, fs2..fs11
+    } else if abi_id == ASM_ABI_WIN64 {
+        0xffc0 // XMM6..XMM15
+    } else {
+        0
+    }
+}
+
+pure fn abi_reg_name(abi_id Int, is_fpr Bool, r Int) Text {
+    if abi_id == ASM_ABI_AAPCS64 {
+        if is_fpr { f"d{r}" } else { f"x{r}" }
+    } else if abi_id == ASM_ABI_RV64 {
+        if is_fpr {
+            if r == 8 { "fs0" } else if r == 9 { "fs1" } else if r >= 18 && r <= 27 { f"fs{r - 16}" }
+            else { f"f{r}" }
+        } else {
+            if r == 1 { "ra" } else if r == 8 { "s0" } else if r == 9 { "s1" }
+            else if r >= 18 && r <= 27 { f"s{r - 16}" } else { f"x{r}" }
+        }
+    } else {
+        if is_fpr {
+            f"xmm{r}"
+        } else {
+            match r {
+                3 => "rbx"
+                5 => "rbp"
+                6 => "rsi"
+                7 => "rdi"
+                _ => f"r{r}"
+            }
+        }
+    }
+}
+
+pure fn abi_first_set_bit(mask Int) Int {
+    var i = 0
+    while i < 32 {
+        if ((mask >> i) & 1) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+// Uniform decoded machine-code step for CFG-based ABI verification
+record AsmAbiStep {
+    next_off        Int
+    sp_delta        Int
+    sp_clobbered    Bool
+    save_after_sp   Bool // true when stack offset is relative to SP *after* applying `sp_delta` (e.g. `push`, `stp pre`)
+    save0_tag       Int  // -1=none; 0..31=GPR; 64..95=FPR
+    save0_off       Int
+    save0_size      Int
+    save1_tag       Int
+    save1_off       Int
+    save1_size      Int
+    load0_tag       Int
+    load0_off       Int
+    load1_tag       Int
+    load1_off       Int
+    clob_slot_off   Int  // if `clob_slot_size > 0`, non-save store overwrites `[sp + clob_slot_off, +size)`
+    clob_slot_size  Int
+    write_gpr       Int
+    write_fpr       Int
+    is_call         Bool
+    is_ret          Bool
+    is_trap_exit    Bool
+    branch_target   Int
+    falls_through   Bool
+    unknown         Bool
+}
+
+pure fn mk_abi_step(next_off Int) AsmAbiStep {
+    AsmAbiStep {
+        next_off = next_off,
+        sp_delta = 0,
+        sp_clobbered = false,
+        save_after_sp = false,
+        save0_tag = -1,
+        save0_off = 0,
+        save0_size = 8,
+        save1_tag = -1,
+        save1_off = 0,
+        save1_size = 8,
+        load0_tag = -1,
+        load0_off = 0,
+        load1_tag = -1,
+        load1_off = 0,
+        clob_slot_off = 0,
+        clob_slot_size = 0,
+        write_gpr = 0,
+        write_fpr = 0,
+        is_call = false,
+        is_ret = false,
+        is_trap_exit = false,
+        branch_target = -1,
+        falls_through = true,
+        unknown = false,
+    }
+}
+
+pure fn abi_sext(val Int, bits Int) Int {
+    let sign = 1 << (bits - 1)
+    let mask = (1 << bits) - 1
+    let v = val & mask
+    if v >= sign { v - (1 << bits) } else { v }
+}
+
+// =========================================================================
+// 1. AArch64 Machine-Code Step Decoder (reuses `decode_a64_inst_gpr`)
+// =========================================================================
+pure fn decode_abi_step_a64(code Bytes, pos Int, fn_end Int) AsmAbiStep {
+    if pos + 4 > fn_end {
+        var u = mk_abi_step(fn_end)
+        u.unknown = true
+        return u
+    }
+    let w = code.read_u32_le(pos) as Int
+    let next = pos + 4
+    let g = decode_a64_inst_gpr(code, pos)
+    if g.unknown {
+        var u = mk_abi_step(next)
+        u.unknown = true
+        return u
+    }
+    var st = mk_abi_step(next)
+    let g_op = (w >> 25) & 15
+    let rd = w & 31
+    let rn = (w >> 5) & 31
+    let rt2 = (w >> 10) & 31
+
+    // Branches & System (`101x`)
+    if (g_op & 0xe) == 0xa {
+        if (w & 0xfffffc1f) == 0xd65f0000 {
+            st.is_ret = true
+            st.falls_through = false
+            return st
+        }
+        if w == 0xd69f03e0 || ((w >> 24) & 255) == 0xd4 && ((w >> 5) & 7) == 0 {
+            // `eret` or `brk` trap
+            if w == 0xd69f03e0 {
+                st.is_trap_exit = true
+                st.falls_through = false
+                return st
+            }
+        }
+        if (w >> 26) == 0x25 {
+            // `bl`
+            st.is_call = true
+            st.write_gpr = 1 << 30
+            return st
+        }
+        if (w >> 26) == 0x05 {
+            // `b label`
+            let rel = abi_sext(w & 0x03ffffff, 26) * 4
+            st.branch_target = pos + rel
+            st.falls_through = false
+            return st
+        }
+        if ((w >> 24) & 255) == 0x54 {
+            // `b.cond label`
+            let rel = abi_sext((w >> 5) & 0x7ffff, 19) * 4
+            st.branch_target = pos + rel
+            return st
+        }
+        if ((w >> 24) & 0x7e) == 0x34 {
+            // `cbz` / `cbnz`
+            let rel = abi_sext((w >> 5) & 0x7ffff, 19) * 4
+            st.branch_target = pos + rel
+            return st
+        }
+        if ((w >> 24) & 0x7e) == 0x36 {
+            // `tbz` / `tbnz`
+            let rel = abi_sext((w >> 5) & 0x3fff, 14) * 4
+            st.branch_target = pos + rel
+            return st
+        }
+        if (w >> 21) == 0x6b1 {
+            // `blr xN`
+            st.is_call = true
+            st.write_gpr = 1 << 30
+            return st
+        }
+        if (w >> 21) == 0x6b0 {
+            // `br xN` (indirect tail/dispatch)
+            st.is_trap_exit = true
+            st.falls_through = false
+            return st
+        }
+        st.write_gpr = g.write_mask
+        return st
+    }
+
+    // Data Processing — Immediate (`100x`): track `sub/add sp, sp, #imm` AND catch dynamic `mov sp, xN`!
+    if (g_op & 0xe) == 0x8 {
+        let op23 = (w >> 23) & 7
+        if (op23 == 2 || op23 == 3) && ((w >> 29) & 1) == 0 && rd == 31 {
+            if rn == 31 {
+                st.sp_delta = g.sp_delta
+            } else {
+                st.sp_clobbered = true
+            }
+            return st
+        }
+        st.write_gpr = g.write_mask
+        return st
+    }
+
+    // Loads and Stores (`x1x0`): handle GPR + FP/SIMD (`d0..d31` / `q0..q31`) pair & single stack ops!
+    if (g_op & 5) == 4 {
+        // Pair `STP` / `LDP` (`x0101x...`)
+        if (w & 0x3a000000) == 0x28000000 {
+            let v_bit = (w >> 26) & 1
+            let l_bit = (w >> 22) & 1
+            let mode = (w >> 23) & 3
+            let opc = (w >> 30) & 3
+            let imm7 = abi_sext((w >> 15) & 127, 7)
+            let scale = if v_bit == 1 { 4 << opc } else if (opc & 2) != 0 { 8 } else { 4 }
+            let disp = imm7 * scale
+            if rn == 31 {
+                if mode == 3 {
+                    st.sp_delta = disp
+                    st.save_after_sp = true
+                } else if mode == 1 {
+                    st.sp_delta = disp
+                    st.save_after_sp = false
+                }
+                let slot_base = if mode == 2 { disp } else { 0 }
+                let full_w = if v_bit == 1 { scale >= 8 } else { scale == 8 }
+                let tag_base = if v_bit == 1 { 64 } else { 0 }
+                if l_bit == 0 {
+                    if full_w {
+                        st.save0_tag = tag_base + rd
+                        st.save0_off = slot_base
+                        st.save0_size = scale
+                        st.save1_tag = tag_base + rt2
+                        st.save1_off = slot_base + scale
+                        st.save1_size = scale
+                    } else {
+                        st.clob_slot_off = slot_base
+                        st.clob_slot_size = scale * 2
+                    }
+                    return st
+                }
+                if full_w {
+                    st.load0_tag = tag_base + rd
+                    st.load0_off = slot_base
+                    st.load1_tag = tag_base + rt2
+                    st.load1_off = slot_base + scale
+                } else if v_bit == 1 {
+                    st.write_fpr = (1 << rd) | (1 << rt2)
+                } else {
+                    st.write_gpr = reg_bit_a64(rd) | reg_bit_a64(rt2)
+                }
+                return st
+            }
+            if v_bit == 1 {
+                if l_bit == 1 { st.write_fpr = (1 << rd) | (1 << rt2) }
+                if mode == 1 || mode == 3 { st.write_gpr = reg_bit_a64(rn) }
+                return st
+            }
+            st.write_gpr = g.write_mask
+            return st
+        }
+        // Single Load / Store
+        let v_bit = (w >> 26) & 1
+        let opc = (w >> 22) & 3
+        let sz = (w >> 30) & 3
+        let is_uoff = (w & 0x3b000000) == 0x39000000
+        let is_imm_wb = (w & 0x3b200400) == 0x38000400
+        if v_bit == 1 {
+            let is_ld = (opc & 1) == 1
+            let is_q = sz == 0 && (opc & 2) == 2
+            let is_d = sz == 3 && (opc & 2) == 0
+            let scale = if is_q { 16 } else if is_d { 8 } else if sz == 2 { 4 } else { 1 }
+            if rn == 31 && is_uoff {
+                let off = ((w >> 10) & 4095) * scale
+                if is_ld {
+                    if is_d || is_q {
+                        st.load0_tag = 64 + rd
+                        st.load0_off = off
+                    } else {
+                        st.write_fpr = 1 << rd
+                    }
+                } else {
+                    if is_d || is_q {
+                        st.save0_tag = 64 + rd
+                        st.save0_off = off
+                        st.save0_size = scale
+                    } else {
+                        st.clob_slot_off = off
+                        st.clob_slot_size = scale
+                    }
+                }
+                return st
+            }
+            if rn == 31 && is_imm_wb {
+                let simm9 = abi_sext((w >> 12) & 511, 9)
+                let is_pre = ((w >> 11) & 1) == 1
+                st.sp_delta = simm9
+                st.save_after_sp = is_pre
+                if is_ld {
+                    if is_d || is_q {
+                        st.load0_tag = 64 + rd
+                        st.load0_off = 0
+                    } else {
+                        st.write_fpr = 1 << rd
+                    }
+                } else if is_d || is_q {
+                    st.save0_tag = 64 + rd
+                    st.save0_off = 0
+                    st.save0_size = scale
+                }
+                return st
+            }
+            if is_ld { st.write_fpr = 1 << rd }
+            st.write_gpr = g.write_mask
+            return st
+        }
+        // GPR single load/store on SP
+        if rn == 31 && is_uoff {
+            let scale = 1 << sz
+            let off = ((w >> 10) & 4095) * scale
+            if sz == 3 && opc == 0 {
+                st.save0_tag = rd
+                st.save0_off = off
+                return st
+            }
+            if sz == 3 && opc == 1 {
+                st.load0_tag = rd
+                st.load0_off = off
+                return st
+            }
+            if opc == 0 {
+                st.clob_slot_off = off
+                st.clob_slot_size = scale
+                return st
+            }
+            st.write_gpr = reg_bit_a64(rd)
+            return st
+        }
+        if rn == 31 && is_imm_wb {
+            let simm9 = abi_sext((w >> 12) & 511, 9)
+            let is_pre = ((w >> 11) & 1) == 1
+            st.sp_delta = simm9
+            st.save_after_sp = is_pre
+            if sz == 3 && opc == 0 {
+                st.save0_tag = rd
+                st.save0_off = 0
+            } else if sz == 3 && opc == 1 {
+                st.load0_tag = rd
+                st.load0_off = 0
+            } else if opc != 0 {
+                st.write_gpr = reg_bit_a64(rd)
+            }
+            return st
+        }
+        st.write_gpr = g.write_mask
+        return st
+    }
+
+    // FP / NEON Data Processing (`x111`)
+    if (g_op & 7) == 7 {
+        st.write_gpr = g.write_mask
+        // Skip writes to FPR when instruction ONLY writes flags (`fcmp`) or GPR (`fmov xD, dN`, `fcvt* xD, dN`, `umov`)
+        let is_fcmp = (w & 0x5f203c00) == 0x1e202000
+        let is_gpr_only = g.write_mask != 0
+        if !is_fcmp && !is_gpr_only {
+            st.write_fpr = 1 << rd
+        }
+        return st
+    }
+
+    st.write_gpr = g.write_mask
+    st
+}
+
+// =========================================================================
+// 2. RISC-V 64 Machine-Code Step Decoder (reuses `decode_rv_inst_gpr`)
+// =========================================================================
+pure fn decode_abi_step_rv64(code Bytes, pos Int, fn_end Int) AsmAbiStep {
+    let g = decode_rv_inst_gpr(code, pos, fn_end, 8)
+    if g.unknown || g.next_off <= pos {
+        var u = mk_abi_step(fn_end)
+        u.unknown = true
+        return u
+    }
+    var st = mk_abi_step(g.next_off)
+    if g.next_off - pos == 2 {
+        // 16-bit RVC instruction
+        let hw = (code[pos] as Int) | ((code[pos + 1] as Int) << 8)
+        let q = hw & 3
+        let f3 = (hw >> 13) & 7
+        if hw == 0x8082 {
+            st.is_ret = true
+            st.falls_through = false
+            return st
+        }
+        if q == 2 && f3 == 7 && g.push_reg0 >= 0 && g.push_slot >= 0 {
+            st.save0_tag = g.push_reg0
+            st.save0_off = g.push_slot * 8
+            return st
+        }
+        if q == 2 && f3 == 3 && g.pop_reg0 >= 0 && g.pop_slot >= 0 {
+            st.load0_tag = g.pop_reg0
+            st.load0_off = g.pop_slot * 8
+            return st
+        }
+        st.sp_delta = g.sp_delta
+        st.write_gpr = g.write_mask
+        return st
+    }
+    let w = code.read_u32_le(pos) as Int
+    let opc = w & 127
+    let rd = (w >> 7) & 31
+    let f3 = (w >> 12) & 7
+    let rs1 = (w >> 15) & 31
+    let rs2 = (w >> 20) & 31
+    let f7 = (w >> 25) & 127
+
+    if opc == 0x67 {
+        let imm12 = abi_sext((w >> 20) & 4095, 12)
+        if rd == 0 && rs1 == 1 && imm12 == 0 {
+            st.is_ret = true
+            st.falls_through = false
+            return st
+        }
+        if rd == 1 {
+            st.is_call = true
+            st.write_gpr = 1 << 1
+            return st
+        }
+        // `jr` / tail-call via `auipc + jalr x0`
+        st.is_trap_exit = true
+        st.falls_through = false
+        return st
+    }
+    if opc == 0x6f {
+        // JAL
+        let b20 = ((w >> 31) & 1) << 20
+        let b10_1 = ((w >> 21) & 1023) << 1
+        let b11 = ((w >> 20) & 1) << 11
+        let b19_12 = ((w >> 12) & 255) << 12
+        let off = abi_sext(b20 | b19_12 | b11 | b10_1, 21)
+        if rd == 1 {
+            st.is_call = true
+            st.write_gpr = 1 << 1
+            return st
+        }
+        st.branch_target = pos + off
+        st.falls_through = false
+        return st
+    }
+    if opc == 0x63 {
+        // Conditional B-type branch
+        let b12 = ((w >> 31) & 1) << 12
+        let b10_5 = ((w >> 25) & 63) << 5
+        let b4_1 = ((w >> 8) & 15) << 1
+        let b11 = ((w >> 7) & 1) << 11
+        let off = abi_sext(b12 | b11 | b10_5 | b4_1, 13)
+        st.branch_target = pos + off
+        return st
+    }
+    if opc == 0x73 && f3 == 0 && (w == 0x10200073 || w == 0x30200073) {
+        // `sret` / `mret`
+        st.is_trap_exit = true
+        st.falls_through = false
+        return st
+    }
+    if opc == 0x23 && rs1 == 2 {
+        // Store to `imm12(sp)`
+        let imm12 = abi_sext((((w >> 25) & 127) << 5) | ((w >> 7) & 31), 12)
+        if f3 == 3 {
+            st.save0_tag = rs2
+            st.save0_off = imm12
+        } else {
+            st.clob_slot_off = imm12
+            st.clob_slot_size = 1 << (f3 & 3)
+        }
+        return st
+    }
+    if opc == 0x03 && rs1 == 2 && f3 == 3 {
+        // `ld rd, imm12(sp)`
+        let imm12 = abi_sext((w >> 20) & 4095, 12)
+        st.load0_tag = rd
+        st.load0_off = imm12
+        return st
+    }
+    if opc == 0x27 && rs1 == 2 {
+        // `fsd` / `fsw` to `imm12(sp)`
+        let imm12 = abi_sext((((w >> 25) & 127) << 5) | ((w >> 7) & 31), 12)
+        if f3 == 3 {
+            st.save0_tag = 64 + rs2
+            st.save0_off = imm12
+        } else {
+            st.clob_slot_off = imm12
+            st.clob_slot_size = 4
+        }
+        return st
+    }
+    if opc == 0x07 {
+        let imm12 = abi_sext((w >> 20) & 4095, 12)
+        if rs1 == 2 && f3 == 3 {
+            st.load0_tag = 64 + rd
+            st.load0_off = imm12
+        } else {
+            st.write_fpr = 1 << rd
+        }
+        return st
+    }
+    if opc == 0x53 {
+        let writes_gpr = f7 == 0x50 || f7 == 0x51 || f7 == 0x52
+            || f7 == 0x60 || f7 == 0x61 || f7 == 0x62
+            || f7 == 0x70 || f7 == 0x71 || f7 == 0x72
+        if writes_gpr {
+            st.write_gpr = reg_bit_rv(rd)
+        } else {
+            st.write_fpr = 1 << rd
+        }
+        return st
+    }
+    if opc == 0x43 || opc == 0x47 || opc == 0x4b || opc == 0x4f {
+        st.write_fpr = 1 << rd
+        return st
+    }
+    if g.sp_delta != 0 {
+        st.sp_delta = g.sp_delta
+        return st
+    }
+    if (g.write_mask & (1 << 2)) != 0 {
+        // Non-imm12 write to `sp` (`mv sp, a1`, `ld sp, ...`)
+        st.sp_clobbered = true
+    }
+    st.write_gpr = g.write_mask
+    st
+}
+
+// =========================================================================
+// 3. x86_64 Machine-Code Step Decoder (reuses `decode_x64_inst_gpr` & `x64_classify_win64_xmm_inst`)
+// =========================================================================
+pure fn decode_abi_step_x64(code Bytes, pos Int, fn_start Int, fn_end Int, fn_name Text) Result[AsmAbiStep, Text] {
+    let g = decode_x64_inst_gpr(code, pos, fn_end)
+    if g.unknown || g.next_off <= pos {
+        return Err(f"verify-abi(x64) @{fn_name}: undecodable instruction at +0x{pos - fn_start:x}")
+    }
+    var st = mk_abi_step(g.next_off)
+    // Parse prefixes + REX to identify stack-frame ops, branches, calls, returns, and `[rsp+disp]` XMM/GPR saves!
+    var p = pos
+    var pfx_f3 = false
+    var pfx_66 = false
+    var pfx_f2 = false
+    var pfx_addr_or_seg = false
+    while p < fn_end {
+        let b = code[p] as Int
+        if b == 0x66 {
+            pfx_66 = true
+            p += 1
+        }
+        else if b == 0xf2 {
+            pfx_f2 = true
+            p += 1
+        }
+        else if b == 0xf3 {
+            pfx_f3 = true
+            p += 1
+        }
+        else if b == 0x64 || b == 0x65 || b == 0x67 {
+            pfx_addr_or_seg = true
+            p += 1
+        }
+        else if b == 0xf0 { p += 1 }
+        else { break }
+    }
+    if p >= fn_end {
+        st.unknown = true
+        return Ok(st)
+    }
+    let first = code[p] as Int
+    // VEX2/VEX3 -> delegate XMM clobber tracking directly to Wave 21 `x64_classify_win64_xmm_inst`!
+    if first == 0xc5 || first == 0xc4 {
+        let empty_slots = List.filled(16, -1i32)
+        let (_, _, _, clob, _) = x64_classify_win64_xmm_inst(
+            code, pos, fn_start, fn_end, empty_slots, false, false, fn_name, "asm"
+        )?
+        st.write_gpr = g.write_mask
+        st.write_fpr = clob
+        return Ok(st)
+    }
+
+    var rex_w = 0
+    var rex_r = 0
+    var rex_x = 0
+    var rex_b = 0
+    if first >= 0x40 && first <= 0x4f {
+        rex_w = (first >> 3) & 1
+        rex_r = (first >> 2) & 1
+        rex_x = (first >> 1) & 1
+        rex_b = first & 1
+        p += 1
+    }
+    if p >= fn_end {
+        st.unknown = true
+        return Ok(st)
+    }
+    let opc = code[p] as Int
+    if opc == 0xc3 {
+        st.is_ret = true
+        st.falls_through = false
+        return Ok(st)
+    }
+    if opc == 0xf4 {
+        st.is_trap_exit = true
+        st.falls_through = false
+        return Ok(st)
+    }
+    if opc == 0xe8 {
+        st.is_call = true
+        return Ok(st)
+    }
+    if opc == 0xe9 && p + 5 <= fn_end {
+        let rel = abi_sext(code.read_u32_le(p + 1) as Int, 32)
+        st.branch_target = g.next_off + rel
+        st.falls_through = false
+        return Ok(st)
+    }
+    if opc == 0xeb && p + 2 <= fn_end {
+        let rel = abi_sext(code[p + 1] as Int, 8)
+        st.branch_target = g.next_off + rel
+        st.falls_through = false
+        return Ok(st)
+    }
+    if opc >= 0x70 && opc <= 0x7f && p + 2 <= fn_end {
+        let rel = abi_sext(code[p + 1] as Int, 8)
+        st.branch_target = g.next_off + rel
+        return Ok(st)
+    }
+    if opc == 0xff && p + 1 < fn_end {
+        let modrm = code[p + 1] as Int
+        let ext = (modrm >> 3) & 7
+        if ext == 2 {
+            st.is_call = true
+            return Ok(st)
+        }
+        if ext == 4 {
+            st.is_trap_exit = true
+            st.falls_through = false
+            return Ok(st)
+        }
+    }
+    // `push r64` / `pop r64`
+    if opc >= 0x50 && opc <= 0x57 {
+        st.sp_delta = -8
+        st.save_after_sp = true
+        st.save0_tag = (rex_b << 3) | (opc - 0x50)
+        st.save0_off = 0
+        return Ok(st)
+    }
+    if opc >= 0x58 && opc <= 0x5f {
+        st.sp_delta = 8
+        st.save_after_sp = false
+        st.load0_tag = (rex_b << 3) | (opc - 0x58)
+        st.load0_off = 0
+        return Ok(st)
+    }
+    // `sub rsp, imm8/imm32` and `add rsp, imm8/imm32`
+    if rex_w == 1 && (opc == 0x83 || opc == 0x81) && p + 1 < fn_end {
+        let modrm = code[p + 1] as Int
+        let mod_b = (modrm >> 6) & 3
+        let ext = (modrm >> 3) & 7
+        let rm = (rex_b << 3) | (modrm & 7)
+        if mod_b == 3 && rm == 4 && (ext == 0 || ext == 5) {
+            let imm = if opc == 0x83 {
+                if p + 2 >= fn_end { return Err(f"verify-abi(x64) @{fn_name}: truncated imm8") }
+                abi_sext(code[p + 2] as Int, 8)
+            } else {
+                if p + 5 >= fn_end { return Err(f"verify-abi(x64) @{fn_name}: truncated imm32") }
+                abi_sext(code.read_u32_le(p + 2) as Int, 32)
+            }
+            st.sp_delta = if ext == 5 { 0 - imm } else { imm }
+            return Ok(st)
+        }
+    }
+    // `mov [rsp + disp], r64` / `mov r64, [rsp + disp]`
+    if rex_w == 1 && !pfx_addr_or_seg && (opc == 0x89 || opc == 0x8b) && p + 2 < fn_end {
+        let (ok_sp, disp) = x64_decode_rsp_mem_disp(code, p + 1, rex_x, rex_b, fn_end)
+        if ok_sp {
+            let reg_f = (rex_r << 3) | (((code[p + 1] as Int) >> 3) & 7)
+            if opc == 0x89 {
+                st.save0_tag = reg_f
+                st.save0_off = disp
+            } else {
+                st.load0_tag = reg_f
+                st.load0_off = disp
+            }
+            return Ok(st)
+        }
+    }
+    // Two-byte `0x0F` opcodes (Jcc rel32, UD2, SSE `movdqu [rsp+disp]` saves/restores, and all SSE writes!)
+    if opc == 0x0f && p + 1 < fn_end {
+        let op2 = code[p + 1] as Int
+        if op2 == 0x0b {
+            st.is_trap_exit = true
+            st.falls_through = false
+            return Ok(st)
+        }
+        if op2 >= 0x80 && op2 <= 0x8f && p + 6 <= fn_end {
+            let rel = abi_sext(code.read_u32_le(p + 2) as Int, 32)
+            st.branch_target = g.next_off + rel
+            return Ok(st)
+        }
+        if pfx_f3 && !pfx_66 && !pfx_f2 && !pfx_addr_or_seg && (op2 == 0x7f || op2 == 0x6f) && p + 3 < fn_end {
+            let modrm = code[p + 2] as Int
+            let mod_b = (modrm >> 6) & 3
+            if mod_b != 3 {
+                let (ok_sp, disp) = x64_decode_rsp_mem_disp(code, p + 2, rex_x, rex_b, fn_end)
+                if ok_sp {
+                    let xmm_r = (rex_r << 3) | ((modrm >> 3) & 7)
+                    if op2 == 0x7f {
+                        st.save0_tag = 64 + xmm_r
+                        st.save0_off = disp
+                        st.save0_size = 16
+                    } else {
+                        st.load0_tag = 64 + xmm_r
+                        st.load0_off = disp
+                    }
+                    return Ok(st)
+                }
+            }
+        }
+        let empty_slots = List.filled(16, -1i32)
+        let (_, _, _, clob, _) = x64_classify_win64_xmm_inst(
+            code, pos, fn_start, fn_end, empty_slots, false, false, fn_name, "asm"
+        )?
+        st.write_gpr = g.write_mask
+        st.write_fpr = clob
+        return Ok(st)
+    }
+
+    if (g.write_mask & (1 << 4)) != 0 {
+        st.sp_clobbered = true
+    }
+    st.write_gpr = g.write_mask
+    Ok(st)
+}
+
+// =========================================================================
+// 4. CFG Worklist Abstract Interpreter for Stack Balance & Callee-Saved Symmetry
+// =========================================================================
+
+record AbiAbsState {
+    visited      Bool
+    sp_delta     Int
+    sp_clobbered Bool
+    dirty_gpr    Int
+    dirty_fpr    Int
+    slot_offs    List[Int]
+    slot_sizes   List[Int]
+    slot_tags    List[Int]
+}
+
+pure fn abi_empty_state() AbiAbsState {
+    AbiAbsState {
+        visited = false,
+        sp_delta = 0,
+        sp_clobbered = false,
+        dirty_gpr = 0,
+        dirty_fpr = 0,
+        slot_offs = [],
+        slot_sizes = [],
+        slot_tags = [],
+    }
+}
+
+pure fn abi_entry_state() AbiAbsState {
+    var s = abi_empty_state()
+    s.visited = true
+    s
+}
+
+pure fn abi_state_clone(s AbiAbsState) AbiAbsState {
+    var offs List[Int] = []
+    var szs List[Int] = []
+    var tags List[Int] = []
+    var i = 0
+    while i < len(s.slot_offs) {
+        offs.push(s.slot_offs[i])
+        szs.push(s.slot_sizes[i])
+        tags.push(s.slot_tags[i])
+        i += 1
+    }
+    AbiAbsState {
+        visited = s.visited,
+        sp_delta = s.sp_delta,
+        sp_clobbered = s.sp_clobbered,
+        dirty_gpr = s.dirty_gpr,
+        dirty_fpr = s.dirty_fpr,
+        slot_offs = offs,
+        slot_sizes = szs,
+        slot_tags = tags,
+    }
+}
+
+pure fn abi_slots_find(s AbiAbsState, off Int) Int {
+    var i = 0
+    while i < len(s.slot_offs) {
+        if s.slot_offs[i] == off { return i }
+        i += 1
+    }
+    -1
+}
+
+pure fn abi_slots_remove_range(inout s AbiAbsState, lo Int, hi Int) {
+    var new_offs List[Int] = []
+    var new_szs List[Int] = []
+    var new_tags List[Int] = []
+    var i = 0
+    while i < len(s.slot_offs) {
+        let o = s.slot_offs[i]
+        let sz = s.slot_sizes[i]
+        if o + sz <= lo || o >= hi {
+            new_offs.push(o)
+            new_szs.push(sz)
+            new_tags.push(s.slot_tags[i])
+        }
+        i += 1
+    }
+    s.slot_offs = new_offs
+    s.slot_sizes = new_szs
+    s.slot_tags = new_tags
+}
+
+pure fn abi_slots_record_save(
+    inout s AbiAbsState,
+    frame_off Int,
+    slot_sz Int,
+    tag Int,
+    callee_gpr Int,
+    callee_fpr Int
+) {
+    let sz = if slot_sz > 0 { slot_sz } else { 8 }
+    abi_slots_remove_range(s, frame_off, frame_off + sz)
+    let is_fpr = tag >= 64
+    let r = if is_fpr { tag - 64 } else { tag }
+    let bit = if r >= 0 && r < 32 { 1 << r } else { 0 }
+    let is_callee = if is_fpr { (callee_fpr & bit) != 0 } else { (callee_gpr & bit) != 0 }
+    let is_clean = if is_fpr { (s.dirty_fpr & bit) == 0 } else { (s.dirty_gpr & bit) == 0 }
+    if is_callee && is_clean {
+        s.slot_offs.push(frame_off)
+        s.slot_sizes.push(sz)
+        s.slot_tags.push(tag)
+    }
+}
+
+pure fn abi_slots_apply_load(inout s AbiAbsState, frame_off Int, tag Int, callee_gpr Int, callee_fpr Int) {
+    let is_fpr = tag >= 64
+    let r = if is_fpr { tag - 64 } else { tag }
+    let bit = if r >= 0 && r < 32 { 1 << r } else { 0 }
+    let is_callee = if is_fpr { (callee_fpr & bit) != 0 } else { (callee_gpr & bit) != 0 }
+    if !is_callee { return }
+    let idx = abi_slots_find(s, frame_off)
+    if idx >= 0 && s.slot_tags[idx] == tag {
+        if is_fpr {
+            s.dirty_fpr = s.dirty_fpr & (~bit)
+        } else {
+            s.dirty_gpr = s.dirty_gpr & (~bit)
+        }
+    } else {
+        if is_fpr {
+            s.dirty_fpr = s.dirty_fpr | bit
+        } else {
+            s.dirty_gpr = s.dirty_gpr | bit
+        }
+    }
+}
+
+// Merge incoming state `inc` into existing visited state `cur`. Returns `changed` (Err on SP-delta conflict).
+pure fn abi_merge_state(
+    inout cur AbiAbsState,
+    inc AbiAbsState,
+    abi_id Int,
+    fn_name Text,
+    rel_pc Int
+) Result[Bool, Text] {
+    if !cur.visited {
+        cur = abi_state_clone(inc)
+        cur.visited = true
+        return Ok(true)
+    }
+    if cur.sp_delta != inc.sp_delta {
+        return Err(
+            f"verify-abi({asm_abi_name(abi_id)}) @{fn_name}: inconsistent SP delta at +0x{rel_pc:x} ({cur.sp_delta} vs {inc.sp_delta})"
+        )
+    }
+    let new_clob = cur.sp_clobbered || inc.sp_clobbered
+    let new_dg = cur.dirty_gpr | inc.dirty_gpr
+    let new_df = cur.dirty_fpr | inc.dirty_fpr
+    var inter_offs List[Int] = []
+    var inter_szs List[Int] = []
+    var inter_tags List[Int] = []
+    var i = 0
+    while i < len(cur.slot_offs) {
+        let o = cur.slot_offs[i]
+        let t = cur.slot_tags[i]
+        let j = abi_slots_find(inc, o)
+        if j >= 0 && inc.slot_tags[j] == t {
+            inter_offs.push(o)
+            inter_szs.push(cur.slot_sizes[i])
+            inter_tags.push(t)
+        }
+        i += 1
+    }
+    let changed = new_clob != cur.sp_clobbered || new_dg != cur.dirty_gpr || new_df != cur.dirty_fpr
+        || len(inter_offs) != len(cur.slot_offs)
+    cur.sp_clobbered = new_clob
+    cur.dirty_gpr = new_dg
+    cur.dirty_fpr = new_df
+    cur.slot_offs = inter_offs
+    cur.slot_sizes = inter_szs
+    cur.slot_tags = inter_tags
+    Ok(changed)
+}
+
+pure fn abi_check_call_align(abi_id Int, sp_delta Int) Bool {
+    if abi_id == ASM_ABI_WIN64 || abi_id == ASM_ABI_SYSV64 {
+        (sp_delta & 15) == 8
+    } else {
+        (sp_delta & 15) == 0
+    }
+}
+
+pure fn abi_find_visited_pc(pcs List[Int], target_pc Int) Int {
+    var i = 0
+    while i < len(pcs) {
+        if pcs[i] == target_pc { return i }
+        i += 1
+    }
+    -1
+}
+
+// Reachability-driven CFG worklist ABI scanner for a single assembled function slice `[fn_start, fn_end)`.
+pub pure fn verify_asm_func_abi(
+    code Bytes,
+    fn_start Int,
+    fn_end Int,
+    abi_id Int,
+    fn_name Text,
+    require_ret Bool
+) Result[Bool, Text] {
+    if fn_start < 0 || fn_end > code.len() || fn_start >= fn_end {
+        return Ok(true)
+    }
+    let aname = asm_abi_name(abi_id)
+    let callee_gpr = abi_callee_gpr_mask(abi_id)
+    let callee_fpr = abi_callee_fpr_mask(abi_id)
+
+    var pcs List[Int] = [fn_start]
+    var states List[AbiAbsState] = [abi_entry_state()]
+    var work List[Int] = [0]
+    var saw_ret = false
+    var saw_trap_exit = false
+    var iter = 0
+    let max_iters = ((fn_end - fn_start) + 1) * 8 + 128
+
+    while len(work) > 0 {
+        iter += 1
+        if iter > max_iters {
+            return Err(f"verify-abi({aname}) @{fn_name}: CFG abstract scan exceeded iteration cap")
+        }
+        let idx = work[len(work) - 1]
+        discard work.pop()
+        let pos = pcs[idx]
+        let rel_pc = pos - fn_start
+        let st = if abi_id == ASM_ABI_AAPCS64 {
+            decode_abi_step_a64(code, pos, fn_end)
+        } else if abi_id == ASM_ABI_RV64 {
+            decode_abi_step_rv64(code, pos, fn_end)
+        } else {
+            decode_abi_step_x64(code, pos, fn_start, fn_end, fn_name)?
+        }
+        if st.unknown || st.next_off <= pos {
+            return Err(f"verify-abi({aname}) @{fn_name}: undecodable machine instruction at +0x{rel_pc:x}")
+        }
+        var cur = abi_state_clone(states[idx])
+
+        if st.is_call {
+            if cur.sp_clobbered || !abi_check_call_align(abi_id, cur.sp_delta) {
+                return Err(
+                    f"verify-abi({aname}) @{fn_name}: 16-byte stack alignment violated at call +0x{rel_pc:x} (sp_delta={cur.sp_delta})"
+                )
+            }
+        }
+
+        let old_sp = cur.sp_delta
+        let new_sp = old_sp + st.sp_delta
+        let ref_sp = if st.save_after_sp { new_sp } else { old_sp }
+        if st.sp_clobbered { cur.sp_clobbered = true }
+
+        if st.save0_tag >= 0 {
+            abi_slots_record_save(cur, ref_sp + st.save0_off, st.save0_size, st.save0_tag, callee_gpr, callee_fpr)
+        }
+        if st.save1_tag >= 0 {
+            abi_slots_record_save(cur, ref_sp + st.save1_off, st.save1_size, st.save1_tag, callee_gpr, callee_fpr)
+        }
+        if st.clob_slot_size > 0 {
+            abi_slots_remove_range(cur, ref_sp + st.clob_slot_off, ref_sp + st.clob_slot_off + st.clob_slot_size)
+        }
+        if st.load0_tag >= 0 {
+            abi_slots_apply_load(cur, ref_sp + st.load0_off, st.load0_tag, callee_gpr, callee_fpr)
+        }
+        if st.load1_tag >= 0 {
+            abi_slots_apply_load(cur, ref_sp + st.load1_off, st.load1_tag, callee_gpr, callee_fpr)
+        }
+
+        cur.dirty_gpr = cur.dirty_gpr | (st.write_gpr & callee_gpr)
+        cur.dirty_fpr = cur.dirty_fpr | (st.write_fpr & callee_fpr)
+        cur.sp_delta = new_sp
+
+        if st.is_ret {
+            saw_ret = true
+            if cur.sp_clobbered || cur.sp_delta != 0 {
+                return Err(
+                    f"verify-abi({aname}) @{fn_name}: unbalanced stack at ret +0x{rel_pc:x} (sp_delta={cur.sp_delta}, expected 0)"
+                )
+            }
+            if cur.dirty_gpr != 0 {
+                let r = abi_first_set_bit(cur.dirty_gpr)
+                let rn = abi_reg_name(abi_id, false, r)
+                return Err(
+                    f"verify-abi({aname}) @{fn_name}: callee-saved GPR `{rn}` clobbered without symmetric save/restore before ret +0x{rel_pc:x}"
+                )
+            }
+            if cur.dirty_fpr != 0 {
+                let r = abi_first_set_bit(cur.dirty_fpr)
+                let rn = abi_reg_name(abi_id, true, r)
+                return Err(
+                    f"verify-abi({aname}) @{fn_name}: callee-saved FPR `{rn}` clobbered without symmetric save/restore before ret +0x{rel_pc:x}"
+                )
+            }
+            continue
+        }
+        if st.is_trap_exit {
+            saw_trap_exit = true
+            continue
+        }
+
+        if st.branch_target >= 0 {
+            if st.branch_target >= fn_start && st.branch_target < fn_end {
+                var tidx = abi_find_visited_pc(pcs, st.branch_target)
+                if tidx < 0 {
+                    tidx = len(pcs)
+                    pcs.push(st.branch_target)
+                    states.push(abi_empty_state())
+                }
+                var tstate = states[tidx]
+                let ch = abi_merge_state(tstate, cur, abi_id, fn_name, st.branch_target - fn_start)?
+                states[tidx] = tstate
+                if ch { work.push(tidx) }
+            } else if !st.falls_through && require_ret {
+                if cur.sp_clobbered || cur.sp_delta != 0 {
+                    return Err(
+                        f"verify-abi({aname}) @{fn_name}: unbalanced stack at tail-branch +0x{rel_pc:x} (sp_delta={cur.sp_delta})"
+                    )
+                }
+                if cur.dirty_gpr != 0 {
+                    let r = abi_first_set_bit(cur.dirty_gpr)
+                    let rn = abi_reg_name(abi_id, false, r)
+                    return Err(
+                        f"verify-abi({aname}) @{fn_name}: callee-saved GPR `{rn}` un-restored before tail-branch +0x{rel_pc:x}"
+                    )
+                }
+                if cur.dirty_fpr != 0 {
+                    let r = abi_first_set_bit(cur.dirty_fpr)
+                    let rn = abi_reg_name(abi_id, true, r)
+                    return Err(
+                        f"verify-abi({aname}) @{fn_name}: callee-saved FPR `{rn}` un-restored before tail-branch +0x{rel_pc:x}"
+                    )
+                }
+            }
+        }
+
+        if st.falls_through && st.next_off < fn_end {
+            var nidx = abi_find_visited_pc(pcs, st.next_off)
+            if nidx < 0 {
+                nidx = len(pcs)
+                pcs.push(st.next_off)
+                states.push(abi_empty_state())
+            }
+            var nstate = states[nidx]
+            let ch = abi_merge_state(nstate, cur, abi_id, fn_name, st.next_off - fn_start)?
+            states[nidx] = nstate
+            if ch { work.push(nidx) }
+        }
+    }
+
+    if require_ret && !saw_ret && !saw_trap_exit {
+        return Err(f"verify-abi({aname}) @{fn_name}: function has no reachable return or trap exit")
+    }
+    Ok(true)
+}
