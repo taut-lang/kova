@@ -973,6 +973,127 @@ def build_a64_obligations() -> List[Tuple[str, str, bool]]:
 """
     obs.append(("w19_dom_u64_lt_exact_bvult_64", smt_w19_u64, False))
 
+    # 27. Wave 20 (P12a): Post-RA AArch64 `A64SpillCache` same-reg reload elision & `mov rd, hit_r` forwarding
+    #     Proves exact equivalence to reloading `[sp + slot]` across ALL `r_d, r_hit, r_q in 0..=28` & 64-bit memory!
+    smt_w20_sp = f"""(set-logic QF_ABV)
+(declare-const regs  {REG5})
+(declare-const mem   {MEM8})
+(declare-const sp    (_ BitVec 64))
+(declare-const off   (_ BitVec 64))
+(declare-const r_d   (_ BitVec 5))
+(declare-const r_hit (_ BitVec 5))
+(declare-const r_q   (_ BitVec 5))
+(assert (bvule r_d   (_ bv28 5)))
+(assert (bvule r_hit (_ bv28 5)))
+{bind("addr",   "(_ BitVec 64)", "(bvadd sp off)")}
+{bind("slot_v", "(_ BitVec 64)", load_le("mem", "addr", 8))}
+(assert (= {r_get("regs", "r_hit")} slot_v))
+{bind("r_orig", REG5, r_set("regs", "r_d", "slot_v"))}
+{bind("r_opt",  REG5, f"(ite (= r_hit r_d) regs {r_set('regs', 'r_d', r_get('regs', 'r_hit'))})")}
+(assert (distinct {r_get("r_orig", "r_q")} {r_get("r_opt", "r_q")}))
+(check-sat)
+"""
+    obs.append(("w20_a64_spill_cache_elide_and_mov_fwd", smt_w20_sp, False))
+
+    # 28. Wave 20 (P14a): `M_LSHR_IMM #31/#63` + `M_BR_NZ`/`M_CMP_IMM_BR(#0, EQ|NE)` -> `tbz`/`tbnz #31/#63`
+    for is32 in (True, False):
+        bit_k = 31 if is32 else 63
+        sh_expr = (
+            zext32(f"((_ zero_extend 32) (bvlshr ((_ extract 31 0) xn) (_ bv31 32)))")
+            if is32
+            else "(bvlshr xn (_ bv63 64))"
+        )
+        smt_lshr_tbz = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_d  (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(assert (distinct r_d (_ bv31 5)))
+(assert (distinct r_n (_ bv31 5)))
+(assert (distinct r_q r_d))
+{bind("xn",     "(_ BitVec 64)", r_get("regs", "r_n"))}
+{bind("res",    "(_ BitVec 64)", sh_expr)}
+{bind("r_orig", REG5, r_set("regs", "r_d", "res"))}
+{bind("br_o32", "Bool", f"(= ((_ extract 31 0) {r_get('r_orig', 'r_d')}) (_ bv0 32))")}
+{bind("br_o64", "Bool", f"(= {r_get('r_orig', 'r_d')} {bv(0)})")}
+{bind("br_opt", "Bool", f"(= ((_ extract {bit_k} {bit_k}) xn) (_ bv0 1))")}
+(assert (or (distinct br_o32 br_opt) (distinct br_o64 br_opt) (distinct {r_get("r_orig", "r_q")} {r_get("regs", "r_q")})))
+(check-sat)
+"""
+        obs.append((f"w20_a64_tbz_lshr_sign_i{'32' if is32 else '64'}", smt_lshr_tbz, False))
+
+    # 29. Wave 20 (Bonus): AArch64 `cmn wN/xN, #k` (`adds wzr/xzr, rn, #k`, `k in 1..2047`) matches
+    #     `cmp rn, #(-k)` across ALL 10 integer predicates (eq/ne/slt/sle/sgt/sge/ult/ule/ugt/uge) in 32b & 64b!
+    for bits in (32, 64):
+        smt_cmn = f"""(set-logic QF_BV)
+(declare-const x (_ BitVec {bits}))
+(declare-const k (_ BitVec {bits}))
+(assert (bvuge k (_ bv1 {bits})))
+(assert (bvule k (_ bv2047 {bits})))
+(define-fun nk  () (_ BitVec {bits}) (bvneg k))
+(define-fun res () (_ BitVec {bits}) (bvadd x k))
+(define-fun N () Bool (bvslt res (_ bv0 {bits})))
+(define-fun Z () Bool (= res (_ bv0 {bits})))
+(define-fun C () Bool (bvult res x))
+(define-fun V () Bool (and (= (bvslt x (_ bv0 {bits})) (bvslt k (_ bv0 {bits})))
+                           (distinct (bvslt res (_ bv0 {bits})) (bvslt x (_ bv0 {bits})))))
+(assert (or
+  (distinct Z (= x nk))
+  (distinct (not Z) (distinct x nk))
+  (distinct (distinct N V) (bvslt x nk))
+  (distinct (or Z (distinct N V)) (bvsle x nk))
+  (distinct (and (not Z) (= N V)) (bvsgt x nk))
+  (distinct (= N V) (bvsge x nk))
+  (distinct (not C) (bvult x nk))
+  (distinct (or (not C) Z) (bvule x nk))
+  (distinct (and C (not Z)) (bvugt x nk))
+  (distinct C (bvuge x nk))))
+(check-sat)
+"""
+        obs.append((f"w20_a64_cmn_neg_imm_all10_i{bits}", smt_cmn, False))
+
+    # 30. Wave 20 (P12b / P0.3): Poison-aware `select.i1` -> `and.i1` / `or.i1` equivalence (4 forms)
+    # Soundness holds iff `px => pc` (`(or (not px) pc)`): either `x` is non-poison (`ae_val_is_non_poison`)
+    # OR `poison(x)` already implies `poison(c)` (`ae_poison_implied_by`)!
+    smt_sel1 = """(set-logic QF_BV)
+(declare-const c (_ BitVec 1))
+(declare-const x (_ BitVec 1))
+(declare-const pc Bool)
+(declare-const px Bool)
+(assert (or (not px) pc))
+(define-fun s_and0_v () (_ BitVec 1) (ite (= c (_ bv1 1)) x (_ bv0 1)))
+(define-fun s_and0_p () Bool (or pc (ite (= c (_ bv1 1)) px false)))
+(define-fun s_andc_v () (_ BitVec 1) (ite (= c (_ bv1 1)) x c))
+(define-fun s_andc_p () Bool (or pc (ite (= c (_ bv1 1)) px pc)))
+(define-fun s_or1_v  () (_ BitVec 1) (ite (= c (_ bv1 1)) (_ bv1 1) x))
+(define-fun s_or1_p  () Bool (or pc (ite (= c (_ bv1 1)) false px)))
+(define-fun s_orc_v  () (_ BitVec 1) (ite (= c (_ bv1 1)) c x))
+(define-fun s_orc_p  () Bool (or pc (ite (= c (_ bv1 1)) pc px)))
+(define-fun logic_p  () Bool (or pc px))
+(assert (or
+  (distinct s_and0_v (bvand c x)) (distinct s_and0_p logic_p)
+  (distinct s_andc_v (bvand c x)) (distinct s_andc_p logic_p)
+  (distinct s_or1_v  (bvor  c x)) (distinct s_or1_p  logic_p)
+  (distinct s_orc_v  (bvor  c x)) (distinct s_orc_p  logic_p)))
+(check-sat)
+"""
+    obs.append(("w20_select_i1_nonpoison_and_or_bool", smt_sel1, False))
+
+    # 31. Wave 20 (P1.1): Narrow integer `ptr_add` offset truncation + sign-extension (`i8`/`i16`/`i32`)
+    #     AND `i8 100 + i8 100` combined in `i64` (`+200`, distinct from wrapped `sext8(200) == -56`)!
+    smt_narrow_off = """(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(define-fun c_raw () (_ BitVec 64) (_ bv255 64))
+(define-fun d_i8  () (_ BitVec 64) ((_ sign_extend 56) ((_ extract 7 0) c_raw)))
+(define-fun p_orig () (_ BitVec 64) (bvadd (bvadd base (_ bv1 64)) d_i8))
+(define-fun c100  () (_ BitVec 64) ((_ sign_extend 56) ((_ extract 7 0) (_ bv100 64))))
+(define-fun p_200_orig () (_ BitVec 64) (bvadd (bvadd base c100) c100))
+(define-fun p_200_opt  () (_ BitVec 64) (bvadd base (_ bv200 64)))
+(assert (or (distinct p_orig base) (distinct p_200_orig p_200_opt)))
+(check-sat)
+"""
+    obs.append(("w20_narrow_i8_ptr_add_sext_exact", smt_narrow_off, False))
+
     return obs
 
 
@@ -1492,6 +1613,81 @@ def build_negative_controls() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """
     negs.append(("neg_ctrl_w19_zero_cmp_br_missing_swap_pred", smt_n24, True))
+
+    # N25 (Wave 20 P12a): Stale `A64SpillCache` hit after `M_SPILL` overwrites the same stack slot MUST be refuted!
+    smt_n25 = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem  {MEM8})
+(declare-const sp   (_ BitVec 64))
+(declare-const off  (_ BitVec 64))
+(declare-const v_new (_ BitVec 64))
+{bind("addr",   "(_ BitVec 64)", "(bvadd sp off)")}
+{bind("v_old",  "(_ BitVec 64)", load_le("mem", "addr", 8))}
+{bind("r1",     REG5, r_set("regs", "(_ bv9 5)", "v_old"))}
+{bind("m_new",  MEM8, store_le("mem", "addr", "v_new", 8))}
+{bind("r_orig", REG5, r_set("r1", "(_ bv0 5)", load_le("m_new", "addr", 8)))}
+{bind("r_bug",  REG5, r_set("r1", "(_ bv0 5)", r_get("r1", "(_ bv9 5)")))}
+(assert (distinct {r_get("r_orig", "(_ bv0 5)")} {r_get("r_bug", "(_ bv0 5)")}))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w20_spill_cache_stale_after_respill", smt_n25, True))
+
+    # N26 (Wave 20 Bonus): `cmn x, #0` (`adds xzr, x, #0`, C=0) != `cmp x, #0` (`subs xzr, x, #0`, C=1) for unsigned UGE!
+    smt_n26 = """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun res () (_ BitVec 64) (bvadd x (_ bv0 64)))
+(define-fun C_cmn () Bool (bvult res x))
+(assert (distinct C_cmn (bvuge x (_ bv0 64))))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w20_cmn_zero_imm_unsound_unsigned", smt_n26, True))
+
+    # N27 (Wave 20 P14a): `lshr #30` + `cbz` != `tbz #30` (bit 31 could be set while bit 30 is 0)!
+    smt_n27 = """(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(assert (distinct (= (bvlshr x (_ bv30 32)) (_ bv0 32)) (= ((_ extract 30 30) x) (_ bv0 1))))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w20_tbz_lshr_non_sign_shift_30", smt_n27, True))
+
+    # N28 (Wave 20 P0.3): Unconditional `select.i1(c, true, x) -> or.i1(c, x)` is UNSOUND when `x` may be poison!
+    smt_n28 = """(set-logic QF_BV)
+(declare-const c (_ BitVec 1))
+(declare-const pc Bool)
+(declare-const px Bool)
+(define-fun sel_p () Bool (or pc (ite (= c (_ bv1 1)) false px)))
+(define-fun or_p  () Bool (or pc px))
+(assert (and (not pc) (distinct sel_p or_p)))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w20_select_i1_poison_to_or", smt_n28, True))
+
+    # N29 (Wave 20 P0.1): `M_SPILL x9, S; M_SYM_ADDR x9, @g; M_RELOAD x0, S` MUST invalidate x9!
+    smt_n29 = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem  {MEM8})
+(declare-const sp   (_ BitVec 64))
+(declare-const off  (_ BitVec 64))
+(declare-const sym_g (_ BitVec 64))
+{bind("addr",   "(_ BitVec 64)", "(bvadd sp off)")}
+{bind("m1",     MEM8, store_le("mem", "addr", r_get("regs", "(_ bv9 5)"), 8))}
+{bind("r_sym",  REG5, r_set("regs", "(_ bv9 5)", "sym_g"))}
+{bind("r_orig", REG5, r_set("r_sym", "(_ bv0 5)", load_le("m1", "addr", 8)))}
+{bind("r_bug",  REG5, r_set("r_sym", "(_ bv0 5)", r_get("r_sym", "(_ bv9 5)")))}
+(assert (distinct {r_get("r_orig", "(_ bv0 5)")} {r_get("r_bug", "(_ bv0 5)")}))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w20_spill_cache_stale_after_sym_addr", smt_n29, True))
+
+    # N30 (Wave 20 P1.1): Treating `const.i8 255` as `+255` instead of sign-extended `-1` in `ptr_add` is UNSOUND!
+    smt_n30 = """(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(define-fun p_sext () (_ BitVec 64) (bvadd (bvadd base (_ bv1 64)) ((_ sign_extend 56) ((_ extract 7 0) (_ bv255 64)))))
+(define-fun p_raw  () (_ BitVec 64) (bvadd (bvadd base (_ bv1 64)) (_ bv255 64)))
+(assert (distinct p_sext p_raw))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w20_narrow_i8_offset_unsignext", smt_n30, True))
 
     return negs
 

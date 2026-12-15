@@ -59,19 +59,138 @@ STANDALONE_LEAN_MODULES = [
     ),
 ]
 
-ALLOWED_AXIOMS = {
-    "propext",
-    "Classical.choice",
-    "Quot.sound",
-    "Lean.ofReduceBool",
-    "Lean.trustCompiler",
-}
-
 STANDARD_AXIOMS_ONLY = {
     "propext",
     "Classical.choice",
     "Quot.sound",
 }
+
+# VF-10 / 02-kova P2-05: Strictly forbid `Lean.ofReduceBool` and `Lean.trustCompiler`
+# across ALL Kova Lean 4 proofs (both exported Taut proofs and standalone Lean 4 files).
+ALLOWED_AXIOMS = frozenset(STANDARD_AXIOMS_ONLY)
+DISALLOWED_COMPILER_AXIOMS = frozenset({"Lean.ofReduceBool", "Lean.trustCompiler", "sorryAx"})
+
+_NO_AXIOMS_RE = re.compile(r"^'([^']+)' does not depend on any axioms\s*$")
+_HAS_AXIOMS_START_RE = re.compile(r"^'([^']+)' depends on axioms:\s*\[(.*)$")
+
+
+def parse_and_audit_axiom_output(
+    stdout: str,
+    expected_full_names: list[str],
+    allowed: set[str] | frozenset[str],
+    context_label: str,
+) -> int:
+    """Strictly parse Lean 4 `#print axioms` output (including multi-line `[...]` lists)
+    and assert exact 1:1 unique theorem-identity coverage with 0 disallowed axioms."""
+    if len(expected_full_names) != len(set(expected_full_names)):
+        dups = sorted({n for n in expected_full_names if expected_full_names.count(n) > 1})
+        raise RuntimeError(f"{context_label}: duplicate theorem names in expected manifest: {dups[:5]}")
+    expected_set = set(expected_full_names)
+    seen: set[str] = set()
+
+    lines = stdout.splitlines()
+    i = 0
+    while i < len(lines):
+        raw_line = lines[i]
+        line = raw_line.strip()
+        i += 1
+        if not line:
+            continue
+        m_none = _NO_AXIOMS_RE.match(line)
+        if m_none:
+            tname = m_none.group(1)
+            if tname in seen:
+                raise RuntimeError(f"{context_label}: duplicate #print axioms entry for '{tname}'")
+            seen.add(tname)
+            continue
+        m_start = _HAS_AXIOMS_START_RE.match(line)
+        if not m_start:
+            raise RuntimeError(f"{context_label}: unexpected/malformed #print axioms line: {raw_line!r}")
+        tname = m_start.group(1)
+        rest = m_start.group(2)
+        body_chunks = [rest]
+        while "]" not in body_chunks[-1]:
+            if i >= len(lines):
+                raise RuntimeError(f"{context_label}: unclosed axiom list for theorem '{tname}'")
+            body_chunks.append(lines[i])
+            i += 1
+        joined = "\n".join(body_chunks)
+        close_idx = joined.find("]")
+        trailing = joined[close_idx + 1 :].strip()
+        if trailing:
+            raise RuntimeError(
+                f"{context_label}: unexpected trailing text after axiom list for '{tname}': {trailing!r}"
+            )
+        ax_body = joined[:close_idx]
+        if tname in seen:
+            raise RuntimeError(f"{context_label}: duplicate #print axioms entry for '{tname}'")
+        seen.add(tname)
+        axs = [a.strip() for a in ax_body.split(",") if a.strip()]
+        if not axs:
+            raise RuntimeError(f"{context_label}: empty axiom list for '{tname}'")
+        bad = [a for a in axs if a not in allowed]
+        if bad:
+            raise RuntimeError(f"{context_label}: theorem '{tname}' uses disallowed axiom(s): {bad}")
+
+    if seen != expected_set:
+        missing = sorted(expected_set - seen)
+        extra = sorted(seen - expected_set)
+        raise RuntimeError(
+            f"{context_label}: #print axioms theorem-set mismatch "
+            f"(seen={len(seen)}, expected={len(expected_set)}, "
+            f"missing={missing[:5]}, extra={extra[:5]})"
+        )
+    return len(seen)
+
+
+def run_auditor_negative_controls() -> None:
+    """Fail-closed self-test proving the axiom auditor catches compiler axioms,
+    multi-line `sorryAx`, malformed output, and duplicate/missing theorem identities."""
+    cases = [
+        (
+            "reject_trustCompiler",
+            "'M.t1' depends on axioms: [propext, Lean.trustCompiler]\n",
+            ["M.t1"],
+        ),
+        (
+            "reject_ofReduceBool",
+            "'M.t1' depends on axioms: [propext, Lean.ofReduceBool]\n",
+            ["M.t1"],
+        ),
+        (
+            "reject_multiline_sorryAx",
+            "'M.t1' depends on axioms: [propext,\n  Classical.choice,\n  sorryAx]\n",
+            ["M.t1"],
+        ),
+        (
+            "reject_duplicate_hiding_missing",
+            "'M.t1' does not depend on any axioms\n'M.t1' does not depend on any axioms\n",
+            ["M.t1", "M.t2"],
+        ),
+        (
+            "reject_unclosed_bracket",
+            "'M.t1' depends on axioms: [propext, sorryAx\n",
+            ["M.t1"],
+        ),
+    ]
+    for label, sample_out, expected in cases:
+        caught = False
+        try:
+            parse_and_audit_axiom_output(sample_out, expected, ALLOWED_AXIOMS, f"neg_ctrl:{label}")
+        except RuntimeError:
+            caught = True
+        if not caught:
+            raise RuntimeError(f"FAIL negative control `{label}`: auditor did NOT fail closed!")
+    # Positive multi-line standard-axioms control MUST pass:
+    n_ok = parse_and_audit_axiom_output(
+        "'M.t1' depends on axioms: [propext,\n  Classical.choice,\n  Quot.sound]\n"
+        "'M.t2' does not depend on any axioms\n",
+        ["M.t1", "M.t2"],
+        ALLOWED_AXIOMS,
+        "pos_ctrl:multiline_std",
+    )
+    if n_ok != 2:
+        raise RuntimeError(f"FAIL positive control: expected 2 checked theorems, got {n_ok}")
 
 
 def audit_axioms(
@@ -80,14 +199,22 @@ def audit_axioms(
     out_dir: str,
     module_name: str,
     theorems: list[str],
-    allowed_axioms: set[str] | None = None,
+    allowed_axioms: set[str] | frozenset[str] | None = None,
 ) -> int:
     allowed = allowed_axioms if allowed_axioms is not None else ALLOWED_AXIOMS
+    forbidden_in_allowed = DISALLOWED_COMPILER_AXIOMS.intersection(allowed)
+    if forbidden_in_allowed:
+        raise RuntimeError(f"disallowed compiler/sorry axioms present in allowlist: {sorted(forbidden_in_allowed)}")
+    if len(theorems) != len(set(theorems)):
+        dups = sorted({t for t in theorems if theorems.count(t) > 1})
+        raise RuntimeError(f"duplicate theorem entries in manifest for {spec_path}: {dups[:5]}")
     src = open(spec_path, "r", encoding="utf-8").read()
     no_block_comments = re.sub(r"/-.*?-/", "", src, flags=re.S)
     code_only = "\n".join(re.sub(r"--.*$", "", line) for line in no_block_comments.splitlines())
     if re.search(r"\bsorry\b", code_only):
         raise RuntimeError(f"found `sorry` in code of {spec_path}")
+    if re.search(r"\bnative_decide\b", code_only):
+        raise RuntimeError(f"found `native_decide` in code of {spec_path}")
     check_path = os.path.join(out_dir, "audit.axioms.lean")
     with open(check_path, "w", encoding="utf-8") as f:
         f.write(src)
@@ -97,16 +224,8 @@ def audit_axioms(
     proc = subprocess.run([lean_bin, "-j", "1", check_path], capture_output=True, text=True, timeout=360)
     if proc.returncode != 0:
         raise RuntimeError(f"lean axiom audit failed:\n{proc.stdout}\n{proc.stderr}")
-    checked = 0
-    for m in re.finditer(r"^'([^']+)' does not depend on any axioms", proc.stdout, flags=re.M):
-        checked += 1
-    for m in re.finditer(r"^'([^']+)' depends on axioms:\s*\[([^\]]*)\]", proc.stdout, flags=re.M | re.S):
-        checked += 1
-        axs = [a.strip() for a in m.group(2).split(",") if a.strip()]
-        bad = [a for a in axs if a not in allowed]
-        if bad:
-            raise RuntimeError(f"theorem {m.group(1)} uses disallowed axiom(s): {bad}")
-    return checked
+    expected_full = [f"{module_name}.{thm}" for thm in theorems]
+    return parse_and_audit_axiom_output(proc.stdout, expected_full, allowed, os.path.basename(spec_path))
 
 
 def run_verify_proofs(taut: str, repo_root: str, mod_rel: str, tmp_dir: str) -> None:
@@ -161,6 +280,9 @@ def main() -> int:
     )
     args = ap.parse_args()
     jobs = max(1, args.jobs)
+
+    run_auditor_negative_controls()
+    print("  [Lean 4] auditor negative controls (trustCompiler/ofReduceBool/multiline sorryAx/dup/unclosed) -> PASS")
 
     taut = shutil.which("taut")
     lean = shutil.which("lean")

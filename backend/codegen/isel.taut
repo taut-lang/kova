@@ -7,6 +7,214 @@ import target
 import backend.mir
 import guard
 
+// P14c + P0.5 + P1.2: Sound per-function eligibility check for target-aware sibling tail-call promotion.
+// Returns `true` iff caller `f` has no special ABI flags (`naked`/`returns_twice`/`preserve_*`),
+// is non-variadic, has no `byval`/`ctx` attrs, has no `OP_INVOKE`, calls NO `returns_twice` callee
+// (e.g. `setjmp`, whose resumable frame MUST stay alive across subsequent calls!), and has ZERO
+// escaped `OP_STACK_SLOT`s (computed via order-independent fixed-point provenance propagation!).
+pure fn isel_func_can_sibling_tail(m ir.KirModule, f ir.KirFunc, p target.TargetPack) Bool {
+    if (p.arch_id as Int) == target.ARCH_XTENSA {
+        return false
+    }
+    if (f.sym_flags & (ir.SYM_NAKED | ir.SYM_RETURNS_TWICE | ir.SYM_PRESERVE_MOST | ir.SYM_PRESERVE_ALL)) != 0
+        || f.fixed_param_count >= 0
+    {
+        return false
+    }
+    var pi = 0
+    while pi < len(f.param_attrs) {
+        let a = f.param_attrs[pi] as Int
+        if ir.attr_is_byval(a) || ir.attr_has_ctx(a) { return false }
+        pi += 1
+    }
+    var ri = 0
+    while ri < len(f.ret_attrs) {
+        let a = f.ret_attrs[ri] as Int
+        if ir.attr_is_byval(a) || ir.attr_has_ctx(a) { return false }
+        ri += 1
+    }
+    let ni = len(f.insts)
+    let nf = len(m.funcs)
+    // Mark every value derived from an `OP_STACK_SLOT` (including `OP_PTR_ADD` chains across
+    // arbitrary block storage orders via fixed-point iteration!).
+    // Fail-closed: reject functions containing `OP_INVOKE`, `OP_CALL_INDIRECT` (could invoke a
+    // `returns_twice` callee through a fn pointer), any direct call to a `returns_twice` callee
+    // (P0.5), or any slot-derived value used outside `OP_LOAD` ptr / `OP_STORE` ptr / `OP_PTR_ADD` base!
+    var is_slot_ptr = List.filled(ni, false)
+    var has_slot = false
+    var i = 0
+    while i < ni {
+        let op = (f.insts[i].op_flags as Int) & 65535
+        if op == ir.OP_INVOKE || op == ir.OP_CALL_INDIRECT {
+            return false
+        }
+        if op == ir.OP_CALL || op == ir.OP_TAILCALL {
+            let cid = ((f.insts[i].ty_extra as Int) >> 16) & 65535
+            if cid >= 0 && cid < nf && (m.funcs[cid].sym_flags & ir.SYM_RETURNS_TWICE) != 0 {
+                return false
+            }
+        }
+        if op == ir.OP_STACK_SLOT {
+            is_slot_ptr[i] = true
+            has_slot = true
+        }
+        i += 1
+    }
+    if !has_slot {
+        return true
+    }
+    // P1.2: Fixed-point propagation of `OP_PTR_ADD` slot provenance (order-independent over
+    // arbitrary CFG block storage orders where a dominating block has a higher block index!).
+    var prop_changed = true
+    var prop_iter = 0
+    while prop_changed && prop_iter < 64 {
+        prop_changed = false
+        prop_iter += 1
+        i = 0
+        while i < ni {
+            if !is_slot_ptr[i] && ((f.insts[i].op_flags as Int) & 65535) == ir.OP_PTR_ADD {
+                let a0 = f.insts[i].arg0 as Int
+                if a0 >= 0 && a0 < ni && is_slot_ptr[a0] {
+                    is_slot_ptr[i] = true
+                    prop_changed = true
+                }
+            }
+            i += 1
+        }
+    }
+    // Fail closed if a pathological >64-deep out-of-order `OP_PTR_ADD` chain did not converge!
+    if prop_changed {
+        return false
+    }
+    i = 0
+    while i < ni {
+        let op = (f.insts[i].op_flags as Int) & 65535
+        let a0 = f.insts[i].arg0 as Int
+        let a1 = f.insts[i].arg1 as Int
+        if op == ir.OP_LOAD {
+            // Dereferencing `a0` does not escape the slot.
+        } else if op == ir.OP_STORE {
+            if a1 >= 0 && a1 < ni && is_slot_ptr[a1] { return false }
+        } else if op == ir.OP_PTR_ADD {
+            if a1 >= 0 && a1 < ni && is_slot_ptr[a1] { return false }
+        } else if ir.is_binary_val_op(op) {
+            if (a0 >= 0 && a0 < ni && is_slot_ptr[a0]) || (a1 >= 0 && a1 < ni && is_slot_ptr[a1]) {
+                return false
+            }
+        } else if ir.is_unary_val_op(op) || op == ir.OP_SWITCH || op == ir.OP_RESUME {
+            if a0 >= 0 && a0 < ni && is_slot_ptr[a0] { return false }
+        } else if ir.is_pool_args_op(op) {
+            var ai = 0
+            while ai < a1 {
+                let v = f.arg_pool[a0 + ai] as Int
+                if v >= 0 && v < ni && is_slot_ptr[v] { return false }
+                ai += 1
+            }
+        } else if op == ir.OP_ATOMIC_CAS {
+            if a0 >= 0 && a0 < ni && is_slot_ptr[a0] { return false }
+            let v1 = f.arg_pool[a1] as Int
+            let v2 = f.arg_pool[a1 + 1] as Int
+            if (v1 >= 0 && v1 < ni && is_slot_ptr[v1]) || (v2 >= 0 && v2 < ni && is_slot_ptr[v2]) {
+                return false
+            }
+        } else if op == ir.OP_BR {
+            if a0 >= 0 && a0 < ni && is_slot_ptr[a0] { return false }
+            let t_st = f.arg_pool[a1 + 1] as Int
+            let t_cn = f.arg_pool[a1 + 2] as Int
+            let f_st = f.arg_pool[a1 + 4] as Int
+            let f_cn = f.arg_pool[a1 + 5] as Int
+            var ai = 0
+            while ai < t_cn {
+                let v = f.arg_pool[t_st + ai] as Int
+                if v >= 0 && v < ni && is_slot_ptr[v] { return false }
+                ai += 1
+            }
+            ai = 0
+            while ai < f_cn {
+                let v = f.arg_pool[f_st + ai] as Int
+                if v >= 0 && v < ni && is_slot_ptr[v] { return false }
+                ai += 1
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+// Check if `OP_CALL` at `st + k` in block `b` is an exact sibling tail-call (`OP_CALL` + `0..nr-1 OP_RET_VAL` + `OP_RET`)
+// whose ABI signatures match `f` and whose arguments fit in target ABI registers (`0` stack args)!
+pure fn isel_can_promote_sibling_tail(
+    f ir.KirFunc,
+    callee ir.KirFunc,
+    p target.TargetPack,
+    mf mir.MirFunc,
+    st Int,
+    ic Int,
+    k Int,
+    p_st Int,
+    a1 Int
+) Bool {
+    if callee.cc != f.cc
+        || f.section_name != callee.section_name
+        || (callee.sym_flags & (ir.SYM_NAKED | ir.SYM_RETURNS_TWICE | ir.SYM_PRESERVE_MOST | ir.SYM_PRESERVE_ALL)) != 0
+        || callee.fixed_param_count >= 0
+        || len(callee.param_tys) != a1
+        || (callee.is_extern && target.pack_is_windows(p))
+    {
+        return false
+    }
+    let nr = len(callee.ret_tys)
+    if nr != len(f.ret_tys) || len(callee.ret_attrs) != len(f.ret_attrs) {
+        return false
+    }
+    var pi = 0
+    while pi < len(callee.param_attrs) {
+        let a = callee.param_attrs[pi] as Int
+        if ir.attr_is_byval(a) || ir.attr_has_ctx(a) { return false }
+        pi += 1
+    }
+    var ri = 0
+    while ri < nr {
+        if callee.ret_tys[ri] != f.ret_tys[ri] { return false }
+        ri += 1
+    }
+    ri = 0
+    while ri < len(callee.ret_attrs) {
+        if callee.ret_attrs[ri] != f.ret_attrs[ri] { return false }
+        ri += 1
+    }
+    let n_rv = if nr > 1 { nr - 1 } else { 0 }
+    if k + n_rv + 1 != ic - 1 {
+        return false
+    }
+    let call_idx = st + k
+    var rvi = 1
+    while rvi < nr {
+        let rv_ins = f.insts[call_idx + rvi]
+        if ((rv_ins.op_flags as Int) & 65535) != ir.OP_RET_VAL
+            || (rv_ins.arg0 as Int) != call_idx
+            || (((rv_ins.ty_extra as Int) >> 16) & 65535) != rvi
+        {
+            return false
+        }
+        rvi += 1
+    }
+    let ret_ins = f.insts[st + ic - 1]
+    if ((ret_ins.op_flags as Int) & 65535) != ir.OP_RET || (ret_ins.arg1 as Int) != nr {
+        return false
+    }
+    let r_pool = ret_ins.arg0 as Int
+    ri = 0
+    while ri < nr {
+        let expected_v = if ri == 0 { call_idx } else { call_idx + ri }
+        if (f.arg_pool[r_pool + ri] as Int) != expected_v {
+            return false
+        }
+        ri += 1
+    }
+    mir.abi_call_stack_arg_count(p, mf, p_st, a1) == 0
+}
+
 pub pure fn select_func(m ir.KirModule, f_idx Int, p target.TargetPack) Result[mir.MirFunc, Text] {
     select_func_with_body(m, m.funcs[f_idx], p)
 }
@@ -89,6 +297,7 @@ pub pure fn select_func_with_opts(
 
     var slot_offsets = List.filled(ni, -1i32)
     let colored_slots = compute_colored_slot_offsets(f, m.funcs, mf)
+    let can_sibling_tail = isel_func_can_sibling_tail(m, f, p)
     var pending_tramps List[PendingEdgeTrampoline] = []
     let fplan = analyze_fusions(f, p)
     if !verify_fusion_plan_sound(fplan) {
@@ -301,13 +510,25 @@ pub pure fn select_func_with_opts(
                             return Err(f"isel @{f.name}: no KISLE rule in pack `{p.name}` for op={op} flags={flags}")
                         }
                         let bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
-                        let eff_a1 = if (op == ir.OP_SHL || op == ir.OP_LSHR || op == ir.OP_ASHR)
+                        var eff_a1 = if (op == ir.OP_SHL || op == ir.OP_LSHR || op == ir.OP_ASHR)
                             && (p.arch_id as Int == target.ARCH_AARCH64 || p.arch_id as Int == target.ARCH_X86_64
                             || p.arch_id as Int == target.ARCH_RISCV64)
                         {
                             isel_peel_shift_mask(f, a1, bw, fplan.skip_inst)
                         } else {
                             a1
+                        }
+                        if op == ir.OP_PTR_ADD && a1 >= 0 && a1 < ni {
+                            let off_ty = (f.insts[a1].ty_extra as Int) & 65535
+                            let ptr_bw = (p.caps.ptr_bytes as Int) * 8
+                            if ir.is_int_type(off_ty) {
+                                let off_bw = ir.int_bit_width(off_ty)
+                                if off_bw > 0 && off_bw < ptr_bw {
+                                    let ext_v = mf.alloc_vreg()
+                                    mf.emit6(target.M_SEXT, ext_v, a1, -1, off_bw, ptr_bw)
+                                    eff_a1 = ext_v
+                                }
+                            }
                         }
                         mf.emit6(mop, idx, a0, eff_a1, bw, 0)
                     }
@@ -464,6 +685,13 @@ pub pure fn select_func_with_opts(
                         ci += 1
                     }
                     let p_st = mf.push_args(cargs)
+                    if can_sibling_tail
+                        && isel_can_promote_sibling_tail(f, callee, p, mf, st, ic, k, p_st, a1)
+                    {
+                        mf.emit6(target.M_TAILCALL, -1, a1, -1, extra, p_st)
+                        k = ic
+                        continue
+                    }
                     let dst_reg = if len(callee.ret_tys) > 0 { idx } else { -1 }
                     mf.emit6(target.M_CALL, dst_reg, a1, len(callee.ret_tys), extra, p_st)
                 }
@@ -596,14 +824,16 @@ pub pure fn select_func_with_opts(
 
                     let br_idx = len(mf.insts)
                     if cmp_idx >= 0 {
-                        let imm_k = fplan.br_cmp_imm[idx] as Int
-                        if imm_k >= 0 {
+                        let raw_imm = fplan.br_cmp_imm[idx] as Int
+                        if raw_imm >= 0 {
+                            let is_neg = (raw_imm & 4096) != 0
+                            let imm_k = raw_imm & 2047
                             let cmp = f.insts[cmp_idx]
                             let op_ty = ((f.insts[cmp.arg0 as Int].ty_extra as Int) & 65535)
                             let bw = if ir.is_int_type(op_ty) { ir.int_bit_width(op_ty) } else { 64 }
                             let c0 = subst_self_arg(fplan.br_cmp_lhs[idx] as Int, self_srcs, self_dsts)
                             let pred = fplan.br_cmp_pred[idx] as Int
-                            let pred_enc = if bw == 32 { pred | 128 } else { pred }
+                            let pred_enc = (if bw == 32 { pred | 128 } else { pred }) | (if is_neg { 64 } else { 0 })
                             mf.emit6(
                                 target.M_CMP_IMM_BR,
                                 -1,

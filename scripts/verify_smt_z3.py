@@ -621,7 +621,216 @@ f_blk():
 }
 """,
     ),
+    (
+        "tv_32_wave20_select_i1_range_fold",
+        "in_opcode_range",
+        "-O3",
+        """module "tv_w20_sel1"
+fn @in_opcode_range(i32) -> (i64) cc(c) {
+entry(i32 %op):
+    %lo = const.i32 69
+    %hi = const.i32 196
+    %f = const.i1 0
+    %ge = icmp.uge.i1 %op, %lo
+    %le = icmp.ule.i1 %op, %hi
+    %both = select.i1 %ge, %le, %f
+    %res = zext.i64 %both
+    ret %res
+}
+""",
+    ),
+    (
+        "tv_33_wave20_pre_escape_slot_dse",
+        "pre_esc_dse",
+        "-O3",
+        """module "tv_w20_dse"
+fn @pre_esc_dse(ptr<as0>, i1, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %out, i1 %c, i64 %a, i64 %b):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %z = const.i64 0
+    %c8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %s, %c8
+    store %s, %z, align 8
+    store %p8, %z, align 8
+    br %c, left(), right()
+left():
+    store %s, %a, align 8
+    store %p8, %b, align 8
+    jmp join()
+right():
+    store %s, %b, align 8
+    store %p8, %a, align 8
+    jmp join()
+join():
+    store %out, %s, align 8
+    %r0 = load.i64 %s, align 8
+    %r1 = load.i64 %p8, align 8
+    %sum = add.wrap.i64 %r0, %r1
+    ret %sum
+}
+""",
+    ),
+    (
+        "tv_34_wave20_dead_slot_load_and_npred_fwd",
+        "npred_fwd",
+        "-O3",
+        """module "tv_w20_npred"
+fn @npred_fwd(ptr<as0>, i32, i64) -> (i64) cc(c) {
+entry(ptr<as0> %out, i32 %k, i64 %x):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %c8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %s, %c8
+    store %s, %x, align 8
+    %dead = load.i64 %p8, align 8
+    switch %k, def(), [0 => a0(), 1 => a1(), 2 => a2()]
+a0():
+    %c1 = const.i64 1
+    %r0 = add.wrap.i64 %x, %c1
+    jmp join(%r0)
+a1():
+    %c2 = const.i64 2
+    %r1 = add.wrap.i64 %x, %c2
+    jmp join(%r1)
+a2():
+    %c3 = const.i64 3
+    %r2 = add.wrap.i64 %x, %c3
+    jmp join(%r2)
+def():
+    jmp join(%x)
+join(i64 %acc):
+    %ld = load.i64 %s, align 8
+    store %out, %s, align 8
+    %res = add.wrap.i64 %acc, %ld
+    ret %res
+}
+""",
+    ),
+    (
+        "tv_35_wave20_p03_select_i1_poison_preserve",
+        "sel_poison",
+        "-O3",
+        """module "tv_w20_p03"
+fn @sel_poison(i1) -> (i64) cc(c) {
+entry(i1 %c):
+    %t = const.i1 1
+    %p = poison.i1
+    %r = select.i1 %c, %t, %p
+    br %r, yes(), no()
+yes():
+    %c42 = const.i64 42
+    ret %c42
+no():
+    %c7 = const.i64 7
+    ret %c7
+}
+""",
+    ),
+    (
+        "tv_36_wave20_p11_narrow_ptr_add_i8_neg1",
+        "narrow_off",
+        "-O3",
+        """module "tv_w20_p11"
+fn @narrow_off(i1, i8, i8) -> (i64) cc(c) {
+entry(i1 %c, i8 %v0, i8 %v1):
+    %s = stack_slot.ptr<as0> 512, align 8
+    %c1 = const.i64 1
+    %c256 = const.i64 256
+    %p256 = ptr_add.ptr<as0> %s, %c256
+    store %s, %v0, align 1
+    store %p256, %v1, align 1
+    %p1 = ptr_add.ptr<as0> %s, %c1
+    %neg1 = const.i8 255
+    %p0 = ptr_add.ptr<as0> %p1, %neg1
+    br %c, arm0(), arm1()
+arm0():
+    %a = load.i8 %p0, align 1
+    %za = zext.i64 %a
+    %k1 = const.i64 10
+    %ra = add.wrap.i64 %za, %k1
+    ret %ra
+arm1():
+    %b = load.i8 %p0, align 1
+    %zb = zext.i64 %b
+    %k2 = const.i64 20
+    %rb = add.wrap.i64 %zb, %k2
+    ret %rb
+}
+""",
+    ),
+    (
+        "tv_40_wave20_p03_select_i1_param_poison_preserve",
+        "sel_param_poison",
+        "-O3",
+        """module "tv_w20_p03_param"
+fn @sel_param_poison(i1, i1) -> (i64) cc(c) {
+entry(i1 %c, i1 %x):
+    %t = const.i1 1
+    %r = select.i1 %c, %t, %x
+    br %r, yes(), no()
+yes():
+    %c42 = const.i64 42
+    ret %c42
+no():
+    %c7 = const.i64 7
+    ret %c7
+}
+""",
+    ),
+    (
+        "tv_41_wave20_p11_ptr_add_i8_100_plus_100",
+        "reassoc_i8_200",
+        "-O3",
+        """module "tv_w20_p11_i8_200"
+fn @reassoc_i8_200(i8, i8) -> (i64) cc(c) {
+entry(i8 %v0, i8 %v200):
+    %s = stack_slot.ptr<as0> 256, align 8
+    %c200 = const.i64 200
+    %p200 = ptr_add.ptr<as0> %s, %c200
+    store %s, %v0, align 1
+    store %p200, %v200, align 1
+    %c100a = const.i8 100
+    %c100b = const.i8 100
+    %p100 = ptr_add.ptr<as0> %s, %c100a
+    %p_end = ptr_add.ptr<as0> %p100, %c100b
+    %ld = load.i8 %p_end, align 1
+    %res = zext.i64 %ld
+    ret %res
+}
+""",
+    ),
+    (
+        "tv_42_wave20_r3_dual_range_sub_nuw_poison",
+        "dual_range_nuw",
+        "-O3",
+        """module "tv_w20_r3_nuw"
+fn @dual_range_nuw(i32) -> (i64) cc(c) {
+entry(i32 %x):
+    %c65 = const.i32 65
+    %c97 = const.i32 97
+    %c25 = const.i32 25
+    %t = const.i1 1
+    %s1 = sub.nuw.i32 %x, %c65
+    %s2 = sub.wrap.i32 %x, %c97
+    %c = icmp.ule.i1 %s1, %c25
+    %d = icmp.ule.i1 %s2, %c25
+    %r = select.i1 %c, %t, %d
+    %res = zext.i64 %r
+    ret %res
+}
+""",
+    ),
 ]
+
+# Pass-specific structural assertions proving the targeted Wave 20 transformation actually fired
+# (not vacuously subsumed by an earlier pass!).
+LIVE_TV_IR_CHECKS = {
+    "tv_32_wave20_select_i1_range_fold": (["icmp.ule.i1"], ["select.i1"]),
+    "tv_33_wave20_pre_escape_slot_dse": (["store %"], []),
+    "tv_34_wave20_dead_slot_load_and_npred_fwd": (["stack_slot.ptr<as0>", "store %v0, %v3"], ["load.i64"]),
+    "tv_35_wave20_p03_select_i1_poison_preserve": (["select.i1"], ["or.i1"]),
+    "tv_40_wave20_p03_select_i1_param_poison_preserve": (["select.i1"], ["or.i1"]),
+    "tv_42_wave20_r3_dual_range_sub_nuw_poison": (["sub.nuw.i32"], []),
+}
 
 PAIR_TV_CASES = [
     (
@@ -808,6 +1017,108 @@ entry(ptr<as0> %p, ptr<as0> %q):
 }
 """,
     ),
+    (
+        "tv_37_neg_ctrl_p03_select_i1_poison_to_or",
+        "sel_p_neg",
+        True,
+        """module "tv_p03_b"
+fn @sel_p_neg(i1) -> (i64) cc(c) {
+entry(i1 %c):
+    %t = const.i1 1
+    %p = poison.i1
+    %r = select.i1 %c, %t, %p
+    br %r, yes(), no()
+yes():
+    %c42 = const.i64 42
+    ret %c42
+no():
+    %c7 = const.i64 7
+    ret %c7
+}
+""",
+        """module "tv_p03_a"
+fn @sel_p_neg(i1) -> (i64) cc(c) {
+entry(i1 %c):
+    %p = poison.i1
+    %r = or.i1 %c, %p
+    br %r, yes(), no()
+yes():
+    %c42 = const.i64 42
+    ret %c42
+no():
+    %c7 = const.i64 7
+    ret %c7
+}
+""",
+    ),
+    (
+        "tv_38_neg_ctrl_p04_readonly_alias_dse",
+        "ro_alias_dse",
+        True,
+        """module "tv_p04_b"
+fn @ro_alias_dse(ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %out):
+    %s = stack_slot.ptr<as0> 8, align 8
+    %iv = bitcast.i64 %s
+    %p = bitcast.ptr<as0> %iv
+    %c1 = const.i64 1
+    %c2 = const.i64 2
+    store %s, %c1, align 8
+    %r = load.i64 %p, align 8
+    store %s, %c2, align 8
+    store %out, %s, align 8
+    ret %r
+}
+""",
+        """module "tv_p04_a"
+fn @ro_alias_dse(ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %out):
+    %s = stack_slot.ptr<as0> 8, align 8
+    %iv = bitcast.i64 %s
+    %p = bitcast.ptr<as0> %iv
+    %c2 = const.i64 2
+    %r = load.i64 %p, align 8
+    store %s, %c2, align 8
+    store %out, %s, align 8
+    ret %r
+}
+""",
+    ),
+    (
+        "tv_39_neg_ctrl_p11_narrow_i8_255_as_pos255",
+        "narrow_neg",
+        True,
+        """module "tv_p11_b"
+fn @narrow_neg(i8, i8) -> (i64) cc(c) {
+entry(i8 %v0, i8 %v1):
+    %s = stack_slot.ptr<as0> 512, align 8
+    %c1 = const.i64 1
+    %c256 = const.i64 256
+    %p256 = ptr_add.ptr<as0> %s, %c256
+    store %s, %v0, align 1
+    store %p256, %v1, align 1
+    %p1 = ptr_add.ptr<as0> %s, %c1
+    %neg1 = const.i8 255
+    %p0 = ptr_add.ptr<as0> %p1, %neg1
+    %a = load.i8 %p0, align 1
+    %za = zext.i64 %a
+    ret %za
+}
+""",
+        """module "tv_p11_a"
+fn @narrow_neg(i8, i8) -> (i64) cc(c) {
+entry(i8 %v0, i8 %v1):
+    %s = stack_slot.ptr<as0> 512, align 8
+    %c256 = const.i64 256
+    %p256 = ptr_add.ptr<as0> %s, %c256
+    store %s, %v0, align 1
+    store %p256, %v1, align 1
+    %a = load.i8 %p256, align 1
+    %za = zext.i64 %a
+    ret %za
+}
+""",
+    ),
 ]
 
 
@@ -865,6 +1176,22 @@ def main() -> int:
             # Strip trailing summary comment lines starting with `;`? `kova opt` emits valid KIR + stats comment
             with open(a_path, "w", encoding="utf-8") as f:
                 f.write(opt_p.stdout)
+            if name in LIVE_TV_IR_CHECKS:
+                must_have, must_not = LIVE_TV_IR_CHECKS[name]
+                for pat in must_have:
+                    if pat not in opt_p.stdout:
+                        print(f"FAIL pass-specific IR check {name}: missing `{pat}` in:\n{opt_p.stdout}", file=sys.stderr)
+                        return 2
+                for pat in must_not:
+                    if pat in opt_p.stdout:
+                        print(f"FAIL pass-specific IR check {name}: forbidden `{pat}` still present in:\n{opt_p.stdout}", file=sys.stderr)
+                        return 2
+                if name == "tv_33_wave20_pre_escape_slot_dse":
+                    # Entry block bb0 MUST have 0 stores after cross-block pre-escape slot_dse!
+                    bb0_part = opt_p.stdout.split("bb1(")[0] if "bb1(" in opt_p.stdout else opt_p.stdout.split("bb1():")[0]
+                    if "store " in bb0_part:
+                        print(f"FAIL pass-specific IR check {name}: bb0 still has dead zero stores:\n{opt_p.stdout}", file=sys.stderr)
+                        return 2
             eq_p = subprocess.run(
                 [kova, "verify-equiv", b_path, a_path, "--fn", fn_name, "--out", smt_path],
                 capture_output=True,

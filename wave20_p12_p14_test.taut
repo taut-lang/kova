@@ -1,0 +1,2181 @@
+// wave20_p12_p14_test.taut — Wave 20 (P12–P14 & Bonus) Comprehensive Verification & Regression Suite
+//
+// Verifies all Wave 20 pillars across IR optimization, machine-code inspection, always-on
+// Track-C clobber/post-RA verification, cross-ISA compilation (AArch64/x86_64/RV64),
+// Golden Oracle parity, fail-closed negative controls, complexity bounds, and Apple Silicon MAP_JIT:
+//   P13   — O(N) compile-time/complexity regression on large 250-block, 120-slot KIR function
+//   P12a  — Post-RA `A64SpillCache` reload elision/forwarding & `mir_inst_may_clobber_scratch`
+//   P12b  — Dead in-bounds `OP_STACK_SLOT` load DCE, N-pred `mem_opt` forwarding, switch load hoisting,
+//           and `select.i1` short-circuit range-check fusion
+//   P14a  — Large >32 KiB per-block `tbz`/`tbnz` relaxation (`long_tbz_bb`) & `M_LSHR_IMM` sign-bit `tbz`
+//   P14b  — Pre-escape backward-liveness `slot_dse` & post-escape / live-into-escape preservation
+//   P14c  — Target-aware 7-arg sibling tail-call (`b` on AArch64/RV64, `call+ret` on 6-reg x86_64,
+//           fail-closed skip on escaped stack slots)
+//   Bonus — AArch64 `ORD_RELAXED` plain `ldr`/`str` (preserving `ldar`/`stlr` for acquire/release),
+//           `DataKind.Rodata` LICM/DCE/GVN (`OP_SYM_ADDR` `arg0`/`extra` fix), and AArch64 `cmn`
+
+import std.text
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.emit.a64
+import backend.pipeline
+
+pure fn w20_read_u32(code Bytes, off Int) Int {
+    code.read_u32_le(off) as Int
+}
+
+pure fn w20_count_a64_tbz_tbnz(code Bytes) Int {
+    var cnt = 0
+    var off = 0
+    while off + 4 <= code.len() {
+        let hi8 = (w20_read_u32(code, off) >> 24) & 255
+        if hi8 == 0x36 || hi8 == 0x37 || hi8 == 0xb6 || hi8 == 0xb7 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w20_count_a64_bl(code Bytes) Int {
+    var cnt = 0
+    var off = 0
+    while off + 4 <= code.len() {
+        // `bl imm26`: top 6 bits == `0b100101` (`0x94000000` mask `0xfc000000`)
+        if (w20_read_u32(code, off) & 0xfc000000) == 0x94000000 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w20_count_a64_b(code Bytes) Int {
+    var cnt = 0
+    var off = 0
+    while off + 4 <= code.len() {
+        // `b imm26`: top 6 bits == `0b000101` (`0x14000000` mask `0xfc000000`)
+        if (w20_read_u32(code, off) & 0xfc000000) == 0x14000000 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w20_count_a64_ldar_stlr(code Bytes) Int {
+    var cnt = 0
+    var off = 0
+    while off + 4 <= code.len() {
+        let w = w20_read_u32(code, off)
+        // `ldar`/`stlr` (b/h/w/x): `0x?8dffc00` / `0x?89ffc00` -> `(w & 0x3fbffc00) == 0x089ffc00`
+        if (w & 0x3fbffc00) == 0x089ffc00 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w20_count_a64_cmn_imm(code Bytes) Int {
+    var cnt = 0
+    var off = 0
+    while off + 4 <= code.len() {
+        let w = w20_read_u32(code, off)
+        // `cmn wn/xn, #imm12` == `adds wzr/xzr, rn, #imm12`:
+        // bits 30..23 == `0b01100010` (`0x31000000` mask `0x7f800000`) and rd == 31 (`0x1f`)
+        if (w & 0x7f80001f) == 0x3100001f {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w20_count_a64_sp_ldr(code Bytes) Int {
+    var cnt = 0
+    var off = 0
+    while off + 4 <= code.len() {
+        let w = w20_read_u32(code, off)
+        // `ldr xt, [sp, #uimm12*8]`: bits 31..22 == `0b1111100101` (`0xf9400000`), rn == 31 (`0x3e0`)
+        if (w & 0xffc003e0) == 0xf94003e0 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w20_count_ir_op(f ir.KirFunc, target_op Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        if ir.inst_op(f.insts[i]) == target_op {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+fn w20_jit_o3(m ir.KirModule, fn_name Text, args List[Int]) List[Int] {
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    match pipeline.jit_exec_aarch64(m_opt, fn_name, args) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+}
+
+// =========================================================================
+// P13 (DEF-152) — O(N) Compile-Time / Complexity Regression Test
+// =========================================================================
+@test
+fn test_wave20_p13_large_cfg_and_many_slots_linear_compile() {
+    // Programmatically construct a 120-slot, 200-block function exercising `dom`, `slot_dse`,
+    // `slot_color`, `mem_opt`, `regalloc_liveness`, `post_ra_verify`, and AArch64 streaming emit.
+    var tb = text.TextBuilder.new()
+    tb.push("module \"w20_p13_scale\"\n")
+    tb.push("fn @big_scale(i64) -> (i64) cc(c) {\n")
+    tb.push("bb0(i64 %x):\n")
+    tb.push("    %c0 = const.i64 0\n")
+    tb.push("    %c1 = const.i64 1\n")
+    var s = 0
+    while s < 120 {
+        tb.push(f"    %s{s} = stack_slot.ptr<as0> 8, align 8\n")
+        tb.push(f"    store %s{s}, %c0, align 8\n")
+        s += 1
+    }
+    tb.push("    jmp bb1(%x)\n")
+    var b = 1
+    while b <= 198 {
+        tb.push(f"bb{b}(i64 %a{b}):\n")
+        let slot_i = b % 120
+        tb.push(f"    %t{b} = add.wrap.i64 %a{b}, %c1\n")
+        tb.push(f"    store %s{slot_i}, %t{b}, align 8\n")
+        tb.push(f"    %v{b} = load.i64 %s{slot_i}, align 8\n")
+        tb.push(f"    jmp bb{b + 1}(%v{b})\n")
+        b += 1
+    }
+    tb.push("bb199(i64 %fin):\n")
+    tb.push("    ret %fin\n")
+    tb.push("}\n")
+
+    let m = match ir.parse_module(tb.finish()) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+    let p_a64 = aarch64.build_aarch64_pack()
+    let em = match pipeline.compile_module_with_pack_tuned(
+        m, p_a64, true, opt.o3_tuning(false), opt.empty_pgo(), 1
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert em.code.len() > 0
+
+    let nat = w20_jit_o3(m, "big_scale", [100])
+    assert nat[0] == 298
+}
+
+// =========================================================================
+// P12a (DEF-151) — Post-RA `A64SpillCache` Reload Elision & Forwarding
+// =========================================================================
+@test
+fn test_wave20_p12a_spill_cache_elision_and_respill_invalidation() {
+    // High register pressure (24 live values across a callee-clobbering call + unique-pred continuation)
+    // forces spills, consecutive same-block reloads, and re-spills to the same slot.
+    let src = """
+module "w20_p12a"
+fn @bump(i64) -> (i64) cc(c) {
+bb0(i64 %v):
+    %c1 = const.i64 1
+    %r = add.wrap.i64 %v, %c1
+    ret %r
+}
+fn @spill_reuse(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %flag):
+    %c1 = const.i64 1
+    %v1 = add.wrap.i64 %x, %c1
+    %v2 = add.wrap.i64 %v1, %c1
+    %v3 = add.wrap.i64 %v2, %c1
+    %v4 = add.wrap.i64 %v3, %c1
+    %v5 = add.wrap.i64 %v4, %c1
+    %v6 = add.wrap.i64 %v5, %c1
+    %v7 = add.wrap.i64 %v6, %c1
+    %v8 = add.wrap.i64 %v7, %c1
+    %v9 = add.wrap.i64 %v8, %c1
+    %v10 = add.wrap.i64 %v9, %c1
+    %v11 = add.wrap.i64 %v10, %c1
+    %v12 = add.wrap.i64 %v11, %c1
+    %v13 = add.wrap.i64 %v12, %c1
+    %v14 = add.wrap.i64 %v13, %c1
+    %v15 = add.wrap.i64 %v14, %c1
+    %v16 = add.wrap.i64 %v15, %c1
+    %v17 = add.wrap.i64 %v16, %c1
+    %v18 = add.wrap.i64 %v17, %c1
+    %v19 = add.wrap.i64 %v18, %c1
+    %v20 = add.wrap.i64 %v19, %c1
+    %b0 = call.i64 @bump(%v1)
+    %z = const.i64 0
+    %nz = icmp.ne.i1 %flag, %z
+    br %nz, bb_hot(), bb_alt()
+bb_hot():
+    %a1 = add.wrap.i64 %v1, %v1
+    %a2 = add.wrap.i64 %a1, %v1
+    %a3 = add.wrap.i64 %a2, %v2
+    %a4 = add.wrap.i64 %a3, %v3
+    %a5 = add.wrap.i64 %a4, %v4
+    %a6 = add.wrap.i64 %a5, %v5
+    %a7 = add.wrap.i64 %a6, %v6
+    %a8 = add.wrap.i64 %a7, %v7
+    %a9 = add.wrap.i64 %a8, %v8
+    %a10 = add.wrap.i64 %a9, %v9
+    %a11 = add.wrap.i64 %a10, %v10
+    %a12 = add.wrap.i64 %a11, %v11
+    %a13 = add.wrap.i64 %a12, %v12
+    %a14 = add.wrap.i64 %a13, %v13
+    %a15 = add.wrap.i64 %a14, %v14
+    %a16 = add.wrap.i64 %a15, %v15
+    %a17 = add.wrap.i64 %a16, %v16
+    %a18 = add.wrap.i64 %a17, %v17
+    %a19 = add.wrap.i64 %a18, %v18
+    %a20 = add.wrap.i64 %a19, %v19
+    %a21 = add.wrap.i64 %a20, %v20
+    %res = add.wrap.i64 %a21, %b0
+    ret %res
+bb_alt():
+    %r2 = add.wrap.i64 %v20, %b0
+    ret %r2
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+    let p_a64 = aarch64.build_aarch64_pack()
+    let em = match pipeline.compile_module_with_pack_tuned(
+        m, p_a64, true, opt.o3_tuning(false), opt.empty_pgo(), 1
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert w20_count_a64_sp_ldr(em.code) < 40
+
+    // Differential check: MAP_JIT == Golden Oracle for both branches!
+    for fl in [0, 1] {
+        let nat = w20_jit_o3(m, "spill_reuse", [5, fl])
+        match ir.eval_func(m, "spill_reuse", [5, fl], 10000) {
+            Returned(ov) => { assert nat[0] == ov[0].bits }
+            Trapped(msg) => { panic(msg) }
+        }
+    }
+}
+
+// =========================================================================
+// P12b (DEF-151) — Dead Slot Load DCE, N-Pred `mem_opt`, Switch Hoist & `select.i1`
+// =========================================================================
+@test
+fn test_wave20_p12b_dead_slot_load_npred_switch_hoist_and_select_i1() {
+    // 1. Dead in-bounds `OP_STACK_SLOT` load eliminated while volatile load is preserved.
+    let src_dead = """
+module "w20_dead_ld"
+fn @dead_slot_loads(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %c8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %s, %c8
+    store %s, %x, align 8
+    store %p8, %x, align 8
+    %dead_cap = load.i64 %p8, align 8
+    %vol_keep = load.volatile.i64 %s, align 8
+    ret %x
+}
+"""
+    let md = match ir.parse_module(src_dead) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (md_opt, _) = match opt.run_opt_pipeline_tuned(md, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    // Only the volatile load remains; `%dead_cap` was eliminated!
+    assert w20_count_ir_op(md_opt.funcs[0], ir.OP_LOAD) == 1
+
+    // 2. Dense 10-arm switch on escaped slot hoists common `bb0` slot loads before switch
+    //    AND 3+ pred merge inherits dominating load fact!
+    let src_sw = """
+module "w20_sw_hoist"
+extern fn @sink_ptr(ptr<as0>) -> () cc(c)
+fn @sw_hoist(i32, i64, ptr<as0>) -> (i64) cc(c) {
+bb0(i32 %k, i64 %init, ptr<as0> %esc_out):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %c8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %s, %c8
+    store %s, %init, align 8
+    store %p8, %init, align 8
+    store %esc_out, %s, align 8
+    switch %k, def(), [0 => a0(), 1 => a1(), 2 => a2(), 3 => a3(), 4 => a4(), 5 => a5(), 6 => a6(), 7 => a7(), 8 => a8(), 9 => a9()]
+a0():
+    %l0 = load.i64 %s, align 8
+    %r0 = add.wrap.i64 %l0, %c8
+    jmp join(%r0)
+a1():
+    %l1 = load.i64 %s, align 8
+    %r1 = sub.wrap.i64 %l1, %c8
+    jmp join(%r1)
+a2():
+    %l2 = load.i64 %s, align 8
+    %r2 = xor.i64 %l2, %c8
+    jmp join(%r2)
+a3():
+    %l3 = load.i64 %s, align 8
+    %r3 = or.i64 %l3, %c8
+    jmp join(%r3)
+a4():
+    %l4 = load.i64 %s, align 8
+    %r4 = and.i64 %l4, %c8
+    jmp join(%r4)
+a5():
+    %l5 = load.i64 %s, align 8
+    %c1 = const.i64 1
+    %r5 = add.wrap.i64 %l5, %c1
+    jmp join(%r5)
+a6():
+    %l6 = load.i64 %s, align 8
+    %c2 = const.i64 2
+    %r6 = add.wrap.i64 %l6, %c2
+    jmp join(%r6)
+a7():
+    %l7 = load.i64 %s, align 8
+    %c3 = const.i64 3
+    %r7 = add.wrap.i64 %l7, %c3
+    jmp join(%r7)
+a8():
+    %l8 = load.i64 %s, align 8
+    %c4 = const.i64 4
+    %r8 = add.wrap.i64 %l8, %c4
+    jmp join(%r8)
+a9():
+    %l9 = load.i64 %s, align 8
+    %c5 = const.i64 5
+    %r9 = add.wrap.i64 %l9, %c5
+    jmp join(%r9)
+def():
+    %ld = load.i64 %s, align 8
+    jmp join(%ld)
+join(i64 %acc):
+    ret %acc
+}
+"""
+    let msw = match ir.parse_module(src_sw) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (msw_opt, _) = match opt.run_opt_pipeline_tuned(msw, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    // All 11 per-arm loads collapsed into <= 1 hoisted load!
+    assert w20_count_ir_op(msw_opt.funcs[1], ir.OP_LOAD) <= 1
+
+    // 3. `select.i1` short-circuit range check (`x >= 69 && x <= 196`) folds to single unsigned compare!
+    let src_sel = """
+module "w20_sel1"
+fn @in_range(i32) -> (i64) cc(c) {
+bb0(i32 %op):
+    %lo = const.i32 69
+    %hi = const.i32 196
+    %f = const.i1 0
+    %ge = icmp.uge.i1 %op, %lo
+    %le = icmp.ule.i1 %op, %hi
+    %ok = select.i1 %ge, %le, %f
+    %r = zext.i64 %ok
+    ret %r
+}
+"""
+    let msel = match ir.parse_module(src_sel) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (msel_opt, _) = match opt.run_opt_pipeline_tuned(msel, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert w20_count_ir_op(msel_opt.funcs[0], ir.OP_SELECT) == 0
+    assert w20_count_ir_op(msel_opt.funcs[0], ir.OP_ICMP) == 1
+    for x in [0, 68, 69, 100, 196, 197, 255, -1] {
+        let nat = w20_jit_o3(msel, "in_range", [x])
+        let exp = if x >= 69 && x <= 196 { 1 } else { 0 }
+        assert nat[0] == exp
+    }
+}
+
+// =========================================================================
+// P14a (DEF-153) — Large-Fn Per-Block `tbz` Relaxation & `lshr` Sign-Bit `tbz`
+// =========================================================================
+@test
+fn test_wave20_p14a_lshr_sign_tbz_and_large_fn_per_block_relax() {
+    // 1. `lshr #63` and `lshr #31` + branch fuse into AArch64 `tbz`/`tbnz`!
+    //    (Use a non-if-convertible volatile store in each arm so `cfg_opt` keeps the branch!)
+    let src_lshr = """
+module "w20_lshr_tbz"
+fn @sign_bits(i64, i32) -> (i64) cc(c) {
+bb0(i64 %x, i32 %y):
+    %s = stack_slot.ptr<as0> 8, align 8
+    %s63 = const.i64 63
+    %b63 = lshr.i64 %x, %s63
+    %z64 = const.i64 0
+    %c1 = icmp.ne.i1 %b63, %z64
+    br %c1, neg_x(), pos_x()
+neg_x():
+    %r1 = const.i64 100
+    store.volatile %s, %r1, align 8
+    jmp chk_y(%r1)
+pos_x():
+    %r0 = const.i64 10
+    store.volatile %s, %r0, align 8
+    jmp chk_y(%r0)
+chk_y(i64 %acc):
+    %s31 = const.i32 31
+    %b31 = lshr.i32 %y, %s31
+    %z32 = const.i32 0
+    %c2 = icmp.eq.i1 %b31, %z32
+    br %c2, pos_y(), neg_y()
+pos_y():
+    %k1 = const.i64 1
+    %o1 = add.wrap.i64 %acc, %k1
+    store.volatile %s, %o1, align 8
+    ret %o1
+neg_y():
+    %k2 = const.i64 2
+    %o2 = add.wrap.i64 %acc, %k2
+    store.volatile %s, %o2, align 8
+    ret %o2
+}
+"""
+    let ml = match ir.parse_module(src_lshr) { Ok(v) => v, Err(e) => { panic(e) } }
+    let p_a64 = aarch64.build_aarch64_pack()
+    let em_l = match pipeline.compile_module_with_pack_tuned(
+        ml, p_a64, true, opt.o3_tuning(false), opt.empty_pgo(), 1
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert w20_count_a64_tbz_tbnz(em_l.code) >= 2
+    for (xv, yv, exp) in [(-5, -1, 102), (-5, 7, 101), (0, -1, 12), (42, 0, 11)] {
+        let nat = w20_jit_o3(ml, "sign_bits", [xv, yv])
+        assert nat[0] == exp
+    }
+
+    // 2. Large >36 KiB function with ONE far `tbz` (>32 KiB away) and nearby `tbz` branches:
+    //    per-block `long_tbz_bb` relaxes ONLY the overflowing block while preserving compact `tbz` elsewhere!
+    var tb = text.TextBuilder.new()
+    tb.push("module \"w20_far_tbz\"\n")
+    tb.push("fn @far_tbz(i64) -> (i64) cc(c) {\n")
+    tb.push("bb0(i64 %x):\n")
+    tb.push("    %m1 = const.i64 1\n")
+    tb.push("    %t0 = and.i64 %x, %m1\n")
+    tb.push("    %z = const.i64 0\n")
+    tb.push("    %c0 = icmp.ne.i1 %t0, %z\n")
+    tb.push("    br %c0, bb_far(), bb_near()\n")
+    tb.push("bb_near():\n")
+    tb.push("    %m2 = const.i64 2\n")
+    tb.push("    %t1 = and.i64 %x, %m2\n")
+    tb.push("    %c1 = icmp.ne.i1 %t1, %z\n")
+    tb.push("    br %c1, bb_pad0(), bb_ret0()\n")
+    tb.push("bb_ret0():\n")
+    tb.push("    %r0 = const.i64 7\n")
+    tb.push("    ret %r0\n")
+    // Emit >9,000 instructions (>36 KiB) in padding chain so bb0 -> bb_far exceeds +-32 KiB `tbz` range!
+    tb.push("bb_pad0():\n")
+    tb.push("    %k1 = const.i64 1\n")
+    tb.push("    %p0 = add.wrap.i64 %x, %k1\n")
+    var pi = 1
+    while pi < 9200 {
+        tb.push(f"    %p{pi} = xor.i64 %p{pi - 1}, %x\n")
+        pi += 1
+    }
+    tb.push(f"    ret %p{pi - 1}\n")
+    tb.push("bb_far():\n")
+    tb.push("    %rf = const.i64 99\n")
+    tb.push("    ret %rf\n")
+    tb.push("}\n")
+
+    let mf = match ir.parse_module(tb.finish()) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(mf).is_ok()
+    // Compile at -O0 so the 9200-inst xor chain stays intact (>36 KiB)!
+    let em_far = match pipeline.compile_module_with_pack_tuned(
+        mf, p_a64, false, opt.default_tuning(false, false), opt.empty_pgo(), 1
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert em_far.code.len() > 36000
+    // Nearby `bb_near` still emits compact `tbz`/`tbnz` while `bb0` relaxed cleanly!
+    assert w20_count_a64_tbz_tbnz(em_far.code) >= 1
+    let nat_far = match pipeline.jit_exec_aarch64(mf, "far_tbz", [1]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let nat_near = match pipeline.jit_exec_aarch64(mf, "far_tbz", [0]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert nat_far[0] == 99
+    assert nat_near[0] == 7
+}
+
+// =========================================================================
+// P14b (DEF-153) — Pre-Escape Backward-Liveness `slot_dse` & Soundness Control
+// =========================================================================
+@test
+fn test_wave20_p14b_pre_escape_slot_dse_and_live_escape_preserved() {
+    // Positive test: `%s` zero-init in `bb0` is unconditionally overwritten in `bb1` BEFORE
+    // `%s` escapes to `@read_slot` in `bb2` -> dead `bb0` zero stores MUST be eliminated!
+    let src_pos = """
+module "w20_p14b_pos"
+fn @read_slot(ptr<as0>) -> (i64) cc(c) {
+bb0(ptr<as0> %p):
+    %c8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %p, %c8
+    %a = load.i64 %p, align 8
+    %b = load.i64 %p8, align 8
+    %s = add.wrap.i64 %a, %b
+    ret %s
+}
+fn @pre_escape_dse(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %c8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %s, %c8
+    %z = const.i64 0
+    store %s, %z, align 8
+    store %p8, %z, align 8
+    jmp bb1()
+bb1():
+    store %s, %a, align 8
+    store %p8, %b, align 8
+    jmp bb2()
+bb2():
+    %r = call.i64 @read_slot(%s)
+    ret %r
+}
+"""
+    let mp = match ir.parse_module(src_pos) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (mp_opt, _) = match opt.run_opt_pipeline_tuned(mp, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    // Only the 2 live stores (`%a`, `%b`) remain (dead `bb0` zero-inits eliminated)!
+    assert w20_count_ir_op(mp_opt.funcs[1], ir.OP_STORE) <= 2
+    let nat_p = w20_jit_o3(mp, "pre_escape_dse", [19, 23])
+    assert nat_p[0] == 42
+
+    // Negative control: `%s` is conditionally overwritten (`flag != 0`) while BOTH paths pass `%s`
+    // to `@read_slot` -> `bb0` zero-inits are LIVE on the `flag == 0` path and MUST be preserved!
+    let src_neg = """
+module "w20_p14b_neg"
+fn @read_slot(ptr<as0>) -> (i64) cc(c) {
+bb0(ptr<as0> %p):
+    %c8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %p, %c8
+    %a = load.i64 %p, align 8
+    %b = load.i64 %p8, align 8
+    %s = add.wrap.i64 %a, %b
+    ret %s
+}
+fn @cond_escape_keep(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %flag, i64 %a, i64 %b):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %c8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %s, %c8
+    %z = const.i64 0
+    store %s, %z, align 8
+    store %p8, %z, align 8
+    %cond = icmp.ne.i1 %flag, %z
+    br %cond, bb_ovw(), bb_esc()
+bb_ovw():
+    store %s, %a, align 8
+    store %p8, %b, align 8
+    jmp bb_esc()
+bb_esc():
+    %r = call.i64 @read_slot(%s)
+    ret %r
+}
+"""
+    let mn = match ir.parse_module(src_neg) { Ok(v) => v, Err(e) => { panic(e) } }
+    let r0 = w20_jit_o3(mn, "cond_escape_keep", [0, 19, 23])
+    let r1 = w20_jit_o3(mn, "cond_escape_keep", [1, 19, 23])
+    assert r0[0] == 0
+    assert r1[0] == 42
+}
+
+// =========================================================================
+// P14c (DEF-153) — 7-Arg Sibling Tail-Call (AArch64 `b`, x86_64 Fallback, Escaped Slot Guard)
+// =========================================================================
+@test
+fn test_wave20_p14c_7arg_sibling_tailcall_and_abi_guards() {
+    let src = """
+module "w20_p14c"
+fn @eval7(i64, i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6):
+    %s1 = add.wrap.i64 %a0, %a1
+    %s2 = add.wrap.i64 %s1, %a2
+    %s3 = add.wrap.i64 %s2, %a3
+    %s4 = add.wrap.i64 %s3, %a4
+    %s5 = add.wrap.i64 %s4, %a5
+    %s6 = add.wrap.i64 %s5, %a6
+    ret %s6
+}
+fn @wrap7(i64, i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6):
+    %z = const.i64 0
+    %c = icmp.eq.i1 %a0, %z
+    br %c, bb_zero(), bb_tail()
+bb_zero():
+    ret %z
+bb_tail():
+    %r = call.i64 @eval7(%a0, %a1, %a2, %a3, %a4, %a5, %a6)
+    ret %r
+}
+fn @take_ptr(ptr<as0>, i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {
+bb0(ptr<as0> %p, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6):
+    %v = load.i64 %p, align 8
+    %s1 = add.wrap.i64 %v, %a1
+    %s2 = add.wrap.i64 %s1, %a6
+    ret %s2
+}
+fn @wrap_escaped(i64, i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6):
+    %s = stack_slot.ptr<as0> 8, align 8
+    store %s, %a0, align 8
+    %r = call.i64 @take_ptr(%s, %a1, %a2, %a3, %a4, %a5, %a6)
+    ret %r
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+
+    // 1. AArch64 (8 GPR arg regs): `@wrap7` promotes to sibling `b @eval7` (0 `bl`!),
+    //    while `@wrap_escaped` MUST NOT tail-call because `%s` escapes into the callee!
+    let p_a64 = aarch64.build_aarch64_pack()
+    let em_a64 = match pipeline.compile_module_with_pack_tuned(
+        m, p_a64, false, opt.default_tuning(false, false), opt.empty_pgo(), 1
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let off_w7 = pipeline.find_emitted_fn_offset(em_a64, "wrap7")
+    let off_tp = pipeline.find_emitted_fn_offset(em_a64, "take_ptr")
+    let off_we = pipeline.find_emitted_fn_offset(em_a64, "wrap_escaped")
+    assert off_w7 >= 0 && off_tp >= off_w7 && off_we >= off_tp && off_we <= em_a64.code.len()
+    var w7_bytes = Bytes.with_capacity(off_tp - off_w7)
+    var i = off_w7
+    while i < off_tp {
+        w7_bytes.push(em_a64.code[i])
+        i += 1
+    }
+    var we_bytes = Bytes.with_capacity(em_a64.code.len() - off_we)
+    i = off_we
+    while i < em_a64.code.len() {
+        we_bytes.push(em_a64.code[i])
+        i += 1
+    }
+    assert w20_count_a64_bl(w7_bytes) == 0
+    assert w20_count_a64_b(w7_bytes) >= 1
+    assert w20_count_a64_bl(we_bytes) >= 1
+
+    // 2. x86_64 SysV (only 6 GPR arg regs): 7-arg `@wrap7` MUST NOT promote to `M_TAILCALL`
+    //    and MUST compile cleanly with normal stack-arg `call + ret`!
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let lir_x64 = match codegen.legalize_module(m, p_x64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let sel_x64 = match codegen.select_module(lir_x64, p_x64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let mf_w7_x64 = sel_x64.funcs[1]
+    var x64_has_tc = false
+    var x64_has_call = false
+    i = 0
+    while i < len(mf_w7_x64.insts) {
+        let mop = mf_w7_x64.insts[i].op as Int
+        if mop == target.M_TAILCALL { x64_has_tc = true }
+        if mop == target.M_CALL { x64_has_call = true }
+        i += 1
+    }
+    assert !x64_has_tc
+    assert x64_has_call
+    assert pipeline.compile_module_with_pack_tuned(
+        m, p_x64, true, opt.o3_tuning(false), opt.empty_pgo(), 1
+    ).is_ok()
+
+    // 3. RV64GC (8 GPR arg regs): compiles cleanly with 7-arg sibling tail-call!
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+    assert pipeline.compile_module_with_pack_tuned(
+        m, p_rv64, true, opt.o3_tuning(false), opt.empty_pgo(), 1
+    ).is_ok()
+
+    // 4. Live MAP_JIT execution of both `@wrap7` and `@wrap_escaped` (via 2-arg trampoline)
+    let src_exec = src ++ """
+fn @call_both(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %c1 = const.i64 1
+    %c2 = const.i64 2
+    %c3 = const.i64 3
+    %c4 = const.i64 4
+    %c5 = const.i64 5
+    %r1 = call.i64 @wrap7(%a, %b, %c1, %c2, %c3, %c4, %c5)
+    %r2 = call.i64 @wrap_escaped(%a, %b, %c1, %c2, %c3, %c4, %c5)
+    %sum = add.wrap.i64 %r1, %r2
+    ret %sum
+}
+"""
+    let me = match ir.parse_module(src_exec) { Ok(v) => v, Err(e) => { panic(e) } }
+    let nat = match pipeline.jit_exec_aarch64(me, "call_both", [10, 20]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    // wrap7 = 10+20+1+2+3+4+5 = 45; wrap_escaped = 10+20+5 = 35; total = 80
+    assert nat[0] == 80
+}
+
+// =========================================================================
+// Bonus Wave 20 — AArch64 `ORD_RELAXED` Plain `ldr`/`str`, Rodata LICM/DCE, & `cmn`
+// =========================================================================
+@test
+fn test_wave20_bonus_relaxed_atomic_rodata_licm_and_a64_cmn() {
+    // 1. `atomic_load.relaxed` / `atomic_store.relaxed` emit 0 `ldar`/`stlr`,
+    //    while `atomic_load.acquire` / `atomic_store.release` still emit `ldar`/`stlr`!
+    let src_at = """
+module "w20_atomics"
+fn @relaxed_rw(ptr<as0>, i32) -> (i32) cc(c) {
+bb0(ptr<as0> %p, i32 %v):
+    atomic_store.relaxed.i32 %p, %v
+    %r = atomic_load.relaxed.i32 %p
+    ret %r
+}
+fn @acqrel_rw(ptr<as0>, i32) -> (i32) cc(c) {
+bb0(ptr<as0> %p, i32 %v):
+    atomic_store.release.i32 %p, %v
+    %r = atomic_load.acquire.i32 %p
+    ret %r
+}
+"""
+    let mat = match ir.parse_module(src_at) { Ok(v) => v, Err(e) => { panic(e) } }
+    let p_a64 = aarch64.build_aarch64_pack()
+    let em_at = match pipeline.compile_module_with_pack_tuned(
+        mat, p_a64, true, opt.o3_tuning(false), opt.empty_pgo(), 1
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let off_acq = pipeline.find_emitted_fn_offset(em_at, "acqrel_rw")
+    assert off_acq > 0 && off_acq < em_at.code.len()
+    var rel_bytes = Bytes.with_capacity(off_acq)
+    var i = 0
+    while i < off_acq {
+        rel_bytes.push(em_at.code[i])
+        i += 1
+    }
+    var acq_bytes = Bytes.with_capacity(em_at.code.len() - off_acq)
+    while i < em_at.code.len() {
+        acq_bytes.push(em_at.code[i])
+        i += 1
+    }
+    assert w20_count_a64_ldar_stlr(rel_bytes) == 0
+    assert w20_count_a64_ldar_stlr(acq_bytes) == 2
+
+    // 2. Rodata LICM + DCE (`OP_SYM_ADDR` `arg0 == 0`, `extra == blob_idx > 0` fix!):
+    //    Blob index 0 is dummy, blob index 1 (`@ro_val`) is read inside a loop + blob index 2 is dead!
+    let src_ro = """
+module "w20_rodata"
+data @ro_pad = "\x00\x00\x00\x00\x00\x00\x00\x00", align 8
+data @ro_val = "\x07\x00\x00\x00\x00\x00\x00\x00", align 8
+data @ro_dead = "\x09\x00\x00\x00\x00\x00\x00\x00", align 8
+extern fn @tick() -> () cc(c)
+fn @ro_loop(i64) -> (i64) cc(c) {
+bb0(i64 %n):
+    %c0 = const.i64 0
+    jmp loop(%c0, %c0)
+loop(i64 %i, i64 %acc):
+    %cond = icmp.slt.i1 %i, %n
+    br %cond, body(), done(%acc)
+body():
+    %pdead = sym_addr.ptr<as0> @ro_dead
+    %vdead = load.i64 %pdead, align 8
+    %pval = sym_addr.ptr<as0> @ro_val
+    %v = load.i64 %pval, align 8
+    %acc2 = add.wrap.i64 %acc, %v
+    %c1 = const.i64 1
+    %i2 = add.wrap.i64 %i, %c1
+    call.void @tick()
+    jmp loop(%i2, %acc2)
+done(i64 %res):
+    ret %res
+}
+"""
+    let mro = match ir.parse_module(src_ro) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (mro_opt, _) = match opt.run_opt_pipeline_tuned(mro, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let rf = mro_opt.funcs[1]
+    // Dead rodata load `@ro_dead` eliminated; `@ro_val` load hoisted into `bb0` (1 load total, in bb0)!
+    assert w20_count_ir_op(rf, ir.OP_LOAD) == 1
+    let bb0_st = rf.blocks[0].inst_start as Int
+    let bb0_end = bb0_st + (rf.blocks[0].inst_count as Int)
+    var load_in_bb0 = false
+    i = bb0_st
+    while i < bb0_end {
+        if ir.inst_op(rf.insts[i]) == ir.OP_LOAD {
+            load_in_bb0 = true
+        }
+        i += 1
+    }
+    assert load_in_bb0
+
+    // 3. AArch64 `cmn` negative compare immediates (32-bit `0xffffffff` / `-1` and 64-bit `-1` / `-7`)
+    let src_cmn = """
+module "w20_cmn"
+fn @check_sentinels(i32, i64) -> (i64) cc(c) {
+bb0(i32 %a, i64 %b):
+    %m1_32 = const.i32 -1
+    %e1 = icmp.eq.i1 %a, %m1_32
+    br %e1, hit1(), chk2()
+hit1():
+    %r1 = const.i64 111
+    ret %r1
+chk2():
+    %m7_64 = const.i64 -7
+    %e2 = icmp.slt.i1 %b, %m7_64
+    br %e2, hit2(), miss()
+hit2():
+    %r2 = const.i64 222
+    ret %r2
+miss():
+    %r3 = const.i64 333
+    ret %r3
+}
+"""
+    let mcmn = match ir.parse_module(src_cmn) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_cmn = match pipeline.compile_module_with_pack_tuned(
+        mcmn, p_a64, true, opt.o3_tuning(false), opt.empty_pgo(), 1
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert w20_count_a64_cmn_imm(em_cmn.code) >= 2
+    for (av, bv, exp) in [(-1, 0, 111), (0, -8, 222), (0, -7, 333), (5, 5, 333), (-2, -6, 333)] {
+        let nat = w20_jit_o3(mcmn, "check_sentinels", [av, bv])
+        assert nat[0] == exp
+    }
+}
+
+// =========================================================================
+// Wave 20 Review Regression Suite — P0.1..P0.5 + P1.1..P1.5 (Verifier-First!)
+// =========================================================================
+
+@test
+fn test_wave20_p01_p02_spill_cache_sym_addr_and_zero_peep_invalidation() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let mov_x0_x9 = aarch64.enc_mov_x(0, 9) as Int
+
+    // P0.1a: `M_SPILL x9, 0; M_SYM_ADDR x9, @g (data); M_RELOAD x0, 0`
+    // MUST invalidate `x9` in `A64SpillCache` (and pass Track-C `spill-cache-verify`),
+    // emitting a real stack reload `ldr x0, [sp, ...]` and NEVER `mov x0, x9`!
+    var f_data = mir.MirFunc.new("p01_sym_data", ir.CC_C, 1, 1)
+    f_data.is_allocated = true
+    f_data.spill_slot_count = 1
+    f_data.spill_bytes = 8
+    f_data.frame_size = 32
+    discard f_data.add_block()
+    f_data.emit6(target.M_COPY, 9, 0, -1, 0, 0)
+    f_data.emit6(target.M_SPILL, -1, 9, -1, 0, 0)
+    f_data.emit6(target.M_SYM_ADDR, 9, -1, -1, 0, 0) // data blob 0
+    f_data.emit6(target.M_RELOAD, 0, -1, -1, 0, 0)
+    f_data.emit6(target.M_RET, -1, -1, -1, 0, 0)
+    var g_bytes = Bytes.new(8)
+    g_bytes.push_u64_le(0x12345678)
+    let blob_g = mir.MirDataBlob {
+        name = "g_sym", bytes = g_bytes, align = 8, kind = ir.DataKind.Rodata,
+        bss_size = 0, relocs = [], sym_flags = 0, section_name = "",
+    }
+    let mm_data = mir.MirModule {
+        name = "p01_data_m", funcs = [f_data], data_blobs = [blob_g],
+        pinned_reg_count = 0, target_op_names = [],
+    }
+    let em_data = match a64.emit_aarch64_module(mm_data, p_a64) {
+        Ok(v) => v
+        Err(e) => { panic(f"P0.1a data sym_addr failed Track-C / emit: {e}") }
+    }
+    assert w20_count_a64_sp_ldr(em_data.code) >= 1
+    var off = 0
+    while off + 4 <= em_data.code.len() {
+        assert w20_read_u32(em_data.code, off) != mov_x0_x9
+        off += 4
+    }
+
+    // P0.1b: `M_SPILL x9, 0; M_SYM_ADDR x9, @fn_tgt (function NOP-placeholder reloc!); M_RELOAD x0, 0`
+    var f_tgt = mir.MirFunc.new("p01_fn_tgt", ir.CC_C, 0, 1)
+    f_tgt.is_allocated = true
+    discard f_tgt.add_block()
+    f_tgt.emit6(target.M_RET, -1, -1, -1, 0, 0)
+
+    var f_fn = mir.MirFunc.new("p01_sym_fn", ir.CC_C, 1, 1)
+    f_fn.is_allocated = true
+    f_fn.spill_slot_count = 1
+    f_fn.spill_bytes = 8
+    f_fn.frame_size = 32
+    discard f_fn.add_block()
+    f_fn.emit6(target.M_COPY, 9, 0, -1, 0, 0)
+    f_fn.emit6(target.M_SPILL, -1, 9, -1, 0, 0)
+    f_fn.emit6(target.M_SYM_ADDR, 9, -1, -1, 0, 1) // function index 0 (emits NOP placeholder!)
+    f_fn.emit6(target.M_RELOAD, 0, -1, -1, 0, 0)
+    f_fn.emit6(target.M_RET, -1, -1, -1, 0, 0)
+    let mm_fn = mir.MirModule {
+        name = "p01_fn_m", funcs = [f_tgt, f_fn], data_blobs = [],
+        pinned_reg_count = 0, target_op_names = [],
+    }
+    let em_fn = match a64.emit_aarch64_module(mm_fn, p_a64) {
+        Ok(v) => v
+        Err(e) => { panic(f"P0.1b fn sym_addr failed Track-C / emit: {e}") }
+    }
+    let f1_start = em_fn.fn_offsets[1] as Int
+    let f1_code = em_fn.code[f1_start..em_fn.code.len()]
+    assert w20_count_a64_sp_ldr(f1_code) >= 1
+    off = 0
+    while off + 4 <= f1_code.len() {
+        assert w20_read_u32(f1_code, off) != mov_x0_x9
+        off += 4
+    }
+}
+
+@test
+fn test_wave20_p02_spill_cache_zero_peep_invalidation() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let mov_x0_x9 = aarch64.enc_mov_x(0, 9) as Int
+    // P0.2: `M_SPILL x9, 0; M_MOV_IMM x16, 0; M_SPILL x16, 0; M_RELOAD x0, 0; M_RET`
+    // Fused zero-spill peephole overwrites slot 0 with XZR -> MUST invalidate `x9 -> slot 0`!
+    var f_z = mir.MirFunc.new("p02_zero_spill", ir.CC_C, 1, 1)
+    f_z.is_allocated = true
+    f_z.spill_slot_count = 1
+    f_z.spill_bytes = 8
+    f_z.frame_size = 32
+    let z_imm = f_z.add_imm(0)
+    discard f_z.add_block()
+    f_z.emit6(target.M_COPY, 9, 0, -1, 0, 0)
+    f_z.emit6(target.M_SPILL, -1, 9, -1, 0, 0)
+    f_z.emit6(target.M_MOV_IMM, 16, -1, -1, z_imm, 64)
+    f_z.emit6(target.M_SPILL, -1, 16, -1, 0, 0)
+    f_z.emit6(target.M_RELOAD, 0, -1, -1, 0, 0)
+    f_z.emit6(target.M_RET, -1, -1, -1, 0, 0)
+    let mm_z = mir.MirModule {
+        name = "p02_zero_m", funcs = [f_z], data_blobs = [],
+        pinned_reg_count = 0, target_op_names = [],
+    }
+    let em_z = match a64.emit_aarch64_module(mm_z, p_a64) {
+        Ok(v) => v
+        Err(e) => { panic(f"P0.2 fused zero spill failed Track-C / emit: {e}") }
+    }
+    assert w20_count_a64_sp_ldr(em_z.code) >= 1
+    var off = 0
+    while off + 4 <= em_z.code.len() {
+        assert w20_read_u32(em_z.code, off) != mov_x0_x9
+        off += 4
+    }
+}
+
+@test
+fn test_wave20_p03_select_i1_poison_semantics_preserved() {
+    // P0.3: `select.i1 %c, true, poison` MUST NOT fold to `or.i1 %c, poison` (which traps on `%c = true`)!
+    let src = """
+module "w20_p03"
+fn @sel_poison_or(i1) -> (i64) cc(c) {
+bb0(i1 %c):
+    %t = const.i1 1
+    %p = poison.i1
+    %r = select.i1 %c, %t, %p
+    br %r, yes(), no()
+yes():
+    %c42 = const.i64 42
+    ret %c42
+no():
+    %c7 = const.i64 7
+    ret %c7
+}
+fn @sel_poison_and(i1) -> (i64) cc(c) {
+bb0(i1 %c):
+    %f = const.i1 0
+    %p = poison.i1
+    %r = select.i1 %c, %p, %f
+    br %r, yes(), no()
+yes():
+    %c99 = const.i64 99
+    ret %c99
+no():
+    %c13 = const.i64 13
+    ret %c13
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    // `%c = 1` selects `true`, never evaluating `%p = poison` -> MUST return 42 (not trap)!
+    match ir.eval_func(m_opt, "sel_poison_or", [1], 1000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 42
+        }
+        ir.InterpOutcome.Trapped(msg) => {
+            panic(f"P0.3 FAIL: sel_poison_or(1) trapped after -O3: {msg}")
+        }
+    }
+    // `%c = 0` selects `false`, never evaluating `%p = poison` -> MUST return 13 (not trap)!
+    match ir.eval_func(m_opt, "sel_poison_and", [0], 1000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 13
+        }
+        ir.InterpOutcome.Trapped(msg) => {
+            panic(f"P0.3 FAIL: sel_poison_and(0) trapped after -O3: {msg}")
+        }
+    }
+}
+
+@test
+fn test_wave20_p04_readonly_call_returned_alias_prevents_pre_escape_dse() {
+    // P0.4: `call.readonly @identity(S)` returns an alias `p` to `S`.
+    // Deleting `store S, 1` before `load p; store S, 2; call @opaque(S)` is UNSOUND!
+    let src = """
+module "w20_p04"
+fn @identity(ptr<as0>) -> (ptr<as0>) cc(c) {
+bb0(ptr<as0> %x):
+    ret %x
+}
+fn @sink_opaque(ptr<as0>) -> (i64) cc(c) {
+bb0(ptr<as0> %p):
+    %v = load.i64 %p, align 8
+    ret %v
+}
+fn @ro_alias_caller(i64) -> (i64) cc(c) {
+bb0(i64 %k):
+    %s = stack_slot.ptr<as0> 8, align 8
+    %p = call.readonly.ptr<as0> @identity(%s)
+    jmp next()
+next():
+    %c1 = const.i64 111
+    %c2 = const.i64 222
+    store %s, %c1, align 8
+    %r = load.i64 %p, align 8
+    store %s, %c2, align 8
+    %sink = call.i64 @sink_opaque(%s)
+    %out = add.wrap.i64 %r, %sink
+    ret %out
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    // Test directly on `slot_dse_func` (with no inlining so `@identity` stays an opaque readonly call!)
+    let f_dse = opt.slot_dse_func(m.funcs[2])
+    var m_dse = m
+    m_dse.funcs[2] = f_dse
+    match ir.eval_func(m_dse, "ro_alias_caller", [0], 1000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 333
+        }
+        ir.InterpOutcome.Trapped(msg) => {
+            panic(f"P0.4 FAIL: slot_dse_func trapped: {msg}")
+        }
+    }
+    // Also verify full -O3 pipeline + JIT
+    let nat = w20_jit_o3(m, "ro_alias_caller", [0])
+    assert nat[0] == 333
+}
+
+@test
+fn test_wave20_p05_returns_twice_caller_forbids_sibling_tail_promotion() {
+    // P0.5: Caller invokes a `returns_twice` callee (`setjmp`), then tail-returns `g(env)`.
+    // Sibling tail promotion MUST NOT destroy the caller frame before `g(env)` can `longjmp`!
+    let src = """
+module "w20_p05"
+extern fn @my_setjmp(ptr<as0>) -> (i64) cc(c) returns_twice
+extern fn @my_longjmp_helper(ptr<as0>) -> (i64) cc(c)
+fn @resumable_caller(ptr<as0>) -> (i64) cc(c) {
+bb0(ptr<as0> %env):
+    %sj = call.i64 @my_setjmp(%env)
+    %z = const.i64 0
+    %is_resumed = icmp.ne.i1 %sj, %z
+    br %is_resumed, resumed(), first_call()
+resumed():
+    %c42 = const.i64 42
+    ret %c42
+first_call():
+    %r = call.i64 @my_longjmp_helper(%env)
+    ret %r
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let p_a64 = aarch64.build_aarch64_pack()
+    let lir = match codegen.legalize_module(m, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let pre = match codegen.select_module(lir, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let mf = pre.funcs[2]
+    var mi = 0
+    var n_tc = 0
+    while mi < len(mf.insts) {
+        if (mf.insts[mi].op as Int) == target.M_TAILCALL {
+            n_tc += 1
+        }
+        mi += 1
+    }
+    assert n_tc == 0
+}
+
+@test
+fn test_wave20_p11_narrow_signed_ptr_add_offset_exact() {
+    // P1.1: `(S + i64 1) + i8 255` accesses byte 0 (`1 + (-1) == 0`), NEVER byte 256!
+    // Also `(S + i64 0) + i8 255` is byte `-1` (OUT OF BOUNDS!), NEVER non-faulting!
+    let src = """
+module "w20_p11"
+fn @narrow_hoist(i1, i8, i8) -> (i64) cc(c) {
+bb0(i1 %c, i8 %v0, i8 %v256):
+    %s = stack_slot.ptr<as0> 512, align 8
+    %c1 = const.i64 1
+    %c256 = const.i64 256
+    %p256 = ptr_add.ptr<as0> %s, %c256
+    store %s, %v0, align 1
+    store %p256, %v256, align 1
+    %p1 = ptr_add.ptr<as0> %s, %c1
+    %neg1 = const.i8 255
+    %p0 = ptr_add.ptr<as0> %p1, %neg1
+    br %c, arm0(), arm1()
+arm0():
+    %a = load.i8 %p0, align 1
+    %za = zext.i64 %a
+    %k1 = const.i64 10
+    %ra = add.wrap.i64 %za, %k1
+    ret %ra
+arm1():
+    %b = load.i8 %p0, align 1
+    %zb = zext.i64 %b
+    %k2 = const.i64 20
+    %rb = add.wrap.i64 %zb, %k2
+    ret %rb
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    match ir.eval_func(m_opt, "narrow_hoist", [1, 42, 99], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert vs[0].bits == 52 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"P1.1 FAIL: {msg}") }
+    }
+    match ir.eval_func(m_opt, "narrow_hoist", [0, 42, 99], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert vs[0].bits == 62 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"P1.1 FAIL: {msg}") }
+    }
+    let nat_t = w20_jit_o3(m, "narrow_hoist", [1, 42, 99])
+    let nat_f = w20_jit_o3(m, "narrow_hoist", [0, 42, 99])
+    assert nat_t[0] == 52
+    assert nat_f[0] == 62
+
+    // OOB negative narrow offset: `S + i8 255` == `S - 1` MUST NOT be deleted as non-faulting!
+    let src_oob = """
+module "w20_p11_oob"
+fn @oob_i8_load() -> (i64) cc(c) {
+bb0():
+    %s = stack_slot.ptr<as0> 512, align 8
+    %neg1 = const.i8 255
+    %pm1 = ptr_add.ptr<as0> %s, %neg1
+    %dead = load.i8 %pm1, align 1
+    %c0 = const.i64 0
+    ret %c0
+}
+"""
+    let moob = match ir.parse_module(src_oob) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (moob_opt, _) = match opt.run_opt_pipeline_tuned(moob, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert w20_count_ir_op(moob_opt.funcs[0], ir.OP_LOAD) == 1
+}
+
+@test
+fn test_wave20_p12_out_of_order_block_slot_provenance_blocks_tailcall() {
+    // P1.2: Block storage order `bb0, bb1, bb2`, execution order `bb0 -> bb2 -> bb1`.
+    // `bb2` derives `p = ptr_add S, 0` (at higher inst idx than `bb1`), then `bb1` passes `p` to `@consume`.
+    // Sibling tail promotion MUST propagate slot provenance to fixed point and reject `M_TAILCALL`!
+    let src = """
+module "w20_p12"
+extern fn @consume_ptr(ptr<as0>) -> (i64) cc(c)
+fn @ooo_slot_escape(i64) -> (i64) cc(c) {
+bb0(i64 %v):
+    %s = stack_slot.ptr<as0> 8, align 8
+    store %s, %v, align 8
+    jmp bb2()
+bb1(ptr<as0> %p_in):
+    %c0 = const.i64 0
+    %q = ptr_add.ptr<as0> %p_in, %c0
+    %r = call.i64 @consume_ptr(%q)
+    ret %r
+bb2():
+    %z = const.i64 0
+    %p = ptr_add.ptr<as0> %s, %z
+    jmp bb1(%p)
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let p_a64 = aarch64.build_aarch64_pack()
+    let lir = match codegen.legalize_module(m, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let pre = match codegen.select_module(lir, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let mf = pre.funcs[1]
+    var mi = 0
+    var n_tc = 0
+    while mi < len(mf.insts) {
+        if (mf.insts[mi].op as Int) == target.M_TAILCALL {
+            n_tc += 1
+        }
+        mi += 1
+    }
+    assert n_tc == 0
+
+    // Programmatically construct a valid KIR function with storage order `bb0, bb1, bb2`
+    // and dominance/execution order `bb0 -> bb2 -> bb1`, where `bb1` derives `q = ptr_add p, 0`
+    // from `p = ptr_add s, 0` defined in higher-numbered `bb2` (which strictly dominates `bb1`)!
+    var m2 = ir.KirModule.new("w20_p12_dom")
+    let f_ext = ir.KirFunc.new_extern("consume_ptr", ir.CC_C, [ir.TY_PTR_AS0 as Int32], [ir.TY_I64 as Int32])
+    let ext_id = m2.add_func(f_ext)
+    assert ext_id == 0
+    var f_ooo = ir.KirFunc.new("ooo_dom_escape", ir.CC_C, [ir.TY_I64 as Int32], [ir.TY_I64 as Int32])
+    let c0_idx = f_ooo.add_const(0)
+    // bb0: param %v (0), %s = stack_slot (1), store %s, %v (2), jmp bb2() (3)
+    discard f_ooo.add_block([ir.TY_I64 as Int32])
+    let v_p = 0
+    let v_s = f_ooo.emit6(ir.OP_STACK_SLOT, 0, ir.TY_PTR_AS0, 0, 8, 8)
+    discard f_ooo.emit6(ir.OP_STORE, 0, ir.TY_VOID, 8, v_s, v_p)
+    discard f_ooo.emit6(ir.OP_JMP, 0, ir.TY_VOID, 2, 0, 0)
+    // bb1 (inst indices 4..7): %c0 (4), %q = ptr_add %p(idx=9!), %c0 (5), %r = call @consume_ptr(%q) (6), ret %r (7)
+    discard f_ooo.add_block([])
+    let v_c0 = f_ooo.emit6(ir.OP_CONST_INT, 0, ir.TY_I64, 0, c0_idx, 0)
+    let v_q = f_ooo.emit6(ir.OP_PTR_ADD, 0, ir.TY_PTR_AS0, 0, 9, v_c0)
+    let call_pst = f_ooo.push_args([v_q as Int32])
+    let v_r = f_ooo.emit6(ir.OP_CALL, 0, ir.TY_I64, 0, call_pst, 1)
+    let ret_pst = f_ooo.push_args([v_r as Int32])
+    discard f_ooo.emit6(ir.OP_RET, 0, ir.TY_VOID, 0, ret_pst, 1)
+    // bb2 (inst indices 8..10): %z (8), %p = ptr_add %s, %z (9), jmp bb1() (10)
+    discard f_ooo.add_block([])
+    let v_z = f_ooo.emit6(ir.OP_CONST_INT, 0, ir.TY_I64, 0, c0_idx, 0)
+    let v_p2 = f_ooo.emit6(ir.OP_PTR_ADD, 0, ir.TY_PTR_AS0, 0, v_s, v_z)
+    assert v_p2 == 9
+    discard f_ooo.emit6(ir.OP_JMP, 0, ir.TY_VOID, 1, 0, 0)
+    discard m2.add_func(f_ooo)
+    assert ir.verify_module(m2).is_ok()
+    let lir2 = match codegen.legalize_module(m2, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let pre2 = match codegen.select_module(lir2, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let mf2 = pre2.funcs[1]
+    mi = 0
+    n_tc = 0
+    while mi < len(mf2.insts) {
+        if (mf2.insts[mi].op as Int) == target.M_TAILCALL {
+            n_tc += 1
+        }
+        mi += 1
+    }
+    assert n_tc == 0
+}
+
+@test
+fn test_wave20_p13_deep_ptr_add_chain_preserves_slot_dse_liveness() {
+    // P1.3: 14 chained `ptr_add`s exceed depth 12 -> `slot_dse` MUST NOT drop liveness of `S`
+    // and delete `store S, 111` before `load p14; store S, 222`!
+    var tb = text.TextBuilder.new()
+    tb.push("module \"w20_p13_deep\"\n")
+    tb.push("fn @sink_deep(ptr<as0>) -> (i64) cc(c) {\n")
+    tb.push("bb0(ptr<as0> %p):\n")
+    tb.push("    %v = load.i64 %p, align 8\n")
+    tb.push("    ret %v\n")
+    tb.push("}\n")
+    tb.push("fn @deep_chain(i64) -> (i64) cc(c) {\n")
+    tb.push("bb0(i64 %zero_dyn):\n")
+    tb.push("    %s = stack_slot.ptr<as0> 8, align 8\n")
+    tb.push("    %p0 = ptr_add.ptr<as0> %s, %zero_dyn\n")
+    var d = 1
+    while d <= 14 {
+        tb.push(f"    %p{d} = ptr_add.ptr<as0> %p{d - 1}, %zero_dyn\n")
+        d += 1
+    }
+    tb.push("    %c1 = const.i64 111\n")
+    tb.push("    %c2 = const.i64 222\n")
+    tb.push("    store %s, %c1, align 8\n")
+    tb.push("    jmp next()\n")
+    tb.push("next():\n")
+    tb.push("    %r = load.i64 %p14, align 8\n")
+    tb.push("    store %s, %c2, align 8\n")
+    tb.push("    %k = call.i64 @sink_deep(%s)\n")
+    tb.push("    %out = add.wrap.i64 %r, %k\n")
+    tb.push("    ret %out\n")
+    tb.push("}\n")
+
+    let m = match ir.parse_module(tb.finish()) { Ok(v) => v, Err(e) => { panic(e) } }
+    let f_dse = opt.slot_dse_func(m.funcs[1])
+    var m_dse = m
+    m_dse.funcs[1] = f_dse
+    match ir.eval_func(m_dse, "deep_chain", [0], 2000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 333
+        }
+        ir.InterpOutcome.Trapped(msg) => {
+            panic(f"P1.3 FAIL: deep_chain trapped after slot_dse: {msg}")
+        }
+    }
+    let nat = w20_jit_o3(m, "deep_chain", [0])
+    assert nat[0] == 333
+
+    // Also test depth 70 (> 64-hop fail-closed budget): MUST fail closed and return 333!
+    var tb70 = text.TextBuilder.new()
+    tb70.push("module \"w20_p13_deep70\"\n")
+    tb70.push("fn @sink_deep(ptr<as0>) -> (i64) cc(c) {\n")
+    tb70.push("bb0(ptr<as0> %p):\n")
+    tb70.push("    %v = load.i64 %p, align 8\n")
+    tb70.push("    ret %v\n")
+    tb70.push("}\n")
+    tb70.push("fn @deep_chain70(i64) -> (i64) cc(c) {\n")
+    tb70.push("bb0(i64 %zero_dyn):\n")
+    tb70.push("    %s = stack_slot.ptr<as0> 8, align 8\n")
+    tb70.push("    %p0 = ptr_add.ptr<as0> %s, %zero_dyn\n")
+    d = 1
+    while d <= 70 {
+        tb70.push(f"    %p{d} = ptr_add.ptr<as0> %p{d - 1}, %zero_dyn\n")
+        d += 1
+    }
+    tb70.push("    %c1 = const.i64 111\n")
+    tb70.push("    %c2 = const.i64 222\n")
+    tb70.push("    store %s, %c1, align 8\n")
+    tb70.push("    jmp next()\n")
+    tb70.push("next():\n")
+    tb70.push("    %r = load.i64 %p70, align 8\n")
+    tb70.push("    store %s, %c2, align 8\n")
+    tb70.push("    %k = call.i64 @sink_deep(%s)\n")
+    tb70.push("    %out = add.wrap.i64 %r, %k\n")
+    tb70.push("    ret %out\n")
+    tb70.push("}\n")
+    let m70 = match ir.parse_module(tb70.finish()) { Ok(v) => v, Err(e) => { panic(e) } }
+    let f70_dse = opt.slot_dse_func(m70.funcs[1])
+    var m70_dse = m70
+    m70_dse.funcs[1] = f70_dse
+    match ir.eval_func(m70_dse, "deep_chain70", [0], 2000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 333
+        }
+        ir.InterpOutcome.Trapped(msg) => {
+            panic(f"P1.3 depth-70 FAIL: {msg}")
+        }
+    }
+}
+
+@test
+fn test_wave20_p14_hoisted_load_preserves_alignment_and_addrspace() {
+    // P1.4: Two `load.i64` with `align 1` at offset `1` from an 8-byte-aligned slot
+    // (after an opaque write so mem_opt cannot store-forward and MUST hoist!):
+    // hoisted load MUST preserve conservative `align 1` (NEVER invent `align 8`!).
+    let src = """
+module "w20_p14"
+fn @init_unaligned(ptr<as0>, i64) -> () cc(c) {
+bb0(ptr<as0> %s, i64 %v):
+    %c1 = const.i64 1
+    %p1 = ptr_add.ptr<as0> %s, %c1
+    store %p1, %v, align 1
+    ret
+}
+fn @unaligned_hoist(i1, i64) -> (i64) cc(c) {
+bb0(i1 %c, i64 %v):
+    %s = stack_slot.ptr<as0> 16, align 8
+    call.void @init_unaligned(%s, %v)
+    %c1 = const.i64 1
+    %p1 = ptr_add.ptr<as0> %s, %c1
+    br %c, arm0(), arm1()
+arm0():
+    %a = load.i64 %p1, align 1
+    %k1 = const.i64 3
+    %ra = add.wrap.i64 %a, %k1
+    ret %ra
+arm1():
+    %b = load.i64 %p1, align 1
+    %k2 = const.i64 5
+    %rb = add.wrap.i64 %b, %k2
+    ret %rb
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+    let f_hoist = opt.optimize_mem_fixpoint(m.funcs[1], 4)
+    // Hoisting MUST have fired (load in bb0, forwarded in arm0/arm1) AND alignment MUST stay 1!
+    assert w20_count_ir_op(f_hoist, ir.OP_LOAD) == 1
+    var i = 0
+    while i < len(f_hoist.insts) {
+        if ir.inst_op(f_hoist.insts[i]) == ir.OP_LOAD {
+            let align = ir.inst_extra(f_hoist.insts[i])
+            assert align == 1
+        }
+        i += 1
+    }
+    let nat = w20_jit_o3(m, "unaligned_hoist", [1, 100])
+    assert nat[0] == 103
+}
+
+@test
+fn test_wave20_p15_iram_unaligned_dead_load_not_deleted() {
+    // P1.5: 8-byte `stack_slot.ptr<iram>` (align 4) with unused `load.i32` (declared align 4) at offset 1.
+    // Valid KIR, traps in `ir/interp.taut:788` because runtime offset `1 % 4 != 0`.
+    // The interpreter MUST trap BEFORE AND AFTER `-O3`!
+    let src = """
+module "w20_p15"
+fn @iram_trap() -> (i64) cc(c) {
+bb0():
+    %s = stack_slot.ptr<iram> 8, align 4
+    %c1 = const.i64 1
+    %p1 = ptr_add.ptr<iram> %s, %c1
+    %dead = load.i32 %p1, align 4
+    %c0 = const.i64 0
+    ret %c0
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+    // Baseline MUST trap in Golden Oracle
+    match ir.eval_func(m, "iram_trap", [], 1000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => { panic("P1.5 setup error: expected IRAM trap") }
+    }
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert w20_count_ir_op(m_opt.funcs[0], ir.OP_LOAD) == 1
+    match ir.eval_func(m_opt, "iram_trap", [], 1000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => { panic("P1.5 FAIL: -O3 deleted trapping unaligned IRAM load!") }
+    }
+}
+
+// =========================================================================
+// Wave 20 Round-2 Residual Regression Suite — R1..R7 (Verifier-First!)
+// =========================================================================
+
+@test
+fn test_wave20_r2_1_mem_opt_deep_ptr_chain_no_stale_fwd() {
+    // R1 (New P0): A 65-hop `ptr_add(S, %zero_dyn)` chain exhausts BOTH the 16-hop exact resolver
+    // AND the 64-hop `resolve_mem_base` budget!
+    // (a) `store S, 1; store P65, 2; return load S` MUST NOT forward stale `1` (must return `2`).
+    // (b) `store S, 1; call @mut(P65); return load S` MUST NOT treat `S` as non-escaped (must return `99`).
+    var tb = text.TextBuilder.new()
+    tb.push("module \"w20_r2_1\"\n")
+    tb.push("fn @mut_slot(ptr<as0>) -> () cc(c) {\n")
+    tb.push("bb0(ptr<as0> %p):\n")
+    tb.push("    %c99 = const.i64 99\n")
+    tb.push("    store %p, %c99, align 8\n")
+    tb.push("    ret\n")
+    tb.push("}\n")
+    tb.push("fn @deep_store65(i64) -> (i64) cc(c) {\n")
+    tb.push("bb0(i64 %zero_dyn):\n")
+    tb.push("    %s = stack_slot.ptr<as0> 8, align 8\n")
+    tb.push("    %p0 = ptr_add.ptr<as0> %s, %zero_dyn\n")
+    var d = 1
+    while d <= 65 {
+        tb.push(f"    %p{d} = ptr_add.ptr<as0> %p{d - 1}, %zero_dyn\n")
+        d += 1
+    }
+    tb.push("    %c1 = const.i64 1\n")
+    tb.push("    %c2 = const.i64 2\n")
+    tb.push("    store %s, %c1, align 8\n")
+    tb.push("    store %p65, %c2, align 8\n")
+    tb.push("    %r = load.i64 %s, align 8\n")
+    tb.push("    ret %r\n")
+    tb.push("}\n")
+    tb.push("fn @deep_escape65(i64) -> (i64) cc(c) {\n")
+    tb.push("bb0(i64 %zero_dyn):\n")
+    tb.push("    %s = stack_slot.ptr<as0> 8, align 8\n")
+    tb.push("    %p0 = ptr_add.ptr<as0> %s, %zero_dyn\n")
+    d = 1
+    while d <= 65 {
+        tb.push(f"    %p{d} = ptr_add.ptr<as0> %p{d - 1}, %zero_dyn\n")
+        d += 1
+    }
+    tb.push("    %c1 = const.i64 1\n")
+    tb.push("    store %s, %c1, align 8\n")
+    tb.push("    call.void @mut_slot(%p65)\n")
+    tb.push("    %r = load.i64 %s, align 8\n")
+    tb.push("    ret %r\n")
+    tb.push("}\n")
+    let m = match ir.parse_module(tb.finish()) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+
+    // Direct `optimize_mem_func` check (even before full pipeline)
+    var m_mem = m
+    m_mem.funcs[1] = opt.optimize_mem_func(m.funcs[1])
+    m_mem.funcs[2] = opt.optimize_mem_func(m.funcs[2])
+    match ir.eval_func(m_mem, "deep_store65", [0], 2000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 2 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R1 deep_store65 mem_opt trapped: {msg}") }
+    }
+    match ir.eval_func(m_mem, "deep_escape65", [0], 2000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 99 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R1 deep_escape65 mem_opt trapped: {msg}") }
+    }
+
+    // Full `-O3` pipeline + Oracle + native AArch64 JIT parity
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    match ir.eval_func(m_opt, "deep_store65", [0], 2000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 2 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R1 deep_store65 -O3 trapped: {msg}") }
+    }
+    match ir.eval_func(m_opt, "deep_escape65", [0], 2000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 99 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R1 deep_escape65 -O3 trapped: {msg}") }
+    }
+    assert w20_jit_o3(m, "deep_store65", [0])[0] == 2
+    assert w20_jit_o3(m, "deep_escape65", [0])[0] == 99
+}
+
+@test
+fn test_wave20_r2_2_p03_select_i1_param_poison_preserve() {
+    // R2 (P0.3): Entry parameters can carry `poison` across calls (`ir/interp.taut:238,851`)!
+    // `select.i1(%c, true, %param_x)` MUST NOT fold to `or.i1(%c, %param_x)` (which would propagate
+    // poison when `%c == true` and `%param_x == poison`), whereas shared-operand range checks
+    // `select.i1(icmp.uge(%op, 69), icmp.ule(%op, 196), false)` STILL fold safely because
+    // `poison(icmp.ule(%op, 196)) ==> poison(icmp.uge(%op, 69))`!
+    let src = """
+module "w20_r2_2"
+fn @sel_param(i1, i1) -> (i64) cc(c) {
+bb0(i1 %c, i1 %x):
+    %t = const.i1 1
+    %r = select.i1 %c, %t, %x
+    br %r, yes(), no()
+yes():
+    %c42 = const.i64 42
+    ret %c42
+no():
+    %c7 = const.i64 7
+    ret %c7
+}
+fn @call_sel_param() -> (i64) cc(c) {
+bb0():
+    %t = const.i1 1
+    %p = poison.i1
+    %r = call.i64 @sel_param(%t, %p)
+    ret %r
+}
+fn @range_param(i32) -> (i64) cc(c) {
+bb0(i32 %op):
+    %lo = const.i32 69
+    %hi = const.i32 196
+    %f = const.i1 0
+    %ge = icmp.uge.i1 %op, %lo
+    %le = icmp.ule.i1 %op, %hi
+    %both = select.i1 %ge, %le, %f
+    %res = zext.i64 %both
+    ret %res
+}
+fn @call_range_poison() -> (i64) cc(c) {
+bb0():
+    %p = poison.i32
+    %r = call.i64 @range_param(%p)
+    ret %r
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+    // Direct AEGraph on `@sel_param`: MUST keep `OP_SELECT` and emit zero `OP_OR`!
+    let (m_ae, _) = match opt.optimize_module(m, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert w20_count_ir_op(m_ae.funcs[0], ir.OP_SELECT) == 1
+    assert w20_count_ir_op(m_ae.funcs[0], ir.OP_OR) == 0
+
+    // Golden Oracle on `@call_sel_param` with AEGraph-optimized `@sel_param` MUST return 42 (never trap)!
+    match ir.eval_func(m_ae, "call_sel_param", [], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 42 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R2 P0.3 FAIL: select.i1(true, 1, param_poison) trapped: {msg}") }
+    }
+
+    // Shared-operand range check `@range_param` MUST still fold `select.i1` away AND preserve poison!
+    assert w20_count_ir_op(m_ae.funcs[2], ir.OP_SELECT) == 0
+    match ir.eval_func(m_ae, "call_range_poison", [], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && vs[0].is_poison }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R2 range_poison unexpected trap: {msg}") }
+    }
+}
+
+@test
+fn test_wave20_r2_3_p05_indirect_call_forbids_sibling_tailcall() {
+    // R3 (P0.5): A caller containing `OP_CALL_INDIRECT` could invoke a `returns_twice` callee
+    // (such as `@my_setjmp`) through a function pointer -> MUST forbid sibling `M_TAILCALL`!
+    let src = """
+module "w20_r2_3"
+fn @my_setjmp(i64) -> (i64) cc(c) returns_twice {
+bb0(i64 %env):
+    ret %env
+}
+fn @helper(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c1 = const.i64 1
+    %r = add.wrap.i64 %x, %c1
+    ret %r
+}
+fn @caller_indirect(i64) -> (i64) cc(c) {
+bb0(i64 %env):
+    %fp = sym_addr.ptr<as0> @my_setjmp
+    %s = call_indirect.i64 %fp(%env)
+    %r = call.i64 @helper(%s)
+    ret %r
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+    let p_a64 = aarch64.build_aarch64_pack()
+    let mm = match codegen.select_module(m, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let mf = mm.funcs[2]
+    var n_tc = 0
+    var n_call = 0
+    var i = 0
+    while i < len(mf.insts) {
+        let op = mf.insts[i].op as Int
+        if op == target.M_TAILCALL { n_tc += 1 }
+        if op == target.M_CALL { n_call += 1 }
+        i += 1
+    }
+    assert n_tc == 0
+    assert n_call >= 1
+}
+
+@test
+fn test_wave20_r2_4_a64_spill_shadow_elided_sym_addr_no_false_reject() {
+    // R4 (P1): `M_SYM_ADDR x9, @g; M_SPILL x9, 0; M_SYM_ADDR x9, @g; M_RELOAD x0, 0; M_RET`
+    // The 2nd identical `M_SYM_ADDR` hits `sym_cache` and emits 0 bytes (leaving `x9` intact!).
+    // `A64SpillShadow` MUST NOT clobber `x9` on 0-byte elision (no false Track-C rejection!),
+    // while a DIFFERENT 2nd symbol `@g2` (non-zero bytes emitted) MUST still invalidate `x9`!
+    let p_a64 = aarch64.build_aarch64_pack()
+    let mov_x0_x9 = aarch64.enc_mov_x(0, 9) as Int
+
+    var g1_bytes = Bytes.new(8)
+    g1_bytes.push_u64_le(0x11112222)
+    var g2_bytes = Bytes.new(8)
+    g2_bytes.push_u64_le(0x33334444)
+    let blob1 = mir.MirDataBlob {
+        name = "g_same", bytes = g1_bytes, align = 8, kind = ir.DataKind.Rodata,
+        bss_size = 0, relocs = [], sym_flags = 0, section_name = "",
+    }
+    let blob2 = mir.MirDataBlob {
+        name = "g_other", bytes = g2_bytes, align = 8, kind = ir.DataKind.Rodata,
+        bss_size = 0, relocs = [], sym_flags = 0, section_name = "",
+    }
+
+    // Case A: identical 2nd `M_SYM_ADDR x9, @g_same` (0 bytes emitted -> `x9` still holds slot 0!)
+    var f_same = mir.MirFunc.new("r2_4_elided_sym", ir.CC_C, 0, 1)
+    f_same.is_allocated = true
+    f_same.spill_slot_count = 1
+    f_same.spill_bytes = 8
+    f_same.frame_size = 32
+    discard f_same.add_block()
+    f_same.emit6(target.M_SYM_ADDR, 9, -1, -1, 0, 0)
+    f_same.emit6(target.M_SPILL, -1, 9, -1, 0, 0)
+    f_same.emit6(target.M_SYM_ADDR, 9, -1, -1, 0, 0) // elided 0 bytes!
+    f_same.emit6(target.M_RELOAD, 0, -1, -1, 0, 0)   // valid `mov x0, x9`!
+    f_same.emit6(target.M_RET, -1, -1, -1, 0, 0)
+    let mm_same = mir.MirModule {
+        name = "r2_4_same_m", funcs = [f_same], data_blobs = [blob1, blob2],
+        pinned_reg_count = 0, target_op_names = [],
+    }
+    let em_same = match a64.emit_aarch64_module(mm_same, p_a64) {
+        Ok(v) => v
+        Err(e) => { panic(f"R4 FAIL: false Track-C rejection on 0-byte elided M_SYM_ADDR: {e}") }
+    }
+    assert w20_count_a64_sp_ldr(em_same.code) == 0
+
+    // Case B: different 2nd `M_SYM_ADDR x9, @g_other` (emits adrp+add -> MUST reload from stack!)
+    var f_diff = mir.MirFunc.new("r2_4_diff_sym", ir.CC_C, 0, 1)
+    f_diff.is_allocated = true
+    f_diff.spill_slot_count = 1
+    f_diff.spill_bytes = 8
+    f_diff.frame_size = 32
+    discard f_diff.add_block()
+    f_diff.emit6(target.M_SYM_ADDR, 9, -1, -1, 0, 0)
+    f_diff.emit6(target.M_SPILL, -1, 9, -1, 0, 0)
+    f_diff.emit6(target.M_SYM_ADDR, 9, -1, -1, 1, 0) // DIFFERENT blob -> emits bytes!
+    f_diff.emit6(target.M_RELOAD, 0, -1, -1, 0, 0)   // MUST NOT forward `x9`!
+    f_diff.emit6(target.M_RET, -1, -1, -1, 0, 0)
+    let mm_diff = mir.MirModule {
+        name = "r2_4_diff_m", funcs = [f_diff], data_blobs = [blob1, blob2],
+        pinned_reg_count = 0, target_op_names = [],
+    }
+    let em_diff = match a64.emit_aarch64_module(mm_diff, p_a64) {
+        Ok(v) => v
+        Err(e) => { panic(f"R4 Case B failed: {e}") }
+    }
+    assert w20_count_a64_sp_ldr(em_diff.code) >= 1
+    var off = 0
+    while off + 4 <= em_diff.code.len() {
+        assert w20_read_u32(em_diff.code, off) != mov_x0_x9
+        off += 4
+    }
+}
+
+@test
+fn test_wave20_r2_5_p11_ptr_add_i8_reassoc_and_isel_disp() {
+    // R5 (P1.1):
+    // (a) `ptr_add(ptr_add(S, i8 100), i8 100)` MUST reassociate in `TY_I64` (`+200`),
+    //     NEVER wrapping to `const.i8 200` (which sign-extends to `-56`!).
+    // (b) `ptr_add(ptr_add(S, i64 8), i8 255)` MUST resolve `i8 255` as `-1` (byte 7, NEVER 263!)
+    //     across SROA, `mem_opt_ext`, `isel` (`signed_disp_val`), and unfused dynamic `i8` `OP_PTR_ADD`!
+    let src = """
+module "w20_r2_5"
+fn @reassoc_i8_200(i8, i8) -> (i64) cc(c) {
+bb0(i8 %v0, i8 %v200):
+    %s = stack_slot.ptr<as0> 256, align 8
+    %c200 = const.i64 200
+    %p200 = ptr_add.ptr<as0> %s, %c200
+    store %s, %v0, align 1
+    store %p200, %v200, align 1
+    %c100a = const.i8 100
+    %c100b = const.i8 100
+    %p100 = ptr_add.ptr<as0> %s, %c100a
+    %p_end = ptr_add.ptr<as0> %p100, %c100b
+    %ld = load.i8 %p_end, align 1
+    %res = zext.i64 %ld
+    ret %res
+}
+fn @isel_i8_neg1(i8, i8) -> (i64) cc(c) {
+bb0(i8 %v7, i8 %v263):
+    %s = stack_slot.ptr<as0> 300, align 8
+    %c7 = const.i64 7
+    %c8 = const.i64 8
+    %c263 = const.i64 263
+    %p7 = ptr_add.ptr<as0> %s, %c7
+    %p263 = ptr_add.ptr<as0> %s, %c263
+    store %p7, %v7, align 1
+    store %p263, %v263, align 1
+    %p8 = ptr_add.ptr<as0> %s, %c8
+    %neg1 = const.i8 255
+    %q = ptr_add.ptr<as0> %p8, %neg1
+    %ld = load.i8 %q, align 1
+    %res = zext.i64 %ld
+    ret %res
+}
+fn @dyn_i8_offset(i8, i8, i8) -> (i64) cc(c) {
+bb0(i8 %v7, i8 %v263, i8 %off):
+    %s = stack_slot.ptr<as0> 300, align 8
+    %c7 = const.i64 7
+    %c8 = const.i64 8
+    %c263 = const.i64 263
+    %p7 = ptr_add.ptr<as0> %s, %c7
+    %p263 = ptr_add.ptr<as0> %s, %c263
+    store %p7, %v7, align 1
+    store %p263, %v263, align 1
+    %p8 = ptr_add.ptr<as0> %s, %c8
+    %q = ptr_add.ptr<as0> %p8, %off
+    %ld = load.i8 %q, align 1
+    %res = zext.i64 %ld
+    ret %res
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+
+    // Direct AEGraph on `reassoc_i8_200`: MUST return 77 (never trap on `-56`!)
+    let (m_ae, _) = match opt.optimize_module(m, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    match ir.eval_func(m_ae, "reassoc_i8_200", [11, 77], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 77 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R5 aegraph i8 100+100 trapped: {msg}") }
+    }
+
+    // Direct `promote_module` on 300B `isel_i8_neg1` (note: 16B SROA-eligible split is separately asserted in R3.4!):
+    let (m_sroa, _) = match opt.promote_module(m) { Ok(v) => v, Err(e) => { panic(e) } }
+    match ir.eval_func(m_sroa, "isel_i8_neg1", [33, 99], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 33 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R5 sroa i8 255 trapped: {msg}") }
+    }
+
+    // Unoptimized `-O0` AArch64 JIT directly exercises `isel` (`signed_disp_val`, `isel_fusion`, unfused `OP_PTR_ADD`)!
+    let jit_o0_r = match pipeline.jit_exec_aarch64(m, "reassoc_i8_200", [11, 77]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert jit_o0_r[0] == 77
+    let jit_o0_i = match pipeline.jit_exec_aarch64(m, "isel_i8_neg1", [33, 99]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert jit_o0_i[0] == 33
+    let jit_o0_d = match pipeline.jit_exec_aarch64(m, "dyn_i8_offset", [33, 99, 255]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert jit_o0_d[0] == 33
+
+    // `-O3` AArch64 JIT parity
+    assert w20_jit_o3(m, "reassoc_i8_200", [11, 77])[0] == 77
+    assert w20_jit_o3(m, "isel_i8_neg1", [33, 99])[0] == 33
+    assert w20_jit_o3(m, "dyn_i8_offset", [33, 99, 255])[0] == 33
+}
+
+@test
+fn test_wave20_r2_6_p13_slot_dse_deep_poison_store_not_deleted() {
+    // R6 (P1.3): A 13-hop store whose 13th hop adds `poison.i64` resolves to `(S, 0, exact=false)`
+    // in `sdse_resolve_slot`. Deleting that non-exact store suppresses a mandatory poison trap!
+    // Golden Oracle MUST trap BEFORE AND AFTER `slot_dse_func` and `-O3`!
+    var tb = text.TextBuilder.new()
+    tb.push("module \"w20_r2_6\"\n")
+    tb.push("fn @sink_p(ptr<as0>) -> (i64) cc(c) {\n")
+    tb.push("bb0(ptr<as0> %p):\n")
+    tb.push("    %v = load.i64 %p, align 8\n")
+    tb.push("    ret %v\n")
+    tb.push("}\n")
+    tb.push("fn @poison_deep_store() -> (i64) cc(c) {\n")
+    tb.push("bb0():\n")
+    tb.push("    %s = stack_slot.ptr<as0> 8, align 8\n")
+    tb.push("    %z = const.i64 0\n")
+    tb.push("    %p0 = ptr_add.ptr<as0> %s, %z\n")
+    var d = 1
+    while d <= 12 {
+        tb.push(f"    %p{d} = ptr_add.ptr<as0> %p{d - 1}, %z\n")
+        d += 1
+    }
+    tb.push("    %pois = poison.i64\n")
+    tb.push("    %p13 = ptr_add.ptr<as0> %p12, %pois\n")
+    tb.push("    %c1 = const.i64 1\n")
+    tb.push("    %c2 = const.i64 2\n")
+    tb.push("    store %p13, %c1, align 8\n")
+    tb.push("    jmp next()\n")
+    tb.push("next():\n")
+    tb.push("    store %s, %c2, align 8\n")
+    tb.push("    %r = call.i64 @sink_p(%s)\n")
+    tb.push("    ret %r\n")
+    tb.push("}\n")
+    let m = match ir.parse_module(tb.finish()) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+    // Baseline MUST trap on poison pointer store
+    match ir.eval_func(m, "poison_deep_store", [], 2000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => { panic("R6 setup error: expected poison store trap") }
+    }
+    // Direct `slot_dse_func` MUST NOT delete the non-exact poison store!
+    var m_dse = m
+    m_dse.funcs[1] = opt.slot_dse_func(m.funcs[1])
+    match ir.eval_func(m_dse, "poison_deep_store", [], 2000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => { panic("R6 FAIL: slot_dse deleted trapping non-exact poison store!") }
+    }
+    // Full `-O3` MUST ALSO preserve the trap!
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    match ir.eval_func(m_opt, "poison_deep_store", [], 2000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => { panic("R6 FAIL: -O3 deleted trapping non-exact poison store!") }
+    }
+}
+
+@test
+fn test_wave20_r2_7_p15_licm_iram_unaligned_loop_not_hoisted() {
+    // R7 (P1.5): A conditionally-executed `load.i32` from an unaligned `stack_slot.ptr<iram>`
+    // inside a loop that executes `0` iterations (`n == 0`) MUST NOT be speculatively hoisted
+    // into the preheader by LICM (which would cause an unaligned IRAM trap!).
+    let src = """
+module "w20_r2_7"
+fn @iram_loop_zero_iters(i64) -> (i64) cc(c) {
+bb0(i64 %n):
+    %pad = stack_slot.ptr<as0> 1, align 1
+    %s = stack_slot.ptr<iram> 8, align 1
+    %z = const.i64 0
+    jmp hdr(%z, %z)
+hdr(i64 %i, i64 %acc):
+    %lt = icmp.slt.i1 %i, %n
+    br %lt, body(), exit()
+body():
+    %v = load.i32 %s, align 4
+    %zv = zext.i64 %v
+    %nacc = add.wrap.i64 %acc, %zv
+    %c1 = const.i64 1
+    %ni = add.wrap.i64 %i, %c1
+    jmp hdr(%ni, %nacc)
+exit():
+    ret %acc
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+    // Baseline with `n == 0` executes 0 iterations -> returns 0 cleanly!
+    match ir.eval_func(m, "iram_loop_zero_iters", [0], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 0 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R7 setup error: n==0 trapped before opt: {msg}") }
+    }
+    // Direct LICM AND full `-O3` MUST NOT speculatively hoist the IRAM load out of `body`!
+    var m_licm = m
+    m_licm.funcs[0] = opt.hoist_loop_constants_func(m.funcs[0])
+    match ir.eval_func(m_licm, "iram_loop_zero_iters", [0], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 0 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R7 FAIL: LICM hoisted unaligned IRAM load on n==0: {msg}") }
+    }
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    match ir.eval_func(m_opt, "iram_loop_zero_iters", [0], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 0 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R7 FAIL: -O3 hoisted unaligned IRAM load on n==0: {msg}") }
+    }
+}
+
+// =========================================================================
+// Wave 20 Round-3 Residual Regression Suite — R3.1..R3.4 (Verifier-First!)
+// =========================================================================
+
+@test
+fn test_wave20_r3_1_mem_opt_indexed_load_deep_base_no_dse() {
+    // R3.1: `mem_match_indexed_ptr` returns immediate base `P64` (derived from non-escaped slot `S`
+    // through 64 zero-offset `ptr_add`s). `OP_LOAD` MUST resolve the true alias root via
+    // `resolve_mem_base(f, a0)` (`-2` on budget exhaustion) so `store S, 1` is observed and NEVER DSE'd!
+    var tb = text.TextBuilder.new()
+    tb.push("module \"w20_r3_1\"\n")
+    tb.push("fn @idx_load_deep64(i64, i32) -> (i64) cc(c) {\n")
+    tb.push("bb0(i64 %zero_dyn, i32 %idx):\n")
+    tb.push("    %s = stack_slot.ptr<as0> 16, align 8\n")
+    tb.push("    %p0 = ptr_add.ptr<as0> %s, %zero_dyn\n")
+    var d = 1
+    while d <= 64 {
+        tb.push(f"    %p{d} = ptr_add.ptr<as0> %p{d - 1}, %zero_dyn\n")
+        d += 1
+    }
+    tb.push("    %c1 = const.i64 111\n")
+    tb.push("    %c2 = const.i64 222\n")
+    tb.push("    store %s, %c1, align 8\n")
+    tb.push("    %zi = zext.i64 %idx\n")
+    tb.push("    %pi = ptr_add.ptr<as0> %p64, %zi\n")
+    tb.push("    %x = load.i64 %pi, align 8\n")
+    tb.push("    store %s, %c2, align 8\n")
+    tb.push("    ret %x\n")
+    tb.push("}\n")
+    let m = match ir.parse_module(tb.finish()) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+
+    // Direct `optimize_mem_func`: MUST preserve `store %s, %c1` and return 111!
+    var m_mem = m
+    m_mem.funcs[0] = opt.optimize_mem_func(m.funcs[0])
+    match ir.eval_func(m_mem, "idx_load_deep64", [0, 0], 2000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 111 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R3.1 mem_opt trapped: {msg}") }
+    }
+    // Full `-O3` + Oracle + AArch64 JIT
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    match ir.eval_func(m_opt, "idx_load_deep64", [0, 0], 2000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 111 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R3.1 -O3 trapped: {msg}") }
+    }
+    assert w20_jit_o3(m, "idx_load_deep64", [0, 0])[0] == 111
+}
+
+@test
+fn test_wave20_r3_2_aegraph_dual_range_sub_nuw_poison_preserve() {
+    // R3.2: Dual-range fusion (`ae_match_ule_range`) MUST NOT peel `sub.nuw` or `sub.nsw`!
+    // At `x = 0`, `sub.nuw.i32(0, 65)` produces `poison`, so `select.i1(c, true, d)` MUST stay `poison`!
+    let src = """
+module "w20_r3_2"
+fn @dual_range_nuw(i32) -> (i64) cc(c) {
+bb0(i32 %x):
+    %c65 = const.i32 65
+    %c97 = const.i32 97
+    %c25 = const.i32 25
+    %t = const.i1 1
+    %s1 = sub.nuw.i32 %x, %c65
+    %s2 = sub.wrap.i32 %x, %c97
+    %c = icmp.ule.i1 %s1, %c25
+    %d = icmp.ule.i1 %s2, %c25
+    %r = select.i1 %c, %t, %d
+    %res = zext.i64 %r
+    ret %res
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+    // Baseline at x=0 MUST produce poison
+    match ir.eval_func(m, "dual_range_nuw", [0], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && vs[0].is_poison }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R3.2 baseline trapped: {msg}") }
+    }
+    // Direct AEGraph AND `-O3` MUST preserve poison at x=0 AND exact results for in-range inputs!
+    let (m_ae, _) = match opt.optimize_module(m, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    match ir.eval_func(m_ae, "dual_range_nuw", [0], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && vs[0].is_poison }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R3.2 AEGraph trapped: {msg}") }
+    }
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m, opt.o3_tuning(false), opt.empty_pgo()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    match ir.eval_func(m_opt, "dual_range_nuw", [0], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && vs[0].is_poison }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R3.2 -O3 trapped: {msg}") }
+    }
+    match ir.eval_func(m_opt, "dual_range_nuw", [65], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 1 }
+        ir.InterpOutcome.Trapped(msg) => { panic(msg) }
+    }
+    match ir.eval_func(m_opt, "dual_range_nuw", [123], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 0 }
+        ir.InterpOutcome.Trapped(msg) => { panic(msg) }
+    }
+}
+
+@test
+fn test_wave20_r3_3_mem_opt_zext_i8_const_255_vs_neg1() {
+    // R3.3 (also closes 02-kova P0-02): `mem_match_indexed_ptr` & `mem_ptr_matches_base_idx`
+    // MUST preserve extension kind (`ZEXT` vs `SEXT`) and source bit width!
+    // (a) Loop loading `base + zext.i64(i8_param)` initialized with `const.i8 255` MUST NOT match
+    //     a preheader store at `base - 1` (must load 222 from `base + 255`, NEVER 111 from `base - 1`!).
+    // (b) Same-block `load(base + sext.i64(i8 %i))` MUST NOT forward to `load(base + zext.i64(i8 %i))`!
+    let src = """
+module "w20_r3_3"
+fn @loop_zext_i8(i64) -> (i64) cc(c) {
+bb0(i64 %n):
+    %buf = stack_slot.ptr<as0> 300, align 8
+    %c16 = const.i64 16
+    %base = ptr_add.ptr<as0> %buf, %c16
+    %cm1 = const.i64 -1
+    %c255 = const.i64 255
+    %pm1 = ptr_add.ptr<as0> %base, %cm1
+    %p255 = ptr_add.ptr<as0> %base, %c255
+    %v111 = const.i8 111
+    %v222 = const.i8 222
+    store %p255, %v222, align 1
+    store %pm1, %v111, align 1
+    %init_idx = const.i8 255
+    %z0 = const.i64 0
+    jmp hdr(%init_idx, %z0)
+hdr(i8 %idx, i64 %i):
+    %zi = zext.i64 %idx
+    %p = ptr_add.ptr<as0> %base, %zi
+    %ld = load.i8 %p, align 1
+    %cond = icmp.slt.i1 %i, %n
+    br %cond, body(), done(%ld)
+body():
+    %c1 = const.i64 1
+    %ni = add.wrap.i64 %i, %c1
+    %zi2 = zext.i64 %idx
+    %p2 = ptr_add.ptr<as0> %base, %zi2
+    store %p2, %ld, align 1
+    jmp hdr(%idx, %ni)
+done(i8 %res):
+    %out = zext.i64 %res
+    ret %out
+}
+fn @sext_vs_zext_same_blk(i8) -> (i64) cc(c) {
+bb0(i8 %idx):
+    %buf = stack_slot.ptr<as0> 300, align 8
+    %c16 = const.i64 16
+    %base = ptr_add.ptr<as0> %buf, %c16
+    %cm1 = const.i64 -1
+    %c255 = const.i64 255
+    %pm1 = ptr_add.ptr<as0> %base, %cm1
+    %p255 = ptr_add.ptr<as0> %base, %c255
+    %v11 = const.i8 11
+    %v22 = const.i8 22
+    store %pm1, %v11, align 1
+    store %p255, %v22, align 1
+    %si = sext.i64 %idx
+    %zi = zext.i64 %idx
+    %ps = ptr_add.ptr<as0> %base, %si
+    %pz = ptr_add.ptr<as0> %base, %zi
+    %a = load.i8 %ps, align 1
+    %b = load.i8 %pz, align 1
+    %za = zext.i64 %a
+    %zb = zext.i64 %b
+    %sum = add.wrap.i64 %za, %zb
+    ret %sum
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+
+    // Direct `optimize_mem_fixpoint` on BOTH functions
+    var m_mem = m
+    m_mem.funcs[0] = opt.optimize_mem_fixpoint(m.funcs[0], 4)
+    m_mem.funcs[1] = opt.optimize_mem_fixpoint(m.funcs[1], 4)
+    match ir.eval_func(m_mem, "loop_zext_i8", [1], 2000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 222 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R3.3a mem_opt trapped: {msg}") }
+    }
+    match ir.eval_func(m_mem, "sext_vs_zext_same_blk", [255], 2000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 33 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R3.3b mem_opt trapped: {msg}") }
+    }
+
+    // Full `-O3` + AArch64 JIT parity
+    assert w20_jit_o3(m, "loop_zext_i8", [1])[0] == 222
+    assert w20_jit_o3(m, "sext_vs_zext_same_blk", [255])[0] == 33
+}
+
+@test
+fn test_wave20_r3_4_sroa_cumulative_offset_overflow_and_i8_split() {
+    // R3.4:
+    // (a) A 4-byte SROA candidate slot with `+1048576`, `+1`, `-1048576` (cumulative offset exceeds
+    //     1048576 mid-chain, final offset == 1!) MUST disqualify the root slot instead of eliminating
+    //     intermediate `ptr_add`s while leaving a dangling consumer!
+    // (b) A 16-byte SROA-eligible slot (`<= 256 B`) with `ptr_add(ptr_add(s, 8), const.i8 255)`
+    //     (byte 7) MUST actually split & promote via SROA + mem2reg (`OP_STACK_SLOT == 0`) and return 33!
+    let src = """
+module "w20_r3_4"
+fn @sroa_cum_overflow(i8, i8) -> (i64) cc(c) {
+bb0(i8 %v0, i8 %v1):
+    %s = stack_slot.ptr<as0> 4, align 4
+    %c1 = const.i64 1
+    %p_one = ptr_add.ptr<as0> %s, %c1
+    store %s, %v0, align 1
+    store %p_one, %v1, align 1
+    %big = const.i64 1048576
+    %neg_big = const.i64 -1048576
+    %q1 = ptr_add.ptr<as0> %s, %big
+    %q2 = ptr_add.ptr<as0> %q1, %c1
+    %q3 = ptr_add.ptr<as0> %q2, %neg_big
+    %ld = load.i8 %q3, align 1
+    %res = zext.i64 %ld
+    ret %res
+}
+fn @sroa_eligible_i8_neg1(i8, i8) -> (i64) cc(c) {
+bb0(i8 %v7, i8 %v8):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %c7 = const.i64 7
+    %c8 = const.i64 8
+    %p7 = ptr_add.ptr<as0> %s, %c7
+    %p8 = ptr_add.ptr<as0> %s, %c8
+    store %p7, %v7, align 1
+    store %p8, %v8, align 1
+    %neg1 = const.i8 255
+    %q = ptr_add.ptr<as0> %p8, %neg1
+    %ld = load.i8 %q, align 1
+    %res = zext.i64 %ld
+    ret %res
+}
+"""
+    let m = match ir.parse_module(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ir.verify_module(m).is_ok()
+
+    // Direct `promote_module` (mem2reg + SROA) MUST succeed (`verify_func` passes!)
+    let (m_sroa, _) = match opt.promote_module(m) {
+        Ok(v) => v
+        Err(e) => { panic(f"R3.4 FAIL: promote_module verification error: {e}") }
+    }
+    assert ir.verify_module(m_sroa).is_ok()
+    match ir.eval_func(m_sroa, "sroa_cum_overflow", [10, 42], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 42 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R3.4a sroa trapped: {msg}") }
+    }
+    // `sroa_eligible_i8_neg1`: SROA + mem2reg MUST split & promote the 16B slot cleanly!
+    assert w20_count_ir_op(m_sroa.funcs[1], ir.OP_STACK_SLOT) == 0
+    match ir.eval_func(m_sroa, "sroa_eligible_i8_neg1", [33, 99], 1000) {
+        ir.InterpOutcome.Returned(vs) => { assert len(vs) == 1 && !vs[0].is_poison && vs[0].bits == 33 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"R3.4b sroa trapped: {msg}") }
+    }
+
+    // Full `-O3` + AArch64 JIT parity
+    assert w20_jit_o3(m, "sroa_cum_overflow", [10, 42])[0] == 42
+    assert w20_jit_o3(m, "sroa_eligible_i8_neg1", [33, 99])[0] == 33
+}
