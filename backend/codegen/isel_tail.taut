@@ -131,14 +131,35 @@ pure fn isel_func_can_sibling_tail(m ir.KirModule, f ir.KirFunc, p target.Target
     true
 }
 
+pure fn isel_ret_classes_for_func(f ir.KirFunc, has_fp Bool) List[Int32] {
+    var out List[Int32] = []
+    var i = 0
+    while i < len(f.ret_tys) {
+        let rty = f.ret_tys[i] as Int
+        let cls = if has_fp && rty == ir.TY_V128 {
+            target.REG_CLASS_VEC
+        } else if has_fp && ir.is_float_type(rty) {
+            target.REG_CLASS_FPR
+        } else {
+            target.REG_CLASS_GPR
+        }
+        out.push(cls as Int32)
+        i += 1
+    }
+    out
+}
+
 // P0-10 + P0-11: Exact ABI compatibility check for emitting a direct `M_TAILCALL` jump.
-// Returns `false` if ANY outgoing arg requires stack passing (including `byval` / varargs!) OR
+// Returns `false` if ANY outgoing arg requires stack passing (including `byval` / varargs!), OR
 // occupies a callee-saved register (e.g. `ctx(0)` X20/R13 or `preserve_most` args) that the
-// caller's epilogue would restore over the outgoing argument before jumping!
+// caller's epilogue would restore over the outgoing argument before jumping, OR caller and callee
+// do not return values in identical physical registers!
 pure fn isel_tailcall_abi_compatible(
+    caller ir.KirFunc,
     mf mir.MirFunc,
     callee ir.KirFunc,
     p target.TargetPack,
+    has_fp Bool,
     p_st Int,
     a1 Int
 ) Bool {
@@ -149,6 +170,23 @@ pure fn isel_tailcall_abi_compatible(
     }
     if mir.abi_call_stack_arg_count_callee(p, mf, p_st, a1, callee.param_attrs, callee.fixed_param_count) > 0 {
         return false
+    }
+    // R2 P0-10/11: Caller and callee MUST agree on exact physical return register for every return slot!
+    if len(callee.ret_tys) != len(caller.ret_tys) {
+        return false
+    }
+    if len(callee.ret_tys) > 0 {
+        let caller_rc = isel_ret_classes_for_func(caller, has_fp)
+        let callee_rc = isel_ret_classes_for_func(callee, has_fp)
+        var rci = 0
+        while rci < len(callee.ret_tys) {
+            let (caller_pr, _) = mir.abi_assign_ret_ext(p, caller_rc, caller.ret_attrs, rci)
+            let (callee_pr, _) = mir.abi_assign_ret_ext(p, callee_rc, callee.ret_attrs, rci)
+            if caller_pr < 0 || callee_pr < 0 || caller_pr != callee_pr {
+                return false
+            }
+            rci += 1
+        }
     }
     let is_naked = (mf.sym_flags & ir.SYM_NAKED) != 0
     if !is_naked {
@@ -185,6 +223,7 @@ pure fn isel_can_promote_sibling_tail(
     f ir.KirFunc,
     callee ir.KirFunc,
     p target.TargetPack,
+    has_fp Bool,
     mf mir.MirFunc,
     st Int,
     ic Int,
@@ -250,12 +289,14 @@ pure fn isel_can_promote_sibling_tail(
         }
         ri += 1
     }
-    isel_tailcall_abi_compatible(mf, callee, p, p_st, a1)
+    isel_tailcall_abi_compatible(f, mf, callee, p, has_fp, p_st, a1)
 }
 
 // P0-10 + P0-11: Emit direct `M_TAILCALL` when ABI-compatible, or fall back cleanly to an
 // ordinary `M_CALL` (+ multi-ret `M_CALL_RET_IN`) + `M_RET` when stack args (`byval`/overflow)
 // or callee-saved outgoing `ctx(k)` registers forbid direct tail-jump epilogue teardown!
+// R2 P0-10: Naked functions (`SYM_NAKED`) have NO stack frame and CANNOT fall back to stack-arg
+// `M_CALL` (which would overwrite the incoming return address at `[rsp]`!) — fail closed!
 pure fn isel_emit_tailcall_or_fallback(
     f ir.KirFunc,
     callee ir.KirFunc,
@@ -266,9 +307,14 @@ pure fn isel_emit_tailcall_or_fallback(
     p_st Int,
     a1 Int
 ) Result[Bool, Text] {
-    if isel_tailcall_abi_compatible(mf, callee, p, p_st, a1) {
+    if isel_tailcall_abi_compatible(f, mf, callee, p, has_fp, p_st, a1) {
         mf.emit6(target.M_TAILCALL, -1, a1, -1, callee_idx, p_st)
         return Ok(true)
+    }
+    if (mf.sym_flags & ir.SYM_NAKED) != 0 {
+        return Err(
+            f"isel @{f.name}: naked function cannot lower ABI-incompatible tailcall to @{callee.name} without a stack frame (P0-10!)"
+        )
     }
     let nr = len(callee.ret_tys)
     var rclasses List[Int32] = []
@@ -309,34 +355,94 @@ pure fn isel_emit_tailcall_or_fallback(
     Ok(true)
 }
 
-pure fn isel_block_uses_val_in_range(f ir.KirFunc, ob Int, lo Int, hi Int) Bool {
+// R2 P0-01: Recursively inspect operands postponed by cross-block fusion (`fplan.skip_inst[v]`),
+// failing closed (`true`) if depth exceeds 6! Catches cross-block `OP_ICMP -> OP_BR` as well as
+// cross-block address/shift/MADD/ALU fusions so backedge copies NEVER overwrite live header params.
+pure fn isel_val_or_fused_in_range(
+    f ir.KirFunc,
+    fplan FusionPlan,
+    v Int,
+    lo Int,
+    hi Int,
+    depth Int
+) Bool {
+    if v >= lo && v < hi {
+        return true
+    }
+    if v < 0 || v >= len(f.insts) || !fplan.skip_inst[v] {
+        return false
+    }
+    if depth >= 6 {
+        return true
+    }
+    let ins = f.insts[v]
+    let op = (ins.op_flags as Int) & 65535
+    let a0 = ins.arg0 as Int
+    let a1 = ins.arg1 as Int
+    if ir.is_binary_val_op(op) {
+        return isel_val_or_fused_in_range(f, fplan, a0, lo, hi, depth + 1)
+            || isel_val_or_fused_in_range(f, fplan, a1, lo, hi, depth + 1)
+    }
+    if ir.is_unary_val_op(op) {
+        return isel_val_or_fused_in_range(f, fplan, a0, lo, hi, depth + 1)
+    }
+    if ir.is_nullary_val_op(op) || op == ir.OP_CONST_INT || op == ir.OP_CONST_FLOAT || op == ir.OP_PARAM {
+        return false
+    }
+    if ir.is_pool_args_op(op) {
+        var ai = 0
+        while ai < a1 {
+            if isel_val_or_fused_in_range(f, fplan, f.arg_pool[a0 + ai] as Int, lo, hi, depth + 1) {
+                return true
+            }
+            ai += 1
+        }
+        return false
+    }
+    true
+}
+
+pure fn isel_block_uses_val_in_range(
+    f ir.KirFunc,
+    fplan FusionPlan,
+    ob Int,
+    lo Int,
+    hi Int
+) Bool {
     let oblk = f.blocks[ob]
     let ost = oblk.inst_start as Int
     let oic = oblk.inst_count as Int
     var ok = oblk.param_count as Int
     while ok < oic {
-        let ins = f.insts[ost + ok]
+        let vid = ost + ok
+        if fplan.skip_inst[vid] {
+            ok += 1
+            continue
+        }
+        let ins = f.insts[vid]
         let op = ((ins.op_flags as Int) & 65535)
         let a0 = ins.arg0 as Int
         let a1 = ins.arg1 as Int
         let extra = (((ins.ty_extra as Int) >> 16) & 65535)
         if ir.is_binary_val_op(op) {
-            if (a0 >= lo && a0 < hi) || (a1 >= lo && a1 < hi) { return true }
+            if isel_val_or_fused_in_range(f, fplan, a0, lo, hi, 0)
+                || isel_val_or_fused_in_range(f, fplan, a1, lo, hi, 0)
+            {
+                return true
+            }
         } else if ir.is_unary_val_op(op) {
-            if a0 >= lo && a0 < hi { return true }
+            if isel_val_or_fused_in_range(f, fplan, a0, lo, hi, 0) { return true }
         } else if ir.is_pool_args_op(op) {
             var ai = 0
             while ai < a1 {
-                let v = f.arg_pool[a0 + ai] as Int
-                if v >= lo && v < hi { return true }
+                if isel_val_or_fused_in_range(f, fplan, f.arg_pool[a0 + ai] as Int, lo, hi, 0) { return true }
                 ai += 1
             }
         } else if op == ir.OP_CALL_INDIRECT {
-            if a0 >= lo && a0 < hi { return true }
+            if isel_val_or_fused_in_range(f, fplan, a0, lo, hi, 0) { return true }
             var ai = 0
             while ai < extra {
-                let v = f.arg_pool[a1 + ai] as Int
-                if v >= lo && v < hi { return true }
+                if isel_val_or_fused_in_range(f, fplan, f.arg_pool[a1 + ai] as Int, lo, hi, 0) { return true }
                 ai += 1
             }
         } else if op == ir.OP_INVOKE {
@@ -344,25 +450,37 @@ pure fn isel_block_uses_val_in_range(f ir.KirFunc, ob Int, lo Int, hi Int) Bool 
         } else if op == ir.OP_ATOMIC_CAS {
             let ve = f.arg_pool[a1] as Int
             let vd = f.arg_pool[a1 + 1] as Int
-            if (a0 >= lo && a0 < hi) || (ve >= lo && ve < hi) || (vd >= lo && vd < hi) { return true }
+            if isel_val_or_fused_in_range(f, fplan, a0, lo, hi, 0)
+                || isel_val_or_fused_in_range(f, fplan, ve, lo, hi, 0)
+                || isel_val_or_fused_in_range(f, fplan, vd, lo, hi, 0)
+            {
+                return true
+            }
         } else if op == ir.OP_SWITCH {
-            if a0 >= lo && a0 < hi { return true }
+            if isel_val_or_fused_in_range(f, fplan, a0, lo, hi, 0) { return true }
         } else if op == ir.OP_BR {
-            if a0 >= lo && a0 < hi { return true }
+            if isel_val_or_fused_in_range(f, fplan, a0, lo, hi, 0) { return true }
+            let fci = fplan.br_cmp_inst[vid] as Int
+            if fci >= 0 && fci < len(f.insts) {
+                let cmp = f.insts[fci]
+                if isel_val_or_fused_in_range(f, fplan, cmp.arg0 as Int, lo, hi, 0)
+                    || isel_val_or_fused_in_range(f, fplan, cmp.arg1 as Int, lo, hi, 0)
+                {
+                    return true
+                }
+            }
             let ts = f.arg_pool[a1 + 1] as Int
             let tc = f.arg_pool[a1 + 2] as Int
             let fs = f.arg_pool[a1 + 4] as Int
             let fc = f.arg_pool[a1 + 5] as Int
             var ti = 0
             while ti < tc {
-                let v = f.arg_pool[ts + ti] as Int
-                if v >= lo && v < hi { return true }
+                if isel_val_or_fused_in_range(f, fplan, f.arg_pool[ts + ti] as Int, lo, hi, 0) { return true }
                 ti += 1
             }
             var fi = 0
             while fi < fc {
-                let v = f.arg_pool[fs + fi] as Int
-                if v >= lo && v < hi { return true }
+                if isel_val_or_fused_in_range(f, fplan, f.arg_pool[fs + fi] as Int, lo, hi, 0) { return true }
                 fi += 1
             }
         } else if !ir.is_nullary_val_op(op)
@@ -380,9 +498,11 @@ pure fn isel_block_uses_val_in_range(f ir.KirFunc, ob Int, lo Int, hi Int) Bool 
 
 // P0-01: Sound successor-sensitive liveness check for zero-trampoline backedge parallel copies!
 // Returns `true` iff ANY block reachable from `other_bb` in `CFG \ {back_bb}` (including paths that
-// revisit the latch `b` without first redefining `[lo, hi)` at `back_bb`!) uses a ValId in `[lo, hi)`.
+// revisit the latch `b` without first redefining `[lo, hi)` at `back_bb`, AND operands postponed
+// by cross-block fusion!) can observe a ValId in `[lo, hi)`.
 pure fn isel_backedge_params_live_on_alt_edge(
     f ir.KirFunc,
+    fplan FusionPlan,
     back_bb Int,
     other_bb Int,
     lo Int,
@@ -399,7 +519,7 @@ pure fn isel_backedge_params_live_on_alt_edge(
         if top == ir.OP_RET || top == ir.OP_TAILCALL || top == ir.OP_TRAP
             || top == ir.OP_UNREACHABLE || top == ir.OP_RESUME
         {
-            return isel_block_uses_val_in_range(f, other_bb, lo, hi)
+            return isel_block_uses_val_in_range(f, fplan, other_bb, lo, hi)
         }
     }
     var vis = List.filled(nb, false)
@@ -409,7 +529,7 @@ pure fn isel_backedge_params_live_on_alt_edge(
     while qh < len(q) {
         let u = q[qh] as Int
         qh += 1
-        if isel_block_uses_val_in_range(f, u, lo, hi) {
+        if isel_block_uses_val_in_range(f, fplan, u, lo, hi) {
             return true
         }
         let uic = f.blocks[u].inst_count as Int
