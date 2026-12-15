@@ -798,6 +798,27 @@ entry(i8 %v0, i8 %v200):
 }
 """,
     ),
+    (
+        "tv_42_wave20_r3_dual_range_sub_nuw_poison",
+        "dual_range_nuw",
+        "-O3",
+        """module "tv_w20_r3_nuw"
+fn @dual_range_nuw(i32) -> (i64) cc(c) {
+entry(i32 %x):
+    %c65 = const.i32 65
+    %c97 = const.i32 97
+    %c25 = const.i32 25
+    %t = const.i1 1
+    %s1 = sub.nuw.i32 %x, %c65
+    %s2 = sub.wrap.i32 %x, %c97
+    %c = icmp.ule.i1 %s1, %c25
+    %d = icmp.ule.i1 %s2, %c25
+    %r = select.i1 %c, %t, %d
+    %res = zext.i64 %r
+    ret %res
+}
+""",
+    ),
 ]
 
 # Pass-specific structural assertions proving the targeted Wave 20 transformation actually fired
@@ -808,6 +829,7 @@ LIVE_TV_IR_CHECKS = {
     "tv_34_wave20_dead_slot_load_and_npred_fwd": (["stack_slot.ptr<as0>", "store %v0, %v3"], ["load.i64"]),
     "tv_35_wave20_p03_select_i1_poison_preserve": (["select.i1"], ["or.i1"]),
     "tv_40_wave20_p03_select_i1_param_poison_preserve": (["select.i1"], ["or.i1"]),
+    "tv_42_wave20_r3_dual_range_sub_nuw_poison": (["sub.nuw.i32"], []),
 }
 
 PAIR_TV_CASES = [
