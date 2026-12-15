@@ -1052,22 +1052,42 @@ def build_a64_obligations() -> List[Tuple[str, str, bool]]:
 """
         obs.append((f"w20_a64_cmn_neg_imm_all10_i{bits}", smt_cmn, False))
 
-    # 30. Wave 20 (P12b): `select.i1` -> `and.i1` / `or.i1` exact boolean equivalence (4 forms)
+    # 30. Wave 20 (P12b / P0.3): Poison-aware `select.i1` -> `and.i1` / `or.i1` equivalence (4 forms)
+    # Soundness strictly requires `px = false` (the newly unconditionally-evaluated operand is non-poison)!
     smt_sel1 = """(set-logic QF_BV)
 (declare-const c (_ BitVec 1))
 (declare-const x (_ BitVec 1))
-(define-fun s_and0 () (_ BitVec 1) (ite (= c (_ bv1 1)) x (_ bv0 1)))
-(define-fun s_andc () (_ BitVec 1) (ite (= c (_ bv1 1)) x c))
-(define-fun s_or1  () (_ BitVec 1) (ite (= c (_ bv1 1)) (_ bv1 1) x))
-(define-fun s_orc  () (_ BitVec 1) (ite (= c (_ bv1 1)) c x))
+(declare-const pc Bool)
+(declare-const px Bool)
+(assert (not px))
+(define-fun s_and0_v () (_ BitVec 1) (ite (= c (_ bv1 1)) x (_ bv0 1)))
+(define-fun s_and0_p () Bool (or pc (ite (= c (_ bv1 1)) px false)))
+(define-fun s_andc_v () (_ BitVec 1) (ite (= c (_ bv1 1)) x c))
+(define-fun s_andc_p () Bool (or pc (ite (= c (_ bv1 1)) px pc)))
+(define-fun s_or1_v  () (_ BitVec 1) (ite (= c (_ bv1 1)) (_ bv1 1) x))
+(define-fun s_or1_p  () Bool (or pc (ite (= c (_ bv1 1)) false px)))
+(define-fun s_orc_v  () (_ BitVec 1) (ite (= c (_ bv1 1)) c x))
+(define-fun s_orc_p  () Bool (or pc (ite (= c (_ bv1 1)) pc px)))
+(define-fun logic_p  () Bool (or pc px))
 (assert (or
-  (distinct s_and0 (bvand c x))
-  (distinct s_andc (bvand c x))
-  (distinct s_or1  (bvor  c x))
-  (distinct s_orc  (bvor  c x))))
+  (distinct s_and0_v (bvand c x)) (distinct s_and0_p logic_p)
+  (distinct s_andc_v (bvand c x)) (distinct s_andc_p logic_p)
+  (distinct s_or1_v  (bvor  c x)) (distinct s_or1_p  logic_p)
+  (distinct s_orc_v  (bvor  c x)) (distinct s_orc_p  logic_p)))
 (check-sat)
 """
-    obs.append(("w20_select_i1_to_and_or_bool", smt_sel1, False))
+    obs.append(("w20_select_i1_nonpoison_and_or_bool", smt_sel1, False))
+
+    # 31. Wave 20 (P1.1): Narrow integer `ptr_add` offset truncation + sign-extension (`i8`/`i16`/`i32`)
+    smt_narrow_off = """(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(define-fun c_raw () (_ BitVec 64) (_ bv255 64))
+(define-fun d_i8  () (_ BitVec 64) ((_ sign_extend 56) ((_ extract 7 0) c_raw)))
+(define-fun p_orig () (_ BitVec 64) (bvadd (bvadd base (_ bv1 64)) d_i8))
+(assert (distinct p_orig base))
+(check-sat)
+"""
+    obs.append(("w20_narrow_i8_ptr_add_sext_exact", smt_narrow_off, False))
 
     return obs
 
@@ -1624,6 +1644,45 @@ def build_negative_controls() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """
     negs.append(("neg_ctrl_w20_tbz_lshr_non_sign_shift_30", smt_n27, True))
+
+    # N28 (Wave 20 P0.3): Unconditional `select.i1(c, true, x) -> or.i1(c, x)` is UNSOUND when `x` may be poison!
+    smt_n28 = """(set-logic QF_BV)
+(declare-const c (_ BitVec 1))
+(declare-const pc Bool)
+(declare-const px Bool)
+(define-fun sel_p () Bool (or pc (ite (= c (_ bv1 1)) false px)))
+(define-fun or_p  () Bool (or pc px))
+(assert (and (not pc) (distinct sel_p or_p)))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w20_select_i1_poison_to_or", smt_n28, True))
+
+    # N29 (Wave 20 P0.1): `M_SPILL x9, S; M_SYM_ADDR x9, @g; M_RELOAD x0, S` MUST invalidate x9!
+    smt_n29 = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem  {MEM8})
+(declare-const sp   (_ BitVec 64))
+(declare-const off  (_ BitVec 64))
+(declare-const sym_g (_ BitVec 64))
+{bind("addr",   "(_ BitVec 64)", "(bvadd sp off)")}
+{bind("m1",     MEM8, store_le("mem", "addr", r_get("regs", "(_ bv9 5)"), 8))}
+{bind("r_sym",  REG5, r_set("regs", "(_ bv9 5)", "sym_g"))}
+{bind("r_orig", REG5, r_set("r_sym", "(_ bv0 5)", load_le("m1", "addr", 8)))}
+{bind("r_bug",  REG5, r_set("r_sym", "(_ bv0 5)", r_get("r_sym", "(_ bv9 5)")))}
+(assert (distinct {r_get("r_orig", "(_ bv0 5)")} {r_get("r_bug", "(_ bv0 5)")}))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w20_spill_cache_stale_after_sym_addr", smt_n29, True))
+
+    # N30 (Wave 20 P1.1): Treating `const.i8 255` as `+255` instead of sign-extended `-1` in `ptr_add` is UNSOUND!
+    smt_n30 = """(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(define-fun p_sext () (_ BitVec 64) (bvadd (bvadd base (_ bv1 64)) ((_ sign_extend 56) ((_ extract 7 0) (_ bv255 64)))))
+(define-fun p_raw  () (_ BitVec 64) (bvadd (bvadd base (_ bv1 64)) (_ bv255 64)))
+(assert (distinct p_sext p_raw))
+(check-sat)
+"""
+    negs.append(("neg_ctrl_w20_narrow_i8_offset_unsignext", smt_n30, True))
 
     return negs
 
