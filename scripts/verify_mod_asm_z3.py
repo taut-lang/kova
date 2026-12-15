@@ -405,8 +405,8 @@ def _parse_u_mask(body: str, fn_name: str, expected_var: str) -> int:
             depth += 1
         elif ch == ")":
             depth -= 1
-        elif ch in "{};":
-            raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected block/statement inside `pack_bits` in `{fn_name}`: {norm!r}")
+        elif ch in "{};\"'":
+            raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected block/statement/string inside `pack_bits` in `{fn_name}`: {norm!r}")
         i += 1
     if depth != 0 or i != len(norm):
         raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected trailing tokens after `pack_bits` in `{fn_name}`: {norm!r}")
@@ -1796,6 +1796,12 @@ def verify_extractor_fail_closed_mutations(sources: Dict[str, str]) -> int:
             "target/riscv32/riscv32.taut",
             "    let u = imm_bytes & 8191",
             "    if false { let u = imm_bytes & 8191 }\n    var u = 0",
+        ),
+        (
+            "mut_src_rv64_enc_b_str_paren",
+            "target/riscv32/riscv32.taut",
+            "6..0: 0x63,",
+            '6..0: helper("("),',
         ),
         (
             "mut_src_a64_bank_helper_conjunction",
