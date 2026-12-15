@@ -55,6 +55,8 @@ STANDALONE_LEAN_MODULES = [
             "sdiv_magic_pos_sound",
             "sdiv_magic_neg_sound",
             "srem_from_sdiv_sound",
+            "sdiv_magic_pos_machine_sound",
+            "sdiv_magic_neg_machine_sound",
         ],
     ),
 ]

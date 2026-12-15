@@ -2355,6 +2355,41 @@ def build_rv64_decoder_totality_obligations() -> List[Tuple[str, str, bool]]:
     return tot
 
 
+def build_wave21_rotate_obligations() -> List[Tuple[str, str, bool]]:
+    """DEF-155: Universal QF_BV proofs for `ae_try_const_rotate` across all 32/64-bit
+    valid shift splits `(c_r > 0, c_l > 0, c_r + c_l == bw)` with `or`/`xor`/`add.wrap`,
+    plus a negative control proving mismatching split `c_r + c_l != bw` is refuted!"""
+    obs: List[Tuple[str, str, bool]] = []
+    for bw in (32, 64):
+        for comb_name, comb_op in (("or", "bvor"), ("xor", "bvxor"), ("add", "bvadd")):
+            smt = f"""(set-logic QF_BV)
+(declare-const x (_ BitVec {bw}))
+(declare-const cr (_ BitVec {bw}))
+(declare-const cl (_ BitVec {bw}))
+(assert (bvugt cr (_ bv0 {bw})))
+(assert (bvult cr (_ bv{bw} {bw})))
+(assert (bvugt cl (_ bv0 {bw})))
+(assert (bvult cl (_ bv{bw} {bw})))
+(assert (= (bvadd cr cl) (_ bv{bw} {bw})))
+(define-fun orig () (_ BitVec {bw}) ({comb_op} (bvlshr x cr) (bvshl x cl)))
+(define-fun opt  () (_ BitVec {bw})
+  (bvor (bvlshr x cr) (bvshl x (bvsub (_ bv{bw} {bw}) cr))))
+(assert (distinct orig opt))
+(check-sat)
+"""
+            obs.append((f"w21_rotr{bw}_{comb_name}_equiv", smt, False))
+    # Negative control: `c_r = 7`, `c_l = 24` on i32 (`7 + 24 != 32`) MUST be refuted (`sat`)!
+    smt_neg = """(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(define-fun orig () (_ BitVec 32) (bvor (bvlshr x (_ bv7 32)) (bvshl x (_ bv24 32))))
+(define-fun opt  () (_ BitVec 32) (bvor (bvlshr x (_ bv7 32)) (bvshl x (_ bv25 32))))
+(assert (distinct orig opt))
+(check-sat)
+"""
+    obs.append(("w21_rotr32_bad_split_neg_ctrl", smt_neg, True))
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None) -> int:
     z3_bin = z3 or find_z3()
     groups = [
@@ -2364,6 +2399,7 @@ def run_all_peephole_checks(z3: str | None = None) -> int:
         ("X64-TOT ", build_x64_decoder_totality_obligations()),
         ("RV64C   ", build_rv64_obligations()),
         ("RV64-TOT", build_rv64_decoder_totality_obligations()),
+        ("W21-ROT ", build_wave21_rotate_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     total = 0
