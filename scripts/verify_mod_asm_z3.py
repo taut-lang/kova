@@ -1,41 +1,39 @@
 #!/usr/bin/env python3
-"""Wave 22 Formal Assembler (`mod_asm`) Z3 QF_BV Encoder Verifier (R2 Hardened).
+"""Wave 22 Formal Assembler (`mod_asm`) Z3 QF_BV Encoder Verifier (R3 Source-Driven).
 
-Directly parses live production encoder constants and validator bounds from Kova's
-`.taut` sources (`mod_asm/{regs,emit_a64,emit_x64,emit_rv64,obj_bridge}.taut` and
-`target/{aarch64,x86_64,riscv32}/*.taut`), then symbolically proves in Z3 `QF_BV`
-against independent ISA specifications (ARMv8 ARM, Intel SDM, RISC-V ISA):
+Directly parses live production encoder constants, bit-scattering field slices (`enc_s`/`enc_b`/`enc_j`),
+register-bank guards, lockability tables, two-pass branch return semantics, and immediate bounds from
+Kova's `.taut` sources (`mod_asm/{regs,emit_a64,emit_x64,emit_rv64,obj_bridge}.taut` and
+`target/{aarch64,x86_64,riscv32}/*.taut`), then symbolically proves in Z3 `QF_BV` against independent
+ISA specifications (ARMv8 ARM, Intel SDM, RISC-V ISA):
 
-  1. Production-to-ISA equivalence + bitfield non-overlap + exact fixed-opcode bits
-     (e.g., `ORN` bits `[30:21] == 0x151`, `ADD/SUB ext` `[28:21] == 0x59`, `SVC`
-     `[31:21] == 0x6a0` & `[4:0] == 1`, `REX` `[7:4] == 4`, `RV B-type` `[6:0] == 0x63`,
-     `RV J-type` `[6:0] == 0x6f`) + exact `decode(encode(inst)) == inst` round-trip.
-  2. Unrestricted-input acceptance + rejection (`iff` soundness AND completeness) for:
-     - ARM64 `xzr`/`wzr`/`sp`/`wsp` register-bank separation (`mov xD, xzr`, `mov wD, wzr`,
-       `mov xD, sp`, `mov sp, xS`, `add`/`sub`/`adds`/`subs`, logical immediates),
-     - ARM64 `add`/`sub` imm12+lsl12, `mov wD, #imm32` width bounds, `svc`/`hvc`/`smc`/`brk`
-       `uimm16`, PC-relative `b`/`cbz`/`tbz` displacements, `stp`/`ldr` scaled offsets,
+  1. Production-to-ISA equivalence + bitfield non-overlap + exact fixed-opcode bits + exact
+     `decode(encode(inst)) == inst` round-trip (including live-parsed RV64 S/B/J immediate bit-scattering!).
+  2. Unrestricted-input bi-directional `iff` soundness AND completeness across ALL validators:
+     - ARM64 `mov`, `add`/`sub`/`adds`/`subs`, and `and`/`orr`/`eor`/`ands` SP/XZR register banks,
+     - ARM64 `add`/`sub` imm12+lsl12, `mov wD, #imm32`, `lsl`/`lsr`/`asr` shift bounds, `svc` `uimm16`,
+       PC-relative `b`/`cbz`/`tbz` displacements, `stp`/`ldr` scaled offsets,
      - x86_64 SIB validator (`%rsp` index rejection + scale set `{1,2,4,8}`), REX+ModRM+SIB,
-       `imm8`/`imm16`/`imm32`/`simm32`/`shift8` width bounds, and 3-byte VEX (`0xC4`),
-     - RV64 R-type + RV64A atomics, I-type `imm12`, 64-bit/32-bit shifts (`shamt6`/`shamt5`),
-       Zicsr `csrrwi`/`csrrsi`/`csrrci` (`uimm5` + 12-bit CSR), and S/B/U/J scrambled immediates.
-  3. Non-vacuous Two-Pass Assembler Size Invariant over unrestricted `(off, pred_len, actual_len)`
-     proving `accept <=> (pred_len == actual_len)` and `accept => next_off == off + pred_len == off + actual_len`.
-  4. 9 live mutation controls (`expect_sat=True`) that directly mutate the extracted production
-     spec and feed it into the EXACT SAME positive obligation builders, proving Z3 catches
-     every opcode flip, relaxed bound, reg31 SP/XZR alias, SIB `%rsp` leak, and vacuous two-pass check.
+       `imm16`/`simm32`/`shift8`, 3-byte VEX (`0xC4`), and `x64_is_lockable_inst` RMW+Mem legality,
+     - RV64 `rv64_require_reg` GPR-only bank + 0..31 bounds, R-type + RV64A atomics, I-type `imm12`,
+       64b/32b shifts (`shamt6`/`shamt5`), Zicsr (`uimm5` + `csr`), and live-parsed S/B/U/J packing.
+  3. Non-vacuous Two-Pass Assembler Size Invariant derived directly from BOTH branches of
+     `asm_verify_pass2_item_len` & `asm_verify_pass2_sec_len` in `mod_asm/obj_bridge.taut`.
+  4. 12 live SOURCE-TEXT mutation controls (`expect_sat=True`) that mutate copies of the actual
+     `.taut` source files and run `extract_production_spec_from_sources(...)` -> real positive Z3
+     obligation builders, proving every production bug is caught end-to-end through extraction + Z3!
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Dict, List, Tuple
+from typing import Dict, FrozenSet, List, Tuple
 
 
 def find_z3() -> str:
@@ -114,9 +112,30 @@ def bvor_all(fields: List[str]) -> str:
 # 0. Live Production Source Extraction (Mechanically Tethers Z3 to `.taut`)
 # =========================================================================
 
+# Canonical Intel SDM Vol. 2A lockable RMW mnemonics (+ non-lockable sentinel ops for Z3 domain)
+X64_LOCK_UNIVERSE: Tuple[str, ...] = (
+    "xadd", "cmpxchg", "xchg", "add", "sub", "adc", "sbb",
+    "and", "or", "xor", "inc", "dec", "neg", "not",
+    "mov", "lea", "cmp", "test", "push", "pop", "shl", "imul",
+)
+INTEL_SDM_LOCKABLE_SET: FrozenSet[str] = frozenset({
+    "xadd", "cmpxchg", "xchg", "add", "sub", "adc", "sbb",
+    "and", "or", "xor", "inc", "dec", "neg", "not",
+})
+
+
+@dataclass(frozen=True)
+class BitSliceArm:
+    """Parsed `pack_bits` arm mapping `(u >> src_shift) & src_mask` into destination bits `[dst_hi:dst_lo]`."""
+    dst_hi: int
+    dst_lo: int
+    src_shift: int
+    src_mask: int
+
+
 @dataclass(frozen=True)
 class ProdSpec:
-    # AArch64 live-extracted opcode constants & bounds
+    # AArch64 live-extracted opcode constants, bank guards & bounds
     a64_orr_base: int
     a64_add_imm_base: int
     a64_addsub_ext_base: int
@@ -138,8 +157,16 @@ class ProdSpec:
     a64_addsub_imm12_max: int
     a64_mov32_min: int
     a64_mov32_max: int
+    a64_shift64_max: int
+    a64_shift32_max: int
     a64_mov_allow_sp_zr: bool
-    # x86_64 live-extracted constants & bounds
+    a64_addsub_rn_pred: str    # "gpr_or_sp" | "gpr_or_zr" | "false"
+    a64_addsub_flag_dst: str
+    a64_addsub_noflag_dst: str
+    a64_logical_rn_pred: str
+    a64_logical_flag_dst: str
+    a64_logical_noflag_dst: str
+    # x86_64 live-extracted constants, bounds & lock table
     x64_rex_hi4: int
     x64_vex3_lead: int
     x64_simm32_min: int
@@ -148,33 +175,76 @@ class ProdSpec:
     x64_imm16_max: int
     x64_shift8_max: int
     x64_sib_allow_rsp: bool
-    # RISC-V 64 live-extracted constants & bounds
+    x64_lock_requires_mem: bool
+    x64_lockable_ops: FrozenSet[str]
+    # RISC-V 64 live-extracted constants, bit-scattering slices & bounds
     rv64_b_opcode: int
     rv64_j_opcode: int
+    rv64_s_slices: Tuple[BitSliceArm, ...]
+    rv64_b_slices: Tuple[BitSliceArm, ...]
+    rv64_j_slices: Tuple[BitSliceArm, ...]
     rv64_imm12_min: int
     rv64_imm12_max: int
     rv64_uimm20_max: int
     rv64_uimm5_max: int
     rv64_shamt64_max: int
     rv64_shamt32_max: int
-    # Two-pass size invariant knobs
-    two_pass_drop_eq_check: bool = False
-    two_pass_always_reject: bool = False
+    rv64_req_checks_kind: bool
+    rv64_req_checks_valid: bool
+    rv64_req_checks_gpr_bank: bool
+    rv64_req_reg_min: int
+    rv64_req_reg_max: int
+    # Two-pass size invariant branch outcomes parsed DIRECTLY from `mod_asm/obj_bridge.taut`!
+    two_pass_mismatch_ok: bool
+    two_pass_match_ok: bool
 
 
-def _read_repo_file(repo_root: str, rel_path: str) -> str:
-    full = os.path.join(repo_root, rel_path)
-    if not os.path.isfile(full):
-        raise RuntimeError(f"[PROD_EXTRACT FAIL] missing production file `{rel_path}`")
-    with open(full, "r", encoding="utf-8") as f:
-        return f.read()
+PROD_FILES: Tuple[str, ...] = (
+    "mod_asm/emit_a64.taut",
+    "mod_asm/regs.taut",
+    "mod_asm/emit_x64.taut",
+    "mod_asm/emit_rv64.taut",
+    "mod_asm/obj_bridge.taut",
+    "target/aarch64/aarch64.taut",
+    "target/aarch64/ext_tier1.taut",
+    "target/x86_64/x86_64.taut",
+    "target/riscv32/riscv32.taut",
+)
+
+
+def load_production_sources(repo_root: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for rel in PROD_FILES:
+        full = os.path.join(repo_root, rel)
+        if not os.path.isfile(full):
+            raise RuntimeError(f"[PROD_EXTRACT FAIL] missing production file `{rel}`")
+        with open(full, "r", encoding="utf-8") as f:
+            out[rel] = f.read()
+    return out
 
 
 def _extract_fn_body(src: str, fn_name: str, rel_path: str) -> str:
     m = re.search(rf"\b(?:pub\s+)?(?:pure\s+)?fn\s+{re.escape(fn_name)}\b", src)
     if not m:
         raise RuntimeError(f"[PROD_EXTRACT FAIL] function `{fn_name}` not found in `{rel_path}`")
-    brace = src.find("{", m.end())
+    # Locate the function's opening `{` skipping any `requires`/`ensures` contract clauses (which may contain `{ ... }`)!
+    pos = m.end()
+    paren_depth = 0
+    brace = -1
+    while pos < len(src):
+        ch = src[pos]
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "{" and paren_depth == 0:
+            # Verify we're not inside a `requires`/`ensures` line (which is indented before `\n{`)
+            line_start = src.rfind("\n", 0, pos) + 1
+            line_prefix = src[line_start:pos].lstrip()
+            if not (line_prefix.startswith("requires") or line_prefix.startswith("ensures")):
+                brace = pos
+                break
+        pos += 1
     if brace < 0:
         raise RuntimeError(f"[PROD_EXTRACT FAIL] missing body `{{` for `{fn_name}` in `{rel_path}`")
     depth = 0
@@ -191,36 +261,110 @@ def _extract_fn_body(src: str, fn_name: str, rel_path: str) -> str:
     raise RuntimeError(f"[PROD_EXTRACT FAIL] unbalanced braces for `{fn_name}` in `{rel_path}`")
 
 
-def _parse_int(tok: str) -> int:
-    return int(tok, 0)
-
-
 def _extract_one(text: str, pattern: str, desc: str) -> int:
     m = re.search(pattern, text)
     if not m:
         raise RuntimeError(f"[PROD_EXTRACT FAIL] could not extract {desc} via /{pattern}/")
-    return _parse_int(m.group(1))
+    return int(m.group(1), 0)
 
 
-def extract_production_spec(repo_root: str) -> ProdSpec:
-    """Parse real production encoder constants and validator bounds directly from `.taut`."""
-    emit_a64 = _read_repo_file(repo_root, "mod_asm/emit_a64.taut")
-    regs_src = _read_repo_file(repo_root, "mod_asm/regs.taut")
-    emit_x64 = _read_repo_file(repo_root, "mod_asm/emit_x64.taut")
-    emit_rv64 = _read_repo_file(repo_root, "mod_asm/emit_rv64.taut")
-    bridge_src = _read_repo_file(repo_root, "mod_asm/obj_bridge.taut")
-    tgt_a64 = _read_repo_file(repo_root, "target/aarch64/aarch64.taut")
-    tgt_a64_ext = _read_repo_file(repo_root, "target/aarch64/ext_tier1.taut")
-    tgt_x64 = _read_repo_file(repo_root, "target/x86_64/x86_64.taut")
-    tgt_rv32 = _read_repo_file(repo_root, "target/riscv32/riscv32.taut")
+def _parse_bank_helper(expr: str) -> str:
+    if "a64_bank_is_gpr_or_sp" in expr:
+        return "gpr_or_sp"
+    if "a64_bank_is_gpr_or_zr" in expr:
+        return "gpr_or_zr"
+    return "false"
+
+
+def _parse_a64_bank_fn(body: str) -> Tuple[str, str, str]:
+    """Parse `(rn_pred, flag_dst_pred, noflag_dst_pred)` directly from `a64_{addsub,logical}_imm_banks_valid`."""
+    m_rn = re.search(r"if\s+!([a-zA-Z0-9_]+)\(rn_bank\)\s*\{\s*return\s+false\s*\}", body)
+    rn_pred = _parse_bank_helper(m_rn.group(1)) if m_rn else "false"
+    m_if = re.search(r"if\s+is_flag\s*\{\s*([^}]+)\}\s*else\s*\{\s*([^}]+)\}", body)
+    if not m_if:
+        return (rn_pred, "false", "false")
+    return (rn_pred, _parse_bank_helper(m_if.group(1)), _parse_bank_helper(m_if.group(2)))
+
+
+def _parse_pack_bits_u_slices(body: str, fn_name: str) -> Tuple[BitSliceArm, ...]:
+    """Extract every `(u >> shift) & mask` or `u & mask` bit-slice arm from a `pack_bits[UInt32](...)` call."""
+    marker = "pack_bits[UInt32]("
+    start = body.find(marker)
+    if start < 0:
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] missing pack_bits[UInt32] in `{fn_name}`")
+    i = start + len(marker)
+    depth = 1
+    end = -1
+    while i < len(body):
+        if body[i] == "(":
+            depth += 1
+        elif body[i] == ")":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+        i += 1
+    if end < 0:
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] unbalanced pack_bits[UInt32] in `{fn_name}`")
+    inner = body[start + len(marker) : end]
+    arms: List[BitSliceArm] = []
+    for raw_arm in inner.split(","):
+        arm = raw_arm.strip()
+        if not arm or ":" not in arm:
+            continue
+        lhs, rhs = [x.strip() for x in arm.split(":", 1)]
+        if ".." in lhs:
+            hi_s, lo_s = lhs.split("..", 1)
+            dst_hi, dst_lo = int(hi_s.strip(), 0), int(lo_s.strip(), 0)
+        else:
+            dst_hi = dst_lo = int(lhs, 0)
+        m_sh = re.fullmatch(r"\(\s*u\s*>>\s*(\d+)\s*\)\s*&\s*(0x[0-9a-fA-F]+|\d+)", rhs)
+        m_lo = re.fullmatch(r"u\s*&\s*(0x[0-9a-fA-F]+|\d+)", rhs)
+        if m_sh:
+            arms.append(BitSliceArm(dst_hi, dst_lo, int(m_sh.group(1), 0), int(m_sh.group(2), 0)))
+        elif m_lo:
+            arms.append(BitSliceArm(dst_hi, dst_lo, 0, int(m_lo.group(1), 0)))
+    if not arms:
+        raise RuntimeError(f"[PROD_EXTRACT FAIL] no `u` immediate slices found in `{fn_name}`")
+    return tuple(arms)
+
+
+def _parse_two_pass_fn_outcomes(body: str, lhs_var: str, rhs_var: str) -> Tuple[bool, bool]:
+    """Parse BOTH `(mismatch_ok, match_ok)` directly from `if lhs != rhs { return ... } <tail>`."""
+    pat = rf"if\s+{re.escape(lhs_var)}\s*!=\s*{re.escape(rhs_var)}\s*\{{([^}}]*)\}}(.*)\}}$"
+    m = re.search(pat, body.strip(), re.S)
+    if not m:
+        # Comparison dropped or structurally broken -> fails both checks in Z3
+        return (True, False)
+    mismatch_blk = m.group(1)
+    match_tail = m.group(2)
+    mismatch_ok = ("Ok(" in mismatch_blk) and ("Err(" not in mismatch_blk)
+    match_ok = ("Ok(true)" in match_tail) and ("Err(" not in match_tail)
+    return (mismatch_ok, match_ok)
+
+
+def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
+    """Parse real production encoder constants, bit-scattering slices, and guards directly from `.taut` text."""
+    emit_a64 = sources["mod_asm/emit_a64.taut"]
+    regs_src = sources["mod_asm/regs.taut"]
+    emit_x64 = sources["mod_asm/emit_x64.taut"]
+    emit_rv64 = sources["mod_asm/emit_rv64.taut"]
+    bridge_src = sources["mod_asm/obj_bridge.taut"]
+    tgt_a64 = sources["target/aarch64/aarch64.taut"]
+    tgt_a64_ext = sources["target/aarch64/ext_tier1.taut"]
+    tgt_x64 = sources["target/x86_64/x86_64.taut"]
+    tgt_rv32 = sources["target/riscv32/riscv32.taut"]
 
     # 1. AArch64 production bodies
     fn_addsub_ext = _extract_fn_body(emit_a64, "a64_enc_addsub_ext_reg", "mod_asm/emit_a64.taut")
     fn_orn = _extract_fn_body(emit_a64, "a64_enc_orn_shifted", "mod_asm/emit_a64.taut")
     fn_u16 = _extract_fn_body(emit_a64, "a64_check_uimm16_bounds", "mod_asm/emit_a64.taut")
+    fn_sh = _extract_fn_body(emit_a64, "a64_check_shift_bounds", "mod_asm/emit_a64.taut")
     fn_addsub_val = _extract_fn_body(emit_a64, "a64_validate_addsub_imm", "mod_asm/emit_a64.taut")
     fn_mov_w = _extract_fn_body(emit_a64, "a64_check_mov_imm_width", "mod_asm/emit_a64.taut")
     fn_mov_banks = _extract_fn_body(regs_src, "a64_mov_reg_banks_valid", "mod_asm/regs.taut")
+    fn_addsub_banks = _extract_fn_body(regs_src, "a64_addsub_imm_banks_valid", "mod_asm/regs.taut")
+    fn_log_banks = _extract_fn_body(regs_src, "a64_logical_imm_banks_valid", "mod_asm/regs.taut")
 
     fn_svc = _extract_fn_body(tgt_a64, "enc_svc", "target/aarch64/aarch64.taut")
     fn_b = _extract_fn_body(tgt_a64, "enc_b", "target/aarch64/aarch64.taut")
@@ -228,11 +372,9 @@ def extract_production_spec(repo_root: str) -> ProdSpec:
     fn_casal = _extract_fn_body(tgt_a64, "enc_casal_x", "target/aarch64/aarch64.taut")
     fn_tbz = _extract_fn_body(tgt_a64_ext, "enc_tbz_x", "target/aarch64/ext_tier1.taut")
 
-    a64_orr_x = _extract_one(tgt_a64, r'\("enc_orr_x",\s*(0x[0-9a-fA-F]+)\)', "enc_orr_x")
-    a64_orr_base = a64_orr_x & 0x7FFFFFFF  # strip sf bit 31 -> 0x2a000000
+    a64_orr_base = _extract_one(tgt_a64, r'\("enc_orr_x",\s*(0x[0-9a-fA-F]+)\)', "enc_orr_x") & 0x7FFFFFFF
     a64_add_imm_w = _extract_one(tgt_a64, r'\("enc_add_imm_w",\s*(0x[0-9a-fA-F]+)\)', "enc_add_imm_w")
-    a64_movz_x = _extract_one(tgt_a64, r'\("enc_movz_x",\s*(0x[0-9a-fA-F]+)\)', "enc_movz_x")
-    a64_movz_base = a64_movz_x & 0x1FFFFFFF  # strip sf + opc2 -> 0x12800000
+    a64_movz_base = _extract_one(tgt_a64, r'\("enc_movz_x",\s*(0x[0-9a-fA-F]+)\)', "enc_movz_x") & 0x1FFFFFFF
     a64_cbz_x = _extract_one(tgt_a64, r'\("enc_cbz_x",\s*(0x[0-9a-fA-F]+)\)', "enc_cbz_x")
     a64_stp_x = _extract_one(tgt_a64, r'\("enc_stp_off_x",\s*(0x[0-9a-fA-F]+)\)', "enc_stp_off_x")
     a64_ldr_x = _extract_one(tgt_a64, r'\("enc_ldr_x",\s*(0x[0-9a-fA-F]+)\)', "enc_ldr_x")
@@ -250,18 +392,17 @@ def extract_production_spec(repo_root: str) -> ProdSpec:
 
     a64_uimm16_min = _extract_one(fn_u16, r"v\s*>=\s*(-?\d+)", "a64_check_uimm16_bounds min")
     a64_uimm16_max = _extract_one(fn_u16, r"v\s*<=\s*(-?\d+)", "a64_check_uimm16_bounds max")
+    a64_shift64_max = _extract_one(fn_sh, r"if\s+is64\s*\{\s*sh\s*>=\s*0\s*&&\s*sh\s*<=\s*(\d+)", "a64 shift64 max")
+    a64_shift32_max = _extract_one(fn_sh, r"else\s*\{\s*sh\s*>=\s*0\s*&&\s*sh\s*<=\s*(\d+)", "a64 shift32 max")
     a64_addsub_imm12_max = _extract_one(fn_addsub_val, r"iv\s*>=\s*0\s*&&\s*iv\s*<=\s*(\d+)", "a64_validate_addsub_imm max")
     a64_mov32_min = _extract_one(fn_mov_w, r"v\s*>=\s*(-?\d+)", "a64_check_mov_imm_width min")
     a64_mov32_max = _extract_one(fn_mov_w, r"v\s*<=\s*(\d+)", "a64_check_mov_imm_width max")
-    fn_addsub_banks = _extract_fn_body(regs_src, "a64_addsub_imm_banks_valid", "mod_asm/regs.taut")
-    fn_log_banks = _extract_fn_body(regs_src, "a64_logical_imm_banks_valid", "mod_asm/regs.taut")
-    assert "a64_bank_is_gpr_or_sp(rn_bank)" in fn_addsub_banks and "a64_bank_is_gpr_or_zr(dst_bank)" in fn_addsub_banks
-    assert "a64_bank_is_gpr_or_zr(rn_bank)" in fn_log_banks and "a64_bank_is_gpr_or_sp(dst_bank)" in fn_log_banks
-    # Confirm production `a64_mov_reg_banks_valid` explicitly forbids SP<->ZR mixing
     a64_mov_allow_sp_zr = not (
         "dst_bank == REG_BANK_SP && src_bank == REG_BANK_ZR" in fn_mov_banks
         and "dst_bank == REG_BANK_ZR && src_bank == REG_BANK_SP" in fn_mov_banks
     )
+    as_rn, as_fd, as_nfd = _parse_a64_bank_fn(fn_addsub_banks)
+    lg_rn, lg_fd, lg_nfd = _parse_a64_bank_fn(fn_log_banks)
 
     # 2. x86_64 production bodies
     fn_rex = _extract_fn_body(tgt_x64, "x64_rex", "target/x86_64/x86_64.taut")
@@ -279,7 +420,6 @@ def extract_production_spec(repo_root: str) -> ProdSpec:
     assert "7..6: scale2" in fn_sib and "5..3: idx3" in fn_sib and "2..0: base3" in fn_sib
     assert "7: r" in fn_vex1 and "6: x" in fn_vex1 and "5: b" in fn_vex1 and "4..0: mmmmm" in fn_vex1
     assert "7: w" in fn_vex2 and "6..3: vvvv" in fn_vex2 and "2: l" in fn_vex2 and "1..0: pp" in fn_vex2
-    assert "AsmOpKind.Mem" in fn_lockable
 
     x64_rex_hi4 = _extract_one(fn_rex, r"7\.\.4:\s*(0x[0-9a-fA-F]+|\d+)", "x64_rex[7:4]")
     x64_vex3_lead = _extract_one(fn_vpaddd, r"code\.push\((0x[0-9a-fA-F]+)u8\)", "x64_emit_vpaddd_ymm VEX3 lead")
@@ -289,8 +429,11 @@ def extract_production_spec(repo_root: str) -> ProdSpec:
     x64_imm16_max = _extract_one(fn_imm_w, r"w\s*==\s*2\s*\{[^}]*v\s*<=\s*(-?\d+)", "x64_check_imm_width_bounds w=2 max")
     x64_shift8_max = _extract_one(fn_sh8, r"v\s*<=\s*(\d+)", "x64_check_shift_imm8_bounds max")
     x64_sib_allow_rsp = "idx_reg == 4" not in fn_sib_val
+    x64_lock_requires_mem = bool(re.search(r"ops\[0\]\.kind\s*!=\s*AsmOpKind\.Mem\s*\{\s*return\s+false\s*\}", fn_lockable))
+    m_lock_arm = re.search(r"match\s+mn\s*\{(.*?)=>\s*true", fn_lockable, re.S)
+    x64_lockable_ops = frozenset(re.findall(r'"([a-z0-9_.]+)"', m_lock_arm.group(1))) if m_lock_arm else frozenset()
 
-    # 3. RISC-V 64 production bodies
+    # 3. RISC-V 64 production bodies (INCLUDING live-parsed S/B/J bit-scattering slices & `rv64_require_reg`!)
     fn_rv_r = _extract_fn_body(tgt_rv32, "enc_r", "target/riscv32/riscv32.taut")
     fn_rv_i = _extract_fn_body(tgt_rv32, "enc_i", "target/riscv32/riscv32.taut")
     fn_rv_s = _extract_fn_body(tgt_rv32, "enc_s", "target/riscv32/riscv32.taut")
@@ -299,27 +442,38 @@ def extract_production_spec(repo_root: str) -> ProdSpec:
     fn_rv_j = _extract_fn_body(tgt_rv32, "enc_j", "target/riscv32/riscv32.taut")
     assert "31..25: funct7" in fn_rv_r and "6..0: opcode" in fn_rv_r
     assert "31..20: imm12 & 4095" in fn_rv_i and "6..0: opcode" in fn_rv_i
-    assert "31..25: (u >> 5) & 127" in fn_rv_s and "11..7: u & 31" in fn_rv_s
     assert "31..12: imm20" in fn_rv_u
 
     rv64_b_opcode = _extract_one(fn_rv_b, r"6\.\.0:\s*(0x[0-9a-fA-F]+|\d+)", "enc_b opcode")
     rv64_j_opcode = _extract_one(fn_rv_j, r"6\.\.0:\s*(0x[0-9a-fA-F]+|\d+)", "enc_j opcode")
+    rv64_s_slices = _parse_pack_bits_u_slices(fn_rv_s, "enc_s")
+    rv64_b_slices = _parse_pack_bits_u_slices(fn_rv_b, "enc_b")
+    rv64_j_slices = _parse_pack_bits_u_slices(fn_rv_j, "enc_j")
 
     fn_rv_i12 = _extract_fn_body(emit_rv64, "rv64_check_imm12_bounds", "mod_asm/emit_rv64.taut")
     fn_rv_u20 = _extract_fn_body(emit_rv64, "rv64_check_uimm20_bounds", "mod_asm/emit_rv64.taut")
     fn_rv_u5 = _extract_fn_body(emit_rv64, "rv64_check_uimm5_bounds", "mod_asm/emit_rv64.taut")
     fn_rv_sh = _extract_fn_body(emit_rv64, "rv64_check_shamt_bounds", "mod_asm/emit_rv64.taut")
+    fn_rv_req = _extract_fn_body(emit_rv64, "rv64_require_reg", "mod_asm/emit_rv64.taut")
     rv64_imm12_min = _extract_one(fn_rv_i12, r"v\s*>=\s*(-?\d+)", "rv64_check_imm12_bounds min")
     rv64_imm12_max = _extract_one(fn_rv_i12, r"v\s*<=\s*(-?\d+)", "rv64_check_imm12_bounds max")
     rv64_uimm20_max = _extract_one(fn_rv_u20, r"v\s*<=\s*(\d+)", "rv64_check_uimm20_bounds max")
     rv64_uimm5_max = _extract_one(fn_rv_u5, r"v\s*<=\s*(\d+)", "rv64_check_uimm5_bounds max")
     rv64_shamt64_max = _extract_one(fn_rv_sh, r"if\s+is64\s*\{\s*v\s*>=\s*0\s*&&\s*v\s*<=\s*(\d+)", "rv64 shamt64 max")
     rv64_shamt32_max = _extract_one(fn_rv_sh, r"else\s*\{\s*v\s*>=\s*0\s*&&\s*v\s*<=\s*(\d+)", "rv64 shamt32 max")
+    rv64_req_checks_kind = "op.kind != AsmOpKind.Reg" in fn_rv_req
+    rv64_req_checks_valid = "!op.reg.is_valid()" in fn_rv_req
+    rv64_req_checks_gpr_bank = "op.reg_bank != REG_BANK_GPR" in fn_rv_req
+    rv64_req_reg_min = _extract_one(fn_rv_req, r"r\s*<\s*(-?\d+)", "rv64_require_reg min")
+    rv64_req_reg_max = _extract_one(fn_rv_req, r"r\s*>\s*(-?\d+)", "rv64_require_reg max")
 
-    # 4. Two-pass size check production bodies
+    # 4. Two-pass size check: parse BOTH mismatch AND match return outcomes from BOTH production verifiers!
     fn_p2_item = _extract_fn_body(bridge_src, "asm_verify_pass2_item_len", "mod_asm/obj_bridge.taut")
     fn_p2_sec = _extract_fn_body(bridge_src, "asm_verify_pass2_sec_len", "mod_asm/obj_bridge.taut")
-    two_pass_drop_eq_check = not ("pred_len != actual_len" in fn_p2_item and "pass1_len != pass2_len" in fn_p2_sec)
+    item_mis_ok, item_mat_ok = _parse_two_pass_fn_outcomes(fn_p2_item, "pred_len", "actual_len")
+    sec_mis_ok, sec_mat_ok = _parse_two_pass_fn_outcomes(fn_p2_sec, "pass1_len", "pass2_len")
+    two_pass_mismatch_ok = item_mis_ok or sec_mis_ok
+    two_pass_match_ok = item_mat_ok and sec_mat_ok
 
     return ProdSpec(
         a64_orr_base=a64_orr_base,
@@ -343,7 +497,15 @@ def extract_production_spec(repo_root: str) -> ProdSpec:
         a64_addsub_imm12_max=a64_addsub_imm12_max,
         a64_mov32_min=a64_mov32_min,
         a64_mov32_max=a64_mov32_max,
+        a64_shift64_max=a64_shift64_max,
+        a64_shift32_max=a64_shift32_max,
         a64_mov_allow_sp_zr=a64_mov_allow_sp_zr,
+        a64_addsub_rn_pred=as_rn,
+        a64_addsub_flag_dst=as_fd,
+        a64_addsub_noflag_dst=as_nfd,
+        a64_logical_rn_pred=lg_rn,
+        a64_logical_flag_dst=lg_fd,
+        a64_logical_noflag_dst=lg_nfd,
         x64_rex_hi4=x64_rex_hi4,
         x64_vex3_lead=x64_vex3_lead,
         x64_simm32_min=x64_simm32_min,
@@ -352,17 +514,52 @@ def extract_production_spec(repo_root: str) -> ProdSpec:
         x64_imm16_max=x64_imm16_max,
         x64_shift8_max=x64_shift8_max,
         x64_sib_allow_rsp=x64_sib_allow_rsp,
+        x64_lock_requires_mem=x64_lock_requires_mem,
+        x64_lockable_ops=x64_lockable_ops,
         rv64_b_opcode=rv64_b_opcode,
         rv64_j_opcode=rv64_j_opcode,
+        rv64_s_slices=rv64_s_slices,
+        rv64_b_slices=rv64_b_slices,
+        rv64_j_slices=rv64_j_slices,
         rv64_imm12_min=rv64_imm12_min,
         rv64_imm12_max=rv64_imm12_max,
         rv64_uimm20_max=rv64_uimm20_max,
         rv64_uimm5_max=rv64_uimm5_max,
         rv64_shamt64_max=rv64_shamt64_max,
         rv64_shamt32_max=rv64_shamt32_max,
-        two_pass_drop_eq_check=two_pass_drop_eq_check,
-        two_pass_always_reject=False,
+        rv64_req_checks_kind=rv64_req_checks_kind,
+        rv64_req_checks_valid=rv64_req_checks_valid,
+        rv64_req_checks_gpr_bank=rv64_req_checks_gpr_bank,
+        rv64_req_reg_min=rv64_req_reg_min,
+        rv64_req_reg_max=rv64_req_reg_max,
+        two_pass_mismatch_ok=two_pass_mismatch_ok,
+        two_pass_match_ok=two_pass_match_ok,
     )
+
+
+def extract_production_spec(repo_root: str) -> ProdSpec:
+    return extract_production_spec_from_sources(load_production_sources(repo_root))
+
+
+def _bank_pred_smt(kind: str, var: str) -> str:
+    if kind == "gpr_or_sp":
+        return f"(is_gpr_or_sp {var})"
+    if kind == "gpr_or_zr":
+        return f"(is_gpr_or_zr {var})"
+    return "false"
+
+
+def _emit_u_slice_fields(src_var: str, src_bits: int, arms: Tuple[BitSliceArm, ...]) -> List[str]:
+    """Translate live-parsed `pack_bits` arms `(u >> shift) & mask` at `[dst_hi:dst_lo]` into exact 32-bit SMT BV fields."""
+    fields: List[str] = []
+    u32 = zext(src_var, 32 - src_bits)
+    for arm in arms:
+        dst_w = arm.dst_hi - arm.dst_lo + 1
+        dst_mask = (1 << dst_w) - 1
+        shifted = f"(bvlshr {u32} {bv(arm.src_shift, 32)})" if arm.src_shift else u32
+        masked = f"(bvand {shifted} {bv(arm.src_mask & dst_mask, 32)})"
+        fields.append(shl32(masked, arm.dst_lo))
+    return fields
 
 
 # =========================================================================
@@ -438,8 +635,16 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 3. ARM64 register-bank separation over UNRESTRICTED 3-bit banks (`0=GPR, 1=SP, 2=ZR, 3..7=other`)
+    # 3. ARM64 register-bank separation: FULL bi-directional `iff` for ALL THREE production bank validators!
     mov_sp_branch = "true" if spec.a64_mov_allow_sp_zr else "(and (is_gpr_or_sp d) (is_gpr_or_sp s))"
+    prod_as = (
+        f"(and {_bank_pred_smt(spec.a64_addsub_rn_pred, 'n')} "
+        f"(ite (= sf {bv(1, 1)}) {_bank_pred_smt(spec.a64_addsub_flag_dst, 'd')} {_bank_pred_smt(spec.a64_addsub_noflag_dst, 'd')}))"
+    )
+    prod_lg = (
+        f"(and {_bank_pred_smt(spec.a64_logical_rn_pred, 'n')} "
+        f"(ite (= sf {bv(1, 1)}) {_bank_pred_smt(spec.a64_logical_flag_dst, 'd')} {_bank_pred_smt(spec.a64_logical_noflag_dst, 'd')}))"
+    )
     obs.append((
         "a64_reg_bank_separation",
         f"""(set-logic QF_BV)
@@ -455,21 +660,17 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 (define-fun spec_mov_ok ((d (_ BitVec 3)) (s (_ BitVec 3))) Bool
     (or (and (is_gpr_or_sp d) (is_gpr_or_sp s))
         (and (is_gpr_or_zr d) (is_gpr_or_zr s))))
-(define-fun addsub_imm_ok ((d (_ BitVec 3)) (n (_ BitVec 3)) (sf (_ BitVec 1))) Bool
+(define-fun prod_addsub_ok ((d (_ BitVec 3)) (n (_ BitVec 3)) (sf (_ BitVec 1))) Bool {prod_as})
+(define-fun spec_addsub_ok ((d (_ BitVec 3)) (n (_ BitVec 3)) (sf (_ BitVec 1))) Bool
     (and (is_gpr_or_sp n) (ite (= sf {bv(1, 1)}) (is_gpr_or_zr d) (is_gpr_or_sp d))))
-(define-fun logical_imm_ok ((d (_ BitVec 3)) (n (_ BitVec 3)) (sf (_ BitVec 1))) Bool
+(define-fun prod_logical_ok ((d (_ BitVec 3)) (n (_ BitVec 3)) (sf (_ BitVec 1))) Bool {prod_lg})
+(define-fun spec_logical_ok ((d (_ BitVec 3)) (n (_ BitVec 3)) (sf (_ BitVec 1))) Bool
     (and (is_gpr_or_zr n) (ite (= sf {bv(1, 1)}) (is_gpr_or_zr d) (is_gpr_or_sp d))))
 (assert (not (and
-    ; Full iff equivalence over all 64 (dst, src) bank combinations!
+    ; Full bi-directional iff over ALL (dst, src, set_flags) — rules out both over-permissive AND always-reject!
     (= (prod_mov_ok dst src) (spec_mov_ok dst src))
-    (=> (prod_mov_ok dst src) (not (and (= dst {bv(1, 3)}) (= src {bv(2, 3)}))))
-    (=> (prod_mov_ok dst src) (not (and (= dst {bv(2, 3)}) (= src {bv(1, 3)}))))
-    (=> (addsub_imm_ok dst src set_flags) (distinct src {bv(2, 3)}))
-    (=> (and (addsub_imm_ok dst src set_flags) (= set_flags {bv(1, 1)})) (distinct dst {bv(1, 3)}))
-    (=> (and (addsub_imm_ok dst src set_flags) (= set_flags {bv(0, 1)})) (distinct dst {bv(2, 3)}))
-    (=> (logical_imm_ok dst src set_flags) (distinct src {bv(1, 3)}))
-    (=> (and (logical_imm_ok dst src set_flags) (= set_flags {bv(1, 1)})) (distinct dst {bv(1, 3)}))
-    (=> (and (logical_imm_ok dst src set_flags) (= set_flags {bv(0, 1)})) (distinct dst {bv(2, 3)}))
+    (= (prod_addsub_ok dst src set_flags) (spec_addsub_ok dst src set_flags))
+    (= (prod_logical_ok dst src set_flags) (spec_logical_ok dst src set_flags))
 )))
 (check-sat)
 """,
@@ -523,7 +724,7 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 5. AArch64 `mov wD, #imm` width validator over UNRESTRICTED 64-bit `v` (rejects 0x100000000!)
+    # 5. AArch64 `mov wD, #imm` width validator over UNRESTRICTED 64-bit `v`
     obs.append((
         "a64_mov_imm_width_unrestricted_iff",
         f"""(set-logic QF_BV)
@@ -541,7 +742,31 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 6. AArch64 extended-register `add`/`sub`/`adds`/`subs` (`a64_enc_addsub_ext_reg`) + exact fixed opcode [28:21] == 0x59
+    # 6. Dedicated obligation for `mod_asm/emit_a64.taut::a64_check_shift_bounds` (unrestricted `sh`, `is64`)
+    obs.append((
+        "a64_shift_bounds_unrestricted_iff",
+        f"""(set-logic QF_BV)
+(declare-const sh (_ BitVec 64))
+(declare-const is64 Bool)
+(define-fun prod_shift_ok ((s (_ BitVec 64)) (w64 Bool)) Bool
+    (ite w64
+         (and (bvsge s {bv(0, 64)}) (bvsle s {bv(spec.a64_shift64_max, 64)}))
+         (and (bvsge s {bv(0, 64)}) (bvsle s {bv(spec.a64_shift32_max, 64)}))))
+(define-fun isa_shift_repr ((s (_ BitVec 64)) (w64 Bool)) Bool
+    (ite w64
+         (= {zext(extr(5, 0, 's'), 58)} s)
+         (= {zext(extr(4, 0, 's'), 59)} s)))
+(assert (not (and
+    (= (prod_shift_ok sh is64) (isa_shift_repr sh is64))
+    (not (prod_shift_ok {bv(64, 64)} true))
+    (not (prod_shift_ok {bv(32, 64)} false))
+    (not (prod_shift_ok {bv(-1, 64)} true))
+)))
+(check-sat)
+""",
+    ))
+
+    # 7. AArch64 extended-register `add`/`sub`/`adds`/`subs` + exact fixed opcode [28:21] == 0x59
     f_ext_fix = bv(spec.a64_addsub_ext_base, 32)
     f_opt = shl32(zext("opt", 29), 13)
     f_imm3 = shl32(zext("imm3", 29), 10)
@@ -577,7 +802,7 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 7. AArch64 `orn`/`mvn` shifted-register (`a64_enc_orn_shifted`) + exact fixed opcode [30:21] == 0x151!
+    # 8. AArch64 `orn`/`mvn` shifted-register + exact fixed opcode [30:21] == 0x151!
     f_orn_fix = bv(spec.a64_orn_base, 32)
     f_sh6 = shl32(zext("sh6", 26), 10)
     w_orn = bvor_all([f_sf, f_orn_fix, f_rm, f_sh6, f_rn, f_rd])
@@ -596,7 +821,6 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 (assert (not (and
     {disj_orn}
     (= {extr(31, 31, 'w')} sf)
-    ; Independent ARMv8 ORN (shifted reg, LSL) fixed opcode bits [30:21] = 0b0101010001 = 0x151 (ORR is 0x150!)
     (= {extr(30, 21, 'w')} {bv(0x151, 10)})
     (= {extr(20, 16, 'w')} rm)
     (= {extr(15, 10, 'w')} sh6)
@@ -607,7 +831,7 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 8. AArch64 `movz`/`movk`/`movn` wide immediate + fixed opcode [28:23] == 0x25
+    # 9. AArch64 `movz`/`movk`/`movn` wide immediate + fixed opcode [28:23] == 0x25
     f_mw_opc = shl32(zext("opc2", 30), 29)
     f_mw_fix = bv(spec.a64_movz_base, 32)
     f_hw = shl32(zext("hw", 30), 21)
@@ -638,7 +862,7 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 9. AArch64 `svc` over UNRESTRICTED 64-bit `iv`: `prod_accept(iv) <=> (0 <= iv <= 65535 && roundtrip)`!
+    # 10. AArch64 `svc` over UNRESTRICTED 64-bit `iv`: `prod_accept(iv) <=> (0 <= iv <= 65535 && roundtrip)`!
     f_svc_fix = bv((spec.a64_svc_hi11 << 21) | spec.a64_svc_lo5, 32)
     w_svc = bvor_all([f_svc_fix, f_imm16])
     disj_svc = pairwise_disjoint([f_svc_fix, f_imm16])
@@ -655,7 +879,6 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 (declare-const w (_ BitVec 32))
 (assert (= w {w_svc}))
 (assert (not (and
-    ; Soundness AND completeness over ALL 2^64 inputs!
     (= (prod_accept iv) (isa_repr iv))
     (=> (prod_accept iv) (and
         {disj_svc}
@@ -667,7 +890,7 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 10. AArch64 PC-relative branches (`b`, `cbz`, `tbz`) over UNRESTRICTED 64-bit deltas (`iff` accept+reject)!
+    # 11. AArch64 PC-relative branches (`b`, `cbz`, `tbz`) over UNRESTRICTED 64-bit deltas
     f_b_fix = bv(spec.a64_b_op6 << 26, 32)
     f_imm26 = zext("imm26", 6)
     w_b = bvor_all([f_b_fix, f_imm26])
@@ -725,7 +948,7 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 11. AArch64 `stp`/`ldr` over UNRESTRICTED 64-bit offsets (`iff` accept + reject + exact fixed opcodes)
+    # 12. AArch64 `stp`/`ldr` over UNRESTRICTED 64-bit offsets
     f_stp_fix = bv(spec.a64_stp_base, 32)
     f_imm7 = shl32(zext("imm7", 25), 15)
     f_rt2 = shl32(zext("rt2", 27), 10)
@@ -769,7 +992,7 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 12. AArch64 atomics (`ldaddal`, `casal`, `stlxr`) exact fixed opcodes + round-trip
+    # 13. AArch64 atomics (`ldaddal`, `casal`, `stlxr`) exact fixed opcodes + round-trip
     f_lse_fix = bv(spec.a64_ldaddal_hi11 << 21, 32)
     f_rs = shl32(zext("rs", 27), 16)
     w_lse = bvor_all([f_lse_fix, f_rs, f_rn, f_rd])
@@ -814,7 +1037,7 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 def build_x64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
     obs: List[Tuple[str, str]] = []
 
-    # 13. x86_64 SIB validator + REX + ModRM + SIB over UNRESTRICTED `(has_idx, idx, scale)` (`iff` accept + reject)!
+    # 14. x86_64 SIB validator + REX + ModRM + SIB over UNRESTRICTED `(has_idx, idx, scale)`
     prod_sib_idx_ok = (
         "(and (bvsge idx (_ bv0 6)) (bvsle idx (_ bv15 6)))"
         if spec.x64_sib_allow_rsp
@@ -861,7 +1084,6 @@ def build_x64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 (define-fun dec_idx4 () (_ BitVec 4) (concat {extr(1, 1, 'rex')} {extr(5, 3, 'sib')}))
 (define-fun dec_base4 () (_ BitVec 4) (concat {extr(0, 0, 'rex')} {extr(2, 0, 'sib')}))
 (assert (not (and
-    ; Full iff soundness + completeness over ALL (has_idx, idx, scale)!
     (= prod_sib_ok isa_sib_ok)
     (=> (and prod_sib_ok has_idx) (and
         (= {extr(7, 4, 'rex')} {bv(4, 4)})
@@ -878,7 +1100,7 @@ def build_x64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 14. x86_64 `simm32`, 16-bit `imm16` (`imulw`), and `shift_imm8` over UNRESTRICTED 64-bit inputs!
+    # 15. x86_64 `simm32`, 16-bit `imm16` (`imulw`), and `shift_imm8` over UNRESTRICTED 64-bit inputs!
     obs.append((
         "x64_imm_width_and_shift8_unrestricted_iff",
         f"""(set-logic QF_BV)
@@ -903,7 +1125,7 @@ def build_x64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 15. x86_64 3-byte VEX (`0xC4`) AVX2 bitfield non-overlap & inverted-field decode-encode round-trip
+    # 16. x86_64 3-byte VEX (`0xC4`) AVX2 bitfield non-overlap & inverted-field decode-encode round-trip
     obs.append((
         "x64_vex3_avx2_roundtrip",
         f"""(set-logic QF_BV)
@@ -944,6 +1166,35 @@ def build_x64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
+    # 17. Dedicated obligation for `mod_asm/emit_x64.taut::x64_is_lockable_inst` (unrestricted dst kind + op!)
+    # Dst kind: 0=Reg, 1=Imm, 2=Mem, 3..7=other. Op id: index in X64_LOCK_UNIVERSE (or >= len -> unknown).
+    prod_op_ids = [idx for idx, nm in enumerate(X64_LOCK_UNIVERSE) if nm in spec.x64_lockable_ops]
+    spec_op_ids = [idx for idx, nm in enumerate(X64_LOCK_UNIVERSE) if nm in INTEL_SDM_LOCKABLE_SET]
+    extra_prod_ops = spec.x64_lockable_ops - set(X64_LOCK_UNIVERSE)
+    prod_op_disj = "(or " + " ".join(f"(= op {bv(i, 5)})" for i in prod_op_ids) + ")" if prod_op_ids else "false"
+    if extra_prod_ops:
+        # Unknown extra mnemonic added to production match arm -> encode as op=31 accepted!
+        prod_op_disj = f"(or {prod_op_disj} (= op {bv(31, 5)}))"
+    spec_op_disj = "(or " + " ".join(f"(= op {bv(i, 5)})" for i in spec_op_ids) + ")"
+    prod_mem_guard = f"(= dst_kind {bv(2, 3)})" if spec.x64_lock_requires_mem else "true"
+    obs.append((
+        "x64_lock_legality_unrestricted_iff",
+        f"""(set-logic QF_BV)
+(declare-const nops (_ BitVec 3))
+(declare-const dst_kind (_ BitVec 3))
+(declare-const op (_ BitVec 5))
+(define-fun prod_lock_ok () Bool
+    (and (bvuge nops {bv(1, 3)}) {prod_mem_guard} {prod_op_disj}))
+(define-fun intel_sdm_lock_ok () Bool
+    (and (bvuge nops {bv(1, 3)}) (= dst_kind {bv(2, 3)}) {spec_op_disj}))
+(assert (not (and
+    ; Full bi-directional iff over ALL (nops, dst_kind, op): rejects standalone lock, reg-reg, `mov`, etc.!
+    (= prod_lock_ok intel_sdm_lock_ok)
+)))
+(check-sat)
+""",
+    ))
+
     return obs
 
 
@@ -962,7 +1213,32 @@ def build_rv64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
     f_aq = shl32(zext("aq", 31), 26)
     f_f5 = shl32(zext("funct5", 27), 27)
 
-    # 16. RV64 R-type + RV64A (`lr.d`/`sc.d`/`amo*.d`) bitfield non-overlap & round-trip
+    # 18. Dedicated obligation for `mod_asm/emit_rv64.taut::rv64_require_reg` (unrestricted kind/valid/bank/reg!)
+    # Kind: 0=Reg, 1..7=other. Bank: 0=GPR, 1=FP, 2..7=other.
+    req_kind = f"(= kind {bv(0, 3)})" if spec.rv64_req_checks_kind else "true"
+    req_valid = "valid" if spec.rv64_req_checks_valid else "true"
+    req_bank = f"(= bank {bv(0, 3)})" if spec.rv64_req_checks_gpr_bank else "true"
+    obs.append((
+        "rv64_require_reg_unrestricted_iff",
+        f"""(set-logic QF_BV)
+(declare-const kind (_ BitVec 3))
+(declare-const valid Bool)
+(declare-const bank (_ BitVec 3))
+(declare-const reg (_ BitVec 64))
+(define-fun prod_req_gpr () Bool
+    (and {req_kind} {req_valid} {req_bank}
+         (bvsge reg {bv(spec.rv64_req_reg_min, 64)}) (bvsle reg {bv(spec.rv64_req_reg_max, 64)})))
+(define-fun isa_gpr_ok () Bool
+    (and (= kind {bv(0, 3)}) valid (= bank {bv(0, 3)}) (= {zext(extr(4, 0, 'reg'), 59)} reg)))
+(assert (not (and
+    (= prod_req_gpr isa_gpr_ok)
+    (=> prod_req_gpr (and (distinct bank {bv(1, 3)}) (= {zext(extr(4, 0, 'reg'), 59)} reg)))
+)))
+(check-sat)
+""",
+    ))
+
+    # 19. RV64 R-type + RV64A (`lr.d`/`sc.d`/`amo*.d`) bitfield non-overlap & round-trip
     w_r = bvor_all([f_opc, f_rd, f_f3, f_rs1, f_rs2, f_rl, f_aq, f_f5])
     disj_r = pairwise_disjoint([f_opc, f_rd, f_f3, f_rs1, f_rs2, f_rl, f_aq, f_f5])
     obs.append((
@@ -993,17 +1269,15 @@ def build_rv64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 17. RV64 I-type (`imm12`), 64b/32b shifts (`shamt6`/`shamt5`), AND Zicsr (`uimm5` + `csr`) over UNRESTRICTED inputs!
+    # 20. RV64 I-type (`imm12`), 64b/32b shifts (`shamt6`/`shamt5`), AND Zicsr (`uimm5` + `csr`)
     f_i12 = shl32(zext("imm12", 20), 20)
     w_i = bvor_all([f_opc, f_rd, f_f3, f_rs1, f_i12])
     disj_i = pairwise_disjoint([f_opc, f_rd, f_f3, f_rs1, f_i12])
-    # Shift immediate encoding: OP-IMM (0x13) with funct6[31:26] + shamt6[25:20], OP-IMM-32 (0x1b) with funct7[31:25] + shamt5[24:20]
     f_sh6 = shl32(zext("sh6", 26), 20)
     f_sh6_f6 = shl32(zext("sh_arith", 31), 30)
     w_sh64 = bvor_all([bv(0x13, 32), f_rd, f_f3, f_rs1, f_sh6, f_sh6_f6])
     f_sh5 = shl32(zext("sh5", 27), 20)
     w_sh32 = bvor_all([bv(0x1B, 32), f_rd, f_f3, f_rs1, f_sh5, f_sh6_f6])
-    # Zicsr immediate encoding: SYSTEM (0x73), csr[31:20], uimm5[19:15], funct3[14:12] in {5,6,7}, rd[11:7]
     f_csr12 = shl32(zext("csr12", 20), 20)
     f_uimm5 = shl32(zext("uimm5_bv", 27), 15)
     w_csr = bvor_all([bv(0x73, 32), f_rd, f_f3, f_uimm5, f_csr12])
@@ -1045,12 +1319,10 @@ def build_rv64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 (assert (= wsh32 {w_sh32}))
 (assert (= wcsr {w_csr}))
 (assert (not (and
-    ; Full iff acceptance+rejection for ALL FOUR RV64 immediate classes!
     (= (prod_imm12_ok iv) (= {sext(extr(31, 20, 'wi'), 52)} iv))
     (= (prod_sh64_ok sh64_in) (= {zext(extr(25, 20, 'wsh64'), 58)} sh64_in))
     (= (prod_sh32_ok sh32_in) (= {zext(extr(24, 20, 'wsh32'), 59)} sh32_in))
     (= (prod_uimm5_ok u5_in) (= {zext(extr(19, 15, 'wcsr'), 59)} u5_in))
-    ; Bitfield non-overlap & fixed opcodes
     {disj_i}
     {pairwise_disjoint([bv(0x13, 32), f_rd, f_f3, f_rs1, f_sh6, f_sh6_f6])}
     {pairwise_disjoint([bv(0x1B, 32), f_rd, f_f3, f_rs1, f_sh5, f_sh6_f6])}
@@ -1067,27 +1339,21 @@ def build_rv64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 18. RV64 S-type, B-type (opcode 0x63), U-type (`uimm20` unrestricted iff), J-type (opcode 0x6f)
-    f_s_lo = shl32(zext(extr(4, 0, "simm"), 27), 7)
-    f_s_hi = shl32(zext(extr(11, 5, "simm"), 25), 25)
-    w_s = bvor_all([f_opc, f_s_lo, f_f3, f_rs1, f_rs2, f_s_hi])
+    # 21. RV64 S/B/U/J scrambled immediates: bit-scattering built DIRECTLY from live-parsed `enc_s`/`enc_b`/`enc_j`!
+    s_fields = [f_opc, f_f3, f_rs1, f_rs2] + _emit_u_slice_fields("simm", 12, spec.rv64_s_slices)
+    w_s = bvor_all(s_fields)
 
     f_b_opc = bv(spec.rv64_b_opcode, 32)
-    f_b_11 = shl32(zext(extr(11, 11, "bimm"), 31), 7)
-    f_b_4_1 = shl32(zext(extr(4, 1, "bimm"), 28), 8)
-    f_b_10_5 = shl32(zext(extr(10, 5, "bimm"), 26), 25)
-    f_b_12 = shl32(zext(extr(12, 12, "bimm"), 31), 31)
-    w_b = bvor_all([f_b_opc, f_b_11, f_b_4_1, f_f3, f_rs1, f_rs2, f_b_10_5, f_b_12])
+    b_fields = [f_b_opc, f_f3, f_rs1, f_rs2] + _emit_u_slice_fields("bimm", 13, spec.rv64_b_slices)
+    w_b = bvor_all(b_fields)
 
     f_u_hi = shl32(zext("uimm20", 12), 12)
-    w_u = bvor_all([f_opc, f_rd, f_u_hi])
+    u_fields = [f_opc, f_rd, f_u_hi]
+    w_u = bvor_all(u_fields)
 
     f_j_opc = bv(spec.rv64_j_opcode, 32)
-    f_j_19_12 = shl32(zext(extr(19, 12, "jimm"), 24), 12)
-    f_j_11 = shl32(zext(extr(11, 11, "jimm"), 31), 20)
-    f_j_10_1 = shl32(zext(extr(10, 1, "jimm"), 22), 21)
-    f_j_20 = shl32(zext(extr(20, 20, "jimm"), 31), 31)
-    w_j = bvor_all([f_j_opc, f_rd, f_j_19_12, f_j_11, f_j_10_1, f_j_20])
+    j_fields = [f_j_opc, f_rd] + _emit_u_slice_fields("jimm", 21, spec.rv64_j_slices)
+    w_j = bvor_all(j_fields)
 
     obs.append((
         "rv64_s_b_u_j_scrambled_imm_unrestricted_iff",
@@ -1121,15 +1387,16 @@ def build_rv64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 (assert (= wb {w_b}))
 (assert (= wu {w_u}))
 (assert (= wj {w_j}))
+; Independent RISC-V ISA architectural decoders:
 (define-fun dec_simm () (_ BitVec 12) (concat {extr(31, 25, 'ws')} {extr(11, 7, 'ws')}))
 (define-fun dec_bimm () (_ BitVec 13) (concat {extr(31, 31, 'wb')} {extr(7, 7, 'wb')} {extr(30, 25, 'wb')} {extr(11, 8, 'wb')} {bv(0, 1)}))
 (define-fun dec_uimm20 () (_ BitVec 20) {extr(31, 12, 'wu')})
 (define-fun dec_jimm () (_ BitVec 21) (concat {extr(31, 31, 'wj')} {extr(19, 12, 'wj')} {extr(20, 20, 'wj')} {extr(30, 21, 'wj')} {bv(0, 1)}))
 (assert (not (and
-    {pairwise_disjoint([f_opc, f_s_lo, f_f3, f_rs1, f_rs2, f_s_hi])}
-    {pairwise_disjoint([f_b_opc, f_b_11, f_b_4_1, f_f3, f_rs1, f_rs2, f_b_10_5, f_b_12])}
-    {pairwise_disjoint([f_opc, f_rd, f_u_hi])}
-    {pairwise_disjoint([f_j_opc, f_rd, f_j_19_12, f_j_11, f_j_10_1, f_j_20])}
+    {pairwise_disjoint(s_fields)}
+    {pairwise_disjoint(b_fields)}
+    {pairwise_disjoint(u_fields)}
+    {pairwise_disjoint(j_fields)}
     (= {extr(6, 0, 'wb')} {bv(0x63, 7)})
     (= {extr(6, 0, 'wj')} {bv(0x6F, 7)})
     (= dec_simm simm)
@@ -1141,14 +1408,9 @@ def build_rv64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 """,
     ))
 
-    # 19. Non-Vacuous Two-Pass Assembler Size Invariant over UNRESTRICTED `(off, p1, p2)`!
-    # Models actual `asm_verify_pass2_item_len` & offset update: MUST reject iff `p1 != p2` AND MUST succeed iff `p1 == p2`!
-    if spec.two_pass_always_reject:
-        step_ok_expr = "false"
-    elif spec.two_pass_drop_eq_check:
-        step_ok_expr = "true"
-    else:
-        step_ok_expr = "(= p1 p2)"
+    # 22. Non-Vacuous Two-Pass Assembler Size Invariant derived from BOTH production branches!
+    mat_lit = "true" if spec.two_pass_match_ok else "false"
+    mis_lit = "true" if spec.two_pass_mismatch_ok else "false"
     obs.append((
         "two_pass_size_invariant_unrestricted_iff",
         f"""(set-logic QF_BV)
@@ -1157,19 +1419,16 @@ def build_rv64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 (declare-const p2_a (_ BitVec 64))
 (declare-const p1_b (_ BitVec 64))
 (declare-const p2_b (_ BitVec 64))
-(define-fun step_ok ((p1 (_ BitVec 64)) (p2 (_ BitVec 64))) Bool {step_ok_expr})
+(define-fun step_ok ((p1 (_ BitVec 64)) (p2 (_ BitVec 64))) Bool (ite (= p1 p2) {mat_lit} {mis_lit}))
 (define-fun step_next ((off (_ BitVec 64)) (p2 (_ BitVec 64))) (_ BitVec 64) (bvadd off p2))
 (define-fun seq_ok () Bool (and (step_ok p1_a p2_a) (step_ok p1_b p2_b)))
 (define-fun p1_end () (_ BitVec 64) (bvadd (bvadd off0 p1_a) p1_b))
 (define-fun p2_end () (_ BitVec 64) (step_next (step_next off0 p2_a) p2_b))
 (assert (not (and
-    ; Soundness: if Pass-2 verifier accepts, EVERY item & cumulative label address equals Pass-1!
     (=> (step_ok p1_a p2_a) (= (step_next off0 p2_a) (bvadd off0 p1_a)))
     (=> seq_ok (= p2_end p1_end))
-    ; Non-vacuity / Completeness: if Pass-1 and Pass-2 agree, verifier MUST accept!
     (=> (= p1_a p2_a) (step_ok p1_a p2_a))
     (=> (and (= p1_a p2_a) (= p1_b p2_b)) seq_ok)
-    ; Fail-closed: if ANY item disagrees, verifier MUST reject!
     (=> (distinct p1_a p2_a) (not (step_ok p1_a p2_a)))
     (=> (or (distinct p1_a p2_a) (distinct p1_b p2_b)) (not seq_ok))
 )))
@@ -1181,7 +1440,7 @@ def build_rv64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 
 
 # =========================================================================
-# 4. Live Mutation Controls (`expect_sat=True`) on the REAL Positive Builders
+# 4. End-to-End Live Source-Text Mutation Controls (`expect_sat=True`)
 # =========================================================================
 
 def _find_ob(obs: List[Tuple[str, str]], target: str) -> str:
@@ -1191,101 +1450,55 @@ def _find_ob(obs: List[Tuple[str, str]], target: str) -> str:
     raise RuntimeError(f"missing obligation `{target}` for mutation control")
 
 
-def build_negative_controls(spec: ProdSpec) -> List[Tuple[str, str]]:
-    """Mutate the live-extracted ProdSpec and run the EXACT positive obligation builder -> MUST be SAT!"""
-    return [
-        # M1: Flip AArch64 ORN fixed opcode bit 0x2a200000 -> 0x2a000000 (turns ORN into ORR!)
-        (
-            "mut_a64_orn_opcode_to_orr",
-            _find_ob(
-                build_a64_obligations(replace(spec, a64_orn_base=0x2A000000)),
-                "a64_orn_mvn_shifted_roundtrip",
-            ),
-        ),
-        # M2: Relax AArch64 add/sub imm12 max from 4095 -> 4097 (allows silent truncation of #4097!)
-        (
-            "mut_a64_addsub_imm12_relax_4097",
-            _find_ob(
-                build_a64_obligations(replace(spec, a64_addsub_imm12_max=4097)),
-                "a64_addsub_imm_unrestricted_iff",
-            ),
-        ),
-        # M3: Allow `mov sp, xzr` / `mov xzr, sp` in AArch64 reg-bank validator!
-        (
-            "mut_a64_mov_allow_sp_xzr",
-            _find_ob(
-                build_a64_obligations(replace(spec, a64_mov_allow_sp_zr=True)),
-                "a64_reg_bank_separation",
-            ),
-        ),
-        # M4: Relax AArch64 `svc` uimm16 max from 65535 -> 65536 (silent truncation to #0!)
-        (
-            "mut_a64_svc_uimm16_relax_65536",
-            _find_ob(
-                build_a64_obligations(replace(spec, a64_uimm16_max=65536)),
-                "a64_svc_uimm16_unrestricted_iff",
-            ),
-        ),
-        # M5: Allow `%rsp` (`idx == 4`) in x86_64 SIB validator!
-        (
-            "mut_x64_sib_allow_rsp_index",
-            _find_ob(
-                build_x64_obligations(replace(spec, x64_sib_allow_rsp=True)),
-                "x64_rex_modrm_sib_unrestricted_iff",
-            ),
-        ),
-        # M6: Relax x86_64 `simm32` max from 2147483647 -> 2147483648 (sign-extension corruption!)
-        (
-            "mut_x64_simm32_relax_ovf",
-            _find_ob(
-                build_x64_obligations(replace(spec, x64_simm32_max=2147483648)),
-                "x64_imm_width_and_shift8_unrestricted_iff",
-            ),
-        ),
-        # M7: Relax RV64 `slli` shamt6 max from 63 -> 64 (silent truncation to 0!)
-        (
-            "mut_rv64_shamt64_relax_64",
-            _find_ob(
-                build_rv64_obligations(replace(spec, rv64_shamt64_max=64)),
-                "rv64_itype_shift_csr_unrestricted_iff",
-            ),
-        ),
-        # M8: Relax RV64 Zicsr `uimm5` max from 31 -> 32 (overflows 5-bit zimm field!)
-        (
-            "mut_rv64_csr_uimm5_relax_32",
-            _find_ob(
-                build_rv64_obligations(replace(spec, rv64_uimm5_max=32)),
-                "rv64_itype_shift_csr_unrestricted_iff",
-            ),
-        ),
-        # M9: Drop `pred_len == actual_len` check in Two-Pass Size Invariant!
-        (
-            "mut_two_pass_drop_eq_check",
-            _find_ob(
-                build_rv64_obligations(replace(spec, two_pass_drop_eq_check=True)),
-                "two_pass_size_invariant_unrestricted_iff",
-            ),
-        ),
-        # M10: Vacuous Two-Pass Size Invariant that ALWAYS rejects (even when `pred_len == actual_len`)!
-        (
-            "mut_two_pass_always_reject_vacuous",
-            _find_ob(
-                build_rv64_obligations(replace(spec, two_pass_always_reject=True)),
-                "two_pass_size_invariant_unrestricted_iff",
-            ),
-        ),
+def _mutate_src(sources: Dict[str, str], rel_path: str, old: str, new: str) -> Dict[str, str]:
+    mut = dict(sources)
+    if old not in mut[rel_path]:
+        raise RuntimeError(f"[MUT_SETUP FAIL] `{old}` not found in `{rel_path}`")
+    mut[rel_path] = mut[rel_path].replace(old, new, 1)
+    return mut
+
+
+def build_source_mutation_controls(sources: Dict[str, str]) -> List[Tuple[str, str]]:
+    """Mutate REAL `.taut` source text, re-run `extract_production_spec_from_sources`, and run real Z3 builders!"""
+    controls: List[Tuple[str, str, str, str, str]] = [
+        # (mut_name, rel_path, old_src_snippet, new_src_snippet, target_obligation_name)
+        ("mut_src_a64_orn_opcode_to_orr", "mod_asm/emit_a64.taut", "0x2a200000", "0x2a000000", "a64_orn_mvn_shifted_roundtrip"),
+        ("mut_src_a64_addsub_imm12_4097", "mod_asm/emit_a64.taut", "iv >= 0 && iv <= 4095", "iv >= 0 && iv <= 4097", "a64_addsub_imm_unrestricted_iff"),
+        ("mut_src_a64_shift64_relax_64", "mod_asm/emit_a64.taut", "    if is64 { sh >= 0 && sh <= 63 }", "    if is64 { sh >= 0 && sh <= 64 }", "a64_shift_bounds_unrestricted_iff"),
+        ("mut_src_a64_addsub_banks_always_false", "mod_asm/regs.taut", "if is_flag { a64_bank_is_gpr_or_zr(dst_bank) } else { a64_bank_is_gpr_or_sp(dst_bank) }", "if is_flag { false } else { false }", "a64_reg_bank_separation"),
+        ("mut_src_a64_svc_uimm16_65536", "mod_asm/emit_a64.taut", "    v >= 0 && v <= 65535", "    v >= 0 && v <= 65536", "a64_svc_uimm16_unrestricted_iff"),
+        ("mut_src_x64_sib_allow_rsp", "mod_asm/emit_x64.taut", "idx_reg == 4", "idx_reg == 99", "x64_rex_modrm_sib_unrestricted_iff"),
+        ("mut_src_x64_lock_allow_mov", "mod_asm/emit_x64.taut", '"xadd" |', '"mov" | "xadd" |', "x64_lock_legality_unrestricted_iff"),
+        ("mut_src_rv64_req_allow_fp_bank", "mod_asm/emit_rv64.taut", "|| op.reg_bank != REG_BANK_GPR", "", "rv64_require_reg_unrestricted_iff"),
+        ("mut_src_rv64_enc_b_imm_scatter", "target/riscv32/riscv32.taut", "11..8: (u >> 1) & 15", "11..8: (u >> 2) & 15", "rv64_s_b_u_j_scrambled_imm_unrestricted_iff"),
+        ("mut_src_rv64_enc_j_imm_scatter", "target/riscv32/riscv32.taut", "20: (u >> 11) & 1", "20: (u >> 12) & 1", "rv64_s_b_u_j_scrambled_imm_unrestricted_iff"),
+        ("mut_src_two_pass_always_reject", "mod_asm/obj_bridge.taut", "    Ok(true)\n}\n\n// Fail-closed check enforcing that every non-BSS label", '    Err("always")\n}\n\n// Fail-closed check enforcing that every non-BSS label', "two_pass_size_invariant_unrestricted_iff"),
+        ("mut_src_two_pass_drop_eq_check", "mod_asm/obj_bridge.taut", "if pred_len != actual_len {", "if false {", "two_pass_size_invariant_unrestricted_iff"),
     ]
+    out: List[Tuple[str, str]] = []
+    for mut_name, rel_path, old_s, new_s, ob_name in controls:
+        mut_sources = _mutate_src(sources, rel_path, old_s, new_s)
+        mut_spec = extract_production_spec_from_sources(mut_sources)
+        all_obs = (
+            build_a64_obligations(mut_spec)
+            + build_x64_obligations(mut_spec)
+            + build_rv64_obligations(mut_spec)
+        )
+        out.append((mut_name, _find_ob(all_obs, ob_name)))
+    return out
 
 
 def main() -> int:
     z3 = find_z3()
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    spec = extract_production_spec(repo_root)
+    sources = load_production_sources(repo_root)
+    spec = extract_production_spec_from_sources(sources)
     print(
-        f"  [PROD-EXTRACT] Tethered to live `.taut` encoders: "
+        f"  [PROD-EXTRACT] Live-parsed `.taut` encoders: "
         f"a64_orn=0x{spec.a64_orn_base:08x}, a64_ext=0x{spec.a64_addsub_ext_base:08x}, "
-        f"x64_rex_hi4=0x{spec.x64_rex_hi4:x}, x64_vex3=0x{spec.x64_vex3_lead:02x}, "
-        f"rv_b=0x{spec.rv64_b_opcode:02x}, rv_j=0x{spec.rv64_j_opcode:02x}"
+        f"x64_rex_hi4=0x{spec.x64_rex_hi4:x}, x64_lock_ops={len(spec.x64_lockable_ops)}, "
+        f"rv_b_slices={len(spec.rv64_b_slices)}, rv_j_slices={len(spec.rv64_j_slices)}, "
+        f"two_pass=({spec.two_pass_mismatch_ok},{spec.two_pass_match_ok})"
     )
 
     pos_obs = (
@@ -1293,7 +1506,7 @@ def main() -> int:
         + build_x64_obligations(spec)
         + build_rv64_obligations(spec)
     )
-    neg_obs = build_negative_controls(spec)
+    neg_obs = build_source_mutation_controls(sources)
 
     for name, smt in pos_obs:
         run_z3(z3, smt, name, expect_sat=False)
@@ -1301,11 +1514,11 @@ def main() -> int:
 
     for name, smt in neg_obs:
         run_z3(z3, smt, name, expect_sat=True)
-        print(f"  [SAT-MUT] {name} (real positive obligation caught mutation)")
+        print(f"  [SAT-SRC-MUT] {name} (source mutation caught via live extraction + Z3)")
 
     print(
         f"MOD_ASM Z3 QF_BV VERIFIER PASS: {len(pos_obs)}/{len(pos_obs)} live-source-tethered "
-        f"obligations UNSAT + {len(neg_obs)}/{len(neg_obs)} real mutation controls SAT!"
+        f"obligations UNSAT + {len(neg_obs)}/{len(neg_obs)} end-to-end source-text mutation controls SAT!"
     )
     return 0
 

@@ -346,6 +346,7 @@ a64_core_sys_atomics:
     stlr w1, [x5]
     ldaxr x2, [x5]
     stlxr w3, x2, [x5]
+    stlxr wzr, x0, [sp]
     ldaddal x0, x1, [x5]
     casal x0, x1, [x5]
     ret
@@ -570,9 +571,10 @@ NEGATIVE_CASES: List[Tuple[str, str, str, str, bool, str, str]] = [
     ("a64_add_rd_xzr_imm", "aarch64-linux", "aarch64-none-elf", "", True, "invalid SP/XZR register for immediate form", ".text\nadd xzr, x0, #1\n"),
     ("a64_adds_rd_sp_imm", "aarch64-linux", "aarch64-none-elf", "", True, "invalid SP/XZR register for immediate form", ".text\nadds sp, x0, #1\n"),
     ("a64_adds_imm_4097", "aarch64-linux", "aarch64-none-elf", "", True, "out of imm12/lsl12 range", ".text\nadds x0, x1, #4097\n"),
-    ("a64_adds_lo12_reloc", "aarch64-linux", "aarch64-none-elf", "", True, "only supported on 64-bit `add xd, xn, :lo12:sym`", ".text\nadds xzr, x0, :lo12:sym\n"),
-    ("a64_sub_lo12_reloc", "aarch64-linux", "aarch64-none-elf", "", True, "only supported on 64-bit `add xd, xn, :lo12:sym`", ".text\nsub x0, x1, :lo12:sym\n"),
-    ("a64_add_w_lo12_reloc", "aarch64-linux", "aarch64-none-elf", "", False, "only supported on 64-bit `add xd, xn, :lo12:sym`", ".text\nadd w0, w1, :lo12:sym\n"),
+    ("a64_adds_lo12_reloc", "aarch64-linux", "aarch64-none-elf", "", True, "only supported on 3-operand 64-bit `add xd, xn, :lo12:sym`", ".text\nadds xzr, x0, :lo12:sym\n"),
+    ("a64_sub_lo12_reloc", "aarch64-linux", "aarch64-none-elf", "", True, "only supported on 3-operand 64-bit `add xd, xn, :lo12:sym`", ".text\nsub x0, x1, :lo12:sym\n"),
+    ("a64_add_w_lo12_reloc", "aarch64-linux", "aarch64-none-elf", "", False, "only supported on 3-operand 64-bit `add xd, xn, :lo12:sym`", ".text\nadd w0, w1, :lo12:sym\n"),
+    ("a64_add_lo12_extra_shift", "aarch64-linux", "aarch64-none-elf", "", True, "only supported on 3-operand 64-bit `add xd, xn, :lo12:sym`", ".text\nadd x0, x1, :lo12:sym, lsl #12\n"),
     ("a64_cmp_xzr_imm", "aarch64-linux", "aarch64-none-elf", "", True, "must be a valid GPR or SP/WSP", ".text\ncmp xzr, #0\n"),
     ("a64_cmp_x0_sp", "aarch64-linux", "aarch64-none-elf", "", True, "must be a valid GPR or XZR/WZR", ".text\ncmp x0, sp\n"),
     ("a64_tst_sp_imm", "aarch64-linux", "aarch64-none-elf", "", True, "must be a valid GPR or XZR/WZR", ".text\ntst sp, #0xff\n"),
@@ -589,6 +591,7 @@ NEGATIVE_CASES: List[Tuple[str, str, str, str, bool, str, str]] = [
     ("a64_casal_reloc_mem", "aarch64-linux", "aarch64-none-elf", "+lse", True, "bare 64-bit `[xn]` or `[sp]`", ".text\ncasal x0, x1, [x2, :lo12:sym]\n"),
     ("a64_stlxr_overlap_rt", "aarch64-linux", "aarch64-none-elf", "", True, "cannot overlap data or base register", ".text\nstlxr w0, x0, [x1]\n"),
     ("a64_stlxr_overlap_rn", "aarch64-linux", "aarch64-none-elf", "", True, "cannot overlap data or base register", ".text\nstlxr w1, x0, [x1]\n"),
+    ("a64_stlxr_wzr_xzr_overlap", "aarch64-linux", "aarch64-none-elf", "", True, "cannot overlap data or base register", ".text\nstlxr wzr, xzr, [x0]\n"),
     ("a64_mov_w_imm_ovf", "aarch64-linux", "aarch64-none-elf", "", False, "out of 32-bit range for `w` destination", ".text\nmov w0, #0x100000000\n"),
     ("a64_svc_65536", "aarch64-linux", "aarch64-none-elf", "", True, "out of u16 range [0, 65535]", ".text\nsvc #65536\n"),
     ("a64_lsl_shift_64", "aarch64-linux", "aarch64-none-elf", "", True, "out of range", ".text\nlsl x0, x1, #64\n"),
@@ -603,6 +606,11 @@ NEGATIVE_CASES: List[Tuple[str, str, str, str, bool, str, str]] = [
     ("rv64_lr_fp_rd", "riscv64", "riscv64-none-elf", "+a,+d", True, "expected valid GPR register", ".text\nlr.d.aqrl fa0, (a0)\n"),
     ("rv64_lr_fp_base", "riscv64", "riscv64-none-elf", "+a,+d", True, "invalid RV64 memory base register `fa1`", ".text\nlr.d.aqrl a0, (fa1)\n"),
     ("rv64_amo_fp_rs2", "riscv64", "riscv64-none-elf", "+a,+d", True, "expected valid GPR register", ".text\namoadd.d.aqrl a0, fs0, (a1)\n"),
+    ("rv64_addi_fp_reg", "riscv64", "riscv64-none-elf", "+d", True, "expected valid GPR register", ".text\naddi f1, f2, 1\n"),
+    ("rv64_add_fp_reg", "riscv64", "riscv64-none-elf", "+d", True, "expected valid GPR register", ".text\nadd f1, f2, f3\n"),
+    ("rv64_fadd_gpr_reg", "riscv64", "riscv64-none-elf", "+d", True, "expected valid FP register", ".text\nfadd.d x1, x2, x3\n"),
+    ("rv64_mv_fp_reg", "riscv64", "riscv64-none-elf", "+d", True, "expected valid GPR register", ".text\nmv fa0, a0\n"),
+    ("rv64_beq_fp_reg", "riscv64", "riscv64-none-elf", "+d", True, "expected valid GPR register", ".text\nbeq fa0, a1, 1f\n1:\nret\n"),
     ("x64_sib_rsp_index", "x86_64-linux", "x86_64-unknown-linux-gnu", "", True, "invalid SIB", ".text\nleaq (%rax,%rsp,4), %rcx\n"),
     ("x64_addq_imm32_ovf", "x86_64-linux", "x86_64-unknown-linux-gnu", "", True, "out of range for 64-bit operand", ".text\naddq $0x80000000, %rbx\n"),
     ("x64_lock_reg_reg", "x86_64-linux", "x86_64-unknown-linux-gnu", "", False, "`lock` prefix is forbidden on `xadd`", ".text\nlock xaddq %rax, %rbx\n"),
@@ -741,6 +749,35 @@ bad_a64_add_sp_reg:
 .global bad_a64_fallthrough
 bad_a64_fallthrough:
     mov x19, x0
+""",
+    ),
+    (
+        "abi_aapcs64_neg_ext_tail_b_unbalanced_sp",
+        "aarch64-linux",
+        "aapcs64",
+        False,
+        "unbalanced/clobbered stack",
+        """.text
+.global bad_a64_ext_tail
+bad_a64_ext_tail:
+    cbz x0, 1f
+    sub sp, sp, #16
+    b ext_tail_target
+1:
+    ret
+""",
+    ),
+    (
+        "abi_aapcs64_neg_add_wsp_zero_clobbers_sp",
+        "aarch64-linux",
+        "aapcs64",
+        False,
+        "unbalanced/clobbered stack",
+        """.text
+.global bad_a64_add_wsp
+bad_a64_add_wsp:
+    add wsp, wsp, #0
+    ret
 """,
     ),
     (
