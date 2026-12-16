@@ -5,6 +5,7 @@
 //   2. `M_ADD_IMM r, s, 0` / `M_SUB_IMM r, s, 0` -> `M_COPY r, s`
 //   3. Identity `M_COPY r, r` elimination
 
+import ir
 import target
 import backend.mir
 import guard
@@ -422,6 +423,305 @@ pure fn tag_a64_tbz_candidates(inout mf mir.MirFunc) {
     }
 }
 
+pure fn mark_bad_low32(inout bad List[Bool], v Int) {
+    if v >= 0 && v < len(bad) {
+        bad[v] = true
+    }
+}
+
+pure fn mir_intrin_is_low32_bit_op(iid Int) Bool {
+    iid == ir.INTRIN_ROTL
+        || iid == ir.INTRIN_ROTR
+        || iid == ir.INTRIN_CLZ
+        || iid == ir.INTRIN_CTZ
+        || iid == ir.INTRIN_POPCNT
+        || iid == ir.INTRIN_BSWAP
+        || iid == ir.INTRIN_BITREV
+}
+
+// FPD-006 (`proofs/lean4/KovaMetatheory.lean`: `zext32_of_zero_extended_32_elision_sound`):
+// Returns true iff `ins` writes a GPR whose bits `[63:32]` are hardware-guaranteed zero
+// on AArch64 (`w`-register write) or x86-64 (`r32` write). NEVER matches `M_COPY`, `M_TRUNC`,
+// `M_SEXT`, `M_ARG_IN`, `M_CALL*`, `M_SELECT`, or `M_RELOAD`.
+pure fn mir_inst_zero_extends_32_to_64(mf mir.MirFunc, ins mir.MirInst, is_a64 Bool) Bool {
+    let d = ins.dst.as(Int)
+    if d < 0 || d >= mf.vreg_count || mf.get_vreg_class(d) != target.REG_CLASS_GPR {
+        return false
+    }
+    let op = ins.op.as(Int)
+    let a0 = ins.aux0.as(Int)
+    let a1 = ins.aux1.as(Int)
+    match op {
+        target.M_ADD | target.M_SUB | target.M_MUL | target.M_AND | target.M_OR | target.M_XOR
+            | target.M_SHL | target.M_LSHR | target.M_ASHR | target.M_SDIV | target.M_UDIV
+            | target.M_NEG | target.M_ADD_OVF | target.M_SUB_OVF | target.M_MUL_OVF
+            | target.M_NEG_OVF => a0 == 32
+        target.M_ADD_IMM | target.M_SUB_IMM => (a1 & 255) == 32 && a0 != 0
+        target.M_ADD_OVF_IMM | target.M_SUB_OVF_IMM
+            | target.M_AND_IMM | target.M_UBFX => (a1 & 255) == 32
+        target.M_SHL_IMM | target.M_LSHR_IMM | target.M_ASHR_IMM => {
+            (a1 & 255) == 32 && (is_a64 || (a0 & 63) != 0)
+        }
+        target.M_MADD => a1 == 32
+        target.M_ADD_SHL => is_a64 && (a0 & 256) == 0 && (a1 & 255) == 32
+        target.M_SUB_SHL | target.M_ALU_SHIFT => is_a64 && (a1 & 255) == 32
+        target.M_LOAD | target.M_LOAD_IDX => {
+            let nb = mir.mir_mem_bytes(a0)
+            !mir.mir_mem_is_sext(a0) && (nb == 1 || nb == 2 || nb == 4)
+        }
+        target.M_ICMP_SET => true
+        target.M_ZEXT => a0 == 1 || a0 == 8 || a0 == 16 || a0 == 32
+        target.M_MOV_IMM => {
+            a0 >= 0 && a0 < len(mf.imms) && mf.imms[a0] >= 0 && mf.imms[a0] <= 4294967295
+        }
+        target.M_INTRIN => {
+            let has_imm = (ins.src1.as(Int)) < 0
+            let eff_bw = if has_imm { a1 & 255 } else { a1 }
+            let imm_rot_ok = is_a64 || !has_imm || ((a1 >> 8) & 31) != 0
+                || (a0 != ir.INTRIN_ROTL && a0 != ir.INTRIN_ROTR)
+            mir_intrin_is_low32_bit_op(a0) && (eff_bw == 8 || eff_bw == 16 || eff_bw == 32) && imm_rot_ok
+        }
+        _ => false
+    }
+}
+
+// FPD-006 (`proofs/lean4/KovaMetatheory.lean`: `zext32_of_zero_extended_32_elision_sound` +
+// `trunc32_of_low32_consumer_elision_sound`):
+// On 64-bit zero-extending ISAs (AArch64 & x86-64):
+//   Rule 1: `M_ZEXT(d, s, from=32, sh=0)` where single-def `s` is hardware-guaranteed
+//           zero-extended `[63:32] == 0` -> `M_COPY d, s` (coalesced to 0 insts by RA!).
+//   Rule 2: `M_TRUNC(d, s, to=32)` where single-def `d` is ONLY consumed by operations
+//           that strictly read bits `[31:0]` -> `M_COPY d, s` (coalesced to 0 insts by RA!).
+// Both rules compose 100% soundly because Rule 1 NEVER treats `M_COPY` or `M_TRUNC` as zero-extending.
+pure fn peephole_elim_redundant_32_64_casts(
+    inout mf mir.MirFunc,
+    p target.TargetPack,
+    uses List[Int32],
+    defs List[Int32]
+) {
+    let arch = p.arch_id.as(Int)
+    if arch != target.ARCH_AARCH64 && arch != target.ARCH_X86_64 {
+        return
+    }
+    let is_a64 = arch == target.ARCH_AARCH64
+    let nv = mf.vreg_count
+    let ni = len(mf.insts)
+    if nv <= 0 || ni == 0 {
+        return
+    }
+    var has_zext32 = false
+    var has_trunc32 = false
+    var trunc_cand = List.filled(nv, false)
+    var i = 0
+    while i < ni {
+        let ins = mf.insts[i]
+        let op = ins.op.as(Int)
+        if op == target.M_ZEXT && (ins.aux0.as(Int)) == 32 && (((ins.aux1.as(Int)) >> 8) & 63) == 0 {
+            has_zext32 = true
+        } else if op == target.M_TRUNC && (ins.aux1.as(Int)) == 32 {
+            let d = ins.dst.as(Int)
+            let s0 = ins.src0.as(Int)
+            if d >= 0 && d < nv && s0 >= 0 && s0 < nv
+                && (defs[d].as(Int)) == 1 && (uses[d].as(Int)) > 0
+                && mf.get_vreg_class(d) == target.REG_CLASS_GPR
+                && mf.get_vreg_class(s0) == target.REG_CLASS_GPR
+            {
+                trunc_cand[d] = true
+                has_trunc32 = true
+            }
+        }
+        i += 1
+    }
+    if !has_zext32 && !has_trunc32 {
+        return
+    }
+
+    // Rule 1 precompute: single-def vregs whose producer hardware-zeros bits `[63:32]`
+    var zero_ext32 = List.filled(nv, false)
+    if has_zext32 {
+        i = 0
+        while i < ni {
+            let ins = mf.insts[i]
+            let d = ins.dst.as(Int)
+            if d >= 0 && d < nv && (defs[d].as(Int)) == 1 && mir_inst_zero_extends_32_to_64(mf, ins, is_a64) {
+                zero_ext32[d] = true
+            }
+            i += 1
+        }
+    }
+
+    // Rule 2 precompute: mark any vreg read in a >32-bit (or opaque/copy/call/dbg) operand position
+    var bad_low32 = List.filled(nv, false)
+    if has_trunc32 {
+        var dvi = 0
+        while dvi < len(mf.dbg_vars) {
+            mark_bad_low32(bad_low32, mf.dbg_vars[dvi].vreg.as_int())
+            dvi += 1
+        }
+        i = 0
+        while i < ni {
+            let ins = mf.insts[i]
+            let op = ins.op.as(Int)
+            let s0 = ins.src0.as(Int)
+            let s1 = ins.src1.as(Int)
+            let a0 = ins.aux0.as(Int)
+            let a1 = ins.aux1.as(Int)
+            if op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_TAILCALL || op == target.M_INVOKE {
+                if op == target.M_CALL_INDIRECT {
+                    mark_bad_low32(bad_low32, s1)
+                }
+                var ci = 0
+                while ci < s0 {
+                    mark_bad_low32(bad_low32, mf.arg_pool[a1 + ci].as(Int))
+                    ci += 1
+                }
+            } else if op == target.M_RET {
+                var ri = 0
+                while ri < a1 {
+                    mark_bad_low32(bad_low32, mf.arg_pool[a0 + ri].as(Int))
+                    ri += 1
+                }
+            } else if !mir.mir_reads_no_vregs(op) {
+                match op {
+                    target.M_ADD | target.M_SUB | target.M_MUL | target.M_AND | target.M_OR | target.M_XOR
+                        | target.M_SHL | target.M_LSHR | target.M_ASHR | target.M_SDIV | target.M_UDIV
+                        | target.M_NEG | target.M_ADD_OVF | target.M_SUB_OVF | target.M_MUL_OVF
+                        | target.M_NEG_OVF => {
+                        if a0 != 32 {
+                            mark_bad_low32(bad_low32, s0)
+                            mark_bad_low32(bad_low32, s1)
+                        }
+                    }
+                    target.M_ADD_IMM | target.M_SUB_IMM => {
+                        if (a1 & 255) != 32 || a0 == 0 {
+                            mark_bad_low32(bad_low32, s0)
+                        }
+                    }
+                    target.M_SHL_IMM | target.M_LSHR_IMM | target.M_ASHR_IMM => {
+                        if (a1 & 255) != 32 || (!is_a64 && (a0 & 63) == 0) {
+                            mark_bad_low32(bad_low32, s0)
+                        }
+                    }
+                    target.M_ADD_OVF_IMM | target.M_SUB_OVF_IMM
+                        | target.M_AND_IMM | target.M_UBFX => {
+                        if (a1 & 255) != 32 {
+                            mark_bad_low32(bad_low32, s0)
+                        }
+                    }
+                    target.M_ADD_SHL => {
+                        if is_a64 && (a0 & 256) != 0 {
+                            mark_bad_low32(bad_low32, s0)
+                        } else if !(is_a64 && (a1 & 255) == 32) {
+                            mark_bad_low32(bad_low32, s0)
+                            mark_bad_low32(bad_low32, s1)
+                        }
+                    }
+                    target.M_SUB_SHL | target.M_ALU_SHIFT => {
+                        if !(is_a64 && (a1 & 255) == 32) {
+                            mark_bad_low32(bad_low32, s0)
+                            mark_bad_low32(bad_low32, s1)
+                        }
+                    }
+                    target.M_MADD => {
+                        if a1 != 32 {
+                            mark_bad_low32(bad_low32, s0)
+                            mark_bad_low32(bad_low32, s1)
+                            mark_bad_low32(bad_low32, a0)
+                        }
+                    }
+                    target.M_ICMP_SET => {
+                        if (a1 & 255) != 32 {
+                            mark_bad_low32(bad_low32, s0)
+                            mark_bad_low32(bad_low32, s1)
+                        }
+                    }
+                    target.M_CMP_BR => {
+                        if mir.cmp_br_meta(a1) != 32 {
+                            mark_bad_low32(bad_low32, s0)
+                            mark_bad_low32(bad_low32, s1)
+                        }
+                    }
+                    target.M_CMP_IMM_BR => {
+                        if !mir.cmp_imm_is32(a0) {
+                            mark_bad_low32(bad_low32, s0)
+                        }
+                    }
+                    target.M_STORE => {
+                        mark_bad_low32(bad_low32, s0)
+                        let nb = mir.mir_mem_bytes(a0)
+                        if nb != 1 && nb != 2 && nb != 4 {
+                            mark_bad_low32(bad_low32, s1)
+                        }
+                    }
+                    target.M_STORE_IDX => {
+                        mark_bad_low32(bad_low32, s0)
+                        mark_bad_low32(bad_low32, s1)
+                        let nb = (a1 >> 4) & 31
+                        if nb != 1 && nb != 2 && nb != 4 {
+                            mark_bad_low32(bad_low32, a0)
+                        }
+                    }
+                    target.M_ZEXT | target.M_SEXT => {
+                        let sh = (a1 >> 8) & 63
+                        if !(sh == 0 && (a0 == 1 || a0 == 8 || a0 == 16 || a0 == 32)) {
+                            mark_bad_low32(bad_low32, s0)
+                        }
+                    }
+                    target.M_TRUNC => {
+                        if a1 != 1 && a1 != 8 && a1 != 16 && a1 != 32 {
+                            mark_bad_low32(bad_low32, s0)
+                        }
+                    }
+                    target.M_INTRIN => {
+                        let eff_bw = if s1 < 0 { a1 & 255 } else { a1 }
+                        if !(mir_intrin_is_low32_bit_op(a0) && (eff_bw == 8 || eff_bw == 16 || eff_bw == 32)) {
+                            mark_bad_low32(bad_low32, s0)
+                            mark_bad_low32(bad_low32, s1)
+                        }
+                    }
+                    _ => {
+                        mark_bad_low32(bad_low32, s0)
+                        mark_bad_low32(bad_low32, s1)
+                        if mir.mir_has_aux0_vreg(op) {
+                            mark_bad_low32(bad_low32, a0)
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    // Apply Rule 1 & Rule 2 rewrites in-place (`M_ZEXT`/`M_TRUNC` -> `M_COPY`)
+    i = 0
+    while i < ni {
+        let ins = mf.insts[i]
+        let op = ins.op.as(Int)
+        let d = ins.dst.as(Int)
+        let s0 = ins.src0.as(Int)
+        if op == target.M_ZEXT
+            && has_zext32
+            && (ins.aux0.as(Int)) == 32
+            && (((ins.aux1.as(Int)) >> 8) & 63) == 0
+            && d >= 0 && d < nv && s0 >= 0 && s0 < nv
+            && (uses[d].as(Int)) > 0
+            && zero_ext32[s0]
+            && mf.get_vreg_class(d) == target.REG_CLASS_GPR
+            && mf.get_vreg_class(s0) == target.REG_CLASS_GPR
+        {
+            mf.insts[i] = mir.MirInst.new(target.M_COPY, d, s0, -1, 0, 0)
+        } else if op == target.M_TRUNC
+            && has_trunc32
+            && (ins.aux1.as(Int)) == 32
+            && d >= 0 && d < nv && s0 >= 0 && s0 < nv
+            && trunc_cand[d] && !bad_low32[d]
+        {
+            mf.insts[i] = mir.MirInst.new(target.M_COPY, d, s0, -1, 0, 0)
+        }
+        i += 1
+    }
+}
+
 @guard.ring0_pass
 @guard.codegen_pass
 pub pure fn peephole_func(mf mir.MirFunc, p target.TargetPack) mir.MirFunc {
@@ -444,6 +744,10 @@ pub pure fn peephole_func(mf mir.MirFunc, p target.TargetPack) mir.MirFunc {
             || op == target.M_MOV_IMM
             || op == target.M_SLOT_ADDR
             || op == target.M_SYM_ADDR
+            || op == target.M_ZEXT
+            || op == target.M_TRUNC
+            || op == target.M_SEXT
+            || op == target.M_ICMP_SET
         {
             has_cand = true
             break
@@ -466,6 +770,7 @@ pub pure fn peephole_func(mf mir.MirFunc, p target.TargetPack) mir.MirFunc {
     } else {
         (uses0, defs0)
     }
+    peephole_elim_redundant_32_64_casts(work_mf, p, uses, defs)
     var skip_i = List.filled(ni, false)
     var madd_src = List.filled(ni, -1i32) // on M_ADD/M_FADD idx j: fused M_MUL/M_FMUL idx k!
     var madd_acc = List.filled(ni, -1i32) // accumulator vreg c
@@ -608,10 +913,15 @@ pub pure fn peephole_func(mf mir.MirFunc, p target.TargetPack) mir.MirFunc {
                 continue
             }
 
-            // Pattern 4 (P6 + P7): Dead pure producer elimination
+            // Pattern 4 (P6 + P7 + P2): Dead pure producer elimination
             if op == target.M_AND_IMM
+                || op == target.M_UBFX
                 || op == target.M_MOV_IMM
                 || op == target.M_SLOT_ADDR
+                || op == target.M_ICMP_SET
+                || op == target.M_ZEXT
+                || op == target.M_SEXT
+                || op == target.M_TRUNC
                 || (op == target.M_SYM_ADDR && ((work_mf.insts[gidx].aux1.as(Int)) == 0 || (work_mf.insts[gidx].aux1.as(Int)) == 1))
             {
                 let d = work_mf.insts[gidx].dst.as(Int)

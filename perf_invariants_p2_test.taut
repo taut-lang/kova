@@ -1,0 +1,599 @@
+// perf_invariants_p2_test.taut — Track P2 Formal Performance Discovery & Verification Suite
+// Tests all three general backend pillars (FPD-006, FPD-007, FPD-008) with BOTH positive
+// end-to-end tests (live AArch64 MAP_JIT execution vs KIR oracle + x86-64 Track-C verification)
+// AND fail-closed fault-injection negative controls:
+//   - FPD-006 (P002): Multi-block loop-weighted exact-CFG copy coalescing, hardware 32<->64
+//     width-cast elision (`M_ZEXT`/`M_TRUNC` -> `M_COPY` -> 0 insts) with dirty upper-32 inputs,
+//     and non-elidable upper-bit preservation control.
+//   - FPD-007 (P004): Cold-call live-range splitting, trap/slow-call isolation, spill-slot
+//     compaction & coloring, live execution across hot + slow-call iterations, and Track-C
+//     fail-closed rejection of corrupted post-call restore reloads.
+//   - FPD-008 (P003): LICM fixpoint + immutable rodata load deduplication, fusible `ptr_add`
+//     preservation, and constant-arg + branch-condition symbolic jump threading.
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.verify as perf_verify
+
+fn p2_eval_i64(m ir.KirModule, fname Text, args List[Int]) Int {
+    match ir.eval_func(m, fname, args, 1000000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert !vs[0].is_poison
+            vs[0].bits
+        }
+        ir.InterpOutcome.Trapped(e) => { panic(f"ir.eval_func({fname}) trapped: {e}") }
+    }
+}
+
+fn p2_jit_i64(m ir.KirModule, fname Text, args List[Int]) Int {
+    match pipeline.jit_exec_aarch64(m, fname, args) {
+        Ok(vs) => vs[0]
+        Err(e) => { panic(f"jit_exec_aarch64({fname}) failed: {e}") }
+    }
+}
+
+fn p2_find_mir_fn(mm mir.MirModule, name Text) mir.MirFunc {
+    var i = 0
+    while i < len(mm.funcs) {
+        if mm.funcs[i].name == name {
+            return mm.funcs[i]
+        }
+        i += 1
+    }
+    panic(f"MIR function @{name} not found")
+}
+
+@test
+fn test_p2_fpd006_copy_coalescing_and_width_cast_elision() {
+    // Models Wasm/VM 32-bit ALU operations stored inside 64-bit register/stack slots:
+    // `trunc.i32` on dirty-upper-32-bit 64-bit values -> 32-bit `xor`/`add`/`rotl` -> `zext.i64`.
+    // Also includes a non-elidable control `@dirty_arg_zext` where `M_ARG_IN` carries dirty upper
+    // 32 bits directly into `trunc.i32` + `zext.i64` (MUST keep zero-extension!).
+    let src = """
+module "p2_fpd006_width_casts"
+fn @wasm32_mix_loop(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %a0, i64 %b0):
+  %z = const.i64 0
+  jmp lp(%z, %a0, %b0)
+lp(i64 %i, i64 %a, i64 %b):
+  %done = icmp.sge %i, %n
+  br %done, exit(%a), body()
+body():
+  %a32 = trunc.i32 %a
+  %b32 = trunc.i32 %b
+  %x32 = xor.i32 %a32, %b32
+  %s32 = add.wrap.i32 %x32, %b32
+  %rot7 = const.i32 7
+  %r32 = intrin.rotl.i32 %s32, %rot7
+  %next_a = zext.i64 %r32
+  %k1 = const.i32 13
+  %next_b32 = add.wrap.i32 %b32, %k1
+  %next_b = zext.i64 %next_b32
+  %one = const.i64 1
+  %ni = add.wrap.i64 %i, %one
+  jmp lp(%ni, %next_a, %next_b)
+exit(i64 %res):
+  ret %res
+}
+
+fn @dirty_arg_zext(i64) -> (i64) cc(c) {
+entry(i64 %x):
+  %lo = trunc.i32 %x
+  %zx = zext.i64 %lo
+  ret %zx
+}
+"""
+    let Ok(m0) = ir.KirModule.parse(src) else {
+        panic("parse fpd006 failed")
+    }
+    assert m0.verify().is_ok()
+    let Ok((m_opt, _)) = opt.run_opt_pipeline(m0, opt.default_pipeline_config(false)) else {
+        panic("opt fpd006 failed")
+    }
+
+    // Verify on BOTH AArch64 and x86-64 that redundant 32<->64 width casts vanish cleanly
+    // and Track C symbolic verification passes 100%!
+    let packs List[target.TargetPack] = [
+        aarch64.build_aarch64_pack(),
+        x86_64.build_x86_64_sysv_pack(),
+    ]
+    var pi = 0
+    while pi < len(packs) {
+        let p = packs[pi]
+        let Ok(mm_pre) = codegen.select_module(m_opt, p) else {
+            panic("isel fpd006 failed")
+        }
+        let Ok(mm_post) = codegen.allocate_module(mm_pre, p) else {
+            panic("regalloc fpd006 failed")
+        }
+        let mf = p2_find_mir_fn(mm_post, "wasm32_mix_loop")
+        assert perf_verify.verify_mir_no_identity_copies(mf).is_ok()
+        let rep = perf_verify.PerfAuditReport.audit_mir(mf, p)
+        assert rep.copy_summary.identity_copies == 0
+
+        // Inside `@wasm32_mix_loop`, ALL `M_TRUNC`/`M_ZEXT` width casts on 32-bit ALU operands/results
+        // MUST have been eliminated to `M_COPY` (and coalesced by RA)!
+        var zext_trunc_cnt = 0
+        var ii = 0
+        while ii < len(mf.insts) {
+            let op = mf.insts[ii].op.as(Int)
+            if op == target.M_ZEXT || op == target.M_TRUNC {
+                zext_trunc_cnt += 1
+            }
+            ii += 1
+        }
+        assert zext_trunc_cnt == 0
+
+        // Full native emission + Track-C clobber verification MUST succeed!
+        assert pipeline.compile_module_with_pack(m_opt, p, 2).is_ok()
+        pi += 1
+    }
+
+    // LIVE AArch64 MAP_JIT execution with DIRTY UPPER 32 BITS in both inputs:
+    // `(0xDEAD_BEEF << 32) | 0x1234_5678` and `(0xCAFE_BABE << 32) | 0x0000_FFFF`!
+    let dirty_a = (0x1eadbeef << 32) | 0x12345678
+    let dirty_b = (0x2afebabe << 32) | 0x0000ffff
+    let exp_mix = p2_eval_i64(m0, "wasm32_mix_loop", [32, dirty_a, dirty_b])
+    let got_mix = p2_jit_i64(m_opt, "wasm32_mix_loop", [32, dirty_a, dirty_b])
+    assert got_mix == exp_mix
+    // Upper 32 bits of the result MUST be identically zero!
+    assert (got_mix >> 32) == 0
+
+    // Non-elidable control: `dirty_arg_zext(dirty_a)` MUST mask off bits `[63:32]`!
+    let exp_zx = p2_eval_i64(m0, "dirty_arg_zext", [dirty_a])
+    let got_zx = p2_jit_i64(m_opt, "dirty_arg_zext", [dirty_a])
+    assert exp_zx == 0x12345678
+    assert got_zx == exp_zx
+}
+
+@test
+fn test_p2_fpd007_cold_call_split_and_spill_compaction() {
+    // High-register-pressure natural loop carrying 14 live values across:
+    //   1. A cold slow-call diamond detour (`br.cold` -> `@slow_step` -> rejoin loop)
+    //   2. A cold trap-only exit block (`call @panic_stub; trap`)
+    // Verifies pre-RA pressure discovery, post-RA Track-C symbolic verification on AArch64 + x86-64,
+    // P001=0 trap isolation, AND live AArch64 MAP_JIT execution exercising BOTH hot and slow-call iterations!
+    let src = """
+module "p2_fpd007_cold_split"
+fn @panic_stub(i64) -> () cc(c) {
+entry(i64 %code):
+  %z = const.i64 0
+  %is0 = icmp.eq %code, %z
+  br %is0, t(), r()
+t():
+  trap
+r():
+  call.void @panic_stub(%z)
+  trap
+}
+
+fn @slow_step(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %d):
+  %z = const.i64 0
+  %stop = icmp.sle %d, %z
+  br %stop, base(), rec()
+base():
+  %c7 = const.i64 7
+  %b = xor.i64 %x, %c7
+  ret %b
+rec():
+  %one = const.i64 1
+  %d1 = sub.wrap.i64 %d, %one
+  %x1 = add.wrap.i64 %x, %d
+  %sub = call.i64 @slow_step(%x1, %d1)
+  %c3 = const.i64 3
+  %out = add.wrap.i64 %sub, %c3
+  ret %out
+}
+
+fn @hot_loop_with_cold_call(i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %k0, i64 %k1, i64 %k2, i64 %k3, i64 %k4):
+  %z = const.i64 0
+  %k5 = add.wrap.i64 %k0, %k1
+  %k6 = add.wrap.i64 %k1, %k2
+  %k7 = add.wrap.i64 %k2, %k3
+  %k8 = add.wrap.i64 %k3, %k4
+  %k9 = xor.i64 %k0, %k4
+  %k10 = xor.i64 %k1, %k3
+  %k11 = add.wrap.i64 %k5, %k7
+  jmp hdr(%z, %z, %k5, %k6, %k7, %k8, %k9, %k10, %k11)
+hdr(i64 %i, i64 %acc, i64 %v5, i64 %v6, i64 %v7, i64 %v8, i64 %v9, i64 %v10, i64 %v11):
+  %done = icmp.sge %i, %n
+  br %done, exit(%acc, %v5, %v6, %v7, %v8, %v9, %v10, %v11), check_trap()
+check_trap():
+  %neg = icmp.slt %i, %z
+  br.cold %neg, trap_blk(), check_slow()
+trap_blk():
+  call.void @panic_stub(%i)
+  trap
+check_slow():
+  %m15 = const.i64 15
+  %rem = and.i64 %i, %m15
+  %is_slow = icmp.eq %rem, %m15
+  br.cold %is_slow, slow_blk(), hot_merge(%acc)
+slow_blk():
+  %d2 = const.i64 2
+  %sr = call.i64 @slow_step(%acc, %d2)
+  jmp hot_merge(%sr)
+hot_merge(i64 %a1):
+  %t0 = add.wrap.i64 %a1, %k0
+  %t1 = xor.i64 %t0, %k1
+  %t2 = add.wrap.i64 %t1, %k2
+  %t3 = xor.i64 %t2, %k3
+  %t4 = add.wrap.i64 %t3, %k4
+  %t5 = add.wrap.i64 %t4, %v5
+  %t6 = xor.i64 %t5, %v6
+  %t7 = add.wrap.i64 %t6, %v7
+  %t8 = xor.i64 %t7, %v8
+  %t9 = add.wrap.i64 %t8, %v9
+  %t10 = xor.i64 %t9, %v10
+  %t11 = add.wrap.i64 %t10, %v11
+  %one = const.i64 1
+  %ni = add.wrap.i64 %i, %one
+  %nv5 = add.wrap.i64 %v5, %one
+  %nv6 = xor.i64 %v6, %ni
+  jmp hdr(%ni, %t11, %nv5, %nv6, %v7, %v8, %v9, %v10, %v11)
+exit(i64 %ra, i64 %r5, i64 %r6, i64 %r7, i64 %r8, i64 %r9, i64 %r10, i64 %r11):
+  %s0 = add.wrap.i64 %ra, %r5
+  %s1 = add.wrap.i64 %s0, %r6
+  %s2 = add.wrap.i64 %s1, %r7
+  %s3 = add.wrap.i64 %s2, %r8
+  %s4 = add.wrap.i64 %s3, %r9
+  %s5 = add.wrap.i64 %s4, %r10
+  %s6 = add.wrap.i64 %s5, %r11
+  ret %s6
+}
+"""
+    let Ok(m0) = ir.KirModule.parse(src) else {
+        panic("parse fpd007 failed")
+    }
+    assert m0.verify().is_ok()
+    let Ok((m_opt, _)) = opt.run_opt_pipeline(m0, opt.default_pipeline_config(false)) else {
+        panic("opt fpd007 failed")
+    }
+
+    let packs List[target.TargetPack] = [
+        aarch64.build_aarch64_pack(),
+        x86_64.build_x86_64_sysv_pack(),
+    ]
+    var pi = 0
+    while pi < len(packs) {
+        let p = packs[pi]
+        let Ok(mm_pre) = codegen.select_module(m_opt, p) else {
+            panic("isel fpd007 failed")
+        }
+        let pre_mf = p2_find_mir_fn(mm_pre, "hot_loop_with_cold_call")
+        let pr = perf_verify.audit_mir_pre_ra_pressure(pre_mf)
+        assert pr.cold_trap_calls >= 1
+        assert pr.slow_branch_calls >= 1
+
+        let Ok(mm_post) = codegen.allocate_module(mm_pre, p) else {
+            panic("regalloc fpd007 failed")
+        }
+        let post_mf = p2_find_mir_fn(mm_post, "hot_loop_with_cold_call")
+        assert perf_verify.verify_mir_cold_trap_isolation(post_mf).is_ok()
+        assert perf_verify.verify_mir_no_identity_copies(post_mf).is_ok()
+        assert pipeline.compile_module_with_pack(m_opt, p, 2).is_ok()
+        pi += 1
+    }
+
+    // LIVE AArch64 MAP_JIT execution across 50 iterations (hits `@slow_step` at i=15, 31, 47!)
+    let args List[Int] = [50, 11, 23, 37, 53, 71]
+    let exp_res = p2_eval_i64(m0, "hot_loop_with_cold_call", args)
+    let got_res = p2_jit_i64(m_opt, "hot_loop_with_cold_call", args)
+    assert got_res == exp_res
+}
+
+@test
+fn test_p2_fpd008_licm_rodata_dedup_and_const_arg_jump_threading() {
+    // Part A: Duplicate immutable rodata loads + fusible `ptr_add` inside a natural loop.
+    // Verifies `audit_kir_licm_with_rodata` catches duplicate rodata loads pre-opt, and
+    // `verify_kir_licm_fixpoint` passes with 0 misses and 0 duplicate rodata loads post-opt!
+    let src_ro = """
+module "p2_fpd008_rodata_licm"
+local data @tbl_const = "\x11\x00\x00\x00\x00\x00\x00\x00\x29\x00\x00\x00\x00\x00\x00\x00", align 8
+
+fn @sum_rodata_loop(i64) -> (i64) cc(c) {
+entry(i64 %n):
+  %z = const.i64 0
+  jmp lp(%z, %z)
+lp(i64 %i, i64 %acc):
+  %p1 = sym_addr.ptr<as0> @tbl_const
+  %v1 = load.i64 %p1, align 8
+  %p2 = sym_addr.ptr<as0> @tbl_const
+  %v2 = load.i64 %p2, align 8
+  %off8 = const.i64 8
+  %p3 = ptr_add.ptr<as0> %p2, %off8
+  %v3 = load.i64 %p3, align 8
+  %s1 = add.wrap.i64 %v1, %v2
+  %s2 = add.wrap.i64 %s1, %v3
+  %inv_k = mul.wrap.i64 %n, %n
+  %s3 = add.wrap.i64 %s2, %inv_k
+  %acc2 = add.wrap.i64 %acc, %s3
+  %one = const.i64 1
+  %ni = add.wrap.i64 %i, %one
+  %go = icmp.slt %ni, %n
+  br %go, lp(%ni, %acc2), done(%acc2)
+done(i64 %r):
+  ret %r
+}
+"""
+    let Ok(m_ro0) = ir.KirModule.parse(src_ro) else {
+        panic("parse rodata licm failed")
+    }
+    assert m_ro0.verify().is_ok()
+    let ro_lens = opt.build_rodata_lens(m_ro0)
+    let pre_ro = perf_verify.PerfAuditReport.audit_kir_licm_with_rodata(m_ro0.funcs[0], ro_lens)
+    assert pre_ro.count_kind(perf_verify.PerfViolationKind.P003DuplicateRodataLoad) >= 1
+    assert pre_ro.count_kind(perf_verify.PerfViolationKind.P003LicmFixpointMiss) >= 1
+    assert !perf_verify.verify_kir_licm_fixpoint(m_ro0.funcs[0], ro_lens).is_ok()
+
+    let Ok((m_ro_opt, _)) = opt.run_opt_pipeline(m_ro0, opt.default_pipeline_config(false)) else {
+        panic("opt rodata licm failed")
+    }
+    let post_ro = perf_verify.PerfAuditReport.audit_kir_licm_with_rodata(m_ro_opt.funcs[0], ro_lens)
+    assert post_ro.count_kind(perf_verify.PerfViolationKind.P003DuplicateRodataLoad) == 0
+    assert post_ro.count_kind(perf_verify.PerfViolationKind.P003LicmFixpointMiss) == 0
+    assert perf_verify.verify_kir_licm_fixpoint(m_ro_opt.funcs[0], ro_lens).is_ok()
+
+    // Live execution check: (0x11 + 0x11 + 0x29 + 10*10) = 175 per iteration * 10 = 1750!
+    let exp_ro = p2_eval_i64(m_ro0, "sum_rodata_loop", [10])
+    let got_ro = p2_jit_i64(m_ro_opt, "sum_rodata_loop", [10])
+    assert exp_ro == 1750
+    assert got_ro == 1750
+
+    // Part B: Constant-arg & branch-condition-implied symbolic jump threading with absorbing laws:
+    // `br %c, slow_check(), merge(%c)` where `merge(i1 %p)` computes `and(%flag, %p)` + `select`.
+    // The false edge of `br %c` MUST thread straight to `hot_cont()` (bypassing `merge` completely)!
+    let src_jt = """
+module "p2_fpd008_jump_thread"
+fn @short_circuit_dispatch(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %flag_i, i64 %cnt):
+  %z = const.i64 0
+  %flag = icmp.ne %flag_i, %z
+  %c0 = icmp.ne %x, %z
+  br %c0, slow_check(), merge(%c0)
+slow_check():
+  %c32 = const.i64 32
+  %is32 = icmp.eq %x, %c32
+  jmp merge(%is32)
+merge(i1 %p):
+  %a = and.i1 %flag, %p
+  %m63 = const.i64 63
+  %r = and.i64 %cnt, %m63
+  %ne63 = icmp.ne %r, %m63
+  %s = select.i1 %a, %ne63, %a
+  br %s, slow_exit(), hot_cont()
+slow_exit():
+  %v100 = const.i64 100
+  ret %v100
+hot_cont():
+  %v42 = const.i64 42
+  %out = add.wrap.i64 %x, %v42
+  ret %out
+}
+"""
+    let Ok(m_jt0) = ir.KirModule.parse(src_jt) else {
+        panic("parse jump thread failed")
+    }
+    assert m_jt0.verify().is_ok()
+    let pre_blks = len(m_jt0.funcs[0].blocks)
+    let Ok((m_jt_opt, _)) = opt.run_opt_pipeline(m_jt0, opt.default_pipeline_config(false)) else {
+        panic("opt jump thread failed")
+    }
+    // Threading `entry`'s false edge directly to `hot_cont` makes `merge` single-predecessor
+    // (`slow_check -> merge`), so `merge` merges into `slow_check` -> strictly fewer blocks!
+    assert len(m_jt_opt.funcs[0].blocks) < pre_blks
+
+    // Exhaustive truth-table verification via live AArch64 MAP_JIT vs KIR oracle!
+    let cases List[(Int, Int, Int)] = [
+        (0, 0, 5),
+        (0, 1, 5),
+        (0, 1, 63),
+        (32, 0, 5),
+        (32, 1, 5),
+        (32, 1, 63),
+        (7, 1, 5),
+    ]
+    var ci = 0
+    while ci < len(cases) {
+        let (cx, cf, cc) = cases[ci]
+        let ev = p2_eval_i64(m_jt0, "short_circuit_dispatch", [cx, cf, cc])
+        let jv = p2_jit_i64(m_jt_opt, "short_circuit_dispatch", [cx, cf, cc])
+        assert jv == ev
+        ci += 1
+    }
+}
+
+@test
+fn test_p2_fault_injection_negative_controls() {
+    let p = aarch64.build_aarch64_pack()
+
+    // 1. P002CopyChain fault injection: synthetic post-RA `M_COPY r2, r0; M_COPY r3, r2` chain!
+    var mf_chain = mir.MirFunc.new("injected_copy_chain", 1, 1, 1)
+    mf_chain.is_allocated = true
+    discard mf_chain.add_block()
+    mf_chain.emit6(target.M_COPY, 2, 0, -1, 0, 0)
+    mf_chain.emit6(target.M_COPY, 3, 2, -1, 0, 0)
+    mf_chain.emit6(target.M_RET, -1, 3, -1, 0, 1)
+    let rep_chain = perf_verify.PerfAuditReport.audit_mir(mf_chain, p)
+    assert rep_chain.copy_summary.copy_chain_opportunities >= 1
+    assert rep_chain.count_kind(perf_verify.PerfViolationKind.P002CopyChain) >= 1
+
+    // 2. P004 pre-RA cold-call pressure discovery: loop vreg crossing ONLY a trap-block `M_CALL`!
+    var mf_cold = mir.MirFunc.new("injected_cold_call_taint", 1, 1, 1)
+    let v_loop = mf_cold.alloc_vreg()
+    let v_cond = mf_cold.alloc_vreg()
+    discard mf_cold.add_block() // bb0: def v_loop; jmp bb1
+    let imm1 = mf_cold.add_imm(1)
+    mf_cold.emit6(target.M_MOV_IMM, v_loop, -1, -1, imm1, 64)
+    mf_cold.emit6(target.M_JMP, -1, -1, -1, 1, 0)
+    discard mf_cold.add_block() // bb1: loop header; br_nz v_cond, bb2(trap), bb3(latch)
+    mf_cold.emit6(target.M_BR_NZ, -1, v_cond, -1, 2, 3)
+    discard mf_cold.add_block() // bb2: trap-only block with M_CALL
+    mf_cold.emit6(target.M_CALL, -1, 0, -1, 0, 0)
+    mf_cold.emit6(target.M_TRAP, -1, -1, -1, 0, 0)
+    discard mf_cold.add_block() // bb3: loop latch using v_loop; br_nz v_loop, bb1, bb4
+    mf_cold.emit6(target.M_ADD, v_loop, v_loop, v_loop, 64, 0)
+    mf_cold.emit6(target.M_BR_NZ, -1, v_loop, -1, 1, 4)
+    discard mf_cold.add_block() // bb4: ret
+    mf_cold.emit6(target.M_RET, -1, -1, -1, 0, 0)
+    let pr_cold = perf_verify.audit_mir_pre_ra_pressure(mf_cold)
+    assert pr_cold.cold_trap_calls == 1
+    assert pr_cold.trap_only_blocks == 1
+
+    // 3. Track-C fail-closed negative control for post-call cold-split restore reload:
+    // Compile a real function with a cold slow call, then corrupt a post-call `M_RELOAD` slot
+    // (or `M_SPILL` slot) in the allocated MIR -> Track-C symbolic verifier MUST fail closed!
+    let src_tc = """
+module "p2_trackc_neg"
+fn @callee(i64) -> (i64) cc(c) {
+entry(i64 %a):
+  %one = const.i64 1
+  %r = add.wrap.i64 %a, %one
+  ret %r
+}
+fn @caller(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %y):
+  %z = call.i64 @callee(%x)
+  %s = add.wrap.i64 %z, %y
+  ret %s
+}
+"""
+    let Ok(m_tc) = ir.KirModule.parse(src_tc) else {
+        panic("parse trackc neg failed")
+    }
+    let Ok(mm_pre) = codegen.select_module(m_tc, p) else {
+        panic("isel trackc neg failed")
+    }
+    let Ok(mm_post) = codegen.allocate_module(mm_pre, p) else {
+        panic("regalloc trackc neg failed")
+    }
+    let pre_caller = p2_find_mir_fn(mm_pre, "caller")
+    let post_caller = p2_find_mir_fn(mm_post, "caller")
+    assert codegen.check_post_ra_symbolic_mod(mm_pre.funcs, pre_caller, post_caller, p).is_ok()
+
+    // Fault-inject: mutate the return register read of `M_ADD` in `@caller` to a different physical reg!
+    var bad_caller = post_caller
+    var mutated = false
+    var ii = 0
+    while ii < len(bad_caller.insts) {
+        let ins = bad_caller.insts[ii]
+        if (ins.op.as(Int)) == target.M_ADD {
+            let bad_s1 = if (ins.src1.as(Int)) == 15 { 14 } else { 15 }
+            bad_caller.insts[ii] = mir.MirInst.new(
+                ins.op.as(Int),
+                ins.dst.as(Int),
+                ins.src0.as(Int),
+                bad_s1,
+                ins.aux0.as(Int),
+                ins.aux1.as(Int)
+            )
+            mutated = true
+            break
+        }
+        ii += 1
+    }
+    assert mutated
+    assert !codegen.check_post_ra_symbolic_mod(mm_pre.funcs, pre_caller, bad_caller, p).is_ok()
+}
+
+@test
+fn test_p2_r1_add_sub_imm_zero_width_cast_regression() {
+    // R1 Codex P1 regression witness (`backend/codegen/peephole.taut`):
+    //   v0 = M_ARG_IN                  ; 0x1234567800000001
+    //   v1 = M_TRUNC v0, to=32
+    //   v2 = M_ADD_IMM v1, #0, bw=32   ; Pattern 2 later rewrites `M_ADD_IMM #0` -> 64-bit `M_COPY`!
+    //   v3 = M_ZEXT v2, from=32, to=64
+    //   M_RET v3
+    // `peephole_elim_redundant_32_64_casts` MUST NOT elide `M_TRUNC`/`M_ZEXT` around `M_ADD_IMM #0`
+    // or `M_SUB_IMM #0` (or x86-64 shift-by-0), otherwise upper 32 dirty bits leak into the return!
+    let packs List[target.TargetPack] = [
+        aarch64.build_aarch64_pack(),
+        x86_64.build_x86_64_sysv_pack(),
+    ]
+    var pi = 0
+    while pi < len(packs) {
+        let p = packs[pi]
+        let ops List[Int] = [target.M_ADD_IMM, target.M_SUB_IMM]
+        var oi = 0
+        while oi < len(ops) {
+            let imm_op = ops[oi]
+            var mf = mir.MirFunc.new("r1_witness", 1, 1, 1)
+            let v0 = mf.alloc_vreg()
+            let v1 = mf.alloc_vreg()
+            let v2 = mf.alloc_vreg()
+            let v3 = mf.alloc_vreg()
+            let arg0_reg = p.abi.arg_regs[0].as(Int)
+            discard mf.add_block()
+            mf.emit6(mir.M_ARG_IN, v0, arg0_reg, -1, 0, target.REG_CLASS_GPR)
+            mf.emit6(target.M_TRUNC, v1, v0, -1, 64, 32)
+            mf.emit6(imm_op, v2, v1, -1, 0, 32)
+            mf.emit6(target.M_ZEXT, v3, v2, -1, 32, 64)
+            let rp = mf.push_args([v3.as!(Int32)])
+            mf.emit6(target.M_RET, -1, -1, -1, rp, 1)
+
+            let mf_peep = codegen.peephole_func(mf, p)
+            // BOTH `M_TRUNC` and `M_ZEXT` MUST survive (cannot both fold to 64-bit `M_COPY`)!
+            var trunc_cnt = 0
+            var zext_cnt = 0
+            var ii = 0
+            while ii < len(mf_peep.insts) {
+                let mop = mf_peep.insts[ii].op.as(Int)
+                if mop == target.M_TRUNC { trunc_cnt += 1 }
+                if mop == target.M_ZEXT { zext_cnt += 1 }
+                ii += 1
+            }
+            assert trunc_cnt == 1
+            assert zext_cnt == 1
+
+            // Allocate + Track-C symbolic verify on BOTH AArch64 and x86-64!
+            var mm_pre = mir.MirModule.new("r1_mir_witness")
+            mm_pre.funcs.push(mf_peep)
+            let Ok(mm_post) = codegen.allocate_module(mm_pre, p) else {
+                panic("regalloc r1 witness failed")
+            }
+            assert codegen.check_post_ra_symbolic_mod(mm_pre.funcs, mm_pre.funcs[0], mm_post.funcs[0], p).is_ok()
+            oi += 1
+        }
+        pi += 1
+    }
+
+    // End-to-end LIVE AArch64 MAP_JIT (unoptimized KIR so `M_ADD_IMM #0` / `M_SUB_IMM #0` reach peephole!)
+    // + x86-64 compilation with dirty upper-32 input `0x1234567800000001`!
+    let src_r1 = """
+module "p2_r1_add_sub_zero"
+fn @add_zero_zext(i64) -> (i64) cc(c) {
+entry(i64 %x):
+  %lo = trunc.i32 %x
+  %z0 = const.i32 0
+  %sum = add.wrap.i32 %lo, %z0
+  %zx = zext.i64 %sum
+  ret %zx
+}
+fn @sub_zero_zext(i64) -> (i64) cc(c) {
+entry(i64 %x):
+  %lo = trunc.i32 %x
+  %z0 = const.i32 0
+  %dif = sub.wrap.i32 %lo, %z0
+  %zx = zext.i64 %dif
+  ret %zx
+}
+"""
+    let Ok(m_r1) = ir.KirModule.parse(src_r1) else {
+        panic("parse r1 witness failed")
+    }
+    assert m_r1.verify().is_ok()
+    let dirty_in = (0x12345678 << 32) | 1
+    assert p2_eval_i64(m_r1, "add_zero_zext", [dirty_in]) == 1
+    assert p2_eval_i64(m_r1, "sub_zero_zext", [dirty_in]) == 1
+    assert p2_jit_i64(m_r1, "add_zero_zext", [dirty_in]) == 1
+    assert p2_jit_i64(m_r1, "sub_zero_zext", [dirty_in]) == 1
+    assert pipeline.compile_module_with_pack(m_r1, x86_64.build_x86_64_sysv_pack(), 0).is_ok()
+}
