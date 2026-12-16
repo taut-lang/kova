@@ -3,6 +3,7 @@
 import ir
 import target
 import backend.mir
+import backend.verify as perf_verify
 
 // Emit cycle-safe parallel copies: `dsts[i] = srcs[i]` with zero temporaries for acyclic
 // assignments and 1 temp per cycle. Strictly O(m) via open-addressed hash table + source-use
@@ -1130,7 +1131,16 @@ pure fn permute_mir_blocks(mf mir.MirFunc, order List[Int32]) mir.MirFunc {
     if is_ident {
         return mf
     }
+    remap_mir_blocks_with_map(mf, order, old_to_new)
+}
 
+pure fn remap_mir_blocks_with_map(
+    mf mir.MirFunc,
+    order List[Int32],
+    old_to_new List[Int32]
+) mir.MirFunc {
+    let nb = len(mf.blocks)
+    let nr = len(order)
     var out = mir.MirFunc.new_like(mf)
     if len(mf.eh_clause_pool) > 0 {
         var remapped_eh List[Int32] = []
@@ -1155,7 +1165,7 @@ pure fn permute_mir_blocks(mf mir.MirFunc, order List[Int32]) mir.MirFunc {
         }
         out.eh_clause_pool = remapped_eh
     }
-    ri = 0
+    var ri = 0
     while ri < nr {
         let ob = order[ri].as(Int)
         let st = mf.blocks[ob].inst_start.as(Int)
@@ -1213,13 +1223,278 @@ pure fn permute_mir_blocks(mf mir.MirFunc, order List[Int32]) mir.MirFunc {
     out
 }
 
+// Strip semantically-noop identity self-copies (`M_COPY r, r`) post-RA, strictly AFTER
+// `check_post_ra_symbolic_mod` has verified register allocation using `M_COPY` witnesses.
+// Enforces P002 (0 surviving `M_COPY r, r`) across all targets while preserving block indices.
+pure fn strip_identity_copies_post_ra(mf mir.MirFunc) mir.MirFunc {
+    if mf.is_extern || len(mf.blocks) == 0 {
+        return mf
+    }
+    var has_id = false
+    var i = 0
+    while i < len(mf.insts) {
+        let ins = mf.insts[i]
+        if (ins.op.as(Int)) == target.M_COPY
+            && (ins.dst.as(Int)) >= 0
+            && (ins.dst.as(Int)) == (ins.src0.as(Int))
+        {
+            has_id = true
+            break
+        }
+        i += 1
+    }
+    if !has_id {
+        return mf
+    }
+    var out = mir.MirFunc.new_like(mf)
+    var b = 0
+    while b < len(mf.blocks) {
+        let st = mf.blocks[b].inst_start.as(Int)
+        let ic = mf.blocks[b].inst_count.as(Int)
+        discard out.add_block()
+        var k = 0
+        while k < ic {
+            let idx = st + k
+            let ins = mf.insts[idx]
+            let is_self_copy = (ins.op.as(Int)) == target.M_COPY
+                && (ins.dst.as(Int)) >= 0
+                && (ins.dst.as(Int)) == (ins.src0.as(Int))
+            if !is_self_copy {
+                out.emit_from(mf, idx)
+            }
+            k += 1
+        }
+        b += 1
+    }
+    out
+}
+
+pure fn trap_blk_is_dedup_eligible(mf mir.MirFunc, b Int) Bool {
+    let st = mf.blocks[b].inst_start.as(Int)
+    let ic = mf.blocks[b].inst_count.as(Int)
+    if ic <= 0 {
+        return false
+    }
+    if (mf.insts[st + ic - 1].op.as(Int)) != target.M_TRAP {
+        return false
+    }
+    var k = 0
+    while k < ic - 1 {
+        let op = mf.insts[st + k].op.as(Int)
+        if op == target.M_INVOKE || op == target.M_LANDINGPAD || op == target.M_SWITCH
+            || op == target.M_EXT_OP || op == target.M_JMP || op == target.M_BR_NZ
+            || op == target.M_CMP_BR || op == target.M_CMP_IMM_BR || op == target.M_RET
+            || op == target.M_TAILCALL
+        {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+pure fn trap_hash_mix(h Int, v Int) Int {
+    (((h & 2147483647) * 31) ^ (v & 2147483647)) & 2147483647
+}
+
+pure fn trap_blk_hash(mf mir.MirFunc, b Int) Int {
+    let st = mf.blocks[b].inst_start.as(Int)
+    let ic = mf.blocks[b].inst_count.as(Int)
+    var h = trap_hash_mix(17, ic)
+    var k = 0
+    while k < ic {
+        let ins = mf.insts[st + k]
+        let op = ins.op.as(Int)
+        h = trap_hash_mix(h, op)
+        h = trap_hash_mix(h, ins.dst.as(Int))
+        h = trap_hash_mix(h, ins.src1.as(Int))
+        h = trap_hash_mix(h, ins.aux1.as(Int))
+        if op == target.M_CALL || op == target.M_CALL_INDIRECT {
+            h = trap_hash_mix(h, ins.aux0.as(Int))
+            let a0 = ins.src0.as(Int)
+            let n_args = (ins.aux1.as(Int)) & 65535
+            var ai = 0
+            while ai < n_args && a0 >= 0 && a0 + ai < len(mf.arg_pool) {
+                h = trap_hash_mix(h, mf.arg_pool[a0 + ai].as(Int))
+                ai += 1
+            }
+        } else if op == target.M_MOV_IMM {
+            let idx = ins.aux0.as(Int)
+            let v = if idx >= 0 && idx < len(mf.imms) { mf.imms[idx] } else { idx }
+            h = trap_hash_mix(h, v)
+            h = trap_hash_mix(h, ins.src0.as(Int))
+        } else {
+            h = trap_hash_mix(h, ins.src0.as(Int))
+            h = trap_hash_mix(h, ins.aux0.as(Int))
+        }
+        k += 1
+    }
+    h
+}
+
+pure fn trap_blks_equal(mf mir.MirFunc, a Int, b Int) Bool {
+    let sta = mf.blocks[a].inst_start.as(Int)
+    let ica = mf.blocks[a].inst_count.as(Int)
+    let stb = mf.blocks[b].inst_start.as(Int)
+    let icb = mf.blocks[b].inst_count.as(Int)
+    if ica != icb {
+        return false
+    }
+    var k = 0
+    while k < ica {
+        let ia = mf.insts[sta + k]
+        let ib = mf.insts[stb + k]
+        if ia.op != ib.op || ia.dst != ib.dst || ia.src1 != ib.src1 || ia.aux1 != ib.aux1 {
+            return false
+        }
+        let op = ia.op.as(Int)
+        if op == target.M_CALL || op == target.M_CALL_INDIRECT {
+            if ia.aux0 != ib.aux0 {
+                return false
+            }
+            let na = (ia.aux1.as(Int)) & 65535
+            let nr = ((ia.aux1.as(Int)) >> 16) & 65535
+            let ncheck = na + (if nr > 1 { nr } else { 0 })
+            let pa = ia.src0.as(Int)
+            let pb = ib.src0.as(Int)
+            var j = 0
+            while j < ncheck {
+                if pa < 0 || pb < 0 || pa + j >= len(mf.arg_pool) || pb + j >= len(mf.arg_pool) {
+                    return false
+                }
+                if mf.arg_pool[pa + j] != mf.arg_pool[pb + j] {
+                    return false
+                }
+                j += 1
+            }
+        } else if op == target.M_MOV_IMM {
+            if ia.src0 != ib.src0 {
+                return false
+            }
+            let a0 = ia.aux0.as(Int)
+            let b0 = ib.aux0.as(Int)
+            if a0 != b0 {
+                if a0 < 0 || b0 < 0 || a0 >= len(mf.imms) || b0 >= len(mf.imms) {
+                    return false
+                }
+                if mf.imms[a0] != mf.imms[b0] {
+                    return false
+                }
+            }
+        } else {
+            if ia.src0 != ib.src0 || ia.aux0 != ib.aux0 {
+                return false
+            }
+        }
+        k += 1
+    }
+    true
+}
+
+// General Cold Trap-Pad Deduplication: merges identical non-entry, non-EH `M_TRAP`-terminated
+// blocks (e.g. duplicate `call @panic_nil; trap` and bare `trap` pads) into one canonical cold
+// trap pad per distinct instruction sequence, shrinking I-cache footprint and branch targets.
+pure fn dedup_trap_blocks_post_ra(mf mir.MirFunc) mir.MirFunc {
+    let nb = len(mf.blocks)
+    if mf.is_extern || nb <= 2 {
+        return mf
+    }
+    // Never merge EH landing pads (`M_INVOKE` targets or `eh_clause_pool` blocks).
+    var is_lpad = List.filled(nb, false)
+    var i = 0
+    while i < len(mf.insts) {
+        if (mf.insts[i].op.as(Int)) == target.M_INVOKE {
+            let lp = (mf.insts[i].src1.as(Int)) & 1048575
+            if lp >= 0 && lp < nb {
+                is_lpad[lp] = true
+            }
+        }
+        i += 1
+    }
+    var ehi = 0
+    while ehi + 2 <= len(mf.eh_clause_pool) {
+        let lp = mf.eh_clause_pool[ehi].as(Int)
+        let cnt = mf.eh_clause_pool[ehi + 1].as(Int)
+        if cnt < 0 || ehi + 2 + cnt > len(mf.eh_clause_pool) {
+            break
+        }
+        if lp >= 0 && lp < nb {
+            is_lpad[lp] = true
+        }
+        ehi += 2 + cnt
+    }
+
+    var canon = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        canon[b] = b.as!(Int32)
+        b += 1
+    }
+    var uniq_blks List[Int32] = []
+    var uniq_hashes List[Int] = []
+    var merged = 0
+    b = 1
+    while b < nb {
+        if !is_lpad[b] && trap_blk_is_dedup_eligible(mf, b) {
+            let h = trap_blk_hash(mf, b)
+            var found = -1
+            var ui = 0
+            while ui < len(uniq_blks) {
+                if uniq_hashes[ui] == h {
+                    let cand = uniq_blks[ui].as(Int)
+                    if trap_blks_equal(mf, cand, b) {
+                        found = cand
+                        break
+                    }
+                }
+                ui += 1
+            }
+            if found >= 0 {
+                canon[b] = found.as!(Int32)
+                merged += 1
+            } else {
+                uniq_blks.push(b.as!(Int32))
+                uniq_hashes.push(h)
+            }
+        }
+        b += 1
+    }
+    if merged == 0 {
+        return mf
+    }
+    var order List[Int32] = []
+    var old_to_new = List.filled(nb, -1i32)
+    b = 0
+    while b < nb {
+        if (canon[b].as(Int)) == b {
+            old_to_new[b] = len(order).as!(Int32)
+            order.push(b.as!(Int32))
+        }
+        b += 1
+    }
+    b = 0
+    while b < nb {
+        let c = canon[b].as(Int)
+        if c != b {
+            old_to_new[b] = old_to_new[c]
+        }
+        b += 1
+    }
+    remap_mir_blocks_with_map(mf, order, old_to_new)
+}
+
+// Strict 3-Tier Cold-Block Layout (proven P001-safe in `KovaMetatheory.three_tier_layout_enforces_p001`):
+//   Tier 0 (`hot_order`):  entry + hot loop/CFG blocks
+//   Tier 1 (`slow_order`): non-trap cold slow-call blocks (may jump back into a loop)
+//   Tier 2 (`trap_order`): ALL backward-fixed-point `is_trap_only` blocks strictly at the cold tail!
+// Placing Tier 2 strictly after Tier 0 + Tier 1 guarantees `trap_pos > max_loop_blk` for EVERY loop.
 pure fn sink_cold_blocks_post_ra(mf mir.MirFunc) mir.MirFunc {
     let nb = len(mf.blocks)
     if mf.is_extern || nb <= 2 {
         return mf
     }
+    let is_trap_only = perf_verify.compute_mir_trap_only_blocks(mf)
     var has_call = List.filled(nb, false)
-    var is_trap = List.filled(nb, false)
     var is_ret = List.filled(nb, false)
     var simple_fwd_arm = List.filled(nb, false)
     var b = 0
@@ -1231,7 +1506,6 @@ pure fn sink_cold_blocks_post_ra(mf mir.MirFunc) mir.MirFunc {
             let tidx = st + ic - 1
             let top = mf.insts[tidx].op.as(Int)
             if top == target.M_TRAP {
-                is_trap[b] = true
                 simple_fwd_arm[b] = true
             } else if top == target.M_RET {
                 is_ret[b] = true
@@ -1266,13 +1540,13 @@ pure fn sink_cold_blocks_post_ra(mf mir.MirFunc) mir.MirFunc {
                 if tb >= 0 && tb < nb {
                     pred_count[tb] = ((pred_count[tb].as(Int)) + 1).as!(Int32)
                     let sib_hot = fb >= 0 && fb < nb && fb != tb
-                        && !has_call[fb] && !is_trap[fb] && !is_ret[fb]
+                        && !has_call[fb] && !is_trap_only[fb] && !is_ret[fb]
                     if !sib_hot { all_preds_hot_sib[tb] = false }
                 }
                 if fb >= 0 && fb < nb {
                     pred_count[fb] = ((pred_count[fb].as(Int)) + 1).as!(Int32)
                     let sib_hot = tb >= 0 && tb < nb && tb != fb
-                        && !has_call[tb] && !is_trap[tb] && !is_ret[tb]
+                        && !has_call[tb] && !is_trap_only[tb] && !is_ret[tb]
                     if !sib_hot { all_preds_hot_sib[fb] = false }
                 }
             } else if top == target.M_SWITCH {
@@ -1310,26 +1584,35 @@ pure fn sink_cold_blocks_post_ra(mf mir.MirFunc) mir.MirFunc {
     }
 
     var hot_order List[Int32] = [0i32]
-    var cold_order List[Int32] = []
+    var slow_order List[Int32] = []
+    var trap_order List[Int32] = []
     b = 1
     while b < nb {
-        let sink_trap = is_trap[b]
-        let sink_slow_call = has_call[b] && simple_fwd_arm[b]
-            && (pred_count[b].as(Int)) > 0 && all_preds_hot_sib[b]
-        if sink_trap || sink_slow_call {
-            cold_order.push(b.as!(Int32))
+        if is_trap_only[b] {
+            trap_order.push(b.as!(Int32))
         } else {
-            hot_order.push(b.as!(Int32))
+            let sink_slow_call = has_call[b] && simple_fwd_arm[b]
+                && (pred_count[b].as(Int)) > 0 && all_preds_hot_sib[b]
+            if sink_slow_call {
+                slow_order.push(b.as!(Int32))
+            } else {
+                hot_order.push(b.as!(Int32))
+            }
         }
         b += 1
     }
-    if len(cold_order) == 0 {
+    if len(slow_order) == 0 && len(trap_order) == 0 {
         return mf
     }
     var ci = 0
-    while ci < len(cold_order) {
-        hot_order.push(cold_order[ci])
+    while ci < len(slow_order) {
+        hot_order.push(slow_order[ci])
         ci += 1
+    }
+    var ti = 0
+    while ti < len(trap_order) {
+        hot_order.push(trap_order[ti])
+        ti += 1
     }
     permute_mir_blocks(mf, hot_order)
 }

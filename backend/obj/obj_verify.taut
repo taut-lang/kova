@@ -6,6 +6,7 @@
 //   - PE-COFF (`.obj`): machine tag, section table bounds, raw data & overflow-aware relocation table
 //     bounds, symbol table bounds, and every COFF relocation offset + symbol-table index bounds!
 
+import ir
 import backend.mir
 
 // =========================================================================
@@ -45,7 +46,15 @@ pure fn obj_interval_overlaps(starts List[Int], ends List[Int], lo Int, hi Int) 
     false
 }
 
-pure fn verify_macho64_bytes_core(bs Bytes, expect_cputype Int) Result[Int, Text] {
+pure fn macho_sym_no_dyld_weak_leak(n_type Int, n_desc Int) Bool {
+    if (n_desc & 0x0080) == 0 {
+        true
+    } else {
+        (n_type & 0x01) != 0 && (((n_type & 0x10) != 0) || ((n_desc & 0x0040) != 0))
+    }
+}
+
+pure fn verify_macho64_bytes_core(bs Bytes, expect_cputype Int) Result[(Int, Int, Int, Int), Text] {
     if bs.len() < 32 {
         return Err("macho64-verify: truncated Mach-O 64 header")
     }
@@ -66,12 +75,19 @@ pure fn verify_macho64_bytes_core(bs Bytes, expect_cputype Int) Result[Int, Text
     }
     let ncmds = elfv_u32(bs, 16)
     let sizeofcmds = elfv_u32(bs, 20)
+    let hflags = elfv_u32(bs, 24)
+    if (hflags & MH_SUBSECTIONS_VIA_SYMBOLS) != MH_SUBSECTIONS_VIA_SYMBOLS {
+        return Err(
+            f"macho64-verify: missing MH_SUBSECTIONS_VIA_SYMBOLS (0x2000) in header flags 0x{hflags:x}"
+        )
+    }
     if ncmds <= 0 || sizeofcmds < 0 || 32 + sizeofcmds > bs.len() {
         return Err("macho64-verify: load commands exceed object file bounds")
     }
 
     var total_sects = 0
     var total_code_bytes = 0
+    var text_align_p2 = 0
     var exec_starts List[Int] = []
     var exec_ends List[Int] = []
     var sect_sizes List[Int] = []
@@ -108,10 +124,14 @@ pure fn verify_macho64_bytes_core(bs Bytes, expect_cputype Int) Result[Int, Text
                 let sb = pos + 72 + si * 80
                 let s_size = elfv_u64(bs, sb + 40)
                 let s_off = elfv_u32(bs, sb + 48)
+                let s_align = elfv_u32(bs, sb + 52)
                 let s_reloff = elfv_u32(bs, sb + 56)
                 let s_nreloc = elfv_u32(bs, sb + 60)
                 let s_flags = elfv_u32(bs, sb + 64)
                 let s_type = s_flags & 255
+                if total_sects == 0 {
+                    text_align_p2 = s_align
+                }
                 if s_type != 1 && s_size > 0 {
                     // Non-S_ZEROFILL section payload MUST lie strictly past Mach-O header + load commands!
                     if s_off < lc_end || s_off + s_size > bs.len() {
@@ -174,13 +194,14 @@ pure fn verify_macho64_bytes_core(bs Bytes, expect_cputype Int) Result[Int, Text
         return Err("macho64-verify: string table overlaps headers or out of file bounds")
     }
 
-    // Validate every `nlist_64` entry
+    // Validate every `nlist_64` entry (section bounds + zero dynamic weak-def leak invariant!)
     var sym_i = 0
     while sym_i < nsyms {
         let nb = symoff + sym_i * 16
         let n_strx = elfv_u32(bs, nb)
         let n_type = bs[nb + 4].as(Int)
         let n_sect = bs[nb + 5].as(Int)
+        let n_desc = elfv_u16(bs, nb + 6)
         if n_strx < 0 || n_strx >= strsize {
             return Err(f"macho64-verify: sym {sym_i} n_strx={n_strx} out of strtab bounds {strsize}")
         }
@@ -189,6 +210,11 @@ pure fn verify_macho64_bytes_core(bs Bytes, expect_cputype Int) Result[Int, Text
             // N_SECT: must point to a valid 1-based section index
             if n_sect < 1 || n_sect > total_sects {
                 return Err(f"macho64-verify: sym {sym_i} has invalid n_sect={n_sect} (total_sects={total_sects})")
+            }
+            if !macho_sym_no_dyld_weak_leak(n_type, n_desc) {
+                return Err(
+                    f"macho64-verify: sym {sym_i} leaks raw dynamic N_WEAK_DEF (n_type=0x{n_type:x}, n_desc=0x{n_desc:x}) without N_PEXT or N_WEAK_REF auto-hide"
+                )
             }
         }
         sym_i += 1
@@ -263,7 +289,7 @@ pure fn verify_macho64_bytes_core(bs Bytes, expect_cputype Int) Result[Int, Text
         sec_i += 1
     }
 
-    Ok(total_code_bytes)
+    Ok((total_code_bytes, text_align_p2, symoff, nsyms))
 }
 
 pub pure fn verify_macho64_bytes(bs Bytes, expect_cputype Int) Result[Bool, Text] {
@@ -276,10 +302,56 @@ pub pure fn verify_macho64_object(
     em mir.EmittedModule,
     expect_cputype Int
 ) Result[Bool, Text] {
-    let text_bytes = verify_macho64_bytes_core(bs, expect_cputype)?
+    let (text_bytes, text_align_p2, symoff, nsyms) = verify_macho64_bytes_core(bs, expect_cputype)?
     if em.code.len() > 0 && text_bytes < em.code.len() {
         return Err(
             f"macho64-verify: executable text section bytes ({text_bytes}) smaller than emitted code ({em.code.len()})"
+        )
+    }
+    let n_def = len(em.fn_names)
+    if n_def > nsyms {
+        return Err(f"macho64-verify: emitted fn count {n_def} exceeds nsyms {nsyms}")
+    }
+    // Verify aligned-function section alignment & hidden-weak N_PEXT encoding on every defined symbol!
+    var max_def_align = 16
+    var i = 0
+    while i < n_def {
+        let nb = symoff + i * 16
+        let n_type = bs[nb + 4].as(Int)
+        let n_desc = elfv_u16(bs, nb + 6)
+        let n_val = elfv_u64(bs, nb + 8)
+        let sfl = em.fn_sym_flag(i)
+        if (sfl & ir.SYM_LINK_LOCAL) == 0 && (sfl & ir.SYM_VIS_HIDDEN) != 0 {
+            if n_type != 0x1f {
+                return Err(
+                    f"macho64-verify: hidden fn `{em.fn_names[i]}` encoded n_type=0x{n_type:x} (expected N_PEXT 0x1f)"
+                )
+            }
+            if (sfl & (ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON)) != 0 && (n_desc & 0x0080) == 0 {
+                return Err(
+                    f"macho64-verify: hidden weak fn `{em.fn_names[i]}` missing N_WEAK_DEF in n_desc=0x{n_desc:x}"
+                )
+            }
+        }
+        if i < len(em.fn_aligns) {
+            let fa = em.fn_aligns[i].as(Int)
+            if fa > 1 {
+                if mir.em_section_at(em.fn_sections, i).len() == 0 && fa > max_def_align {
+                    max_def_align = fa
+                }
+                if (n_val % fa) != 0 {
+                    return Err(
+                        f"macho64-verify: aligned fn `{em.fn_names[i]}` at 0x{n_val:x} not aligned to {fa}"
+                    )
+                }
+            }
+        }
+        i += 1
+    }
+    let req_p2 = macho_text_align_log2(max_def_align)
+    if text_align_p2 < req_p2 {
+        return Err(
+            f"macho64-verify: __TEXT,__text align 2^{text_align_p2} < required 2^{req_p2} (max_align={max_def_align})"
         )
     }
     Ok(true)
@@ -291,8 +363,26 @@ pub pure fn write_macho_arm64_object_verified(em mir.EmittedModule) Result[Bytes
     Ok(bs)
 }
 
+pub pure fn write_macho_arm64_object_with_dwarf_verified(
+    em mir.EmittedModule,
+    dw VerifiedDwarfBundle
+) Result[Bytes, Text] {
+    let bs = write_macho_arm64_object_with_dwarf_checked(em, dw)?
+    discard verify_macho64_object(bs, em, CPU_TYPE_ARM64)?
+    Ok(bs)
+}
+
 pub pure fn write_macho_x86_64_object_verified(em mir.EmittedModule) Result[Bytes, Text] {
     let bs = write_macho_x86_64_object_checked(em)?
+    discard verify_macho64_object(bs, em, CPU_TYPE_X86_64)?
+    Ok(bs)
+}
+
+pub pure fn write_macho_x86_64_object_with_dwarf_verified(
+    em mir.EmittedModule,
+    dw VerifiedDwarfBundle
+) Result[Bytes, Text] {
+    let bs = write_macho_x86_64_object_with_dwarf_checked(em, dw)?
     discard verify_macho64_object(bs, em, CPU_TYPE_X86_64)?
     Ok(bs)
 }

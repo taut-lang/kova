@@ -59,6 +59,24 @@ STANDALONE_LEAN_MODULES = [
             "sdiv_magic_neg_machine_sound",
         ],
     ),
+    (
+        "proofs/lean4/KovaMetatheory.lean",
+        "KovaMetatheory",
+        [
+            "macho_subsections_always_set",
+            "macho_text_align_log2_bounds",
+            "macho_text_align_covers_req",
+            "macho_aligned_subsection_addr",
+            "macho_hidden_weak_encodes_pext",
+            "macho_public_weak_encodes_auto_hide",
+            "macho_local_never_weak",
+            "macho_nlist_satisfies_no_dyld_weak_leak",
+            "macho_raw_weak_def_rejected",
+            "macho_desc_flags_disjoint",
+            "three_tier_layout_enforces_p001",
+            "trap_dedup_preserves_semantics",
+        ],
+    ),
 ]
 
 STANDARD_AXIOMS_ONLY = {

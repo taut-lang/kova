@@ -1,0 +1,816 @@
+// backend/verify/perf_invariants.taut — Formal Backend Performance & Structural Invariant Verifier
+//
+// Mechanically verifies four general backend quality invariants (zero case-specific heuristics):
+//   - P001 (Cold-Trap Isolation): NO cold trap-only block (`M_TRAP`-terminated or `M_JMP`-chain to
+//     `M_TRAP`) may be physically placed inside the block-index span `[min_blk, max_blk]` of ANY
+//     dominator-verified natural loop. Enforced fail-closed on every compiled function!
+//   - P002 (Trivial/Redundant Copy): detects any surviving identity self-copy `M_COPY r, r`
+//     (enforced fail-closed post-RA) as well as uncoalesced single-def/single-use back-to-back
+//     copies `op r1, ...; M_COPY r2, r1` where `r1` dies immediately in the same block.
+//   - P003 (LICM Fixpoint): over post-opt `ir.KirFunc`, flags any non-remat pure loop-invariant
+//     instruction (`ir.is_licm_hoistable_op`) whose operands dominate the loop preheader yet
+//     remains inside a natural loop body.
+//   - P004 (Loop Spill Pressure): reports inner-loop `M_RELOAD`/`M_SPILL` counts alongside unused
+//     allocable callee-saved GPRs/FPRs from `target.TargetPack`.
+
+import std.ffi
+import ir
+import opt
+import target
+import backend.mir
+
+@derive(FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum PerfViolationKind {
+    P001ColdTrapInLoop = 1
+    P002TrivialCopy = 2
+    P003LicmFixpointMiss = 3
+    P004LoopSpillPressure = 4
+}
+
+@derive(Eq, Ord, Hash, Display)
+pub type LoopDepth = Int where self >= 0
+
+pub record PerfViolation {
+    pub kind    PerfViolationKind
+    pub fn_name Text
+    pub block   Int
+    pub inst    Int
+    pub detail  Text
+}
+
+pub record LoopSpillSummary {
+    pub fn_name            Text
+    pub loop_reloads       Int
+    pub loop_spills        Int
+    pub unused_callee_gprs Int
+    pub unused_callee_fprs Int
+    pub max_loop_depth     LoopDepth
+}
+
+pub record PerfAuditReport {
+    pub fn_name       Text
+    pub violations    List[PerfViolation]
+    pub spill_summary LoopSpillSummary
+}
+
+record MirLoopAnalysis {
+    pub idom         List[Int32]
+    pub loop_depth   List[Int32]
+    pub loop_hdrs    List[Int32]
+    pub loop_min_blk List[Int32]
+    pub loop_max_blk List[Int32]
+    pub is_trap_only List[Bool]
+}
+
+// Pure helper: test whether a MIR block terminates directly in `M_TRAP`.
+pub pure fn mir_block_ends_in_trap(mf mir.MirFunc, b Int) Bool {
+    if b < 0 || b >= len(mf.blocks) {
+        return false
+    }
+    let ic = mf.blocks[b].inst_count.as(Int)
+    if ic <= 0 {
+        return false
+    }
+    let tidx = (mf.blocks[b].inst_start.as(Int)) + ic - 1
+    (mf.insts[tidx].op.as(Int)) == target.M_TRAP
+}
+
+// Compute exact backward fixed-point `is_trap_only[b]` for `b > 0`:
+// true iff block `b` ends in `M_TRAP`, OR ends in `M_JMP t` (with no `M_INVOKE`) where `is_trap_only[t]`.
+// Guaranteed disjoint from every natural loop body because no `is_trap_only` block can ever reach a latch!
+pub pure fn compute_mir_trap_only_blocks(mf mir.MirFunc) List[Bool] {
+    let nb = len(mf.blocks)
+    var trap_only = List.filled(nb, false)
+    var jmp_target = List.filled(nb, -1i32)
+    var b = 1
+    while b < nb {
+        let st = mf.blocks[b].inst_start.as(Int)
+        let ic = mf.blocks[b].inst_count.as(Int)
+        if ic > 0 {
+            let tidx = st + ic - 1
+            let top = mf.insts[tidx].op.as(Int)
+            if top == target.M_TRAP {
+                trap_only[b] = true
+            } else if top == target.M_JMP {
+                var has_invoke = false
+                var k = 0
+                while k < ic {
+                    if (mf.insts[st + k].op.as(Int)) == target.M_INVOKE {
+                        has_invoke = true
+                        break
+                    }
+                    k += 1
+                }
+                if !has_invoke {
+                    let t = mf.insts[tidx].aux0.as(Int)
+                    if t > 0 && t < nb {
+                        jmp_target[b] = t.as!(Int32)
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    var changed = true
+    var rounds = 0
+    while changed && rounds < nb {
+        changed = false
+        b = 1
+        while b < nb {
+            if !trap_only[b] {
+                let t = jmp_target[b].as(Int)
+                if t > 0 && t < nb && trap_only[t] {
+                    trap_only[b] = true
+                    changed = true
+                }
+            }
+            b += 1
+        }
+        rounds += 1
+    }
+    trap_only
+}
+
+pure fn perf_push_mir_succs(mf mir.MirFunc, b Int, nb Int, inout out List[Int32]) {
+    let blk = mf.blocks[b]
+    let ic = blk.inst_count.as(Int)
+    if ic <= 0 {
+        return
+    }
+    let st = blk.inst_start.as(Int)
+    let term = mf.insts[st + ic - 1]
+    let top = term.op.as(Int)
+    if top == target.M_JMP {
+        let t = term.aux0.as(Int)
+        if t >= 0 && t < nb { out.push(t.as!(Int32)) }
+    } else if top == target.M_BR_NZ {
+        let t1 = term.aux0.as(Int)
+        let t2 = term.aux1.as(Int)
+        if t1 >= 0 && t1 < nb { out.push(t1.as!(Int32)) }
+        if t2 >= 0 && t2 < nb && t2 != t1 { out.push(t2.as!(Int32)) }
+    } else if top == target.M_CMP_BR || top == target.M_CMP_IMM_BR {
+        let t1 = mir.cmp_br_bb(term.aux0.as(Int))
+        let t2 = mir.cmp_br_bb(term.aux1.as(Int))
+        if t1 >= 0 && t1 < nb { out.push(t1.as!(Int32)) }
+        if t2 >= 0 && t2 < nb && t2 != t1 { out.push(t2.as!(Int32)) }
+    } else if top == target.M_SWITCH {
+        let p0 = term.aux0.as(Int)
+        let nc = term.aux1.as(Int)
+        let td = mf.arg_pool[p0].as(Int)
+        if td >= 0 && td < nb { out.push(td.as!(Int32)) }
+        var si = 0
+        while si < nc {
+            let tc = mf.arg_pool[p0 + 2 + si * 2].as(Int)
+            if tc >= 0 && tc < nb { out.push(tc.as!(Int32)) }
+            si += 1
+        }
+    }
+    var k = 0
+    while k < ic {
+        let ins = mf.insts[st + k]
+        if (ins.op.as(Int)) == target.M_INVOKE {
+            let lpad = (ins.src1.as(Int)) & 1048575
+            if lpad >= 0 && lpad < nb { out.push(lpad.as!(Int32)) }
+        }
+        k += 1
+    }
+}
+
+pure fn analyze_mir_natural_loops(mf mir.MirFunc) MirLoopAnalysis {
+    let nb = len(mf.blocks)
+    let idom = mf.compute_idom()
+    let trap_only = compute_mir_trap_only_blocks(mf)
+    var loop_depth = List.filled(nb, 0i32)
+    var loop_hdrs List[Int32] = []
+    var loop_min_blk List[Int32] = []
+    var loop_max_blk List[Int32] = []
+    if nb <= 1 {
+        return MirLoopAnalysis {
+            idom = idom,
+            loop_depth = loop_depth,
+            loop_hdrs = loop_hdrs,
+            loop_min_blk = loop_min_blk,
+            loop_max_blk = loop_max_blk,
+            is_trap_only = trap_only,
+        }
+    }
+
+    // Build CSR predecessors over reachable MIR blocks (`O(nb + edges)`).
+    var s_off = List.filled(nb + 1, 0i32)
+    var succs List[Int32] = []
+    var p_cnt = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        s_off[b] = len(succs).as!(Int32)
+        if (idom[b].as(Int)) >= 0 {
+            let before = len(succs)
+            perf_push_mir_succs(mf, b, nb, succs)
+            var si = before
+            while si < len(succs) {
+                let t = succs[si].as(Int)
+                p_cnt[t] = ((p_cnt[t].as(Int)) + 1).as!(Int32)
+                si += 1
+            }
+        }
+        b += 1
+    }
+    s_off[nb] = len(succs).as!(Int32)
+
+    var p_off = List.filled(nb + 1, 0i32)
+    b = 0
+    while b < nb {
+        p_off[b + 1] = ((p_off[b].as(Int)) + (p_cnt[b].as(Int))).as!(Int32)
+        b += 1
+    }
+    var preds = List.filled(p_off[nb].as(Int), 0i32)
+    var p_cur = List.filled(nb, 0i32)
+    b = 0
+    while b < nb {
+        p_cur[b] = p_off[b]
+        b += 1
+    }
+    b = 0
+    while b < nb {
+        var si = s_off[b].as(Int)
+        let se = s_off[b + 1].as(Int)
+        while si < se {
+            let t = succs[si].as(Int)
+            let idx = p_cur[t].as(Int)
+            preds[idx] = b.as!(Int32)
+            p_cur[t] = (idx + 1).as!(Int32)
+            si += 1
+        }
+        b += 1
+    }
+
+    // Discover natural loops by dominator-verified backedge `hdr dominates pred`.
+    var hdr = 0
+    while hdr < nb {
+        if (idom[hdr].as(Int)) >= 0 {
+            let ps = p_off[hdr].as(Int)
+            let pe = p_off[hdr + 1].as(Int)
+            var latches List[Int32] = []
+            var pi = ps
+            while pi < pe {
+                let p = preds[pi].as(Int)
+                if mir.mir_dominates(idom, hdr, p) {
+                    latches.push(p.as!(Int32))
+                }
+                pi += 1
+            }
+            if len(latches) > 0 {
+                var in_l = List.filled(nb, false)
+                in_l[hdr] = true
+                var work List[Int32] = []
+                var li = 0
+                while li < len(latches) {
+                    let lb = latches[li].as(Int)
+                    if lb >= 0 && lb < nb && !in_l[lb] {
+                        in_l[lb] = true
+                        work.push(lb.as!(Int32))
+                    }
+                    li += 1
+                }
+                var wi = 0
+                while wi < len(work) {
+                    let cur = work[wi].as(Int)
+                    wi += 1
+                    let cps = p_off[cur].as(Int)
+                    let cpe = p_off[cur + 1].as(Int)
+                    var ci = cps
+                    while ci < cpe {
+                        let pb = preds[ci].as(Int)
+                        if pb >= 0 && pb < nb && !in_l[pb] {
+                            in_l[pb] = true
+                            work.push(pb.as!(Int32))
+                        }
+                        ci += 1
+                    }
+                }
+                var min_b = nb
+                var max_b = -1
+                var kb = 0
+                while kb < nb {
+                    if in_l[kb] {
+                        loop_depth[kb] = ((loop_depth[kb].as(Int)) + 1).as!(Int32)
+                        if kb < min_b { min_b = kb }
+                        if kb > max_b { max_b = kb }
+                    }
+                    kb += 1
+                }
+                if min_b <= max_b {
+                    loop_hdrs.push(hdr.as!(Int32))
+                    loop_min_blk.push(min_b.as!(Int32))
+                    loop_max_blk.push(max_b.as!(Int32))
+                }
+            }
+        }
+        hdr += 1
+    }
+
+    MirLoopAnalysis {
+        idom = idom,
+        loop_depth = loop_depth,
+        loop_hdrs = loop_hdrs,
+        loop_min_blk = loop_min_blk,
+        loop_max_blk = loop_max_blk,
+        is_trap_only = trap_only,
+    }
+}
+
+pure fn perf_list_contains_i32(xs List[Int32], v Int) Bool {
+    var i = 0
+    while i < len(xs) {
+        if (xs[i].as(Int)) == v {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn perf_phys_list_contains(xs List[mir.PhysReg], r Int) Bool {
+    var i = 0
+    while i < len(xs) {
+        if xs[i].as_int() == r {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn perf_inst_reads_reg(mf mir.MirFunc, idx Int, reg Int) Bool {
+    let ins = mf.insts[idx]
+    let op = ins.op.as(Int)
+    if mir.mir_reads_no_vregs(op) {
+        return false
+    }
+    if op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_INVOKE || op == target.M_TAILCALL {
+        if op == target.M_CALL_INDIRECT && (ins.src1.as(Int)) == reg {
+            return true
+        }
+        let a0 = ins.src0.as(Int)
+        let n_args = (ins.aux1.as(Int)) & 65535
+        var ai = 0
+        while ai < n_args && a0 >= 0 && a0 + ai < len(mf.arg_pool) {
+            if (mf.arg_pool[a0 + ai].as(Int)) == reg {
+                return true
+            }
+            ai += 1
+        }
+        return false
+    }
+    if op == target.M_RET {
+        let n_ret = ins.aux1.as(Int)
+        let a0 = ins.src0.as(Int)
+        if n_ret == 1 {
+            return (ins.src0.as(Int)) == reg
+        }
+        var ri = 0
+        while ri < n_ret && a0 >= 0 && a0 + ri < len(mf.arg_pool) {
+            if (mf.arg_pool[a0 + ri].as(Int)) == reg {
+                return true
+            }
+            ri += 1
+        }
+        return false
+    }
+    if (ins.src0.as(Int)) == reg || (ins.src1.as(Int)) == reg {
+        return true
+    }
+    if mir.mir_has_aux0_vreg(op) && (ins.aux0.as(Int)) == reg {
+        return true
+    }
+    false
+}
+
+pure fn perf_is_reg_scratch_or_fixed(p target.TargetPack, reg Int) Bool {
+    let s0 = p.abi.scratch0_reg.as(Int)
+    let s1 = p.abi.scratch1_reg.as(Int)
+    let has_fp = (p.abi.fp_phys_reg_count.as(Int)) > 0
+    let fs0 = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch0_reg.as(Int)) } else { -1 }
+    let fs1 = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch1_reg.as(Int)) } else { -1 }
+    if reg == s0 || reg == s1 || reg == fs0 || reg == fs1 {
+        return true
+    }
+    if reg == (p.abi.sp_reg.as(Int)) || reg == (p.abi.fp_reg.as(Int)) || reg == (p.abi.lr_reg.as(Int)) {
+        return true
+    }
+    if reg < target.FPR_REG_BASE {
+        if perf_list_contains_i32(p.abi.reserved_regs, reg)
+            || perf_list_contains_i32(p.abi.pinned_regs, reg)
+        {
+            return true
+        }
+    }
+    false
+}
+
+pure fn perf_kir_operands_dominate(
+    f ir.KirFunc,
+    vid Int,
+    inst_blk List[Int32],
+    idom List[ir.BlockId],
+    target_blk ir.BlockId
+) Bool {
+    let inst = f.insts[vid]
+    let op = (inst.op_flags.as(Int)) & 65535
+    let a0 = inst.arg0.as(Int)
+    let a1 = inst.arg1.as(Int)
+    if ir.is_binary_val_op(op) {
+        if a0 < 0 || a0 >= len(inst_blk) || a1 < 0 || a1 >= len(inst_blk) {
+            return false
+        }
+        let b0 = ir.BlockId.from_i32(inst_blk[a0])
+        let b1 = ir.BlockId.from_i32(inst_blk[a1])
+        return ir.dominates(idom, b0, target_blk) && ir.dominates(idom, b1, target_blk)
+    }
+    if ir.is_unary_val_op(op) {
+        if a0 < 0 || a0 >= len(inst_blk) {
+            return false
+        }
+        let b0 = ir.BlockId.from_i32(inst_blk[a0])
+        return ir.dominates(idom, b0, target_blk)
+    }
+    if op == ir.OP_SELECT {
+        var ai = 0
+        while ai < a1 {
+            if a0 + ai < 0 || a0 + ai >= len(f.arg_pool) {
+                return false
+            }
+            let v = f.arg_pool[a0 + ai].as(Int)
+            if v < 0 || v >= len(inst_blk) {
+                return false
+            }
+            if !ir.dominates(idom, ir.BlockId.from_i32(inst_blk[v]), target_blk) {
+                return false
+            }
+            ai += 1
+        }
+        return a1 > 0
+    }
+    false
+}
+
+impl LoopSpillSummary {
+    pub pure fn empty(fn_name Text) LoopSpillSummary {
+        LoopSpillSummary {
+            fn_name = fn_name,
+            loop_reloads = 0,
+            loop_spills = 0,
+            unused_callee_gprs = 0,
+            unused_callee_fprs = 0,
+            max_loop_depth = LoopDepth.from(0),
+        }
+    }
+
+    pub pure fn total_loop_spill_ops(self) Int {
+        self.loop_reloads + self.loop_spills
+    }
+}
+
+impl PerfAuditReport {
+    pub pure fn is_clean(self) Bool {
+        len(self.violations) == 0
+    }
+
+    pub pure fn count_kind(self, kind PerfViolationKind) Int {
+        var n = 0
+        var i = 0
+        while i < len(self.violations) {
+            if self.violations[i].kind == kind {
+                n += 1
+            }
+            i += 1
+        }
+        n
+    }
+
+    // Full post-RA MIR audit checking P001 (Cold-Trap Isolation), P002 (Trivial/Redundant Copy),
+    // and P004 (Loop Spill Pressure vs unused callee-saved registers).
+    pub pure fn audit_mir(mf mir.MirFunc, p target.TargetPack) PerfAuditReport {
+        var violations List[PerfViolation] = []
+        if mf.is_extern || len(mf.blocks) == 0 {
+            return PerfAuditReport {
+                fn_name = mf.name,
+                violations = violations,
+                spill_summary = LoopSpillSummary.empty(mf.name),
+            }
+        }
+
+        let nb = len(mf.blocks)
+        let la = analyze_mir_natural_loops(mf)
+
+        // P001: Cold-Trap Isolation — no `is_trap_only` block may fall inside `[min_blk, max_blk]` of any loop.
+        var li = 0
+        while li < len(la.loop_hdrs) {
+            let hdr = la.loop_hdrs[li].as(Int)
+            let lo = la.loop_min_blk[li].as(Int)
+            let hi = la.loop_max_blk[li].as(Int)
+            var tb = lo
+            while tb <= hi && tb < nb {
+                if la.is_trap_only[tb] {
+                    violations.push(PerfViolation {
+                            kind = PerfViolationKind.P001ColdTrapInLoop,
+                            fn_name = mf.name,
+                            block = tb,
+                            inst = (mf.blocks[tb].inst_start.as(Int)) + (mf.blocks[tb].inst_count.as(Int)) - 1,
+                            detail = f"P001: cold trap block bb{tb} placed inside natural loop hdr=bb{hdr} span [bb{lo}..bb{hi}]",
+                    })
+                }
+                tb += 1
+            }
+            li += 1
+        }
+
+        // P002: Trivial self-copies (`M_COPY r, r`) & locally-dead uncoalesced back-to-back copies.
+        // P004: Count inner-loop `M_RELOAD` & `M_SPILL` operations.
+        var loop_reloads = 0
+        var loop_spills = 0
+        var max_d = 0
+        var b = 0
+        while b < nb {
+            let ld = la.loop_depth[b].as(Int)
+            if ld > max_d { max_d = ld }
+            let st = mf.blocks[b].inst_start.as(Int)
+            let ic = mf.blocks[b].inst_count.as(Int)
+            var k = 0
+            while k < ic {
+                let idx = st + k
+                let ins = mf.insts[idx]
+                let op = ins.op.as(Int)
+                let dst = ins.dst.as(Int)
+                let s0 = ins.src0.as(Int)
+                if ld > 0 {
+                    if op == target.M_RELOAD {
+                        loop_reloads += 1
+                    } else if op == target.M_SPILL {
+                        loop_spills += 1
+                    }
+                }
+                if op == target.M_COPY && dst >= 0 && dst == s0 {
+                    violations.push(PerfViolation {
+                            kind = PerfViolationKind.P002TrivialCopy,
+                            fn_name = mf.name,
+                            block = b,
+                            inst = idx,
+                            detail = f"P002: trivial self-copy M_COPY r{dst}, r{s0} survived post-RA",
+                    })
+                } else if k + 1 < ic && dst >= 0 && mir.mir_has_dst(op)
+                    && op != target.M_COPY
+                    && op != target.M_CALL
+                    && op != target.M_CALL_INDIRECT
+                    && op != target.M_INVOKE
+                    && op != target.M_PINNED_GET
+                    && !perf_is_reg_scratch_or_fixed(p, dst)
+                {
+                    let nxt = mf.insts[idx + 1]
+                    let nop = nxt.op.as(Int)
+                    let ndst = nxt.dst.as(Int)
+                    let ns0 = nxt.src0.as(Int)
+                    if nop == target.M_COPY && ns0 == dst && ndst >= 0 && ndst != dst
+                        && ((dst >= target.FPR_REG_BASE) == (ndst >= target.FPR_REG_BASE))
+                        && !perf_is_reg_scratch_or_fixed(p, ndst)
+                        && !perf_inst_reads_reg(mf, idx, ndst)
+                    {
+                        // Confirm `dst` is provably redefined in this block before any subsequent read!
+                        var dead_redef = false
+                        var j = k + 2
+                        while j < ic {
+                            let jidx = st + j
+                            if perf_inst_reads_reg(mf, jidx, dst) {
+                                break
+                            }
+                            let jop = mf.insts[jidx].op.as(Int)
+                            if mir.mir_has_dst(jop) && (mf.insts[jidx].dst.as(Int)) == dst {
+                                dead_redef = true
+                                break
+                            }
+                            j += 1
+                        }
+                        if dead_redef {
+                            violations.push(PerfViolation {
+                                    kind = PerfViolationKind.P002TrivialCopy,
+                                    fn_name = mf.name,
+                                    block = b,
+                                    inst = idx + 1,
+                                    detail = f"P002: uncoalesced single-def/single-use copy M_COPY r{ndst}, r{dst}",
+                            })
+                        }
+                    }
+                }
+                k += 1
+            }
+            b += 1
+        }
+
+        // Compute unused allocable callee-saved GPRs & FPRs for P004.
+        var unused_gprs = 0
+        var ri = 0
+        while ri < len(p.abi.alloc_regs) {
+            let r = p.abi.alloc_regs[ri].as(Int)
+            if perf_list_contains_i32(p.abi.callee_saved_regs, r)
+                && !perf_list_contains_i32(p.abi.reserved_regs, r)
+                && !perf_list_contains_i32(p.abi.pinned_regs, r)
+                && !perf_phys_list_contains(mf.used_callee_regs, r)
+            {
+                unused_gprs += 1
+            }
+            ri += 1
+        }
+        var unused_fprs = 0
+        if (p.abi.fp_phys_reg_count.as(Int)) > 0 {
+            ri = 0
+            while ri < len(p.abi.fp_alloc_regs) {
+                let r = p.abi.fp_alloc_regs[ri].as(Int)
+                let phys_fp = target.FPR_REG_BASE + r
+                if perf_list_contains_i32(p.abi.fp_callee_saved_regs, r)
+                    && !perf_phys_list_contains(mf.used_callee_regs, phys_fp)
+                {
+                    unused_fprs += 1
+                }
+                ri += 1
+            }
+        }
+        let safe_depth = if max_d >= 0 { LoopDepth.from(max_d) } else { LoopDepth.from(0) }
+        let summary = LoopSpillSummary {
+            fn_name = mf.name,
+            loop_reloads = loop_reloads,
+            loop_spills = loop_spills,
+            unused_callee_gprs = unused_gprs,
+            unused_callee_fprs = unused_fprs,
+            max_loop_depth = safe_depth,
+        }
+        if (loop_reloads + loop_spills) > 0 && (unused_gprs > 0 || unused_fprs > 0) {
+            violations.push(PerfViolation {
+                    kind = PerfViolationKind.P004LoopSpillPressure,
+                    fn_name = mf.name,
+                    block = 0,
+                    inst = 0,
+                    detail = f"P004: inner-loop spill pressure ({loop_reloads} reloads, {loop_spills} spills) with {unused_gprs} unused callee GPRs / {unused_fprs} unused callee FPRs",
+            })
+        }
+
+        PerfAuditReport {
+            fn_name = mf.name,
+            violations = violations,
+            spill_summary = summary,
+        }
+    }
+
+    // P003: Audit a post-opt `ir.KirFunc` for any non-cheap-remat pure loop-invariant instruction
+    // still sitting inside a natural loop body whose operands all dominate `lp.preheader`.
+    pub pure fn audit_kir_licm(f ir.KirFunc) PerfAuditReport {
+        var violations List[PerfViolation] = []
+        let summary = LoopSpillSummary.empty(f.name)
+        if f.is_extern || len(f.blocks) <= 1 {
+            return PerfAuditReport {
+                fn_name = f.name,
+                violations = violations,
+                spill_summary = summary,
+            }
+        }
+        let li = opt.analyze_loops(f)
+        if len(li.loops) == 0 {
+            return PerfAuditReport {
+                fn_name = f.name,
+                violations = violations,
+                spill_summary = summary,
+            }
+        }
+        let idom = ir.compute_idoms(f)
+        let ninst = len(f.insts)
+        var inst_blk = List.filled(ninst, -1i32)
+        var b = 0
+        while b < len(f.blocks) {
+            let blk = f.blocks[b]
+            let st = blk.inst_start.as(Int)
+            let ic = blk.inst_count.as(Int)
+            var k = 0
+            while k < ic {
+                if st + k >= 0 && st + k < ninst {
+                    inst_blk[st + k] = b.as!(Int32)
+                }
+                k += 1
+            }
+            b += 1
+        }
+
+        var lidx = 0
+        while lidx < len(li.loops) {
+            let lp = li.loops[lidx]
+            if lp.preheader.is_valid() {
+                var lb = 0
+                while lb < len(f.blocks) {
+                    if lp.contains(lb) {
+                        let st = f.blocks[lb].inst_start.as(Int)
+                        let ic = f.blocks[lb].inst_count.as(Int)
+                        var k = 0
+                        while k < ic {
+                            let vid = st + k
+                            let ins = f.insts[vid]
+                            let op = (ins.op_flags.as(Int)) & 65535
+                            let fl = ((ins.op_flags.as(Int)) >> 16) & 65535
+                            // Exclude cheap remat constants (`OP_CONST_INT`/`OP_CONST_FLOAT`/`OP_SYM_ADDR`)
+                            // intentionally left in-place by LICM to avoid loop register pressure.
+                            let is_non_const_pure = ir.is_licm_hoistable_op(op, fl)
+                                && op != ir.OP_CONST_INT
+                                && op != ir.OP_CONST_FLOAT
+                                && op != ir.OP_SYM_ADDR
+                            if is_non_const_pure
+                                && perf_kir_operands_dominate(f, vid, inst_blk, idom, lp.preheader)
+                            {
+                                violations.push(PerfViolation {
+                                        kind = PerfViolationKind.P003LicmFixpointMiss,
+                                        fn_name = f.name,
+                                        block = lb,
+                                        inst = vid,
+                                        detail = f"P003: pure loop-invariant op={op} at %{vid} in bb{lb} (hdr=bb{lp.header.as_int()}, pre=bb{lp.preheader.as_int()})",
+                                })
+                            }
+                            k += 1
+                        }
+                    }
+                    lb += 1
+                }
+            }
+            lidx += 1
+        }
+
+        PerfAuditReport {
+            fn_name = f.name,
+            violations = violations,
+            spill_summary = summary,
+        }
+    }
+}
+
+// Fast fail-closed P001 Cold-Trap Isolation verifier invoked on every compiled post-RA MIR function.
+// O(nb) zero-dominator fast path when the function contains no `M_TRAP` blocks.
+pub pure fn verify_mir_cold_trap_isolation(mf mir.MirFunc) Result[Bool, Text] {
+    let nb = len(mf.blocks)
+    if mf.is_extern || nb <= 2 {
+        return Ok(true)
+    }
+    var has_any_trap = false
+    var b = 1
+    while b < nb {
+        if mir_block_ends_in_trap(mf, b) {
+            has_any_trap = true
+            break
+        }
+        b += 1
+    }
+    if !has_any_trap {
+        return Ok(true)
+    }
+    let la = analyze_mir_natural_loops(mf)
+    var li = 0
+    while li < len(la.loop_hdrs) {
+        let hdr = la.loop_hdrs[li].as(Int)
+        let lo = la.loop_min_blk[li].as(Int)
+        let hi = la.loop_max_blk[li].as(Int)
+        var tb = lo
+        while tb <= hi && tb < nb {
+            if la.is_trap_only[tb] {
+                return Err(
+                    f"P001 cold-trap violation in @{mf.name}: trap-only bb{tb} laid out inside natural loop hdr=bb{hdr} span [bb{lo}..bb{hi}]"
+                )
+            }
+            tb += 1
+        }
+        li += 1
+    }
+    Ok(true)
+}
+
+// Fast fail-closed P002 identity self-copy verifier (`M_COPY r, r` must never survive post-RA cleanup).
+pub pure fn verify_mir_no_identity_copies(mf mir.MirFunc) Result[Bool, Text] {
+    if mf.is_extern {
+        return Ok(true)
+    }
+    let nb = len(mf.blocks)
+    var b = 0
+    while b < nb {
+        let st = mf.blocks[b].inst_start.as(Int)
+        let ic = mf.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let idx = st + k
+            let ins = mf.insts[idx]
+            if (ins.op.as(Int)) == target.M_COPY
+                && (ins.dst.as(Int)) >= 0
+                && (ins.dst.as(Int)) == (ins.src0.as(Int))
+            {
+                return Err(
+                    f"P002 identity-copy violation in @{mf.name} bb{b}[{idx}]: M_COPY r{ins.dst}, r{ins.src0}"
+                )
+            }
+            k += 1
+        }
+        b += 1
+    }
+    Ok(true)
+}
