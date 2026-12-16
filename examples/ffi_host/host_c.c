@@ -418,14 +418,33 @@ int main(int argc, char** argv) {
             char saved_tls[256];
             snprintf(saved_tls, sizeof(saved_tls), "%s", tls_before);
 
-            // Negative controls: aliased slots & IR verify error (`rc == -3`) via heap error buffer
+            // Negative controls: aliased slots (rejected BEFORE writes/allocations!) & IR verify error (`rc == -3`)
             int64_t alias_re = 0x55;
             assert(kova_compile_kbc_mem_reentrant(
                 (const uint8_t*)KIR_MIX, (int64_t)mix_len,
                 (const uint8_t*)"aarch64-macos", 2, &alias_re, &alias_re, NULL, NULL
-            ) == -1 && alias_re == 0);
+            ) == -1 && alias_re == 0x55);
 
-            int64_t rp = 0, rl = 0, ep = 0, el = 0;
+            // R1 P1-2 regression: `out_ptr_slot == NULL` + aliased `out_err_ptr_slot == out_err_len_slot`
+            // MUST fail closed with -1 without allocating/leaking an error buffer or corrupting the slot!
+            int64_t alias_err = 0x77;
+            int64_t null_len = 0x99;
+            assert(kova_compile_kbc_mem_reentrant(
+                (const uint8_t*)KIR_MIX, (int64_t)mix_len,
+                (const uint8_t*)"aarch64-macos", 2, NULL, &null_len, &alias_err, &alias_err
+            ) == -1 && alias_err == 0x77 && null_len == 0x99);
+
+            // Non-aliased NULL output slot MUST cleanly report heap error buffer (freed via kova_free_buf)
+            int64_t rp = 0, rl = 123, ep = 0, el = 0;
+            assert(kova_compile_kbc_mem_reentrant(
+                (const uint8_t*)KIR_MIX, (int64_t)mix_len,
+                (const uint8_t*)"aarch64-macos", 2, NULL, &rl, &ep, &el
+            ) == -1 && rl == 0 && ep != 0 && el > 10);
+            const char* null_err = (const char*)(uintptr_t)ep;
+            assert(null_err[el] == '\0' && strstr(null_err, "null output slot") != NULL);
+            kova_free_buf((const uint8_t*)null_err, el);
+
+            rp = 0; rl = 0; ep = 0; el = 0;
             int64_t bad_rc = kova_compile_kbc_mem_reentrant(
                 (const uint8_t*)kir_bad_verify, (int64_t)strlen(kir_bad_verify),
                 (const uint8_t*)"aarch64-macos", 2, &rp, &rl, &ep, &el
