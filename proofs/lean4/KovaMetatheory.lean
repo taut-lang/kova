@@ -425,4 +425,187 @@ theorem trunc32_of_low32_consumer_elision_sound
   simp only [BitVec.getElem_and]
   cases (0x00000000FFFFFFFF#64)[i] <;> simp
 
+-- =========================================================================
+-- 5. Phase 2A: Mach-O 64 `RelocRel32` (`SUBTRACTOR` + `UNSIGNED`),
+--    `GOT_LOAD_PAGE21` / `GOT_LOAD_PAGEOFF12`, and Direct `blr`/`br` Safety
+-- =========================================================================
+
+def ARM64_RELOC_UNSIGNED : Nat := 0
+def ARM64_RELOC_SUBTRACTOR : Nat := 1
+def ARM64_RELOC_GOT_LOAD_PAGE21 : Nat := 5
+def ARM64_RELOC_GOT_LOAD_PAGEOFF12 : Nat := 6
+
+def X86_64_RELOC_UNSIGNED : Nat := 0
+def X86_64_RELOC_SUBTRACTOR : Nat := 5
+
+/-- Canonical Mach-O 64 `relocation_info` word1 packing:
+    `symIdx[23:0] | pcrel[24] | rlen[26:25] | isExt[27] | rtype[31:28]`. -/
+def machoRelocWord (symIdx : Nat) (pcrel : Bool) (rlen : Nat) (isExt : Bool) (rtype : Nat) : Nat :=
+  (symIdx % 16777216) +
+  (if pcrel then 1 else 0) * 16777216 +
+  (rlen % 4) * 33554432 +
+  (if isExt then 1 else 0) * 134217728 +
+  (rtype % 16) * 268435456
+
+def machoRelocSym (w : Nat) : Nat := w % 16777216
+def machoRelocPcrel (w : Nat) : Nat := (w / 16777216) % 2
+def machoRelocLen (w : Nat) : Nat := (w / 33554432) % 4
+def machoRelocExt (w : Nat) : Nat := (w / 134217728) % 2
+def machoRelocType (w : Nat) : Nat := (w / 268435456) % 16
+
+theorem macho_reloc_word_roundtrip
+    (symIdx rlen rtype : Nat) (pcrel isExt : Bool)
+    (hsym : symIdx < 16777216) (hlen : rlen < 4) (htype : rtype < 16) :
+    machoRelocSym (machoRelocWord symIdx pcrel rlen isExt rtype) = symIdx ∧
+    machoRelocPcrel (machoRelocWord symIdx pcrel rlen isExt rtype) = (if pcrel then 1 else 0) ∧
+    machoRelocLen (machoRelocWord symIdx pcrel rlen isExt rtype) = rlen ∧
+    machoRelocExt (machoRelocWord symIdx pcrel rlen isExt rtype) = (if isExt then 1 else 0) ∧
+    machoRelocType (machoRelocWord symIdx pcrel rlen isExt rtype) = rtype := by
+  unfold machoRelocWord machoRelocSym machoRelocPcrel machoRelocLen machoRelocExt machoRelocType
+  cases pcrel <;> cases isExt <;> simp only [↓reduceIte, Bool.false_eq_true] <;> omega
+
+/-- Mach-O `RelocRel32` `(SUBTRACTOR, UNSIGNED)` pair emitted at `rAddr` for `(&target - &base) + addend`. -/
+def machoRel32SubWord (isX64 : Bool) (baseSym : Nat) : Nat :=
+  let subType := if isX64 then X86_64_RELOC_SUBTRACTOR else ARM64_RELOC_SUBTRACTOR
+  machoRelocWord baseSym false 2 true subType
+
+def machoRel32UnsWord (targetSym : Nat) : Nat :=
+  machoRelocWord targetSym false 2 true ARM64_RELOC_UNSIGNED
+
+/-- Fail-closed Mach-O `SUBTRACTOR` + `UNSIGNED` pair verifier predicate matching
+    `verify_macho64_bytes_core` in `backend/obj/obj_verify.taut`:
+    1. First entry MUST be `SUBTRACTOR` (`1` on ARM64, `5` on x86_64), `r_pcrel = 0`, `r_extern = 1`, `r_length ∈ {2, 3}`.
+    2. Second entry MUST immediately follow at IDENTICAL `r_address`, with `UNSIGNED` (`0`), identical `r_length`,
+       `r_pcrel = 0`, `r_extern = 1`.
+    3. Both symbol indices MUST be in bounds `< nsyms`, and the subtracted base symbol MUST be defined (`N_SECT`). -/
+def machoSubtractorPairValid
+    (isX64 : Bool) (a0 w0 a1 w1 nsyms : Nat) (baseDefined : Bool) : Bool :=
+  let wantSub := if isX64 then X86_64_RELOC_SUBTRACTOR else ARM64_RELOC_SUBTRACTOR
+  let len0 := machoRelocLen w0
+  let sym0 := machoRelocSym w0
+  let sym1 := machoRelocSym w1
+  (machoRelocType w0 == wantSub) &&
+  (machoRelocPcrel w0 == 0) &&
+  (machoRelocExt w0 == 1) &&
+  (len0 == 2 || len0 == 3) &&
+  baseDefined &&
+  (sym0 < nsyms) &&
+  (a1 == a0) &&
+  (machoRelocType w1 == 0) &&
+  (machoRelocPcrel w1 == 0) &&
+  (machoRelocExt w1 == 1) &&
+  (machoRelocLen w1 == len0) &&
+  (sym1 < nsyms)
+
+theorem macho_rel32_subtractor_word_fields (isX64 : Bool) (baseSym : Nat) (h : baseSym < 16777216) :
+    machoRelocSym (machoRel32SubWord isX64 baseSym) = baseSym ∧
+    machoRelocPcrel (machoRel32SubWord isX64 baseSym) = 0 ∧
+    machoRelocLen (machoRel32SubWord isX64 baseSym) = 2 ∧
+    machoRelocExt (machoRel32SubWord isX64 baseSym) = 1 ∧
+    machoRelocType (machoRel32SubWord isX64 baseSym) = (if isX64 then 5 else 1) := by
+  unfold machoRel32SubWord X86_64_RELOC_SUBTRACTOR ARM64_RELOC_SUBTRACTOR
+  cases isX64
+  · simpa using macho_reloc_word_roundtrip baseSym 2 1 false true h (by omega) (by omega)
+  · simpa using macho_reloc_word_roundtrip baseSym 2 5 false true h (by omega) (by omega)
+
+theorem macho_rel32_unsigned_word_fields (targetSym : Nat) (h : targetSym < 16777216) :
+    machoRelocSym (machoRel32UnsWord targetSym) = targetSym ∧
+    machoRelocPcrel (machoRel32UnsWord targetSym) = 0 ∧
+    machoRelocLen (machoRel32UnsWord targetSym) = 2 ∧
+    machoRelocExt (machoRel32UnsWord targetSym) = 1 ∧
+    machoRelocType (machoRel32UnsWord targetSym) = 0 := by
+  unfold machoRel32UnsWord ARM64_RELOC_UNSIGNED
+  simpa using macho_reloc_word_roundtrip targetSym 2 0 false true h (by omega) (by omega)
+
+theorem macho_rel32_pair_valid
+    (isX64 : Bool) (rAddr baseSym targetSym nsyms : Nat)
+    (hBase : baseSym < nsyms) (hTarget : targetSym < nsyms) (hCap : nsyms ≤ 16777216) :
+    machoSubtractorPairValid isX64
+      rAddr (machoRel32SubWord isX64 baseSym)
+      rAddr (machoRel32UnsWord targetSym)
+      nsyms true = true := by
+  have hb24 : baseSym < 16777216 := Nat.lt_of_lt_of_le hBase hCap
+  have ht24 : targetSym < 16777216 := Nat.lt_of_lt_of_le hTarget hCap
+  have hs := macho_rel32_subtractor_word_fields isX64 baseSym hb24
+  have hu := macho_rel32_unsigned_word_fields targetSym ht24
+  unfold machoSubtractorPairValid X86_64_RELOC_SUBTRACTOR ARM64_RELOC_SUBTRACTOR
+  rw [hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2]
+  rw [hu.1, hu.2.1, hu.2.2.1, hu.2.2.2.1, hu.2.2.2.2]
+  cases isX64 <;> simp [hBase, hTarget]
+
+theorem macho_rel32_rejects_mismatched_addr
+    (isX64 : Bool) (a0 w0 a1 w1 nsyms : Nat) (baseDefined : Bool) (hNe : a1 ≠ a0) :
+    machoSubtractorPairValid isX64 a0 w0 a1 w1 nsyms baseDefined = false := by
+  unfold machoSubtractorPairValid
+  have hbeq : (a1 == a0) = false := beq_false_of_ne hNe
+  simp [hbeq]
+
+theorem macho_rel32_rejects_undef_base
+    (isX64 : Bool) (a0 w0 a1 w1 nsyms : Nat) :
+    machoSubtractorPairValid isX64 a0 w0 a1 w1 nsyms false = false := by
+  unfold machoSubtractorPairValid
+  simp
+
+theorem macho_rel32_rejects_reversed_order
+    (isX64 : Bool) (rAddr baseSym targetSym nsyms : Nat)
+    (hb : baseSym < 16777216) (ht : targetSym < 16777216) (baseDefined : Bool) :
+    machoSubtractorPairValid isX64
+      rAddr (machoRel32UnsWord targetSym)
+      rAddr (machoRel32SubWord isX64 baseSym)
+      nsyms baseDefined = false := by
+  have hu := macho_rel32_unsigned_word_fields targetSym ht
+  have _ := hb
+  unfold machoSubtractorPairValid X86_64_RELOC_SUBTRACTOR ARM64_RELOC_SUBTRACTOR
+  rw [hu.2.2.2.2]
+  cases isX64 <;> simp
+
+theorem macho_rel32_rejects_length_mismatch
+    (isX64 : Bool) (a0 w0 a1 w1 nsyms : Nat) (baseDefined : Bool)
+    (hNe : machoRelocLen w1 ≠ machoRelocLen w0) :
+    machoSubtractorPairValid isX64 a0 w0 a1 w1 nsyms baseDefined = false := by
+  unfold machoSubtractorPairValid
+  have hbeq : (machoRelocLen w1 == machoRelocLen w0) = false := beq_false_of_ne hNe
+  simp [hbeq]
+
+/-- Exact signed 32-bit `RelocRel32` reconstruction & ASLR slide-invariance theorem:
+    The stored 32-bit signed displacement `disp = (targetAddr - baseAddr) + (targetAddend - baseAddend)`
+    reconstructs `targetAddr + targetAddend` from `baseAddr + baseAddend`, and is identically invariant
+    under ANY dyld ASLR slide `slide : Int` (proving 0 dyld fixups are needed!). -/
+theorem macho_rel32_displacement_exact_and_aslr_invariant
+    (targetAddr baseAddr targetAddend baseAddend slide : Int) :
+    let disp := (targetAddr - baseAddr) + (targetAddend - baseAddend)
+    (baseAddr + baseAddend) + disp = targetAddr + targetAddend ∧
+    (((targetAddr + slide) - (baseAddr + slide)) + (targetAddend - baseAddend)) = disp := by
+  constructor <;> omega
+
+/-- Native ARM64 `GOT_LOAD_PAGE21` / `GOT_LOAD_PAGEOFF12` relocation word bitfield exactness. -/
+theorem macho_arm64_got_load_pair_fields (symIdx : Nat) (h : symIdx < 16777216) :
+    let wHi := machoRelocWord symIdx true 2 true ARM64_RELOC_GOT_LOAD_PAGE21
+    let wLo := machoRelocWord symIdx false 2 true ARM64_RELOC_GOT_LOAD_PAGEOFF12
+    (machoRelocSym wHi = symIdx ∧ machoRelocPcrel wHi = 1 ∧ machoRelocLen wHi = 2 ∧
+     machoRelocExt wHi = 1 ∧ machoRelocType wHi = 5) ∧
+    (machoRelocSym wLo = symIdx ∧ machoRelocPcrel wLo = 0 ∧ machoRelocLen wLo = 2 ∧
+     machoRelocExt wLo = 1 ∧ machoRelocType wLo = 6) := by
+  constructor
+  · simpa [ARM64_RELOC_GOT_LOAD_PAGE21] using
+      macho_reloc_word_roundtrip symIdx 2 5 true true h (by omega) (by omega)
+  · simpa [ARM64_RELOC_GOT_LOAD_PAGEOFF12] using
+      macho_reloc_word_roundtrip symIdx 2 6 false true h (by omega) (by omega)
+
+/-- Direct `blr`/`br` Indirect Call & Indirect Tailcall Register Preservation Soundness:
+    Given a register file `rf` where `fpReg` holds the indirect target function pointer `fnPtr`,
+    if argument setup (and for indirect tailcall, epilogue callee-saved restoration) only writes
+    registers in a predicate `Written : Reg → Prop` with `¬ Written fpReg`, then `fpReg` still
+    holds the exact `fnPtr` at the moment `blr fpReg` / `br fpReg` executes! -/
+theorem direct_indirect_call_preserves_target_reg
+    {Reg Val : Type}
+    (rf rfAfter : RegFile Reg Val)
+    (Written : Reg → Prop)
+    (fpReg : Reg) (fnPtr : Val)
+    (hInit : rf fpReg = fnPtr)
+    (hFrame : ∀ r, ¬ Written r → rfAfter r = rf r)
+    (hDisjoint : ¬ Written fpReg) :
+    rfAfter fpReg = fnPtr := by
+  rw [hFrame fpReg hDisjoint, hInit]
+
 end KovaMetatheory
