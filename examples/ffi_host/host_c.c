@@ -7,6 +7,8 @@
 #include <sys/resource.h>
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
+#endif
+#ifndef _WIN32
 #include <pthread.h>
 #endif
 #include "kova.h"
@@ -76,6 +78,50 @@ static const char* KIR_EXE =
     "  %s = add.wrap.i64 %a, %b\n"
     "  ret %s\n"
     "}\n";
+
+#ifndef _WIN32
+typedef struct {
+    int tid;
+    const char* kir_src;
+    size_t kir_len;
+    const char* target;
+    const uint8_t* expected_bytes;
+    int64_t expected_len;
+    int iters;
+} reentrant_worker_args;
+
+static void* reentrant_stress_worker(void* raw) {
+    reentrant_worker_args* a = (reentrant_worker_args*)raw;
+    for (int it = 0; it < a->iters; it++) {
+        int64_t out_ptr = 0, out_len = 0, err_ptr = 111, err_len = 222;
+        int64_t rc = kova_compile_kbc_mem_reentrant(
+            (const uint8_t*)a->kir_src, (int64_t)a->kir_len,
+            (const uint8_t*)a->target, 2,
+            &out_ptr, &out_len, &err_ptr, &err_len
+        );
+        assert(rc == 0 && out_ptr != 0 && out_len == a->expected_len);
+        assert(err_ptr == 0 && err_len == 0);
+        const uint8_t* got = (const uint8_t*)(uintptr_t)out_ptr;
+        assert(memcmp(got, a->expected_bytes, (size_t)out_len) == 0);
+        kova_free_buf(got, out_len);
+
+        // Interleave failing reentrant compile on every worker to prove lock-free error buffers!
+        int64_t bad_ptr = 9, bad_len = 9, berr_ptr = 0, berr_len = 0;
+        int64_t brc = kova_compile_kbc_mem_reentrant(
+            (const uint8_t*)a->kir_src, (int64_t)a->kir_len,
+            (const uint8_t*)"bogus-concurrent-target", 2,
+            &bad_ptr, &bad_len, &berr_ptr, &berr_len
+        );
+        assert(brc == -10 && bad_ptr == 0 && bad_len == 0);
+        assert(berr_ptr != 0 && berr_len > 10);
+        const char* berr = (const char*)(uintptr_t)berr_ptr;
+        assert(berr[berr_len] == '\0');
+        assert(strstr(berr, "unsupported target") != NULL);
+        kova_free_buf((const uint8_t*)berr, berr_len);
+    }
+    return NULL;
+}
+#endif
 
 int main(int argc, char** argv) {
     const char* out_obj = (argc > 1) ? argv[1] : "/tmp/libkova_c_test.o";
@@ -358,6 +404,101 @@ int main(int argc, char** argv) {
         assert(strstr(tgt_json, "\"wasm32\"") != NULL);
         assert(strstr(tgt_json, "\"ktpk_contract_version\"") != NULL);
         kova_free_buf((const uint8_t*)tgt_json, tgt_len);
+
+        // P1: Lock-free reentrant `kova_compile_kbc_mem_reentrant` (zero global mutation + 8-thread stress!)
+        // Prime thread-local `kova_last_error()` first and verify reentrant calls NEVER mutate it!
+        {
+            int64_t p0 = 0, l0 = 0;
+            assert(kova_compile_kbc_mem(
+                (const uint8_t*)KIR_MIX, (int64_t)mix_len,
+                (const uint8_t*)"sentinel-tls-target", 2, &p0, &l0
+            ) == -10);
+            const char* tls_before = (const char*)kova_last_error();
+            assert(tls_before != NULL && strstr(tls_before, "sentinel-tls-target") != NULL);
+            char saved_tls[256];
+            snprintf(saved_tls, sizeof(saved_tls), "%s", tls_before);
+
+            // Negative controls: aliased slots (rejected BEFORE writes/allocations!) & IR verify error (`rc == -3`)
+            int64_t alias_re = 0x55;
+            assert(kova_compile_kbc_mem_reentrant(
+                (const uint8_t*)KIR_MIX, (int64_t)mix_len,
+                (const uint8_t*)"aarch64-macos", 2, &alias_re, &alias_re, NULL, NULL
+            ) == -1 && alias_re == 0x55);
+
+            // R1 P1-2 regression: `out_ptr_slot == NULL` + aliased `out_err_ptr_slot == out_err_len_slot`
+            // MUST fail closed with -1 without allocating/leaking an error buffer or corrupting the slot!
+            int64_t alias_err = 0x77;
+            int64_t null_len = 0x99;
+            assert(kova_compile_kbc_mem_reentrant(
+                (const uint8_t*)KIR_MIX, (int64_t)mix_len,
+                (const uint8_t*)"aarch64-macos", 2, NULL, &null_len, &alias_err, &alias_err
+            ) == -1 && alias_err == 0x77 && null_len == 0x99);
+
+            // Non-aliased NULL output slot MUST cleanly report heap error buffer (freed via kova_free_buf)
+            int64_t rp = 0, rl = 123, ep = 0, el = 0;
+            assert(kova_compile_kbc_mem_reentrant(
+                (const uint8_t*)KIR_MIX, (int64_t)mix_len,
+                (const uint8_t*)"aarch64-macos", 2, NULL, &rl, &ep, &el
+            ) == -1 && rl == 0 && ep != 0 && el > 10);
+            const char* null_err = (const char*)(uintptr_t)ep;
+            assert(null_err[el] == '\0' && strstr(null_err, "null output slot") != NULL);
+            kova_free_buf((const uint8_t*)null_err, el);
+
+            rp = 0; rl = 0; ep = 0; el = 0;
+            int64_t bad_rc = kova_compile_kbc_mem_reentrant(
+                (const uint8_t*)kir_bad_verify, (int64_t)strlen(kir_bad_verify),
+                (const uint8_t*)"aarch64-macos", 2, &rp, &rl, &ep, &el
+            );
+            assert(bad_rc == -3 && rp == 0 && rl == 0 && ep != 0 && el > 16);
+            const char* rerr = (const char*)(uintptr_t)ep;
+            assert(rerr[el] == '\0' && strstr(rerr, "broken_k9_fn") != NULL);
+            kova_free_buf((const uint8_t*)rerr, el);
+
+            // Verify calling thread's `kova_last_error()` remained completely untouched!
+            const char* tls_after = (const char*)kova_last_error();
+            assert(tls_after != NULL && strcmp(tls_after, saved_tls) == 0);
+
+#ifndef _WIN32
+            // 8-thread concurrent lock-free stress test across 4 distinct targets
+            const char* targets[4] = { "aarch64-macos", "x86_64-linux", "aarch64-linux", "riscv64" };
+            char* stress_kir = build_multi_fn_kir(4);
+            size_t stress_len = strlen(stress_kir);
+            uint8_t* golden_buf[4];
+            int64_t golden_len[4];
+            for (int t = 0; t < 4; t++) {
+                int64_t gp = 0, gl = 0, gep = 0, gel = 0;
+                int64_t grc = kova_compile_kbc_mem_reentrant(
+                    (const uint8_t*)stress_kir, (int64_t)stress_len,
+                    (const uint8_t*)targets[t], 2, &gp, &gl, &gep, &gel
+                );
+                assert(grc == 0 && gp != 0 && gl > 256 && gep == 0 && gel == 0);
+                golden_buf[t] = (uint8_t*)(uintptr_t)gp;
+                golden_len[t] = gl;
+            }
+            pthread_t th[8];
+            reentrant_worker_args args[8];
+            for (int i = 0; i < 8; i++) {
+                args[i].tid = i;
+                args[i].kir_src = stress_kir;
+                args[i].kir_len = stress_len;
+                args[i].target = targets[i % 4];
+                args[i].expected_bytes = golden_buf[i % 4];
+                args[i].expected_len = golden_len[i % 4];
+                args[i].iters = 4;
+                assert(pthread_create(&th[i], NULL, reentrant_stress_worker, &args[i]) == 0);
+            }
+            for (int i = 0; i < 8; i++) {
+                assert(pthread_join(th[i], NULL) == 0);
+            }
+            for (int t = 0; t < 4; t++) {
+                kova_free_buf(golden_buf[t], golden_len[t]);
+            }
+            free(stress_kir);
+            // Main thread `kova_last_error()` STILL untouched after 8-thread concurrent stress!
+            const char* tls_post = (const char*)kova_last_error();
+            assert(tls_post != NULL && strcmp(tls_post, saved_tls) == 0);
+#endif
+        }
     }
 
     // Multi-unit sequential in-process compilation: verify deterministic size & bounded steady-state RSS!

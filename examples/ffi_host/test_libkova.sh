@@ -56,7 +56,7 @@ fi
 echo "libkova.a (--no-runtime --opt O3) PASS: $(wc -c < "$TMP/libkova_nort.a" | tr -d ' ') bytes, 0 bundled _taut_rc_* symbols, 0 trace hooks"
 
 # 1. Compile & run C host linking against libkova.dylib + generated include/kova.h!
-cc -O2 -I"$ROOT/include" "$ROOT/examples/ffi_host/host_c.c" \
+cc -O2 -pthread -I"$ROOT/include" "$ROOT/examples/ffi_host/host_c.c" \
     -L"$TMP" -lkova -Wl,-rpath,"$TMP" \
     -o "$TMP/host_c"
 "$TMP/host_c" "$TMP/out_c.o" "$TMP/out_c_bin"

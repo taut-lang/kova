@@ -1,0 +1,452 @@
+// perf_invariants_p1_test.taut — Track P1 Formal Discovery & Verification Suite
+// Verifies all three formal pillars with BOTH positive checks and fail-closed fault-injection controls:
+//   1. Mach-O dead-strip (`MH_SUBSECTIONS_VIA_SYMBOLS`), weak-def coalescing (`N_PEXT` / `.weak_def_can_be_hidden`),
+//      section alignment, and `N_ALT_ENTRY` invariants (`backend/obj/obj_verify.taut`).
+//   2. Static call-graph & global-mutation reentrancy audit on `libkova/libkova.taut` (`verify/reentrancy_audit.taut`).
+//   3. Backend performance/structural invariants P001..P004 (`backend/verify/perf_invariants.taut`) +
+//      3-tier cold-trap outlining, trap-pad deduplication, and post-RA identity-copy elimination.
+
+import std.os.fs
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import verify
+import backend.mir
+import backend.codegen
+import backend.obj
+import backend.pipeline
+import backend.verify as perf_verify
+
+fn p1_clone_bytes(src Bytes) Bytes {
+    var out = Bytes.with_capacity(src.len())
+    var i = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+fn p1_read_file_text(path Text) Text {
+    let Ok(bs) = fs.read_bytes(path) else {
+        panic(f"could not read {path}")
+    }
+    bs.to_text()
+}
+
+fn p1_patch_u32_le(inout bs Bytes, off Int, val UInt32) {
+    bs[off] = (val & 255u32).as(UInt8)
+    bs[off + 1] = ((val >> 8u32) & 255u32).as(UInt8)
+    bs[off + 2] = ((val >> 16u32) & 255u32).as(UInt8)
+    bs[off + 3] = ((val >> 24u32) & 255u32).as(UInt8)
+}
+
+@test
+fn test_p1_macho_dead_strip_and_weak_def_invariants() {
+    let src = """
+module "p1_macho_invariants"
+weak data @g_weak_ro = "\x01\x02\x03\x04\x05\x06\x07\x08", align 8
+weak hidden data @g_hidden_weak_ro = "\x09\x0a\x0b\x0c", align 4
+fn @strong_entry(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+  %one = const.i64 1
+  %r = add.wrap.i64 %x, %one
+  ret %r
+}
+weak fn @weak_helper(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+  %two = const.i64 2
+  %r = add.wrap.i64 %x, %two
+  ret %r
+}
+weak hidden fn @hidden_weak_helper(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+  %three = const.i64 3
+  %r = add.wrap.i64 %x, %three
+  ret %r
+}
+local fn @local_helper(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+  ret %x
+}
+"""
+    let Ok(m) = ir.KirModule.parse(src) else {
+        panic("parse failed")
+    }
+    assert m.verify().is_ok()
+    let p = aarch64.build_aarch64_pack()
+    let Ok(em0) = pipeline.compile_module_with_pack(m, p, 1) else {
+        panic("compile failed")
+    }
+    // Exercise non-empty `fn_aligns` with an over-aligned function (`64`) AND normal (`16`):
+    // previously `macho.taut` cleared `MH_SUBSECTIONS_VIA_SYMBOLS` whenever `len(fn_aligns) > 0`!
+    var em = em0
+    var aligns List[Int32] = []
+    var fi = 0
+    while fi < len(em.fn_names) {
+        aligns.push(if fi == 0 { 64i32 } else { 16i32 })
+        fi += 1
+    }
+    em.fn_aligns = aligns
+
+    let Ok(macho_bytes) = obj.write_macho_arm64_object_verified(em) else {
+        panic("verified Mach-O emission failed")
+    }
+    // Header flags MUST have MH_SUBSECTIONS_VIA_SYMBOLS (0x2000) set even with non-empty fn_aligns!
+    let flags = macho_bytes.read_u32_le(24)
+    assert (flags & 0x2000u32) == 0x2000u32
+
+    // Fault-injection negative control #1: clearing MH_SUBSECTIONS_VIA_SYMBOLS MUST fail closed!
+    var bad_flags = p1_clone_bytes(macho_bytes)
+    p1_patch_u32_le(bad_flags, 24, flags & (~0x2000u32))
+    let bad_res = obj.verify_macho64_object(bad_flags, em, obj.CPU_TYPE_ARM64)
+    assert !bad_res.is_ok()
+
+    // Fault-injection negative control #2: leaking raw dynamic `N_WEAK_DEF` (0x0f / 0x0080 without
+    // `N_WEAK_REF` or `N_PEXT`) MUST fail closed!
+    let ncmds = macho_bytes.read_u32_le(16).as(Int)
+    var symoff = -1
+    var nsyms = 0
+    var pos = 32
+    var ci = 0
+    while ci < ncmds {
+        let cmd = macho_bytes.read_u32_le(pos).as(Int)
+        let cmdsize = macho_bytes.read_u32_le(pos + 4).as(Int)
+        if cmd == 2 {
+            symoff = macho_bytes.read_u32_le(pos + 8).as(Int)
+            nsyms = macho_bytes.read_u32_le(pos + 12).as(Int)
+        }
+        pos += cmdsize
+        ci += 1
+    }
+    assert symoff > 0 && nsyms >= 4
+    var found_weak_can_hide = false
+    var found_hidden_weak = false
+    var weak_desc_off = -1
+    var si = 0
+    while si < nsyms {
+        let eoff = symoff + si * 16
+        let ntype = macho_bytes[eoff + 4].as(Int)
+        let ndesc = macho_bytes.read_u16_le(eoff + 6).as(Int)
+        if ntype == 0x0f && (ndesc & 0x00c0) == 0x00c0 {
+            found_weak_can_hide = true
+            weak_desc_off = eoff + 6
+        }
+        if ntype == 0x1f && (ndesc & 0x0080) != 0 {
+            found_hidden_weak = true
+        }
+        si += 1
+    }
+    assert found_weak_can_hide
+    assert found_hidden_weak
+    assert weak_desc_off > 0
+
+    var bad_weak = p1_clone_bytes(macho_bytes)
+    bad_weak[weak_desc_off] = 0x80u8
+    bad_weak[weak_desc_off + 1] = 0x00u8
+    let bad_weak_res = obj.verify_macho64_object(bad_weak, em, obj.CPU_TYPE_ARM64)
+    assert !bad_weak_res.is_ok()
+}
+
+@test
+fn test_p1_reentrancy_audit_live_and_fault_injection() {
+    let libkova_src = p1_read_file_text("libkova/libkova.taut")
+    let forbidden List[Text] = ["set_last_error", "kova_last_error"]
+    // Positive proof: `kova_compile_kbc_mem_reentrant` MUST reach 0 mutable globals and 0 stateful helpers.
+    let Ok(rep) = verify.ReentrancyAuditReport.verify_reentrant_source(
+        libkova_src, "kova_compile_kbc_mem_reentrant", forbidden
+    ) else {
+        panic("kova_compile_kbc_mem_reentrant failed reentrancy audit!")
+    }
+    assert rep.is_clean()
+    assert len(rep.mutable_globals) == 1
+    assert rep.mutable_globals[0] == "g_kova_last_err_ptr"
+    assert len(rep.reachable_fns) >= 3
+
+    // Negative control #1 (real legacy symbol): `kova_compile_kbc_mem` MUST be flagged as non-reentrant!
+    let legacy_res = verify.ReentrancyAuditReport.verify_reentrant_source(
+        libkova_src, "kova_compile_kbc_mem", forbidden
+    )
+    assert !legacy_res.is_ok()
+
+    // Negative control #2 (fault-injected transitive call chain): `entry -> mid -> leaf -> g_state` MUST fail!
+    let bad_src = """
+var g_state Int = 0
+fn leaf() Int { unsafe { g_state } }
+fn mid() Int { leaf() }
+fn entry() Int { mid() }
+"""
+    let Ok(bad_rep) = verify.ReentrancyAuditReport.audit_source(bad_src, "entry", []) else {
+        panic("audit_source failed on synthetic source")
+    }
+    assert !bad_rep.is_clean()
+    assert bad_rep.violation_count() == 1
+    assert bad_rep.violations[0].contains("entry -> mid -> leaf")
+    assert bad_rep.violations[0].contains("g_state")
+
+    // Zero mutable globals across core compiler modules!
+    let core_paths List[Text] = [
+        "backend/pipeline/driver.taut",
+        "backend/codegen/regalloc_split.taut",
+        "backend/obj/macho.taut",
+        "opt/pipeline.taut",
+    ]
+    var files List[(Text, Text)] = []
+    var i = 0
+    while i < len(core_paths) {
+        files.push((core_paths[i], p1_read_file_text(core_paths[i])))
+        i += 1
+    }
+    assert verify.ReentrancyAuditReport.audit_zero_mutable_globals(files).is_ok()
+}
+
+@test
+fn test_p1_cold_trap_isolation_and_dedup_loop_switch() {
+    // Models the exact `runSlotsLoop$coro` control-flow pattern:
+    // a natural loop with multiple inline nil/bounds panic+trap blocks AND a slow-path helper call
+    // that rejoins the loop body.
+    let src = """
+module "p1_loop_traps"
+extern fn @panic_nil() -> () cc(c)
+extern fn @panic_bounds(i64, i64) -> () cc(c)
+extern fn @slow_barrier(ptr<as0>, i64) -> (i64) cc(c)
+
+fn @dispatch_loop(ptr<as0>, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %n, i64 %lim):
+  %z = const.i64 0
+  jmp hdr(%z, %z)
+hdr(i64 %i, i64 %acc):
+  %done = icmp.sge %i, %n
+  br %done, exit(%acc), check_nil1(%i, %acc)
+check_nil1(i64 %i1, i64 %acc1):
+  %pi = bitcast.i64 %p
+  %is_z = icmp.eq %pi, %z
+  br %is_z, trap_nil1(), check_bounds(%i1, %acc1)
+trap_nil1():
+  call.void @panic_nil()
+  trap
+check_bounds(i64 %i2, i64 %acc2):
+  %oob = icmp.uge %i2, %lim
+  br %oob, trap_oob(%i2), check_nil2(%i2, %acc2)
+trap_oob(i64 %bad_i):
+  call.void @panic_bounds(%bad_i, %lim)
+  trap
+check_nil2(i64 %i3, i64 %acc3):
+  %m1 = const.i64 15
+  %tag = and.i64 %acc3, %m1
+  %bad2 = icmp.eq %tag, %m1
+  br %bad2, trap_nil2(), maybe_slow(%i3, %acc3)
+trap_nil2():
+  call.void @panic_nil()
+  trap
+maybe_slow(i64 %i4, i64 %acc4):
+  %m7 = const.i64 7
+  %hit = and.i64 %i4, %m7
+  %do_slow = icmp.eq %hit, %m7
+  br %do_slow, slow_call(%i4, %acc4), fast_work(%i4, %acc4)
+fast_work(i64 %i4f, i64 %acc4f):
+  %facc = xor.i64 %acc4f, %i4f
+  jmp latch(%i4f, %facc)
+slow_call(i64 %i5, i64 %acc5):
+  %sr = call.i64 @slow_barrier(%p, %i5)
+  %sacc = add.wrap.i64 %acc5, %sr
+  jmp latch(%i5, %sacc)
+latch(i64 %i6, i64 %acc6):
+  %one = const.i64 1
+  %ni = add.wrap.i64 %i6, %one
+  %nacc = add.wrap.i64 %acc6, %ni
+  jmp hdr(%ni, %nacc)
+exit(i64 %res):
+  ret %res
+}
+"""
+    let Ok(m0) = ir.KirModule.parse(src) else {
+        panic("parse failed")
+    }
+    assert m0.verify().is_ok()
+    let Ok((m_opt, _)) = opt.run_opt_pipeline(m0, opt.default_pipeline_config(false)) else {
+        panic("opt failed")
+    }
+    let packs List[target.TargetPack] = [
+        aarch64.build_aarch64_pack(),
+        x86_64.build_x86_64_sysv_pack(),
+    ]
+    var pi = 0
+    while pi < len(packs) {
+        let p = packs[pi]
+        let Ok(mm_pre) = codegen.select_module(m_opt, p) else {
+            panic("isel failed")
+        }
+        let Ok(mm_post) = codegen.allocate_module(mm_pre, p) else {
+            panic("regalloc failed")
+        }
+        // Find `@dispatch_loop`
+        var found = false
+        var fi = 0
+        while fi < len(mm_post.funcs) {
+            let mf = mm_post.funcs[fi]
+            if mf.name == "dispatch_loop" {
+                found = true
+                // P001 MUST have 0 violations!
+                assert perf_verify.verify_mir_cold_trap_isolation(mf).is_ok()
+                // P002 identity self-copies MUST have 0 violations!
+                assert perf_verify.verify_mir_no_identity_copies(mf).is_ok()
+                let rep = perf_verify.PerfAuditReport.audit_mir(mf, p)
+                assert rep.count_kind(perf_verify.PerfViolationKind.P001ColdTrapInLoop) == 0
+
+                // Duplicate `trap_nil1` + `trap_nil2` (`call @panic_nil; trap`) MUST collapse to 1 trap block,
+                // leaving at most 2 trap blocks total (1 panic_nil + 1 panic_bounds)!
+                var trap_blks = 0
+                var bi = 0
+                while bi < len(mf.blocks) {
+                    if perf_verify.mir_block_ends_in_trap(mf, bi) {
+                        trap_blks += 1
+                    }
+                    bi += 1
+                }
+                assert trap_blks <= 2
+            }
+            fi += 1
+        }
+        assert found
+        pi += 1
+    }
+}
+
+@test
+fn test_p1_fault_injection_p001_p002_p003_p004() {
+    let p = aarch64.build_aarch64_pack()
+
+    // 1. P001 fault-injection negative test: manually place a `M_TRAP` block `bb2` INSIDE natural loop `[bb1..bb3]`.
+    var mf_p1 = mir.MirFunc.new("injected_trap_in_loop", 1, 1, 1)
+    mf_p1.is_allocated = true
+    discard mf_p1.add_block() // bb0: jmp bb1
+    mf_p1.emit6(target.M_JMP, -1, -1, -1, 1, 0)
+    discard mf_p1.add_block() // bb1 (loop header): br_nz r0, bb2 (trap), bb3 (latch)
+    mf_p1.emit6(target.M_BR_NZ, -1, 0, -1, 2, 3)
+    discard mf_p1.add_block() // bb2 (INLINE TRAP INSIDE LOOP SPAN!): trap
+    mf_p1.emit6(target.M_TRAP, -1, -1, -1, 0, 0)
+    discard mf_p1.add_block() // bb3 (loop latch): br_nz r0, bb1, bb4
+    mf_p1.emit6(target.M_BR_NZ, -1, 0, -1, 1, 4)
+    discard mf_p1.add_block() // bb4: ret r0
+    mf_p1.emit6(target.M_RET, -1, 0, -1, 0, 1)
+
+    assert !perf_verify.verify_mir_cold_trap_isolation(mf_p1).is_ok()
+    let rep_p1 = perf_verify.PerfAuditReport.audit_mir(mf_p1, p)
+    assert rep_p1.count_kind(perf_verify.PerfViolationKind.P001ColdTrapInLoop) == 1
+
+    // 2. P002 fault-injection negative test: self-copy `M_COPY r0, r0` + uncoalesced locally-dead copy `M_COPY r3, r0`.
+    var mf_p2 = mir.MirFunc.new("injected_trivial_copy", 1, 2, 1)
+    mf_p2.is_allocated = true
+    let imm0 = mf_p2.add_imm(0)
+    discard mf_p2.add_block()
+    mf_p2.emit6(target.M_COPY, 0, 0, -1, 0, 0)         // violation 1: self-copy r0 <- r0
+    mf_p2.emit6(target.M_ADD, 0, 1, 2, 0, 0)           // defines r0
+    mf_p2.emit6(target.M_COPY, 3, 0, -1, 0, 0)         // violation 2: uncoalesced copy r3 <- r0 (r0 redefined next!)
+    mf_p2.emit6(target.M_MOV_IMM, 0, -1, -1, imm0, 64) // redefines r0 before any read
+    mf_p2.emit6(target.M_RET, -1, 3, -1, 0, 1)
+
+    assert !perf_verify.verify_mir_no_identity_copies(mf_p2).is_ok()
+    let rep_p2 = perf_verify.PerfAuditReport.audit_mir(mf_p2, p)
+    assert rep_p2.count_kind(perf_verify.PerfViolationKind.P002TrivialCopy) == 2
+
+    // 3. P003 LICM fixpoint verifier: detect unhoisted pure loop-invariant op before -O2, 0 after -O2!
+    let kir_licm = """
+module "p1_licm"
+fn @sum_scaled(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %a, i64 %b):
+  %z = const.i64 0
+  jmp lp(%z, %z)
+lp(i64 %i, i64 %acc):
+  %inv = mul.wrap.i64 %a, %b
+  %acc2 = add.wrap.i64 %acc, %inv
+  %one = const.i64 1
+  %i2 = add.wrap.i64 %i, %one
+  %go = icmp.slt %i2, %n
+  br %go, lp(%i2, %acc2), done(%acc2)
+done(i64 %r):
+  ret %r
+}
+"""
+    let Ok(ml0) = ir.KirModule.parse(kir_licm) else {
+        panic("parse licm failed")
+    }
+    let pre_licm = perf_verify.PerfAuditReport.audit_kir_licm(ml0.funcs[0])
+    assert pre_licm.count_kind(perf_verify.PerfViolationKind.P003LicmFixpointMiss) >= 1
+    let Ok((ml_opt, _)) = opt.run_opt_pipeline(ml0, opt.default_pipeline_config(false)) else {
+        panic("opt licm failed")
+    }
+    let post_licm = perf_verify.PerfAuditReport.audit_kir_licm(ml_opt.funcs[0])
+    assert post_licm.count_kind(perf_verify.PerfViolationKind.P003LicmFixpointMiss) == 0
+
+    // 4. P004 Loop spill pressure diagnostic: inner-loop `M_RELOAD` with unused callee-saved GPRs!
+    var mf_p4 = mir.MirFunc.new("injected_loop_spill", 1, 1, 1)
+    mf_p4.is_allocated = true
+    mf_p4.spill_slot_count = 1
+    mf_p4.spill_slot_off = [0i32]
+    mf_p4.spill_slot_bytes = [8i32]
+    mf_p4.spill_bytes = 16
+    discard mf_p4.add_block() // bb0: jmp bb1
+    mf_p4.emit6(target.M_JMP, -1, -1, -1, 1, 0)
+    discard mf_p4.add_block() // bb1: loop header with M_RELOAD
+    mf_p4.emit6(target.M_RELOAD, 1, -1, -1, 0, 8)
+    mf_p4.emit6(target.M_ADD, 0, 0, 1, 0, 0)
+    mf_p4.emit6(target.M_BR_NZ, -1, 0, -1, 1, 2)
+    discard mf_p4.add_block() // bb2: ret r0
+    mf_p4.emit6(target.M_RET, -1, 0, -1, 0, 1)
+
+    let rep_p4 = perf_verify.PerfAuditReport.audit_mir(mf_p4, p)
+    assert rep_p4.spill_summary.loop_reloads == 1
+    assert rep_p4.spill_summary.unused_callee_gprs > 0
+    assert rep_p4.count_kind(perf_verify.PerfViolationKind.P004LoopSpillPressure) == 1
+}
+
+@test
+fn test_p1_r1_macho_alt_entry_base_atom_invariant() {
+    // R1 P1-1 regression: a local symbol with `fn_aligns == 1` at section offset 0 (no preceding base
+    // symbol in the same section) MUST NOT emit `N_ALT_ENTRY (0x0200)`, while a subsequent contiguous
+    // local label at offset > 0 in the same section MUST emit `N_ALT_ENTRY (0x0200)`!
+    var em = mir.EmittedModule.empty()
+    // 8 bytes of AArch64 code (`nop; ret`)
+    em.code.push_u32_le(0xd503201f)
+    em.code.push_u32_le(0xd65f03c0)
+    em.fn_names = ["first_local_at_zero", "second_local_alt_entry"]
+    em.fn_offsets = [0i32, 4i32]
+    em.fn_sym_flags = [ir.SYM_LINK_LOCAL.as(Int32), ir.SYM_LINK_LOCAL.as(Int32)]
+    em.fn_aligns = [1i32, 1i32]
+
+    let Ok(bs) = obj.write_macho_arm64_object_verified(em) else {
+        panic("R1 P1-1 verified Mach-O emission failed")
+    }
+    let ncmds = bs.read_u32_le(16).as(Int)
+    var symoff = -1
+    var nsyms = 0
+    var pos = 32
+    var ci = 0
+    while ci < ncmds {
+        let cmd = bs.read_u32_le(pos).as(Int)
+        let cmdsize = bs.read_u32_le(pos + 4).as(Int)
+        if cmd == 2 {
+            symoff = bs.read_u32_le(pos + 8).as(Int)
+            nsyms = bs.read_u32_le(pos + 12).as(Int)
+        }
+        pos += cmdsize
+        ci += 1
+    }
+    assert symoff > 0 && nsyms >= 2
+    let desc0 = bs.read_u16_le(symoff + 6).as(Int)
+    let desc1 = bs.read_u16_le(symoff + 16 + 6).as(Int)
+    // Sym 0 at offset 0 MUST NOT have N_ALT_ENTRY (0x0200)
+    assert (desc0 & 0x0200) == 0
+    // Sym 1 at offset 4 (following base sym 0 in section 1) MUST have N_ALT_ENTRY (0x0200)
+    assert (desc1 & 0x0200) == 0x0200
+
+    // Fault-injection negative control: force N_ALT_ENTRY (0x0200) on sym 0 at offset 0 -> MUST fail closed!
+    var bad_alt = p1_clone_bytes(bs)
+    let bad_d0 = desc0 | 0x0200
+    bad_alt[symoff + 6] = (bad_d0 & 255).as(UInt8)
+    bad_alt[symoff + 7] = ((bad_d0 >> 8) & 255).as(UInt8)
+    assert !obj.verify_macho64_object(bad_alt, em, obj.CPU_TYPE_ARM64).is_ok()
+}
