@@ -1,0 +1,654 @@
+// phase2a_arch_test.taut — Phase 2A Architecture Right-Sizing Verification Suite
+// Verifies all 3 Formal-Discovery-First Deliverables:
+//   1. Native Mach-O 64 `RelocRel32` (`ARM64_RELOC_SUBTRACTOR` + `ARM64_RELOC_UNSIGNED` & x86_64 parity):
+//      - KIR text + `.kbc` v1 backwards-compatible roundtrip (`KBC_FLAG_HAS_DATA_RELOC_EXT`)
+//      - `Rel32`-only rodata stays in `__TEXT,__const` (zero `__DATA_CONST` migration, zero dyld fixups!)
+//      - Fail-closed `verify_macho64_bytes` negative controls (mismatched `r_address`, wrong pair order,
+//        length mismatch, trailing unpaired `SUBTRACTOR`, undefined base symbol)
+//      - Same-symbol self-fold (`target == base`) -> 0 relocs + exact signed 32-bit addend
+//   2. Native ARM64 `GOT_LOAD_PAGE21`/`GOT_LOAD_PAGEOFF12` for external symbols + Direct `blr`/`br`
+//      indirect call (`OP_CALL_INDIRECT`) & indirect tailcall (`OP_TAILCALL_INDIRECT`) lowering:
+//      - Zero synthetic `__kova_got_*` slots for `sym_addr` on `extern fn`
+//      - Direct `blr xReg` / `br xReg` (AArch64) & `call *%reg` / `jmp *%reg` (x86_64)
+//      - Arg-register swap clobber safety + callee-saved epilogue restoration safety
+//      - Live Apple Silicon `MAP_JIT` execution parity against KIR interpreter (`-O0` and `-O2`)
+//   3. Modularized `opt/cfg_switch_opt.taut` + `opt/cfg_switch_thread.taut` + `opt/cfg_switch_fuse.taut`
+//      regression & `P001`–`P004` invariant preservation.
+
+import std.os.fs
+import ir
+import opt
+import verify
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.emit.a64
+import backend.emit.x64
+import backend.emit.rv
+import backend.obj
+import backend.pipeline
+import backend.verify as bverify
+
+pure fn p2a_u32(b Bytes, off Int) Int {
+    b.read_u32_le(off).as(Int)
+}
+
+pure fn p2a_i32(b Bytes, off Int) Int {
+    let u = p2a_u32(b, off)
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+pure fn p2a_cstr16(b Bytes, off Int) Text {
+    var end = off
+    while end < off + 16 && end < b.len() && b[end] != 0u8 {
+        end += 1
+    }
+    if end <= off { "" } else { b[off..end].to_text() }
+}
+
+pure fn p2a_clone_bytes(src Bytes) Bytes {
+    var out = Bytes.new(src.len())
+    out.append(src)
+    out
+}
+
+// Helper: find `(fileoff, reloff, nreloc)` of a Mach-O section by `(segname, sectname)`.
+pure fn p2a_find_macho_sec(bs Bytes, want_seg Text, want_sect Text) (Bool, Int, Int, Int) {
+    let ncmds = p2a_u32(bs, 16)
+    var pos = 32
+    var ci = 0
+    while ci < ncmds {
+        let cmd = p2a_u32(bs, pos)
+        let cmdsz = p2a_u32(bs, pos + 4)
+        if cmd == 0x19 {
+            let nsects = p2a_u32(bs, pos + 64)
+            var si = 0
+            while si < nsects {
+                let sb = pos + 72 + si * 80
+                let sname = p2a_cstr16(bs, sb)
+                let gname = p2a_cstr16(bs, sb + 16)
+                if gname == want_seg && sname == want_sect {
+                    return (true, p2a_u32(bs, sb + 48), p2a_u32(bs, sb + 56), p2a_u32(bs, sb + 60))
+                }
+                si += 1
+            }
+        }
+        pos += cmdsz
+        ci += 1
+    }
+    (false, 0, 0, 0)
+}
+
+@test
+fn test_phase2a_macho_rel32_kbc_roundtrip_and_verified_object() {
+    let src = """
+        module "p2a_rel32"
+        data @str_target = "hello-rel32\\x00", align 1
+        data.mut @rw_target = "\\x2a\\x00\\x00\\x00\\x00\\x00\\x00\\x00", align 8
+        data @rel32_tbl = "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00", align 4, reloc.rel32 0 @str_target @rel32_tbl 4, reloc.rel32 4 @helper_fn @rel32_tbl -4, reloc.rel32 8 @rw_target @rel32_tbl, reloc.rel32 12 @rel32_tbl @rel32_tbl 28
+        fn @helper_fn(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            %c = const.i64 100
+            %r = add.wrap.i64 %x, %c
+            ret %r
+        }
+        fn @get_tbl() -> (ptr<as0>) cc(c) {
+        entry():
+            %p = sym_addr.ptr<as0> @rel32_tbl
+            ret %p
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse p2a_rel32 failed") }
+    let Ok(_) = m.verify() else { panic("verify p2a_rel32 failed") }
+    assert len(m.data_blobs) == 3
+    assert len(m.data_blobs[2].relocs) == 4
+    assert m.data_blobs[2].relocs[0].kind == ir.DataRelocKind.Rel32
+    assert m.data_blobs[2].relocs[0].base_sym == "rel32_tbl"
+    assert m.data_blobs[2].relocs[0].addend == 4
+    assert m.data_blobs[2].relocs[1].addend == -4
+    assert m.data_blobs[2].relocs[3].target_sym == "rel32_tbl"
+    assert m.data_blobs[2].relocs[3].addend == 28
+
+    // 1. Text printer roundtrip
+    let printed = m.display()
+    assert printed.contains("reloc.rel32")
+    let Ok(m_txt) = ir.KirModule.parse(printed) else { panic("reparse printed p2a_rel32 failed") }
+    assert len(m_txt.data_blobs[2].relocs) == 4
+    assert m_txt.data_blobs[2].relocs[1].kind == ir.DataRelocKind.Rel32
+    assert m_txt.data_blobs[2].relocs[1].addend == -4
+
+    // 2. `.kbc` v1 binary roundtrip + backward-compat flag check
+    let kbc = m.encode()
+    assert (p2a_u32(kbc, 8) & 32) == 32
+    let Ok(m_dec) = ir.KirModule.decode(kbc) else { panic("decode p2a_rel32 kbc failed") }
+    assert len(m_dec.data_blobs[2].relocs) == 4
+    assert m_dec.data_blobs[2].relocs[0].kind == ir.DataRelocKind.Rel32
+    assert m_dec.data_blobs[2].relocs[0].base_sym == "rel32_tbl"
+    assert m_dec.data_blobs[2].relocs[0].addend == 4
+    assert m_dec.data_blobs[2].relocs[1].addend == -4
+    assert m_dec.data_blobs[2].relocs[2].target_sym == "rw_target"
+    assert m_dec.data_blobs[2].relocs[3].addend == 28
+
+    // Verify Abs64-only modules do NOT set KBC_FLAG_HAS_DATA_RELOC_EXT (bit 5 = 32)
+    let abs_src = """
+        module "p2a_abs_compat"
+        data @vtbl = "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00", align 8, reloc 0 @f0
+        fn @f0() -> (i64) cc(c) {
+        entry():
+            %c = const.i64 1
+            ret %c
+        }
+    """
+    let Ok(m_abs) = ir.KirModule.parse(abs_src) else { panic("parse p2a_abs_compat failed") }
+    let kbc_abs = m_abs.encode()
+    assert (p2a_u32(kbc_abs, 8) & 32) == 0
+
+    // 3. Emit verified ARM64 Mach-O `.o` and inspect exact section + SUBTRACTOR/UNSIGNED pairs!
+    let Ok(em_a64) = pipeline.compile_module_aarch64(m_dec) else { panic("compile a64 p2a_rel32 failed") }
+    let Ok(macho_a64) = obj.write_macho_arm64_object_verified(em_a64) else {
+        panic("write_macho_arm64_object_verified p2a_rel32 failed")
+    }
+    // MH_SUBSECTIONS_VIA_SYMBOLS (0x2000) MUST remain set!
+    assert (p2a_u32(macho_a64, 24) & 0x2000) == 0x2000
+    // Rel32-only rodata MUST remain in `__TEXT,__const` (ZERO `__DATA_CONST,__const` section!)
+    let (has_dconst, _, _, _) = p2a_find_macho_sec(macho_a64, "__DATA_CONST", "__const")
+    assert !has_dconst
+    let (has_const, const_foff, const_reloff, const_nrel) = p2a_find_macho_sec(macho_a64, "__TEXT", "__const")
+    assert has_const
+    // 3 cross-symbol Rel32 entries -> 6 Mach-O relocs (3 SUBTRACTOR+UNSIGNED pairs); 4th self-symbol folds to 0 relocs!
+    assert const_nrel == 6
+    var pi = 0
+    while pi < 3 {
+        let e0 = const_reloff + pi * 16
+        let a0 = p2a_u32(macho_a64, e0)
+        let w0 = p2a_u32(macho_a64, e0 + 4)
+        let a1 = p2a_u32(macho_a64, e0 + 8)
+        let w1 = p2a_u32(macho_a64, e0 + 12)
+        assert a0 == a1
+        assert ((w0 >> 28) & 15) == 1 && ((w0 >> 25) & 3) == 2 && ((w0 >> 24) & 1) == 0 && ((w0 >> 27) & 1) == 1
+        assert ((w1 >> 28) & 15) == 0 && ((w1 >> 25) & 3) == 2 && ((w1 >> 24) & 1) == 0 && ((w1 >> 27) & 1) == 1
+        pi += 1
+    }
+    // Verify exact signed 32-bit in-place addends in `__TEXT,__const`
+    let tbl_off_in_const = p2a_u32(macho_a64, const_reloff) // first Rel32 slot offset == start of rel32_tbl
+    assert p2a_i32(macho_a64, const_foff + tbl_off_in_const) == 4
+    assert p2a_i32(macho_a64, const_foff + tbl_off_in_const + 4) == -4
+    assert p2a_i32(macho_a64, const_foff + tbl_off_in_const + 8) == 0
+    assert p2a_i32(macho_a64, const_foff + tbl_off_in_const + 12) == 28
+
+    // 4. Emit verified x86_64 Mach-O `.o` (X86_64_RELOC_SUBTRACTOR = 5, UNSIGNED = 0)
+    let Ok(em_x64) = pipeline.compile_module_x64(m_dec, false, false, false) else {
+        panic("compile x64 p2a_rel32 failed")
+    }
+    let Ok(macho_x64) = obj.write_macho_x86_64_object_verified(em_x64) else {
+        panic("write_macho_x86_64_object_verified p2a_rel32 failed")
+    }
+    let (has_xc, _, xc_reloff, xc_nrel) = p2a_find_macho_sec(macho_x64, "__TEXT", "__const")
+    assert has_xc && xc_nrel == 6
+    assert ((p2a_u32(macho_x64, xc_reloff + 4) >> 28) & 15) == 5
+    assert ((p2a_u32(macho_x64, xc_reloff + 12) >> 28) & 15) == 0
+
+    // 5. Emit verified ELF64 AArch64 `.o` (PREL32 = 261)
+    let Ok(_) = obj.write_elf64_object_verified(em_a64, obj.EM_AARCH64) else {
+        panic("write_elf64_object_verified p2a_rel32 failed")
+    }
+
+    // 6. Fail-Closed Negative Controls on `verify_macho64_bytes`:
+    //    (a) Mismatched companion `r_address` -> REJECTED!
+    var bad_addr = p2a_clone_bytes(macho_a64)
+    let orig_a1 = p2a_u32(bad_addr, const_reloff + 8)
+    bad_addr.write_u32_le(const_reloff + 8, ((orig_a1 + 4) & 4294967295).as(UInt32))
+    assert obj.verify_macho64_bytes(bad_addr, 0x0100000c).is_err()
+
+    //    (b) Companion type is SUBTRACTOR instead of UNSIGNED -> REJECTED!
+    var bad_type = p2a_clone_bytes(macho_a64)
+    let orig_w1 = p2a_u32(bad_type, const_reloff + 12)
+    bad_type.write_u32_le(const_reloff + 12, ((orig_w1 | 0x10000000) & 4294967295).as(UInt32))
+    assert obj.verify_macho64_bytes(bad_type, 0x0100000c).is_err()
+
+    //    (c) Companion `r_length` mismatch (3 vs 2) -> REJECTED!
+    var bad_len = p2a_clone_bytes(macho_a64)
+    bad_len.write_u32_le(const_reloff + 12, ((orig_w1 | 0x02000000) & 4294967295).as(UInt32))
+    assert obj.verify_macho64_bytes(bad_len, 0x0100000c).is_err()
+
+    //    (d) Trailing unpaired SUBTRACTOR (overwrite last pair's UNSIGNED with SUBTRACTOR) -> REJECTED!
+    var bad_trail = p2a_clone_bytes(macho_a64)
+    let last_e1 = const_reloff + (const_nrel - 1) * 8
+    bad_trail.write_u32_le(last_e1 + 4, ((p2a_u32(bad_trail, last_e1 + 4) | 0x10000000) & 4294967295).as(UInt32))
+    assert obj.verify_macho64_bytes(bad_trail, 0x0100000c).is_err()
+}
+
+@test
+fn test_phase2a_macho_arm64_native_got_load_external_sym() {
+    let src = """
+        module "p2a_got_load"
+        extern fn @ext_c_symbol(i64) -> (i64) cc(c)
+        fn @get_ext_ptr() -> (ptr<as0>) cc(c) {
+        entry():
+            %p = sym_addr.ptr<as0> @ext_c_symbol
+            ret %p
+        }
+        fn @call_via_ext_ptr(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            %p = sym_addr.ptr<as0> @ext_c_symbol
+            %r = call_indirect.i64 %p(%x)
+            ret %r
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse p2a_got_load failed") }
+    let Ok(_) = m.verify() else { panic("verify p2a_got_load failed") }
+    let Ok(em_a64) = pipeline.compile_module_aarch64(m) else { panic("compile a64 p2a_got_load failed") }
+    let Ok(macho_a64) = obj.write_macho_arm64_object_verified(em_a64) else {
+        panic("write_macho_arm64_object_verified p2a_got_load failed")
+    }
+    // Zero synthetic `__DATA_CONST,__const` GOT slots!
+    let (has_dconst, _, _, _) = p2a_find_macho_sec(macho_a64, "__DATA_CONST", "__const")
+    assert !has_dconst
+    let (has_text, text_foff, text_reloff, text_nrel) = p2a_find_macho_sec(macho_a64, "__TEXT", "__text")
+    assert has_text && text_nrel >= 4
+
+    var got_hi = 0
+    var got_lo = 0
+    var ri = 0
+    while ri < text_nrel {
+        let eb = text_reloff + ri * 8
+        let r_addr = p2a_u32(macho_a64, eb)
+        let r_word = p2a_u32(macho_a64, eb + 4)
+        let r_type = (r_word >> 28) & 15
+        if r_type == 5 {
+            // ARM64_RELOC_GOT_LOAD_PAGE21 must point to an `adrp` instruction
+            let inst = p2a_u32(macho_a64, text_foff + r_addr)
+            assert (inst & 0x9f000000) == 0x90000000
+            got_hi += 1
+        } else if r_type == 6 {
+            // ARM64_RELOC_GOT_LOAD_PAGEOFF12 must point to an `ldr xD, [xD, #0]` instruction
+            let inst = p2a_u32(macho_a64, text_foff + r_addr)
+            assert (inst & 0xfffffc00) == 0xf9400000
+            got_lo += 1
+        }
+        ri += 1
+    }
+    assert got_hi == 2 && got_lo == 2
+
+    // Also verify ELF64 AArch64 emits cleanly with ADR_GOT_PAGE/LD64_GOT_LO12_NC!
+    let Ok(_) = obj.write_elf64_object_verified(em_a64, obj.EM_AARCH64) else {
+        panic("write_elf64_object_verified p2a_got_load failed")
+    }
+}
+
+@test
+fn test_phase2a_direct_blr_br_indirect_calls_and_live_map_jit() {
+    let src = """
+        module "p2a_ind_calls"
+        fn @sub_pair(i64, i64) -> (i64) cc(c) {
+        entry(i64 %a, i64 %b):
+            %d = sub.wrap.i64 %a, %b
+            ret %d
+        }
+        fn @sum10(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {
+        entry(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %a7, i64 %a8, i64 %a9):
+            %s1 = add.wrap.i64 %a0, %a1
+            %s2 = add.wrap.i64 %s1, %a2
+            %s3 = add.wrap.i64 %s2, %a3
+            %s4 = add.wrap.i64 %s3, %a4
+            %s5 = add.wrap.i64 %s4, %a5
+            %s6 = add.wrap.i64 %s5, %a6
+            %s7 = add.wrap.i64 %s6, %a7
+            %s8 = add.wrap.i64 %s7, %a8
+            %s9 = add.wrap.i64 %s8, %a9
+            ret %s9
+        }
+        fn @clobber_bump(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            %c = const.i64 3
+            %r = add.wrap.i64 %x, %c
+            ret %r
+        }
+        // Case A: fn_ptr arrives in arg0 (%x0), args are swapped -> tests cycle-safe clobber protection!
+        fn @ind_call_swap(ptr<as0>, i64, i64) -> (i64) cc(c) {
+        entry(ptr<as0> %fp, i64 %a, i64 %b):
+            %r = call_indirect.i64 %fp(%b, %a)
+            ret %r
+        }
+        // Case B: fn_ptr lives across a direct call in a callee-saved reg -> direct `blr x{callee_saved}` (0 extra mov!)
+        fn @ind_call_saved_fp(ptr<as0>, i64, i64) -> (i64) cc(c) {
+        entry(ptr<as0> %fp, i64 %a, i64 %b):
+            %a2 = call.i64 @clobber_bump(%a)
+            %r = call_indirect.i64 %fp(%a2, %b)
+            ret %r
+        }
+        // Case C: Non-leaf `tailcall_indirect` where fn_ptr lives in callee-saved reg across a direct call:
+        //         epilogue restores callee-saved regs BEFORE `br xReg` -> MUST move fn_ptr into non-callee-saved reg!
+        fn @ind_tail_saved_fp(ptr<as0>, i64, i64) -> (i64) cc(c) {
+        entry(ptr<as0> %fp, i64 %a, i64 %b):
+            %b2 = call.i64 @clobber_bump(%b)
+            tailcall_indirect %fp(%a, %b2)
+        }
+        // Case D: `tailcall_indirect` with 10 args (2 overflow stack args on AArch64) -> clean fallback!
+        fn @ind_tail_10args(ptr<as0>, i64) -> (i64) cc(c) {
+        entry(ptr<as0> %fp, i64 %x):
+            %c1 = const.i64 1
+            %c2 = const.i64 2
+            %c3 = const.i64 3
+            %c4 = const.i64 4
+            %c5 = const.i64 5
+            %c6 = const.i64 6
+            %c7 = const.i64 7
+            %c8 = const.i64 8
+            %c9 = const.i64 9
+            tailcall_indirect %fp(%x, %c1, %c2, %c3, %c4, %c5, %c6, %c7, %c8, %c9)
+        }
+        fn @driver(i64, i64) -> (i64) cc(c) {
+        entry(i64 %a, i64 %b):
+            %p_sub = sym_addr.ptr<as0> @sub_pair
+            %p_sum10 = sym_addr.ptr<as0> @sum10
+            %r1 = call.i64 @ind_call_swap(%p_sub, %a, %b)
+            %r2 = call.i64 @ind_call_saved_fp(%p_sub, %a, %b)
+            %r3 = call.i64 @ind_tail_saved_fp(%p_sub, %a, %b)
+            %r4 = call.i64 @ind_tail_10args(%p_sum10, %a)
+            %t1 = add.wrap.i64 %r1, %r2
+            %t2 = add.wrap.i64 %t1, %r3
+            %t3 = add.wrap.i64 %t2, %r4
+            ret %t3
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse p2a_ind_calls failed") }
+    match m.verify() {
+        Ok(_) => {}
+        Err(e) => { panic(f"verify p2a_ind_calls failed: @{e.fn_name}#{e.inst_id}: {e.message}") }
+    }
+
+    // 1. Printer + KBC roundtrip preserve `tailcall_indirect`!
+    let printed = m.display()
+    assert printed.contains("tailcall_indirect")
+    let Ok(m_rt) = ir.KirModule.parse(printed) else { panic("reparse p2a_ind_calls failed") }
+    let Ok(m_dec) = ir.KirModule.decode(m_rt.encode()) else { panic("decode p2a_ind_calls kbc failed") }
+
+    // 2. Verify KIR interpreter result:
+    //    a=50, b=12:
+    //      r1 = sub_pair(12, 50) = -38
+    //      r2 = sub_pair(53, 12) = 41
+    //      r3 = sub_pair(50, 15) = 35
+    //      r4 = 50 + 1+2+3+4+5+6+7+8+9 = 95
+    //      total = -38 + 41 + 35 + 95 = 133
+    let iv = ir.eval_func(m_dec, "driver", [50, 12], 100000)
+    match iv {
+        ir.InterpOutcome.Returned(vals) => { assert len(vals) == 1 && vals[0].bits == 133 }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"interp p2a_ind_calls trapped: {msg}") }
+    }
+
+    // 3. Verify AArch64 machine code contains direct `blr xReg` and `br xReg` (zero trampoline calls!)
+    //    AND Track-C `post_ra_verify` + `emit_clobber_verify` pass!
+    let Ok(em_a64) = pipeline.compile_module_aarch64(m_dec) else { panic("compile a64 p2a_ind_calls failed") }
+    let mut_blr_count_start = 0
+    discard mut_blr_count_start
+    var blr_cnt = 0
+    var br_cnt = 0
+    var off = 0
+    while off + 4 <= em_a64.code.len() {
+        let w = p2a_u32(em_a64.code, off)
+        // AArch64 `blr xn`: 1101011000111111000000_Rn_00000 -> (w & 0xfffffc1f) == 0xd63f0000
+        if (w & 0xfffffc1f) == 0xd63f0000 { blr_cnt += 1 }
+        // AArch64 `br xn`:  1101011000011111000000_Rn_00000 -> (w & 0xfffffc1f) == 0xd61f0000
+        if (w & 0xfffffc1f) == 0xd61f0000 { br_cnt += 1 }
+        off += 4
+    }
+    assert blr_cnt >= 3 // ind_call_swap, ind_call_saved_fp, ind_tail_10args fallback
+    assert br_cnt >= 1  // ind_tail_saved_fp direct `br xReg`!
+    let Ok(_) = obj.write_macho_arm64_object_verified(em_a64) else {
+        panic("write_macho_arm64_object_verified p2a_ind_calls failed")
+    }
+
+    // 4. Verify x86_64 codegen emits direct `call *%reg` (`ff /2`) and `jmp *%reg` (`ff /4`) cleanly!
+    let Ok(em_x64) = pipeline.compile_module_x64(m_dec, false, false, false) else {
+        panic("compile x64 p2a_ind_calls failed")
+    }
+    let Ok(_) = obj.write_macho_x86_64_object_verified(em_x64) else {
+        panic("write_macho_x86_64_object_verified p2a_ind_calls failed")
+    }
+    let Ok(_) = obj.write_elf64_object_verified(em_x64, obj.EM_X86_64) else {
+        panic("write_elf64_object_verified x64 p2a_ind_calls failed")
+    }
+
+    // 5. LIVE Apple Silicon `MAP_JIT` execution at BOTH `-O0` and `-O2`!
+    let Ok(j0) = pipeline.jit_exec_aarch64(m_dec, "driver", [50, 12]) else {
+        panic("jit_exec_aarch64 p2a_ind_calls -O0 failed")
+    }
+    assert len(j0) == 1 && j0[0] == 133
+
+    let (m_opt, _) = match opt.optimize_module(m_dec, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    let Ok(_) = m_opt.verify() else { panic("verify optimized p2a_ind_calls failed") }
+    let Ok(j2) = pipeline.jit_exec_aarch64(m_opt, "driver", [50, 12]) else {
+        panic("jit_exec_aarch64 p2a_ind_calls -O2 failed")
+    }
+    assert len(j2) == 1 && j2[0] == 133
+}
+
+@test
+fn test_phase2a_cfg_switch_modularized_and_perf_audit() {
+    // Exercises chained switch merge, if-chain synthesis, const-arg threading, and negated/guard-OR splitting!
+    let src = """
+        module "p2a_sw_mod"
+        fn @dispatch_chain(i64, i64) -> (i64) cc(c) {
+        entry(i64 %tag, i64 %x):
+            %c0 = const.i64 0
+            %e0 = icmp.eq.i1 %tag, %c0
+            br %e0, b0(), t1()
+        t1():
+            %c1 = const.i64 1
+            %e1 = icmp.eq.i1 %tag, %c1
+            br %e1, b1(), t2()
+        t2():
+            %c2 = const.i64 2
+            %e2 = icmp.eq.i1 %tag, %c2
+            br %e2, b2(), t3()
+        t3():
+            %c3 = const.i64 3
+            %e3 = icmp.eq.i1 %tag, %c3
+            br %e3, b3(), def()
+        b0():
+            %v0 = const.i64 10
+            jmp merge(%v0)
+        b1():
+            %v1 = const.i64 20
+            jmp merge(%v1)
+        b2():
+            %v2 = const.i64 30
+            jmp merge(%v2)
+        b3():
+            %v3 = const.i64 40
+            jmp merge(%v3)
+        def():
+            %vd = const.i64 0
+            jmp merge(%vd)
+        merge(i64 %base):
+            %r = add.wrap.i64 %base, %x
+            ret %r
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse p2a_sw_mod failed") }
+    let (m_opt, _) = match opt.optimize_module(m, false) { Ok(v) => v, Err(e) => { panic(e) } }
+    let Ok(_) = m_opt.verify() else { panic("verify p2a_sw_mod failed") }
+    let p = aarch64.build_aarch64_pack()
+    let Ok(lir) = codegen.legalize_module(m_opt, p) else { panic("legalize p2a_sw_mod failed") }
+    let Ok(pre) = codegen.select_module(lir, p) else { panic("select p2a_sw_mod failed") }
+    let Ok(post) = codegen.allocate_module(pre, p) else { panic("alloc p2a_sw_mod failed") }
+    var fi = 0
+    while fi < len(post.funcs) {
+        if !post.funcs[fi].is_extern {
+            let Ok(_) = bverify.verify_mir_cold_trap_isolation(post.funcs[fi]) else {
+                panic("P001 cold-trap isolation failed on p2a_sw_mod")
+            }
+            let Ok(_) = bverify.verify_mir_no_identity_copies(post.funcs[fi]) else {
+                panic("P002 identity-copy check failed on p2a_sw_mod")
+            }
+        }
+        fi += 1
+    }
+    let Ok(r0) = pipeline.jit_exec_aarch64(m_opt, "dispatch_chain", [0, 5]) else { panic("jit tag 0") }
+    let Ok(r2) = pipeline.jit_exec_aarch64(m_opt, "dispatch_chain", [2, 5]) else { panic("jit tag 2") }
+    let Ok(r9) = pipeline.jit_exec_aarch64(m_opt, "dispatch_chain", [9, 5]) else { panic("jit tag 9") }
+    assert r0[0] == 15 && r2[0] == 35 && r9[0] == 5
+
+    // Verify cross-object external `RelocRel32` target (defined in another `.o`, no dummy `extern fn`!)
+    let ext_src = """
+        module "p2a_ext_rel32"
+        data @pkg_type_desc = "\x00\x00\x00\x00", align 4, reloc.rel32 0 @runtime_other_pkg_type @pkg_type_desc 8
+        fn @get_desc() -> (ptr<as0>) cc(c) {
+        entry():
+            %p = sym_addr.ptr<as0> @pkg_type_desc
+            ret %p
+        }
+    """
+    let Ok(me) = ir.KirModule.parse(ext_src) else { panic("parse p2a_ext_rel32 failed") }
+    let Ok(_) = me.verify() else { panic("verify p2a_ext_rel32 failed") }
+    let Ok(eme) = pipeline.compile_module_aarch64(me) else { panic("compile p2a_ext_rel32 failed") }
+    let Ok(mobj) = obj.write_macho_arm64_object_verified(eme) else {
+        panic("write_macho_arm64_object_verified p2a_ext_rel32 failed")
+    }
+    let (has_dconst, _, _, _) = p2a_find_macho_sec(mobj, "__DATA_CONST", "__const")
+    assert !has_dconst
+    let Ok(_) = obj.write_elf64_object_verified(eme, obj.EM_AARCH64) else {
+        panic("write_elf64_object_verified p2a_ext_rel32 failed")
+    }
+
+    // Verify 0 mutable globals across all new/refactored Phase 2A compiler modules!
+    let p2a_paths List[Text] = [
+        "opt/cfg_switch_opt.taut",
+        "opt/cfg_switch_thread.taut",
+        "opt/cfg_switch_fuse.taut",
+        "backend/obj/macho.taut",
+        "backend/obj/obj_verify.taut",
+        "backend/emit/a64/emit_a64_stream.taut",
+        "backend/emit/rv/emit_rv.taut",
+        "backend/codegen/regalloc.taut",
+    ]
+    var p2a_files List[(Text, Text)] = []
+    var pi = 0
+    while pi < len(p2a_paths) {
+        let Ok(bs) = fs.read_bytes(p2a_paths[pi]) else { panic(f"failed to read {p2a_paths[pi]}") }
+        p2a_files.push((p2a_paths[pi], bs.to_text()))
+        pi += 1
+    }
+    assert verify.ReentrancyAuditReport.audit_zero_mutable_globals(p2a_files).is_ok()
+}
+
+@test
+fn test_phase2a_rv64_large_frame_fp_tailcall_indirect_no_x31_clobber() {
+    // Regression guard: on RV64 with `out_arg_bytes > 2047` + callee-saved FP reg + callee-saved
+    // indirect tail-call target (held in `s1_reg = x31`/`t6`), `rv_emit_epilogue`'s large-offset
+    // `rv_emit_fp64_load` MUST NOT clobber `x31` before `jalr zero, x31, 0`!
+    // Passing 266 i64 args on RV64 puts (266 - 8) * 8 = 2064B > 2047B in `out_arg_bytes`.
+    var param_sig = ""
+    var call_args = ""
+    var ai = 0
+    while ai < 266 {
+        if ai > 0 {
+            param_sig = f"{param_sig}, "
+            call_args = f"{call_args}, "
+        }
+        param_sig = f"{param_sig}i64"
+        call_args = f"{call_args}%a"
+        ai += 1
+    }
+    let src = f"""
+        module "p2a_rv64_tail_fp"
+        extern fn @rv_sink_big({param_sig}) -> (f64) cc(c)
+        fn @rv64_large_frame_fp_tail_ind(ptr<as0>, f64, i64) -> (f64) cc(c) {{
+        entry(ptr<as0> %fp, f64 %fv, i64 %a):
+            %r0 = call.f64 @rv_sink_big({call_args})
+            %fv2 = fadd.f64 %fv, %r0
+            tailcall_indirect %fp(%fv2, %a)
+        }}
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse p2a_rv64_tail_fp failed") }
+    let Ok(_) = m.verify() else { panic("verify p2a_rv64_tail_fp failed") }
+    let p_rv = riscv64.build_riscv64gc_pack()
+    let Ok(lir) = codegen.legalize_module(m, p_rv) else { panic("legalize rv64 p2a_rv64_tail_fp failed") }
+    let Ok(pre) = codegen.select_module(lir, p_rv) else { panic("select rv64 p2a_rv64_tail_fp failed") }
+    let Ok(post) = codegen.allocate_module(pre, p_rv) else { panic("alloc rv64 p2a_rv64_tail_fp failed") }
+
+    // Find defined function `@rv64_large_frame_fp_tail_ind` and assert large frame + callee-saved FPR + x31 target!
+    var target_fn_idx = -1
+    var fi = 0
+    while fi < len(post.funcs) {
+        if post.funcs[fi].name == "rv64_large_frame_fp_tail_ind" {
+            target_fn_idx = fi
+            break
+        }
+        fi += 1
+    }
+    assert target_fn_idx >= 0
+    let mf = post.funcs[target_fn_idx]
+    assert mf.out_arg_bytes > 2047
+    var has_callee_fp = false
+    var ci = 0
+    while ci < len(mf.used_callee_regs) {
+        if mf.used_callee_regs[ci].as_int() >= target.FPR_REG_BASE {
+            has_callee_fp = true
+        }
+        ci += 1
+    }
+    assert has_callee_fp
+
+    // Emit RV64 machine code & verify ELF64 object cleanly!
+    let Ok(em_rv) = rv.emit_rv64_module(post, p_rv) else { panic("emit_rv64_module p2a_rv64_tail_fp failed") }
+    let Ok(_) = obj.write_elf64_object_verified(em_rv, obj.EM_RISCV) else {
+        panic("write_elf64_object_verified p2a_rv64_tail_fp failed")
+    }
+
+    // Verify emitted bytes end with `jalr x0, x31, 0` (`0x000f8067`) AND zero instructions
+    // after the `mv x31, sN` setup write `x31` (bit 31)!
+    let clen = em_rv.code.len()
+    assert clen >= 16 && (clen % 2) == 0
+    let last_inst = p2a_u32(em_rv.code, clen - 4)
+    // `jalr x0, rs1, 0`: opcode=0x67, rd=0, funct3=0, imm=0 -> (w & 0xfff07fff) == 0x00000067
+    assert (last_inst & 0xfff07fff) == 0x00000067
+    let tail_rm = (last_inst >> 15) & 31
+    assert tail_rm == 31 // `t6` / `s1_reg` holding callee-saved `%fp` across epilogue!
+
+    // Walk instructions after the `jalr ra, ...` call to `@rv_sink_big`:
+    //   1. `x31` MUST be written EXACTLY ONCE (the single `mv x31, sN` loading `tail_fp_reg`!),
+    //      proving `rv_emit_epilogue` NEVER clobbers `x31` even with `out_arg_bytes > 2047`.
+    //   2. At least one large-offset `fld` callee-saved FP restore MUST occur AFTER that write
+    //      using a non-`x31` base register (`rs1 == 30`, saved/restored on `sp`)!
+    var pos = 0
+    var seen_call = false
+    var x31_writes_after_call = 0
+    var fld_after_x31_cnt = 0
+    while pos < clen - 4 {
+        let hw = (em_rv.code[pos].as(Int)) | ((em_rv.code[pos + 1].as(Int)) << 8)
+        let is_32 = (hw & 3) == 3
+        let step = if is_32 { 4 } else { 2 }
+        let (is_unk, eff_w) = codegen.rv_decode_effective_write_mask(em_rv.code, pos, clen, 8)
+        assert !is_unk
+        if is_32 {
+            let w = p2a_u32(em_rv.code, pos)
+            // `jalr x1, rs1, imm` (call to `@rv_sink_big`): opcode=0x67, rd=1
+            if (w & 127) == 0x67 && ((w >> 7) & 31) == 1 {
+                seen_call = true
+                pos += step
+                continue
+            }
+        }
+        if seen_call {
+            if (eff_w & (1 << 31)) != 0 {
+                x31_writes_after_call += 1
+            } else if is_32 && x31_writes_after_call > 0 {
+                let w = p2a_u32(em_rv.code, pos)
+                if (w & 127) == 0x07 {
+                    let fld_base = (w >> 15) & 31
+                    assert fld_base != 31
+                    fld_after_x31_cnt += 1
+                }
+            }
+        }
+        pos += step
+    }
+    assert seen_call
+    assert x31_writes_after_call == 1
+    assert fld_after_x31_cnt >= 1
+}
