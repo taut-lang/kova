@@ -1,382 +1,6 @@
-// mod_asm/parse_plan9_ext.taut — Extended Plan 9 Syntax Helpers (`D-68` Phase 2a)
-// 100% Go-runtime-agnostic syntactic parser covering the full Plan 9 operand, symbol,
-// qualifier, and directive grammar across `x86_64`, `aarch64`, `riscv64`, `arm32`, `wasm`, and `x86_32`.
-
-import ir
-import backend.mir
-
-// Seed standard Plan 9 symbolic flag constants into `m.equ_keys`/`m.equ_vals` (purely numeric values)
-pub pure fn p9_seed_textflag_equs(inout m AsmModule) {
-    m.set_equ("NOPROF", 1)
-    m.set_equ("DUPOK", 2)
-    m.set_equ("NOSPLIT", 4)
-    m.set_equ("RODATA", 8)
-    m.set_equ("NOPTR", 16)
-    m.set_equ("WRAPPER", 32)
-    m.set_equ("NEEDCTXT", 64)
-    m.set_equ("LOCAL", 128)
-    m.set_equ("REFLECTMETHOD", 256)
-    m.set_equ("TLSBSS", 256)
-    m.set_equ("NOFRAME", 512)
-    m.set_equ("TOPFRAME", 2048)
-    m.set_equ("ABIWRAPPER", 4096)
-}
-
-// Split a Plan 9 source line on unquoted `;` statement separators
-pub pure fn p9_split_stmts(line Text) List[Text] {
-    let b = line.to_bytes()
-    let n = b.len()
-    var out List[Text] = []
-    var in_str = false
-    var in_chr = false
-    var start = 0
-    var i = 0
-    while i < n {
-        let c = b[i].as(Int)
-        if in_str {
-            if c == 92 && i + 1 < n {
-                i += 2
-                continue
-            }
-            if c == 34 { in_str = false }
-            i += 1
-        } else if in_chr {
-            if c == 92 && i + 1 < n {
-                i += 2
-                continue
-            }
-            if c == 39 { in_chr = false }
-            i += 1
-        } else {
-            if c == 34 { in_str = true }
-            else if c == 39 { in_chr = true }
-            else if c == 59 { // ';'
-                let part = asm_trim(if i > start { b[start..i].to_text() } else { "" })
-                if part.len() > 0 { out.push(part) }
-                start = i + 1
-            }
-            i += 1
-        }
-    }
-    let tail = asm_trim(if n > start { b[start..n].to_text() } else { "" })
-    if tail.len() > 0 { out.push(tail) }
-    out
-}
-
-pure fn p9_is_utf8_ident_byte(c Int) Bool {
-    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c >= 128
-}
-
-// Peel leading labels `lbl:` from a Plan 9 statement (never misclassifying register pairs like `R11:AX`)
-pub pure fn p9_peel_labels(stmt Text) (List[Text], Text) {
-    var labels List[Text] = []
-    var rest = asm_trim(stmt)
-    while true {
-        let b = rest.to_bytes()
-        let n = b.len()
-        if n == 0 { break }
-        var i = 0
-        while i < n && p9_is_utf8_ident_byte(b[i].as(Int)) { i += 1 }
-        if i > 0 && i < n && (b[i].as(Int)) == 58 { // ':'
-            if i + 1 == n || asm_is_space(b[i + 1].as(Int)) {
-                labels.push(b[0..i].to_text())
-                rest = if i + 1 < n { asm_trim(b[(i + 1)..n].to_text()) } else { "" }
-                continue
-            }
-        }
-        break
-    }
-    (labels, rest)
-}
-
-// Strip leading UTF-8 middle dot `·` (`0xC2 0xB7`) or `""·` to form canonical object symbol name
-pub pure fn p9_clean_sym_name(raw Text) Text {
-    var s = asm_trim(raw)
-    if s.starts_with("\"\"") {
-        s = s.to_bytes()[2..s.len()].to_text()
-    }
-    let b = s.to_bytes()
-    if b.len() >= 2 && (b[0].as(Int)) == 0xc2 && (b[1].as(Int)) == 0xb7 {
-        s = b[2..b.len()].to_text()
-    }
-    s
-}
-
-// Parse Plan 9 symbol head before `(SB)`/`(FP)`/`(SP)`:
-// Handles `·Foo`, `pkg∕sub·Foo`, `sym<>`, `sym<ABIInternal>`, `name+8`, `local-16`, `""·Bar<>+4`, or bare `16`.
-// Returns `(raw_sym, clean_sym, is_local, abi_tag, offset)`.
-pub pure fn p9_parse_sym_head_opts(
-    head Text,
-    equ_keys List[Text],
-    equ_vals List[Int],
-    undef_zero Bool
-) (Text, Text, Bool, Text, Int) {
-    var s = asm_trim(head)
-    if s.len() == 0 {
-        return ("", "", false, "", 0)
-    }
-
-    // If starts with digit, `+`, `-`, `(`, `~`, `^` -> pure offset expression (no symbol name)
-    let b0 = s.to_bytes()[0].as(Int)
-    if asm_is_digit(b0) || b0 == 43 || b0 == 45 || b0 == 40 || b0 == 126 || b0 == 94 {
-        match eval_asm_expr_opts(s, equ_keys, equ_vals, [], [], undef_zero) {
-            Ok(v) => return ("", "", false, "", v)
-            Err(_) => {}
-        }
-    }
-
-    var is_local = false
-    var abi_tag = ""
-    var off = 0
-
-    // Strip optional trailing `<ABIInternal>` / `<ABI0>` / `<>` before checking `+off`/`-off`
-    var changed = true
-    while changed {
-        changed = false
-        if s.ends_with("<>") {
-            is_local = true
-            s = asm_trim(s.to_bytes()[0..(s.len() - 2)].to_text())
-            changed = true
-        } else if s.ends_with("<ABIInternal>") {
-            abi_tag = "ABIInternal"
-            s = asm_trim(s.to_bytes()[0..(s.len() - 13)].to_text())
-            changed = true
-        } else if s.ends_with("<ABI0>") {
-            abi_tag = "ABI0"
-            s = asm_trim(s.to_bytes()[0..(s.len() - 6)].to_text())
-            changed = true
-        }
-    }
-
-    // Find top-level `+` or `-` (outside `""` and `<>`) splitting `sym` and `off_expr`
-    let sb = s.to_bytes()
-    let sn = sb.len()
-    var in_q = false
-    var angle = 0
-    var split_pos = -1
-    var k = 0
-    while k < sn {
-        let c = sb[k].as(Int)
-        if c == 34 { in_q = !in_q }
-        else if !in_q {
-            if c == 60 { angle += 1 }
-            else if c == 62 { if angle > 0 { angle -= 1 } }
-            else if (c == 43 || c == 45) && angle == 0 && k > 0 {
-                split_pos = k
-                break
-            }
-        }
-        k += 1
-    }
-    if split_pos > 0 {
-        let off_s = asm_trim(sb[split_pos..sn].to_text())
-        match eval_asm_expr_opts(off_s, equ_keys, equ_vals, [], [], undef_zero) {
-            Ok(v) => {
-                off = v
-                s = asm_trim(sb[0..split_pos].to_text())
-            }
-            Err(_) => {}
-        }
-    }
-
-    // Also strip `<>` / `<ABI*>` if they preceded `+off` (e.g. `·foo<>+8(SB)`)
-    changed = true
-    while changed {
-        changed = false
-        if s.ends_with("<>") {
-            is_local = true
-            s = asm_trim(s.to_bytes()[0..(s.len() - 2)].to_text())
-            changed = true
-        } else if s.ends_with("<ABIInternal>") {
-            abi_tag = "ABIInternal"
-            s = asm_trim(s.to_bytes()[0..(s.len() - 13)].to_text())
-            changed = true
-        } else if s.ends_with("<ABI0>") {
-            abi_tag = "ABI0"
-            s = asm_trim(s.to_bytes()[0..(s.len() - 6)].to_text())
-            changed = true
-        }
-    }
-
-    // Bare constant identifier (e.g. `MY_OFF(SP)` where `MY_OFF` is in `equ_keys`)
-    if !is_local && abi_tag.len() == 0 && split_pos < 0 {
-        var ei = 0
-        while ei < len(equ_keys) {
-            if equ_keys[ei] == s {
-                return ("", "", false, "", equ_vals[ei])
-            }
-            ei += 1
-        }
-    }
-
-    (s, p9_clean_sym_name(s), is_local, abi_tag, off)
-}
-
-pub pure fn p9_parse_sym_head(
-    head Text,
-    equ_keys List[Text],
-    equ_vals List[Int]
-) (Text, Text, Bool, Text, Int) {
-    p9_parse_sym_head_opts(head, equ_keys, equ_vals, false)
-}
-
-// Parse Plan 9 `TEXT` frame specification `$frame` or `$frame-args` -> `(frame_size, arg_size)` (`arg_size = -1` if absent)
-pub pure fn p9_parse_frame_args_opts(
-    raw Text,
-    equ_keys List[Text],
-    equ_vals List[Int],
-    undef_zero Bool
-) Result[(Int, Int), Text] {
-    var s = asm_trim(raw)
-    if s.starts_with("$") {
-        s = asm_trim(s.to_bytes()[1..s.len()].to_text())
-    }
-    let b = s.to_bytes()
-    let n = b.len()
-    var paren = 0
-    var dash = -1
-    var i = 0
-    while i < n {
-        let c = b[i].as(Int)
-        if c == 40 { paren += 1 }
-        else if c == 41 { if paren > 0 { paren -= 1 } }
-        else if c == 45 && paren == 0 && i > 0 {
-            dash = i
-            break
-        }
-        i += 1
-    }
-    if dash > 0 {
-        let fs = eval_asm_expr_opts(asm_trim(b[0..dash].to_text()), equ_keys, equ_vals, [], [], undef_zero)?
-        let ags = eval_asm_expr_opts(asm_trim(b[(dash + 1)..n].to_text()), equ_keys, equ_vals, [], [], undef_zero)?
-        return Ok((fs, ags))
-    }
-    let fs = eval_asm_expr_opts(s, equ_keys, equ_vals, [], [], undef_zero)?
-    Ok((fs, -1))
-}
-
-pub pure fn p9_parse_frame_args(
-    raw Text,
-    equ_keys List[Text],
-    equ_vals List[Int]
-) Result[(Int, Int), Text] {
-    p9_parse_frame_args_opts(raw, equ_keys, equ_vals, false)
-}
-
-pure fn p9_is_float_literal(raw Text) Bool {
-    var s = asm_trim(raw)
-    if s.starts_with("(") && s.ends_with(")") && s.len() >= 3 {
-        s = asm_trim(s.to_bytes()[1..(s.len() - 1)].to_text())
-    }
-    let b = s.to_bytes()
-    let n = b.len()
-    if n == 0 { return false }
-    var i = 0
-    if (b[0].as(Int)) == 43 || (b[0].as(Int)) == 45 { i = 1 }
-    if i >= n { return false }
-    if i + 1 < n && (b[i].as(Int)) == 48 && ((b[i + 1].as(Int)) == 120 || (b[i + 1].as(Int)) == 88) {
-        return false
-    }
-    var has_dot = false
-    var has_digit = false
-    var has_exp = false
-    while i < n {
-        let c = b[i].as(Int)
-        if asm_is_digit(c) {
-            has_digit = true
-            i += 1
-        } else if c == 46 && !has_dot && !has_exp {
-            has_dot = true
-            i += 1
-        } else if (c == 101 || c == 69) && has_digit && !has_exp {
-            has_exp = true
-            i += 1
-            if i < n && ((b[i].as(Int)) == 43 || (b[i].as(Int)) == 45) { i += 1 }
-        } else {
-            return false
-        }
-    }
-    has_digit && (has_dot || has_exp)
-}
-
-// Match shift operator `<<`, `>>`, `->`, `@>` at `pos`
-pure fn p9_match_shift_at(b Bytes, pos Int) Text {
-    if pos + 1 >= b.len() { return "" }
-    let c0 = b[pos].as(Int)
-    let c1 = b[pos + 1].as(Int)
-    if c0 == 60 && c1 == 60 { return "<<" }
-    if c0 == 62 && c1 == 62 { return ">>" }
-    if c0 == 45 && c1 == 62 { return "->" }
-    if c0 == 64 && c1 == 62 { return "@>" }
-    ""
-}
-
-// Parse ARM64/SVE vector operand `V0.B16`, `V1.D[0]`, `Z0.D`, `P0.D`, `P0/M`, `P0/Z`
-// Returns `(ok, reg_num, raw_reg, arrangement_or_pred, lane)`
-pure fn p9_parse_vec_item(raw Text, arch AsmArch) (Bool, Int, Text, Text, Int) {
-    let s = asm_trim(raw)
-    let b = s.to_bytes()
-    let n = b.len()
-    if n < 3 { return (false, -1, "", "", -1) }
-    // SVE predicate qualifier `P0/M` or `P0/Z`
-    if arch == AsmArch.AArch64 {
-        var slash = -1
-        var i = 0
-        while i < n {
-            if (b[i].as(Int)) == 47 {
-                slash = i
-                break
-            }
-            i += 1
-        }
-        if slash > 0 && slash + 1 < n {
-            let lhs = asm_trim(b[0..slash].to_text())
-            let rhs = asm_to_upper(asm_trim(b[(slash + 1)..n].to_text()))
-            if rhs == "M" || rhs == "Z" {
-                let (ok, r, bank, _) = parse_plan9_a64_reg(lhs, 8)
-                if ok && bank == REG_BANK_VEC {
-                    return (true, r, asm_to_upper(lhs), f"/{rhs}", -1)
-                }
-            }
-        }
-    }
-    var dot = -1
-    var i = 0
-    while i < n {
-        if (b[i].as(Int)) == 46 {
-            dot = i
-            break
-        }
-        i += 1
-    }
-    if dot <= 0 || dot + 1 >= n { return (false, -1, "", "", -1) }
-    let base = asm_trim(b[0..dot].to_text())
-    let tail = asm_trim(b[(dot + 1)..n].to_text())
-    let (ok, r, bank, _) = parse_plan9_reg_for_arch(base, arch, 16)
-    if !ok || (bank != REG_BANK_VEC && bank != REG_BANK_FP) {
-        return (false, -1, "", "", -1)
-    }
-    // Check optional `[lane]` index e.g. `V0.D[1]`
-    let tb = tail.to_bytes()
-    var lb = -1
-    var j = 0
-    while j < tb.len() {
-        if (tb[j].as(Int)) == 91 {
-            lb = j
-            break
-        }
-        j += 1
-    }
-    if lb > 0 && tail.ends_with("]") {
-        let arr = asm_to_upper(tb[0..lb].to_text())
-        let lane_s = asm_trim(tb[(lb + 1)..(tb.len() - 1)].to_text())
-        match eval_asm_expr(lane_s, [], [], [], []) {
-            Ok(ln) => return (true, r, asm_to_upper(base), arr, ln)
-            Err(_) => return (false, -1, "", "", -1)
-        }
-    }
-    (true, r, asm_to_upper(base), asm_to_upper(tail), -1)
-}
+// asm_parse/parse_plan9_ops.taut — Extended Plan 9 Operand & Writeback Parsers (`D-68` Phase 2a)
+// 100% Go-runtime-agnostic syntactic operand parser covering all 19 Plan 9 operand forms across
+// `x86_64`, `aarch64`, `riscv64`, `arm32`, `wasm`, and `x86_32`.
 
 // Parse shifted or extended register: `R1<<3`, `R1>>2`, `R1->2`, `R1@>2`, `R2@>(32-7)`, `R0@>R1`, `R1.UXTB<<1`, `R1.SXTW`
 pure fn p9_try_parse_reg_shift(
@@ -417,9 +41,7 @@ pure fn p9_try_parse_reg_shift(
                 k += 1
             }
             let ext_s = asm_to_upper(if sh_pos > 0 { rb[0..sh_pos].to_text() } else { rest })
-            if ext_s == "UXTB" || ext_s == "UXTH" || ext_s == "UXTW" || ext_s == "UXTX"
-                || ext_s == "SXTB" || ext_s == "SXTH" || ext_s == "SXTW" || ext_s == "SXTX"
-            {
+            if ext_s.match("UXTB" | "UXTH" | "UXTW" | "UXTX" | "SXTB" | "SXTH" | "SXTW" | "SXTX") {
                 var amt = 0
                 if sh_pos > 0 && sh_pos + 2 < rb.len() {
                     let amt_s = asm_trim(rb[(sh_pos + 2)..rb.len()].to_text())
@@ -430,7 +52,7 @@ pure fn p9_try_parse_reg_shift(
                 }
                 var op = AsmOperand.none()
                 op.kind = AsmOpKind.RegShift
-                op.reg = mir.PhysReg.from_int(r)
+                op.reg = AsmRegId.from_int(r)
                 op.reg_bank = bank
                 op.width = w
                 op.raw_reg = rpart
@@ -462,7 +84,7 @@ pure fn p9_try_parse_reg_shift(
 
     var op = AsmOperand.none()
     op.kind = AsmOpKind.RegShift
-    op.reg = mir.PhysReg.from_int(r)
+    op.reg = AsmRegId.from_int(r)
     op.reg_bank = bank
     op.width = w
     op.raw_reg = rpart
@@ -470,7 +92,7 @@ pure fn p9_try_parse_reg_shift(
     // Shift amount can be a register (`R0@>R1`, `R1<<R2`) or constant expression (`R1<<3`, `R2@>(32-7)`)
     let (ok_sr, sr, _, _) = parse_plan9_reg_for_arch(rhs, arch, op_w)
     if ok_sr {
-        op.index_reg = mir.PhysReg.from_int(sr)
+        op.index_reg = AsmRegId.from_int(sr)
         op.raw_reg2 = rhs
         op.imm_val = -1
         return (true, op)
@@ -507,7 +129,7 @@ pure fn p9_parse_bracket_list(inner Text, arch AsmArch) Result[AsmOperand, Text]
         }
         var op = AsmOperand.none()
         op.kind = AsmOpKind.VecList
-        op.reg = if first_r >= 0 { mir.PhysReg.from_int(first_r) } else { mir.NO_PREG }
+        op.reg = if first_r >= 0 { AsmRegId.from_int(first_r) } else { NO_ASM_REG }
         op.reg_bank = REG_BANK_VEC
         op.vec_regs = vregs
         op.vec_arrs = varrs
@@ -592,7 +214,7 @@ pure fn p9_parse_idx_group(
     equ_keys List[Text],
     equ_vals List[Int],
     undef_zero Bool
-) Result[(mir.PhysReg, Text, Int, Text), Text] {
+) Result[(AsmRegId, Text, Int, Text), Text] {
     if idx_grp.contains("*") {
         let ib = idx_grp.to_bytes()
         var star = 0
@@ -602,7 +224,7 @@ pure fn p9_parse_idx_group(
         let (oki, ir, _, _) = parse_plan9_reg_for_arch(isym, arch, 8)
         if !oki { return Err(f"invalid Plan 9 index register `{isym}` in `({idx_grp})`") }
         let sc = eval_asm_expr_opts(scs, equ_keys, equ_vals, [], [], undef_zero)?
-        return Ok((mir.PhysReg.from_int(ir), isym, sc, ""))
+        return Ok((AsmRegId.from_int(ir), isym, sc, ""))
     }
     let (ok_sh, sh_op) = p9_try_parse_reg_shift(idx_grp, arch, op_w, equ_keys, equ_vals, undef_zero)
     if ok_sh {
@@ -610,7 +232,7 @@ pure fn p9_parse_idx_group(
     }
     let (oki, ir, _, _) = parse_plan9_reg_for_arch(idx_grp, arch, 8)
     if !oki { return Err(f"invalid Plan 9 index `{idx_grp}`") }
-    Ok((mir.PhysReg.from_int(ir), idx_grp, 1, ""))
+    Ok((AsmRegId.from_int(ir), idx_grp, 1, ""))
 }
 
 // Parse general memory / TLS / indexed-symbol operand using balanced right-to-left paren matching:
@@ -670,7 +292,7 @@ pure fn p9_parse_mem_operand(
                 } else { 0 }
                 var op = AsmOperand.none()
                 op.kind = AsmOpKind.TlsMem
-                op.reg = if ok_b1 { mir.PhysReg.from_int(br1) } else { mir.NO_PREG }
+                op.reg = if ok_b1 { AsmRegId.from_int(br1) } else { NO_ASM_REG }
                 op.raw_reg = tls_seg
                 op.raw_reg2 = grp1
                 op.imm_val = disp
@@ -694,7 +316,7 @@ pure fn p9_parse_mem_operand(
                 }
             }
             var op = AsmOperand.mem(
-                if ok_b1 { mir.PhysReg.from_int(br1) } else { mir.NO_PREG },
+                if ok_b1 { AsmRegId.from_int(br1) } else { NO_ASM_REG },
                 bbank1,
                 op_w,
                 m_idx,
@@ -730,7 +352,7 @@ pure fn p9_parse_mem_operand(
     let (ok_b, br, bbank, _) = parse_plan9_reg_for_arch(grp2, arch, 8)
     if ok_b {
         var m_imm = 0
-        var m_idx = mir.NO_PREG
+        var m_idx = NO_ASM_REG
         var m_idx_raw = ""
         var m_sc = 1
         var m_shift_op = ""
@@ -749,7 +371,7 @@ pure fn p9_parse_mem_operand(
             }
         }
         var op = AsmOperand.mem(
-            mir.PhysReg.from_int(br),
+            AsmRegId.from_int(br),
             bbank,
             op_w,
             m_idx,
@@ -771,7 +393,7 @@ pure fn p9_parse_mem_operand(
             eval_asm_expr_opts(disp_s, equ_keys, equ_vals, [], [], undef_zero)?
         } else { 0 }
         var op = AsmOperand.mem(
-            mir.NO_PREG,
+            NO_ASM_REG,
             REG_BANK_GPR,
             op_w,
             m_idx,
@@ -880,10 +502,10 @@ pub pure fn parse_p9_ext_operand_opts(
             if ok1 && ok2 {
                 var op = AsmOperand.none()
                 op.kind = AsmOpKind.RegPair
-                op.reg = mir.PhysReg.from_int(r1)
+                op.reg = AsmRegId.from_int(r1)
                 op.reg_bank = b1
                 op.width = w1
-                op.index_reg = mir.PhysReg.from_int(r2)
+                op.index_reg = AsmRegId.from_int(r2)
                 op.raw_reg = r1s
                 op.raw_reg2 = r2s
                 return Ok(op)
@@ -929,7 +551,7 @@ pub pure fn parse_p9_ext_operand_opts(
             let (_, spr, spb, _) = parse_plan9_reg_for_arch("SP", arch, 8)
             var op = AsmOperand.none()
             op.kind = AsmOpKind.SpSlot
-            op.reg = mir.PhysReg.from_int(spr)
+            op.reg = AsmRegId.from_int(spr)
             op.reg_bank = spb
             op.width = op_w
             op.raw_reg = "SP"
@@ -978,10 +600,10 @@ pub pure fn parse_p9_ext_operand_opts(
             if ok1 && ok2 {
                 var op = AsmOperand.none()
                 op.kind = AsmOpKind.RegPair
-                op.reg = mir.PhysReg.from_int(r1)
+                op.reg = AsmRegId.from_int(r1)
                 op.reg_bank = b1
                 op.width = w1
-                op.index_reg = mir.PhysReg.from_int(r2)
+                op.index_reg = AsmRegId.from_int(r2)
                 op.raw_reg = lreg
                 op.raw_reg2 = rreg
                 return Ok(op)

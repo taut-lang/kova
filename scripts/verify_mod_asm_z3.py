@@ -3,7 +3,7 @@
 
 Directly parses live production encoder constants, bit-scattering field slices (`enc_s`/`enc_b`/`enc_j`),
 register-bank guards, lockability tables, two-pass branch return semantics, and immediate bounds from
-Kova's `.taut` sources (`mod_asm/{regs,emit_a64,emit_x64,emit_rv64,obj_bridge}.taut` and
+Kova's `.taut` sources (`asm_parse/regs.taut`, `mod_asm/{emit_a64,emit_x64,emit_rv64,obj_bridge}.taut`, and
 `target/{aarch64,x86_64,riscv32}/*.taut`), then symbolically proves in Z3 `QF_BV` against independent
 ISA specifications (ARMv8 ARM, Intel SDM, RISC-V ISA):
 
@@ -216,7 +216,7 @@ class ProdSpec:
 
 PROD_FILES: Tuple[str, ...] = (
     "mod_asm/emit_a64.taut",
-    "mod_asm/regs.taut",
+    "asm_parse/regs.taut",
     "mod_asm/emit_x64.taut",
     "mod_asm/emit_rv64.taut",
     "mod_asm/obj_bridge.taut",
@@ -549,7 +549,7 @@ def _parse_two_pass_fn_outcomes(body: str, lhs_var: str, rhs_var: str, fn_name: 
 def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
     """Parse real production encoder constants, bit-scattering slices, and guards directly from `.taut` text."""
     emit_a64 = sources["mod_asm/emit_a64.taut"]
-    regs_src = sources["mod_asm/regs.taut"]
+    regs_src = sources["asm_parse/regs.taut"]
     emit_x64 = sources["mod_asm/emit_x64.taut"]
     emit_rv64 = sources["mod_asm/emit_rv64.taut"]
     bridge_src = sources["mod_asm/obj_bridge.taut"]
@@ -565,11 +565,11 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
     fn_sh = _extract_fn_body(emit_a64, "a64_check_shift_bounds", "mod_asm/emit_a64.taut")
     fn_addsub_val = _extract_fn_body(emit_a64, "a64_validate_addsub_imm", "mod_asm/emit_a64.taut")
     fn_mov_w = _extract_fn_body(emit_a64, "a64_check_mov_imm_width", "mod_asm/emit_a64.taut")
-    fn_bank_zr = _extract_fn_body(regs_src, "a64_bank_is_gpr_or_zr", "mod_asm/regs.taut")
-    fn_bank_sp = _extract_fn_body(regs_src, "a64_bank_is_gpr_or_sp", "mod_asm/regs.taut")
-    fn_mov_banks = _extract_fn_body(regs_src, "a64_mov_reg_banks_valid", "mod_asm/regs.taut")
-    fn_addsub_banks = _extract_fn_body(regs_src, "a64_addsub_imm_banks_valid", "mod_asm/regs.taut")
-    fn_log_banks = _extract_fn_body(regs_src, "a64_logical_imm_banks_valid", "mod_asm/regs.taut")
+    fn_bank_zr = _extract_fn_body(regs_src, "a64_bank_is_gpr_or_zr", "asm_parse/regs.taut")
+    fn_bank_sp = _extract_fn_body(regs_src, "a64_bank_is_gpr_or_sp", "asm_parse/regs.taut")
+    fn_mov_banks = _extract_fn_body(regs_src, "a64_mov_reg_banks_valid", "asm_parse/regs.taut")
+    fn_addsub_banks = _extract_fn_body(regs_src, "a64_addsub_imm_banks_valid", "asm_parse/regs.taut")
+    fn_log_banks = _extract_fn_body(regs_src, "a64_logical_imm_banks_valid", "asm_parse/regs.taut")
 
     fn_svc = _extract_fn_body(tgt_a64, "enc_svc", "target/aarch64/aarch64.taut")
     fn_b = _extract_fn_body(tgt_a64, "enc_b", "target/aarch64/aarch64.taut")
@@ -806,7 +806,7 @@ def _emit_u_slice_fields(src_var: str, src_bits: int, umask: int, arms: Tuple[Bi
 
 
 # =========================================================================
-# 1. AArch64 (`mod_asm/emit_a64.taut`, `mod_asm/regs.taut`) Obligations
+# 1. AArch64 (`mod_asm/emit_a64.taut`, `asm_parse/regs.taut`) Obligations
 # =========================================================================
 
 def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
@@ -900,7 +900,7 @@ def build_a64_obligations(spec: ProdSpec) -> List[Tuple[str, str]]:
 (declare-const dst (_ BitVec 3))
 (declare-const src (_ BitVec 3))
 (declare-const set_flags (_ BitVec 1))
-; Production helper bodies parsed directly from `mod_asm/regs.taut`:
+; Production helper bodies parsed directly from `asm_parse/regs.taut`:
 (define-fun prod_is_gpr_or_zr ((b (_ BitVec 3))) Bool {_bank_set_smt(spec.a64_bank_gpr_or_zr, 'b')})
 (define-fun prod_is_gpr_or_sp ((b (_ BitVec 3))) Bool {_bank_set_smt(spec.a64_bank_gpr_or_sp, 'b')})
 ; Independent ARMv8 ISA bank specifications:
@@ -1733,9 +1733,9 @@ def build_source_mutation_controls(sources: Dict[str, str]) -> List[Tuple[str, s
         ("mut_src_a64_orn_opcode_to_orr", "mod_asm/emit_a64.taut", "0x2a200000", "0x2a000000", "a64_orn_mvn_shifted_roundtrip"),
         ("mut_src_a64_addsub_imm12_4097", "mod_asm/emit_a64.taut", "iv >= 0 && iv <= 4095", "iv >= 0 && iv <= 4097", "a64_addsub_imm_unrestricted_iff"),
         ("mut_src_a64_shift64_relax_64", "mod_asm/emit_a64.taut", "    if is64 { sh >= 0 && sh <= 63 }", "    if is64 { sh >= 0 && sh <= 64 }", "a64_shift_bounds_unrestricted_iff"),
-        ("mut_src_a64_addsub_banks_always_false", "mod_asm/regs.taut", "if is_flag { a64_bank_is_gpr_or_zr(dst_bank) } else { a64_bank_is_gpr_or_sp(dst_bank) }", "if is_flag { false } else { false }", "a64_reg_bank_separation"),
-        ("mut_src_a64_mov_banks_trailing_false", "mod_asm/regs.taut", "    true\n}\n\n// ARMv8 UAL `add`/`sub`", "    false\n}\n\n// ARMv8 UAL `add`/`sub`", "a64_reg_bank_separation"),
-        ("mut_src_a64_bank_helper_gpr_or_sp", "mod_asm/regs.taut", "bank == REG_BANK_GPR || bank == REG_BANK_SP", "bank == REG_BANK_GPR || bank == REG_BANK_ZR", "a64_reg_bank_separation"),
+        ("mut_src_a64_addsub_banks_always_false", "asm_parse/regs.taut", "if is_flag { a64_bank_is_gpr_or_zr(dst_bank) } else { a64_bank_is_gpr_or_sp(dst_bank) }", "if is_flag { false } else { false }", "a64_reg_bank_separation"),
+        ("mut_src_a64_mov_banks_trailing_false", "asm_parse/regs.taut", "    true\n}\n\n// ARMv8 UAL `add`/`sub`", "    false\n}\n\n// ARMv8 UAL `add`/`sub`", "a64_reg_bank_separation"),
+        ("mut_src_a64_bank_helper_gpr_or_sp", "asm_parse/regs.taut", "bank == REG_BANK_GPR || bank == REG_BANK_SP", "bank == REG_BANK_GPR || bank == REG_BANK_ZR", "a64_reg_bank_separation"),
         ("mut_src_a64_svc_uimm16_65536", "mod_asm/emit_a64.taut", "    v >= 0 && v <= 65535", "    v >= 0 && v <= 65536", "a64_svc_uimm16_unrestricted_iff"),
         ("mut_src_x64_sib_allow_rsp", "mod_asm/emit_x64.taut", "idx_reg == 4", "idx_reg == 99", "x64_rex_modrm_sib_unrestricted_iff"),
         ("mut_src_x64_imm_width_w4_relax", "mod_asm/emit_x64.taut", "v <= 4294967295", "v <= 4294967296", "x64_imm_width_and_shift8_unrestricted_iff"),
@@ -1805,13 +1805,13 @@ def verify_extractor_fail_closed_mutations(sources: Dict[str, str]) -> int:
         ),
         (
             "mut_src_a64_bank_helper_conjunction",
-            "mod_asm/regs.taut",
+            "asm_parse/regs.taut",
             "bank == REG_BANK_GPR || bank == REG_BANK_SP",
             "bank == REG_BANK_GPR && bank == REG_BANK_SP",
         ),
         (
             "mut_src_a64_mov_banks_extra_if",
-            "mod_asm/regs.taut",
+            "asm_parse/regs.taut",
             "    true\n}\n\n// ARMv8 UAL `add`/`sub`",
             "    if dst_bank == REG_BANK_GPR { return false }\n    true\n}\n\n// ARMv8 UAL `add`/`sub`",
         ),
