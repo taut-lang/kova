@@ -1,0 +1,1359 @@
+// backend/verify/cost_audit.taut — Phase 4.1 Read-Only Machine Cost & Optimality Auditor
+//
+// Zero parallel IR: operates directly on existing `ir.KirModule`/`KirFunc`, post-RA `mir.MirFunc`,
+// `mir.EmittedModule`, `CopyAuditSummary`, `LoopSpillSummary`, and `PreRaPressureReport`.
+// Strictly read-only observation: NEVER mutates IR/MIR, NEVER downgrades atomic/fence ops.
+
+import ir
+import target
+import backend.mir
+
+// Disjoint 5-category register-to-register `M_COPY` breakdown (`total == sum` invariant).
+pub record RegMoveBreakdown {
+    pub param    Int
+    pub call_arg Int
+    pub call_ret Int
+    pub fn_ret   Int
+    pub phi_body Int
+    pub total    Int
+}
+
+impl RegMoveBreakdown {
+    pub pure fn empty() RegMoveBreakdown {
+        RegMoveBreakdown { param = 0, call_arg = 0, call_ret = 0, fn_ret = 0, phi_body = 0, total = 0 }
+    }
+}
+
+// Per-callsite parallel-move graph audit: exact lower bound `L_par = m + c` vs emitted moves `U`.
+pub record CallsiteParMoveAudit {
+    pub block             Int
+    pub inst              Int
+    pub loop_depth        Int
+    pub callee            Text
+    pub non_trivial_edges Int // m
+    pub pure_cycles       Int // c
+    pub lower_bound       Int // L_par = m + c
+    pub emitted_moves     Int // U
+    pub excess_moves      Int // U - L_par
+}
+
+// Orthogonal per-function machine CostVector (Phase 4.0 §1.2).
+// Missing / unsupported target metrics use `-1` and serialize as JSON `null` (NEVER faked as 0!).
+pub record CostVector {
+    pub active_insns       Int // -1 if target lacks fixed/decoded insn boundary scan
+    pub nop_pad_insns      Int // -1 if unavailable
+    pub text_bytes         Int // -1 if unavailable
+    pub active_text_bytes  Int // -1 if unavailable
+    pub frame_bytes        Int
+    pub reg_moves          RegMoveBreakdown
+    pub stack_loads        Int // M_RELOAD + M_STACK_ARG_IN
+    pub stack_stores       Int // M_SPILL + M_STACK_ARG_OUT + M_BYVAL_COPY_OUT
+    pub loop_reloads       Int
+    pub loop_spills        Int
+    pub atomic_fence_ops   Int // strictly read-only observation!
+    pub critical_path_span Int // longest register-dependency chain across blocks (-1 if empty)
+}
+
+pub record FuncCostAudit {
+    pub fn_name                  Text
+    pub is_leaf                  Bool
+    pub mir_insts                Int
+    pub blocks                   Int
+    pub cost                     CostVector
+    pub callsites                List[CallsiteParMoveAudit]
+    pub par_move_lower_bound_sum Int
+    pub par_move_emitted_sum     Int
+    pub copy_summary             CopyAuditSummary
+    pub spill_summary            LoopSpillSummary
+    pub pre_ra                   PreRaPressureReport
+}
+
+pub record CcHistEntry {
+    pub param_idx Int
+    pub phys_reg  Int
+    pub weight    Int
+}
+
+// Strictly internal non-exported non-address-taken candidate for PR 2 calling-convention analysis.
+pub record InternalCcCandidate {
+    pub fn_name                 Text
+    pub param_count             Int
+    pub callsite_count          Int
+    pub total_weight            Int
+    pub histogram               List[CcHistEntry]
+    pub current_c_abi_moves     Int
+    pub col_max_lower_bound     Int
+    pub bipartite_lower_bound   Int
+    pub best_assign_moves       Int
+    pub potential_move_savings  Int
+    pub best_reg_assignment     List[Int32]
+    pub preserve_most_candidate Bool
+}
+
+// Pure parallel-move graph analyzer: computes `(m, c, m + c)` over a functional map
+// `dsts[i] <- srcs[i]` (unique destinations).
+//   - `m`: count of non-trivial edges (`dst != src`)
+//   - `c`: count of disjoint PURE cycles (cycle length >= 2 where no non-trivial edge outside
+//          the cycle reads any node in the cycle, i.e., `read_deg[v] == 1` for every `v` in cycle).
+pub pure fn analyze_parallel_move_graph(dsts List[Int32], srcs List[Int32]) (Int, Int, Int) {
+    let n = if len(dsts) < len(srcs) { len(dsts) } else { len(srcs) }
+    var src_of = List.filled(128, -1i32)
+    var read_deg = List.filled(128, 0i32)
+    var nt_dsts List[Int32] = []
+    var i = 0
+    while i < n {
+        let d = dsts[i].as(Int)
+        let s = srcs[i].as(Int)
+        if d >= 0 && d < 128 && s >= 0 && s < 128 && d != s {
+            if (src_of[d].as(Int)) < 0 {
+                src_of[d] = s.as!(Int32)
+                read_deg[s] = ((read_deg[s].as(Int)) + 1).as!(Int32)
+                nt_dsts.push(d.as!(Int32))
+            }
+        }
+        i += 1
+    }
+    let m = len(nt_dsts)
+    // state: 0=unvisited, 1=visiting, 2=done
+    var state = List.filled(128, 0i32)
+    var pure_cycles = 0
+    var k = 0
+    while k < m {
+        let start = nt_dsts[k].as(Int)
+        if (state[start].as(Int)) == 0 {
+            var path List[Int32] = []
+            var cur = start
+            while cur >= 0 && cur < 128 && (src_of[cur].as(Int)) >= 0 && (state[cur].as(Int)) == 0 {
+                state[cur] = 1i32
+                path.push(cur.as!(Int32))
+                cur = src_of[cur].as(Int)
+            }
+            if cur >= 0 && cur < 128 && (state[cur].as(Int)) == 1 {
+                // Found a cycle starting at `cur` in `path`
+                var idx = 0
+                while idx < len(path) && (path[idx].as(Int)) != cur {
+                    idx += 1
+                }
+                let cyc_len = len(path) - idx
+                if cyc_len >= 2 {
+                    var is_pure = true
+                    var j = idx
+                    while j < len(path) {
+                        let node = path[j].as(Int)
+                        if (read_deg[node].as(Int)) != 1 {
+                            is_pure = false
+                            break
+                        }
+                        j += 1
+                    }
+                    if is_pure {
+                        pure_cycles += 1
+                    }
+                }
+            }
+            var pi = 0
+            while pi < len(path) {
+                state[path[pi].as(Int)] = 2i32
+                pi += 1
+            }
+        }
+        k += 1
+    }
+    (m, pure_cycles, m + pure_cycles)
+}
+
+pure fn cost_weight_for_depth(depth Int) Int {
+    if depth <= 0 {
+        1
+    } else if depth == 1 {
+        10
+    } else if depth == 2 {
+        100
+    } else if depth == 3 {
+        1000
+    } else {
+        10000
+    }
+}
+
+pure fn cost_list_contains_reg(xs List[Int32], r Int, base Int) Bool {
+    var i = 0
+    while i < len(xs) {
+        if base + (xs[i].as(Int)) == r {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn cost_is_abi_arg_reg(p target.TargetPack, r Int) Bool {
+    if r >= target.FPR_REG_BASE {
+        cost_list_contains_reg(p.abi.fp_arg_regs, r, target.FPR_REG_BASE)
+    } else {
+        cost_list_contains_reg(p.abi.arg_regs, r, 0) || cost_list_contains_reg(p.abi.ctx_regs, r, 0)
+    }
+}
+
+pure fn cost_is_abi_ret_reg(p target.TargetPack, r Int) Bool {
+    if r >= target.FPR_REG_BASE {
+        cost_list_contains_reg(p.abi.fp_ret_regs, r, target.FPR_REG_BASE)
+    } else {
+        cost_list_contains_reg(p.abi.ret_regs, r, 0) || cost_list_contains_reg(p.abi.ctx_regs, r, 0)
+    }
+}
+
+pure fn cost_is_setup_op(op Int) Bool {
+    op == target.M_COPY || op == target.M_MOV_IMM || op == target.M_RELOAD
+        || op == target.M_SLOT_ADDR || op == target.M_SYM_ADDR
+        || op == mir.M_STACK_ARG_OUT || op == mir.M_BYVAL_COPY_OUT || op == target.M_NOP
+}
+
+pure fn cost_call_out_regs(
+    km ir.KirModule,
+    mod_funcs List[mir.MirFunc],
+    ins mir.MirInst,
+    p target.TargetPack
+) List[Int32] {
+    let op = ins.op.as(Int)
+    let n_args = ins.src0.as(Int)
+    let a0 = ins.aux0.as(Int)
+    let has_fp = (p.abi.fp_phys_reg_count.as(Int)) > 0
+    var out List[Int32] = []
+    if (op == target.M_CALL || op == target.M_INVOKE || op == target.M_TAILCALL)
+        && a0 >= 0 && a0 < len(mod_funcs) && a0 < len(km.funcs)
+    {
+        let callee = mod_funcs[a0]
+        let k_callee = km.funcs[a0]
+        var g_i = 0
+        var f_i = 0
+        let lim = if n_args < len(k_callee.param_tys) { n_args } else { len(k_callee.param_tys) }
+        var i = 0
+        while i < lim {
+            let pat = if i < len(callee.param_attrs) { callee.param_attrs[i].as(Int) } else { 0 }
+            if (pat & ir.PATTR_HAS_CTX) != 0 {
+                let csl = ir.attr_ctx_slot(pat)
+                if csl >= 0 && csl < len(p.abi.ctx_regs) {
+                    out.push(p.abi.ctx_regs[csl])
+                }
+            } else if ir.attr_is_byval(pat) && mir.abi_byval_uses_stack(p) {
+                // Passed on stack
+            } else {
+                let pty = k_callee.param_tys[i].as(Int)
+                let is_fp = has_fp && (ir.is_float_type(pty) || pty == ir.TY_V128)
+                if is_fp {
+                    if f_i < len(p.abi.fp_arg_regs) {
+                        out.push((target.FPR_REG_BASE + (p.abi.fp_arg_regs[f_i].as(Int))).as!(Int32))
+                        f_i += 1
+                    }
+                } else if g_i < len(p.abi.arg_regs) {
+                    out.push(p.abi.arg_regs[g_i])
+                    g_i += 1
+                }
+            }
+            i += 1
+        }
+    } else {
+        var i = 0
+        while i < n_args && i < len(p.abi.arg_regs) {
+            out.push(p.abi.arg_regs[i])
+            i += 1
+        }
+        if (op == target.M_CALL_INDIRECT || op == target.M_TAILCALL_INDIRECT) {
+            let fp_r = ins.src1.as(Int)
+            if fp_r >= 0 && fp_r < 128 {
+                out.push(fp_r.as!(Int32))
+            }
+        }
+    }
+    out
+}
+
+// Trace pre-call or pre-ret ABI parallel-copy setup backwards from `end_k` (exclusive).
+// Marks each participating `M_COPY` in `move_tag[idx] = tag_val`, returns:
+//   `(emitted_moves, eff_dsts, eff_srcs)` where `eff_dsts[i] <- eff_srcs[i]` is the exact
+//   functional register-to-register transfer map (excluding materialized imm/reload args!).
+pure fn trace_abi_parallel_moves(
+    mf mir.MirFunc,
+    st Int,
+    end_k Int,
+    seed_regs List[Int32],
+    tag_val Int,
+    inout move_tag List[Int32]
+) (Int, List[Int32], List[Int32]) {
+    // `emit_parallel_reg_moves` emits Step-1 reg-to-reg `M_COPY`s FIRST, then Step-2 direct
+    // materializations (`M_MOV_IMM`/`M_RELOAD`/`M_SLOT_ADDR`/`M_SYM_ADDR`) AFTER.
+    // Walking backwards: consume Step-2 materializations closest to the call/ret, then Step-1 `M_COPY`s;
+    // stop on any non-`M_COPY` before Step-1 so body constants (`M_MOV_IMM x9, #k; M_COPY x0, x9`)
+    // remain reg-to-reg edges (`x0 <- x9`) rather than being zeroed out as materialized.
+    var setup_lo = end_k
+    var seen_copy = false
+    while setup_lo > 0 {
+        let prev_op = mf.insts[st + setup_lo - 1].op.as(Int)
+        if prev_op == target.M_COPY {
+            seen_copy = true
+            setup_lo -= 1
+        } else if !seen_copy && cost_is_setup_op(prev_op) {
+            setup_lo -= 1
+        } else if prev_op == target.M_NOP {
+            setup_lo -= 1
+        } else {
+            break
+        }
+    }
+    if setup_lo >= end_k || len(seed_regs) == 0 {
+        var s_dsts List[Int32] = []
+        var s_srcs List[Int32] = []
+        var si = 0
+        while si < len(seed_regs) {
+            let sr = seed_regs[si].as(Int)
+            if sr >= 0 && sr < 128 {
+                s_dsts.push(sr.as!(Int32))
+                s_srcs.push(sr.as!(Int32))
+            }
+            si += 1
+        }
+        return (0, s_dsts, s_srcs)
+    }
+
+    var needed = List.filled(128, false)
+    var si = 0
+    while si < len(seed_regs) {
+        let r = seed_regs[si].as(Int)
+        if r >= 0 && r < 128 {
+            needed[r] = true
+        }
+        si += 1
+    }
+
+    let span = end_k - setup_lo
+    var selected = List.filled(span, false)
+    var mat_mask = List.filled(span, false)
+    var j = end_k - 1
+    while j >= setup_lo {
+        let idx = st + j
+        let ins = mf.insts[idx]
+        let op = ins.op.as(Int)
+        let d = ins.dst.as(Int)
+        let s0 = ins.src0.as(Int)
+        if op == target.M_COPY && d >= 0 && d < 128 && s0 >= 0 && s0 < 128 {
+            let same_bank = (d >= target.FPR_REG_BASE) == (s0 >= target.FPR_REG_BASE)
+            if same_bank && needed[d] {
+                selected[j - setup_lo] = true
+                if (move_tag[idx].as(Int)) == 0 {
+                    move_tag[idx] = tag_val.as!(Int32)
+                }
+                needed[d] = false
+                needed[s0] = true
+            }
+        } else if (op == target.M_MOV_IMM || op == target.M_RELOAD
+            || op == target.M_SLOT_ADDR || op == target.M_SYM_ADDR)
+            && d >= 0 && d < 128
+        {
+            if needed[d] {
+                mat_mask[j - setup_lo] = true
+                needed[d] = false
+            }
+        }
+        j -= 1
+    }
+
+    // Forward symbolic simulation over selected setup instructions
+    var reg_val = List.filled(128, 0i32)
+    var r = 0
+    while r < 128 {
+        reg_val[r] = r.as!(Int32)
+        r += 1
+    }
+    var emitted = 0
+    var fj = 0
+    while fj < span {
+        let idx = st + setup_lo + fj
+        let ins = mf.insts[idx]
+        let d = ins.dst.as(Int)
+        let s0 = ins.src0.as(Int)
+        if selected[fj] && d >= 0 && d < 128 && s0 >= 0 && s0 < 128 {
+            reg_val[d] = reg_val[s0]
+            emitted += 1
+        } else if mat_mask[fj] && d >= 0 && d < 128 {
+            reg_val[d] = -1i32
+        }
+        fj += 1
+    }
+
+    var eff_dsts List[Int32] = []
+    var eff_srcs List[Int32] = []
+    si = 0
+    while si < len(seed_regs) {
+        let dr = seed_regs[si].as(Int)
+        if dr >= 0 && dr < 128 {
+            let sr = reg_val[dr].as(Int)
+            if sr >= 0 && sr < 128 {
+                eff_dsts.push(dr.as!(Int32))
+                eff_srcs.push(sr.as!(Int32))
+            }
+        }
+        si += 1
+    }
+    (emitted, eff_dsts, eff_srcs)
+}
+
+// Compute longest register-dependency chain depth across basic blocks of post-RA MIR.
+pure fn compute_mir_critical_path_span(mf mir.MirFunc) Int {
+    if len(mf.blocks) == 0 || len(mf.insts) == 0 {
+        return -1
+    }
+    var max_span = 0
+    var reg_ready = List.filled(128, 0i32)
+    var b = 0
+    while b < len(mf.blocks) {
+        var ri = 0
+        while ri < 128 {
+            reg_ready[ri] = 0i32
+            ri += 1
+        }
+        var mem_ready = 0
+        var blk_max = 0
+        let st = mf.blocks[b].inst_start.as(Int)
+        let ic = mf.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let ins = mf.insts[st + k]
+            let op = ins.op.as(Int)
+            let d = ins.dst.as(Int)
+            let s0 = ins.src0.as(Int)
+            let s1 = ins.src1.as(Int)
+            let a0 = ins.aux0.as(Int)
+            var dep = 0
+            if !mir.mir_reads_no_vregs(op) {
+                if s0 >= 0 && s0 < 128 && (reg_ready[s0].as(Int)) > dep { dep = reg_ready[s0].as(Int) }
+                if s1 >= 0 && s1 < 128 && (reg_ready[s1].as(Int)) > dep { dep = reg_ready[s1].as(Int) }
+                if mir.mir_has_aux0_vreg(op) && a0 >= 0 && a0 < 128 && (reg_ready[a0].as(Int)) > dep {
+                    dep = reg_ready[a0].as(Int)
+                }
+            }
+            let is_mem = op == target.M_LOAD || op == target.M_LOAD_IDX || op == target.M_STORE
+                || op == target.M_STORE_IDX || op == target.M_RELOAD || op == target.M_SPILL
+                || op == target.M_BARRIER
+                || (op >= target.M_ATOMIC_LOAD && op <= target.M_ATOMIC_OR)
+            if is_mem && mem_ready > dep {
+                dep = mem_ready
+            }
+            let cur_d = dep + 1
+            if cur_d > blk_max {
+                blk_max = cur_d
+            }
+            if mir.mir_has_dst(op) && d >= 0 && d < 128 {
+                reg_ready[d] = cur_d.as!(Int32)
+            }
+            if is_mem {
+                mem_ready = cur_d
+            }
+            k += 1
+        }
+        if blk_max > max_span {
+            max_span = blk_max
+        }
+        b += 1
+    }
+    max_span
+}
+
+// Decode exact `(active_insns, nop_pad_insns, text_bytes, active_text_bytes)` for one emitted
+// function slice `[fn_start, fn_end)` in `em.code`. Returns `-1` for unsupported metrics (NEVER 0!).
+pub pure fn measure_emitted_fn_insns(
+    code Bytes,
+    fn_start Int,
+    fn_end Int,
+    arch_id Int
+) (Int, Int, Int, Int) {
+    if fn_start < 0 || fn_end < fn_start || fn_end > code.len() {
+        return (-1, -1, -1, -1)
+    }
+    let text_bytes = fn_end - fn_start
+    if arch_id == target.ARCH_AARCH64 {
+        if (text_bytes & 3) != 0 {
+            return (-1, -1, text_bytes, -1)
+        }
+        let total_w = text_bytes / 4
+        var pad = 0
+        var off = fn_end - 4
+        while off >= fn_start {
+            let w = code.read_u32_le(off).as(Int)
+            if w == 0xd503201f {
+                pad += 1
+                off -= 4
+            } else {
+                break
+            }
+        }
+        let active = total_w - pad
+        return (active, pad, text_bytes, active * 4)
+    }
+    if arch_id == target.ARCH_RISCV64 || arch_id == target.ARCH_RISCV32 {
+        var total = 0
+        var trailing_nops = 0
+        var trailing_nop_bytes = 0
+        var pos = fn_start
+        while pos + 2 <= fn_end {
+            let lo = (code[pos].as(Int)) | ((code[pos + 1].as(Int)) << 8)
+            if (lo & 3) == 3 {
+                if pos + 4 > fn_end {
+                    return (-1, -1, text_bytes, -1)
+                }
+                let w = code.read_u32_le(pos).as(Int)
+                total += 1
+                if w == 0x00000013 {
+                    trailing_nops += 1
+                    trailing_nop_bytes += 4
+                } else {
+                    trailing_nops = 0
+                    trailing_nop_bytes = 0
+                }
+                pos += 4
+            } else {
+                total += 1
+                if lo == 0x0001 {
+                    trailing_nops += 1
+                    trailing_nop_bytes += 2
+                } else {
+                    trailing_nops = 0
+                    trailing_nop_bytes = 0
+                }
+                pos += 2
+            }
+        }
+        let active = total - trailing_nops
+        return (active, trailing_nops, text_bytes, text_bytes - trailing_nop_bytes)
+    }
+    (-1, -1, text_bytes, -1)
+}
+
+// Compute complete read-only `FuncCostAudit` for a post-RA `mir.MirFunc`.
+// Reuses `PerfAuditReport.audit_mir` and `PreRaPressureReport` directly (zero parallel IR).
+pub pure fn audit_mir_func_cost(
+    km ir.KirModule,
+    mod_funcs List[mir.MirFunc],
+    af mir.MirFunc,
+    p target.TargetPack,
+    pre PreRaPressureReport,
+    active_insns Int,
+    nop_pad_insns Int,
+    text_bytes Int,
+    active_text_bytes Int
+) FuncCostAudit {
+    let mir_rep = PerfAuditReport.audit_mir(af, p)
+    let loops = analyze_mir_natural_loops(af)
+    let ni = len(af.insts)
+    let nb = len(af.blocks)
+    // move_tag: 0=unclassified(phi_body), 1=param, 2=call_arg, 3=call_ret, 4=fn_ret
+    var move_tag = List.filled(ni, 0i32)
+
+    var callsites List[CallsiteParMoveAudit] = []
+    var par_lb_sum = 0
+    var par_em_sum = 0
+    var is_leaf = true
+    var stack_loads = 0
+    var stack_stores = 0
+    var atomic_fence_ops = 0
+
+    var b = 0
+    while b < nb {
+        let st = af.blocks[b].inst_start.as(Int)
+        let ic = af.blocks[b].inst_count.as(Int)
+        let b_depth = if b < len(loops.loop_depth) { loops.loop_depth[b].as(Int) } else { 0 }
+        var k = 0
+        while k < ic {
+            let idx = st + k
+            let ins = af.insts[idx]
+            let op = ins.op.as(Int)
+            if op == target.M_RELOAD || op == mir.M_STACK_ARG_IN {
+                stack_loads += 1
+            } else if op == target.M_SPILL || op == mir.M_STACK_ARG_OUT || op == mir.M_BYVAL_COPY_OUT {
+                stack_stores += 1
+            } else if op == target.M_BARRIER
+                || op == target.M_ATOMIC_LOAD
+                || op == target.M_ATOMIC_STORE
+                || (op >= target.M_ATOMIC_CAS && op <= target.M_ATOMIC_OR)
+            {
+                atomic_fence_ops += 1
+            } else if op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_INVOKE
+                || op == target.M_TAILCALL || op == target.M_TAILCALL_INDIRECT
+            {
+                is_leaf = false
+                let out_regs = cost_call_out_regs(km, mod_funcs, ins, p)
+                let (em_m, eff_d, eff_s) = trace_abi_parallel_moves(af, st, k, out_regs, 2, move_tag)
+                let (m_nt, c_cyc, lb_par) = analyze_parallel_move_graph(eff_d, eff_s)
+                let a0 = ins.aux0.as(Int)
+                let cname = if (op == target.M_CALL || op == target.M_INVOKE || op == target.M_TAILCALL)
+                    && a0 >= 0 && a0 < len(mod_funcs)
+                {
+                    mod_funcs[a0].name
+                } else {
+                    "<indirect>"
+                }
+                callsites.push(CallsiteParMoveAudit {
+                        block = b,
+                        inst = idx,
+                        loop_depth = b_depth,
+                        callee = cname,
+                        non_trivial_edges = m_nt,
+                        pure_cycles = c_cyc,
+                        lower_bound = lb_par,
+                        emitted_moves = em_m,
+                        excess_moves = em_m - lb_par,
+                })
+                par_lb_sum += lb_par
+                par_em_sum += em_m
+                // Tag contiguous post-call return-value copies as `call_ret` (3)
+                var rk = k + 1
+                while rk < ic {
+                    let ridx = st + rk
+                    let rins = af.insts[ridx]
+                    let rop = rins.op.as(Int)
+                    if rop == target.M_COPY {
+                        let rd = rins.dst.as(Int)
+                        let rs0 = rins.src0.as(Int)
+                        let same_b = (rd >= target.FPR_REG_BASE) == (rs0 >= target.FPR_REG_BASE)
+                        if same_b && cost_is_abi_ret_reg(p, rs0) {
+                            if (move_tag[ridx].as(Int)) == 0 {
+                                move_tag[ridx] = 3i32
+                            }
+                            rk += 1
+                            continue
+                        }
+                        break
+                    } else if rop == target.M_SPILL || rop == target.M_NOP {
+                        rk += 1
+                        continue
+                    } else {
+                        break
+                    }
+                }
+            } else if op == target.M_RET {
+                let nr = ins.aux1.as(Int)
+                var ret_regs List[Int32] = []
+                var ri = 0
+                while ri < nr && ri < len(p.abi.ret_regs) {
+                    ret_regs.push(p.abi.ret_regs[ri])
+                    ri += 1
+                }
+                if (p.abi.fp_phys_reg_count.as(Int)) > 0 {
+                    ri = 0
+                    while ri < nr && ri < len(p.abi.fp_ret_regs) {
+                        ret_regs.push((target.FPR_REG_BASE + (p.abi.fp_ret_regs[ri].as(Int))).as!(Int32))
+                        ri += 1
+                    }
+                }
+                var ci = 0
+                while ci < len(af.ret_attrs) {
+                    let rat = af.ret_attrs[ci].as(Int)
+                    if (rat & ir.PATTR_HAS_CTX) != 0 {
+                        let csl = ir.attr_ctx_slot(rat)
+                        if csl >= 0 && csl < len(p.abi.ctx_regs) {
+                            ret_regs.push(p.abi.ctx_regs[csl])
+                        }
+                    }
+                    ci += 1
+                }
+                discard trace_abi_parallel_moves(af, st, k, ret_regs, 4, move_tag)
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Tag contiguous entry parameter moves in bb0 as `param` (1) if not already tagged `call_arg`/`fn_ret`
+    if nb > 0 {
+        let st0 = af.blocks[0].inst_start.as(Int)
+        let ic0 = af.blocks[0].inst_count.as(Int)
+        var k0 = 0
+        while k0 < ic0 {
+            let idx0 = st0 + k0
+            let ins0 = af.insts[idx0]
+            let op0 = ins0.op.as(Int)
+            if op0 == target.M_COPY {
+                let d0 = ins0.dst.as(Int)
+                let s0 = ins0.src0.as(Int)
+                let same_b = (d0 >= target.FPR_REG_BASE) == (s0 >= target.FPR_REG_BASE)
+                if same_b && cost_is_abi_arg_reg(p, s0) {
+                    if (move_tag[idx0].as(Int)) == 0 {
+                        move_tag[idx0] = 1i32
+                    }
+                    k0 += 1
+                    continue
+                }
+                break
+            } else if op0 == target.M_SPILL || op0 == mir.M_STACK_ARG_IN
+                || op0 == mir.M_BYVAL_ARG_ADDR || op0 == target.M_NOP
+            {
+                k0 += 1
+                continue
+            } else {
+                break
+            }
+        }
+    }
+
+    var m_param = 0
+    var m_call_arg = 0
+    var m_call_ret = 0
+    var m_fn_ret = 0
+    var m_phi_body = 0
+    var ii = 0
+    while ii < ni {
+        let ins = af.insts[ii]
+        if (ins.op.as(Int)) == target.M_COPY {
+            let d = ins.dst.as(Int)
+            let s0 = ins.src0.as(Int)
+            if d >= 0 && d < 128 && s0 >= 0 && s0 < 128
+                && ((d >= target.FPR_REG_BASE) == (s0 >= target.FPR_REG_BASE))
+            {
+                let tag = move_tag[ii].as(Int)
+                match tag {
+                    1 => { m_param += 1 }
+                    2 => { m_call_arg += 1 }
+                    3 => { m_call_ret += 1 }
+                    4 => { m_fn_ret += 1 }
+                    _ => { m_phi_body += 1 }
+                }
+            }
+        }
+        ii += 1
+    }
+    let m_tot = m_param + m_call_arg + m_call_ret + m_fn_ret + m_phi_body
+    let cpath = compute_mir_critical_path_span(af)
+    let cv = CostVector {
+        active_insns = active_insns,
+        nop_pad_insns = nop_pad_insns,
+        text_bytes = text_bytes,
+        active_text_bytes = active_text_bytes,
+        frame_bytes = af.frame_size,
+        reg_moves = RegMoveBreakdown {
+            param = m_param,
+            call_arg = m_call_arg,
+            call_ret = m_call_ret,
+            fn_ret = m_fn_ret,
+            phi_body = m_phi_body,
+            total = m_tot,
+        },
+        stack_loads = stack_loads,
+        stack_stores = stack_stores,
+        loop_reloads = mir_rep.spill_summary.loop_reloads,
+        loop_spills = mir_rep.spill_summary.loop_spills,
+        atomic_fence_ops = atomic_fence_ops,
+        critical_path_span = cpath,
+    }
+    FuncCostAudit {
+        fn_name = af.name,
+        is_leaf = is_leaf,
+        mir_insts = ni,
+        blocks = nb,
+        cost = cv,
+        callsites = callsites,
+        par_move_lower_bound_sum = par_lb_sum,
+        par_move_emitted_sum = par_em_sum,
+        copy_summary = mir_rep.copy_summary,
+        spill_summary = mir_rep.spill_summary,
+        pre_ra = pre,
+    }
+}
+
+// =========================================================================
+// Exact O(n^2 m) Hungarian (Kuhn-Munkres) Bipartite Assignment Solver for `--cc-audit`
+// Solves `min_{sigma injective} sum_{i < n_rows} cost[i * n_cols + sigma(i)]` (n_rows <= n_cols).
+// =========================================================================
+pub pure fn solve_bipartite_min_cost(
+    cost List[Int],
+    n_rows Int,
+    n_cols Int
+) (Int, List[Int32]) {
+    if n_rows <= 0 || n_cols < n_rows || len(cost) < n_rows * n_cols {
+        return (0, [])
+    }
+    let inf = 4611686018427387903
+    // 1-indexed arrays of size n_rows+1 and n_cols+1
+    var u = List.filled(n_rows + 1, 0)
+    var v = List.filled(n_cols + 1, 0)
+    var p = List.filled(n_cols + 1, 0i32)
+    var way = List.filled(n_cols + 1, 0i32)
+    var i = 1
+    while i <= n_rows {
+        p[0] = i.as!(Int32)
+        var j0 = 0
+        var minv = List.filled(n_cols + 1, inf)
+        var used = List.filled(n_cols + 1, false)
+        var guard = 0
+        while guard <= n_cols + 2 {
+            guard += 1
+            used[j0] = true
+            let i0 = p[j0].as(Int)
+            var delta = inf
+            var j1 = 0
+            var j = 1
+            while j <= n_cols {
+                if !used[j] {
+                    let cur = cost[(i0 - 1) * n_cols + (j - 1)] - u[i0] - v[j]
+                    if cur < minv[j] {
+                        minv[j] = cur
+                        way[j] = j0.as!(Int32)
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j]
+                        j1 = j
+                    }
+                }
+                j += 1
+            }
+            var j2 = 0
+            while j2 <= n_cols {
+                if used[j2] {
+                    let pj = p[j2].as(Int)
+                    u[pj] = u[pj] + delta
+                    v[j2] = v[j2] - delta
+                } else {
+                    minv[j2] = minv[j2] - delta
+                }
+                j2 += 1
+            }
+            j0 = j1
+            if (p[j0].as(Int)) == 0 {
+                break
+            }
+        }
+        var aug_guard = 0
+        while aug_guard <= n_cols + 2 {
+            aug_guard += 1
+            let j1 = way[j0].as(Int)
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0 {
+                break
+            }
+        }
+        i += 1
+    }
+    var row_to_col = List.filled(n_rows, -1i32)
+    var j = 1
+    while j <= n_cols {
+        let r_i = p[j].as(Int)
+        if r_i >= 1 && r_i <= n_rows {
+            row_to_col[r_i - 1] = (j - 1).as!(Int32)
+        }
+        j += 1
+    }
+    var total_cost = 0
+    var ri = 0
+    while ri < n_rows {
+        let c = row_to_col[ri].as(Int)
+        if c >= 0 && c < n_cols {
+            total_cost += cost[ri * n_cols + c]
+        }
+        ri += 1
+    }
+    (total_cost, row_to_col)
+}
+
+// Identify strictly internal, non-exported, non-address-taken functions in `km`.
+pub pure fn find_strictly_internal_funcs(km ir.KirModule) List[Bool] {
+    let nf = len(km.funcs)
+    var eligible = List.filled(nf, false)
+    var addr_taken = List.filled(nf, false)
+    var fi = 0
+    while fi < nf {
+        let f = km.funcs[fi]
+        let bad_flags = ir.SYM_LINK_WEAK | ir.SYM_INIT_CTOR | ir.SYM_LINK_COMMON | ir.SYM_RETURNS_TWICE | ir.SYM_NAKED | ir.SYM_USED
+        if !f.is_extern
+            && (f.sym_flags & ir.SYM_LINK_LOCAL) != 0
+            && (f.sym_flags & bad_flags) == 0
+            && f.fixed_param_count < 0
+            && f.name != "main" && f.name != "_main" && f.name != "_start"
+        {
+            eligible[fi] = true
+        }
+        // Scan all `OP_SYM_ADDR` function references (`a0 == 1`, `extra = func_idx`)
+        var ii = 0
+        while ii < len(f.insts) {
+            let ins = f.insts[ii]
+            let op = (ins.op_flags.as(Int)) & 65535
+            if op == ir.OP_SYM_ADDR && (ins.arg0.as(Int)) == 1 {
+                let target_fi = ((ins.ty_extra.as(Int)) >> 16) & 65535
+                if target_fi >= 0 && target_fi < nf {
+                    addr_taken[target_fi] = true
+                }
+            }
+            ii += 1
+        }
+        fi += 1
+    }
+    // Exclude any function referenced by `.rodata`/`.data`/`.tls` relocations (vtables / fn tables)
+    var bi = 0
+    while bi < len(km.data_blobs) {
+        let rels = km.data_blobs[bi].relocs
+        var ri = 0
+        while ri < len(rels) {
+            let ts = rels[ri].target_sym
+            let bs = rels[ri].base_sym
+            var k = 0
+            while k < nf {
+                if km.funcs[k].name == ts || (bs.len() > 0 && km.funcs[k].name == bs) {
+                    addr_taken[k] = true
+                }
+                k += 1
+            }
+            ri += 1
+        }
+        bi += 1
+    }
+    fi = 0
+    while fi < nf {
+        if addr_taken[fi] {
+            eligible[fi] = false
+        }
+        fi += 1
+    }
+    eligible
+}
+
+// Compute read-only `--cc-audit` multi-callsite argument-register histograms and exact bipartite
+// assignment lower bounds `L_cc` for all strictly internal non-exported non-addr-taken functions.
+pub pure fn audit_module_internal_cc(
+    km ir.KirModule,
+    alloc_funcs List[mir.MirFunc],
+    p target.TargetPack
+) List[InternalCcCandidate] {
+    let nf = len(km.funcs)
+    if nf == 0 || len(alloc_funcs) != nf {
+        return []
+    }
+    let eligible = find_strictly_internal_funcs(km)
+    let has_fp = (p.abi.fp_phys_reg_count.as(Int)) > 0
+
+    // Per-callee callsite record (flat lists per callee index)
+    var cs_callee List[Int32] = []
+    var cs_weight List[Int] = []
+    var cs_cold List[Bool] = []
+    var cs_arg_off List[Int32] = []
+    var cs_arg_len List[Int32] = []
+    var cs_arg_src List[Int32] = [] // -1 if materialized (0 move cost regardless of assignment)
+    var cs_arg_c_abi List[Int32] = []
+
+    var fi = 0
+    while fi < nf {
+        let af = alloc_funcs[fi]
+        if !af.is_extern && len(af.blocks) > 0 {
+            let loops = analyze_mir_natural_loops(af)
+            var tmp_tag = List.filled(len(af.insts), 0i32)
+            var b = 0
+            while b < len(af.blocks) {
+                let st = af.blocks[b].inst_start.as(Int)
+                let ic = af.blocks[b].inst_count.as(Int)
+                let b_depth = if b < len(loops.loop_depth) { loops.loop_depth[b].as(Int) } else { 0 }
+                let b_is_cold = b < len(loops.is_trap_only) && loops.is_trap_only[b]
+                let w = cost_weight_for_depth(b_depth)
+                var k = 0
+                while k < ic {
+                    let ins = af.insts[st + k]
+                    let op = ins.op.as(Int)
+                    if op == target.M_CALL || op == target.M_INVOKE || op == target.M_TAILCALL {
+                        let cid = ins.aux0.as(Int)
+                        if cid >= 0 && cid < nf && eligible[cid] {
+                            let out_regs = cost_call_out_regs(km, alloc_funcs, ins, p)
+                            let (_, eff_d, eff_s) = trace_abi_parallel_moves(af, st, k, out_regs, 2, tmp_tag)
+                            cs_callee.push(cid.as!(Int32))
+                            cs_weight.push(w)
+                            cs_cold.push(b_is_cold || b_depth == 0)
+                            cs_arg_off.push(len(cs_arg_src).as!(Int32))
+                            let n_reg_args = len(out_regs)
+                            cs_arg_len.push(n_reg_args.as!(Int32))
+                            var ai = 0
+                            while ai < n_reg_args {
+                                let want_d = out_regs[ai].as(Int)
+                                cs_arg_c_abi.push(want_d.as!(Int32))
+                                var found_s = -1
+                                var ei = 0
+                                while ei < len(eff_d) {
+                                    if (eff_d[ei].as(Int)) == want_d {
+                                        found_s = eff_s[ei].as(Int)
+                                        break
+                                    }
+                                    ei += 1
+                                }
+                                cs_arg_src.push(found_s.as!(Int32))
+                                ai += 1
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                b += 1
+            }
+        }
+        fi += 1
+    }
+
+    var results List[InternalCcCandidate] = []
+    var cid = 0
+    while cid < nf {
+        if eligible[cid] {
+            let cf = alloc_funcs[cid]
+            var c_count = 0
+            var tot_w = 0
+            var all_cold = true
+            var max_k = 0
+            var ci = 0
+            while ci < len(cs_callee) {
+                if (cs_callee[ci].as(Int)) == cid {
+                    c_count += 1
+                    tot_w += cs_weight[ci]
+                    if !cs_cold[ci] { all_cold = false }
+                    let al = cs_arg_len[ci].as(Int)
+                    if al > max_k { max_k = al }
+                }
+                ci += 1
+            }
+            if c_count > 0 && max_k > 0 && max_k <= 16 {
+                // Build exact `(param_idx, phys_reg) -> weight` matrix (`max_k x 128`)
+                var hist_w = List.filled(max_k * 128, 0)
+                var row_tot = List.filled(max_k, 0)
+                var cur_c_abi_moves = 0
+                ci = 0
+                while ci < len(cs_callee) {
+                    if (cs_callee[ci].as(Int)) == cid {
+                        let w = cs_weight[ci]
+                        let a_off = cs_arg_off[ci].as(Int)
+                        let a_len = cs_arg_len[ci].as(Int)
+                        var cd List[Int32] = []
+                        var cs List[Int32] = []
+                        var ai = 0
+                        while ai < a_len && ai < max_k {
+                            let sr = cs_arg_src[a_off + ai].as(Int)
+                            let dr = cs_arg_c_abi[a_off + ai].as(Int)
+                            if sr >= 0 && sr < 128 {
+                                hist_w[ai * 128 + sr] = hist_w[ai * 128 + sr] + w
+                                row_tot[ai] = row_tot[ai] + w
+                                cd.push(dr.as!(Int32))
+                                cs.push(sr.as!(Int32))
+                            }
+                            ai += 1
+                        }
+                        let (_, _, lb_c) = analyze_parallel_move_graph(cd, cs)
+                        cur_c_abi_moves += w * lb_c
+                    }
+                    ci += 1
+                }
+
+                // Collect sparse histogram + column-max lower bound + candidate column registers
+                var hist List[CcHistEntry] = []
+                var col_max_lb = 0
+                var cand_regs List[Int32] = []
+                var reg_in_cand = List.filled(128, false)
+                var pi = 0
+                while pi < max_k {
+                    var best_w = 0
+                    var r = 0
+                    while r < 128 {
+                        let hw = hist_w[pi * 128 + r]
+                        if hw > 0 {
+                            hist.push(CcHistEntry { param_idx = pi, phys_reg = r, weight = hw })
+                            if hw > best_w { best_w = hw }
+                            if !reg_in_cand[r] {
+                                reg_in_cand[r] = true
+                                cand_regs.push(r.as!(Int32))
+                            }
+                        }
+                        r += 1
+                    }
+                    col_max_lb += row_tot[pi] - best_w
+                    pi += 1
+                }
+
+                // Pad with fresh bank-valid fallback registers so `n_cols >= max_k`
+                var dummy_r = 0
+                while dummy_r < len(p.abi.alloc_regs) && len(cand_regs) < max_k * 2 {
+                    let pr = p.abi.alloc_regs[dummy_r].as(Int)
+                    if pr >= 0 && pr < 128 && !reg_in_cand[pr] {
+                        reg_in_cand[pr] = true
+                        cand_regs.push(pr.as!(Int32))
+                    }
+                    dummy_r += 1
+                }
+                if has_fp {
+                    dummy_r = 0
+                    while dummy_r < len(p.abi.fp_alloc_regs) && len(cand_regs) < max_k * 3 {
+                        let pr = target.FPR_REG_BASE + (p.abi.fp_alloc_regs[dummy_r].as(Int))
+                        if pr >= 0 && pr < 128 && !reg_in_cand[pr] {
+                            reg_in_cand[pr] = true
+                            cand_regs.push(pr.as!(Int32))
+                        }
+                        dummy_r += 1
+                    }
+                }
+                while len(cand_regs) < max_k {
+                    cand_regs.push(-1i32)
+                }
+
+                // Build exact bipartite assignment cost matrix respecting GPR vs FPR bank separation
+                let n_cols = len(cand_regs)
+                let bank_inf = tot_w * max_k + 1000000
+                var mat = List.filled(max_k * n_cols, 0)
+                let k_cf = km.funcs[cid]
+                pi = 0
+                while pi < max_k {
+                    let p_is_fp = pi < len(k_cf.param_tys)
+                        && has_fp
+                        && (ir.is_float_type(k_cf.param_tys[pi].as(Int))
+                        || (k_cf.param_tys[pi].as(Int)) == ir.TY_V128)
+                    var cj = 0
+                    while cj < n_cols {
+                        let cr = cand_regs[cj].as(Int)
+                        if cr < 0 {
+                            mat[pi * n_cols + cj] = row_tot[pi]
+                        } else {
+                            let c_is_fp = cr >= target.FPR_REG_BASE
+                            if c_is_fp != p_is_fp {
+                                mat[pi * n_cols + cj] = bank_inf
+                            } else {
+                                mat[pi * n_cols + cj] = row_tot[pi] - hist_w[pi * 128 + cr]
+                            }
+                        }
+                        cj += 1
+                    }
+                    pi += 1
+                }
+
+                let (bip_lb, col_assign) = solve_bipartite_min_cost(mat, max_k, n_cols)
+                var best_regs List[Int32] = []
+                pi = 0
+                while pi < max_k {
+                    let cidx = if pi < len(col_assign) { col_assign[pi].as(Int) } else { -1 }
+                    let r_out = if cidx >= 0 && cidx < n_cols { cand_regs[cidx].as(Int) } else { -1 }
+                    best_regs.push(r_out.as!(Int32))
+                    pi += 1
+                }
+
+                // Compute exact weighted `L_par = m + c` moves under `best_regs`
+                var best_par_moves = 0
+                ci = 0
+                while ci < len(cs_callee) {
+                    if (cs_callee[ci].as(Int)) == cid {
+                        let w = cs_weight[ci]
+                        let a_off = cs_arg_off[ci].as(Int)
+                        let a_len = cs_arg_len[ci].as(Int)
+                        var bd List[Int32] = []
+                        var bs List[Int32] = []
+                        var ai = 0
+                        while ai < a_len && ai < max_k {
+                            let sr = cs_arg_src[a_off + ai].as(Int)
+                            let dr = best_regs[ai].as(Int)
+                            if sr >= 0 && sr < 128 && dr >= 0 && dr < 128 {
+                                bd.push(dr.as!(Int32))
+                                bs.push(sr.as!(Int32))
+                            }
+                            ai += 1
+                        }
+                        let (_, _, lb_b) = analyze_parallel_move_graph(bd, bs)
+                        best_par_moves += w * lb_b
+                    }
+                    ci += 1
+                }
+                let sav = if cur_c_abi_moves > best_par_moves { cur_c_abi_moves - best_par_moves } else { 0 }
+                results.push(InternalCcCandidate {
+                        fn_name = cf.name,
+                        param_count = max_k,
+                        callsite_count = c_count,
+                        total_weight = tot_w,
+                        histogram = hist,
+                        current_c_abi_moves = cur_c_abi_moves,
+                        col_max_lower_bound = col_max_lb,
+                        bipartite_lower_bound = bip_lb,
+                        best_assign_moves = best_par_moves,
+                        potential_move_savings = sav,
+                        best_reg_assignment = best_regs,
+                        preserve_most_candidate = all_cold && (cf.sym_flags & ir.SYM_PRESERVE_MASK) == 0,
+                })
+            }
+        }
+        cid += 1
+    }
+    results
+}
+
+// =========================================================================
+// Strict JSON Serialization (missing metrics `< 0` emit `null`, NEVER faked as 0!)
+// =========================================================================
+pure fn cost_json_escape(s Text) Text {
+    let b = s.to_bytes()
+    var out = Bytes.with_capacity(b.len() + 8)
+    var i = 0
+    while i < b.len() {
+        let ch = b[i].as(Int)
+        if ch == 34 {
+            out.push(92u8); out.push(34u8)
+        } else if ch == 92 {
+            out.push(92u8); out.push(92u8)
+        } else if ch == 10 {
+            out.push(92u8); out.push(110u8)
+        } else if ch == 13 {
+            out.push(92u8); out.push(114u8)
+        } else if ch == 9 {
+            out.push(92u8); out.push(116u8)
+        } else {
+            out.push(ch.as!(UInt8))
+        }
+        i += 1
+    }
+    out.to_text()
+}
+
+pure fn cost_opt_int_json(v Int) Text {
+    if v < 0 { "null" } else { f"{v}" }
+}
+
+pure fn cost_json_str(s Text) Text {
+    let esc = cost_json_escape(s)
+    f"\"{esc}\""
+}
+
+pub pure fn format_audit_cost_json(
+    in_path Text,
+    tgt Text,
+    opt_level Text,
+    audits List[FuncCostAudit],
+    include_cc Bool,
+    cc_cands List[InternalCcCandidate]
+) Text {
+    var tot_active = 0
+    var tot_nop = 0
+    var tot_text = 0
+    var all_have_active = len(audits) > 0
+    var all_have_text = len(audits) > 0
+    var tot_moves = 0
+    var tot_leaf_moves = 0
+    var tot_stack_ld = 0
+    var tot_stack_st = 0
+    var tot_loop_sp = 0
+    var tot_atomics = 0
+    var tot_par_lb = 0
+    var tot_par_em = 0
+    var leaf_cnt = 0
+
+    var i = 0
+    while i < len(audits) {
+        let a = audits[i]
+        let c = a.cost
+        if c.active_insns < 0 {
+            all_have_active = false
+        } else {
+            tot_active += c.active_insns
+            tot_nop += if c.nop_pad_insns >= 0 { c.nop_pad_insns } else { 0 }
+        }
+        if c.text_bytes < 0 {
+            all_have_text = false
+        } else {
+            tot_text += c.text_bytes
+        }
+        tot_moves += c.reg_moves.total
+        if a.is_leaf {
+            leaf_cnt += 1
+            tot_leaf_moves += c.reg_moves.total
+        }
+        tot_stack_ld += c.stack_loads
+        tot_stack_st += c.stack_stores
+        tot_loop_sp += c.loop_spills
+        tot_atomics += c.atomic_fence_ops
+        tot_par_lb += a.par_move_lower_bound_sum
+        tot_par_em += a.par_move_emitted_sum
+        i += 1
+    }
+
+    var parts List[Text] = []
+    parts.push("{\n")
+    parts.push("  \"schema_version\": 1,\n")
+    parts.push("  \"read_only_audit\": true,\n")
+    parts.push(f"  \"input\": {cost_json_str(in_path)},\n")
+    parts.push(f"  \"target\": {cost_json_str(tgt)},\n")
+    parts.push(f"  \"opt_level\": {cost_json_str(opt_level)},\n")
+    let sum_act = if all_have_active { f"{tot_active}" } else { "null" }
+    let sum_nop = if all_have_active { f"{tot_nop}" } else { "null" }
+    let sum_txt = if all_have_text { f"{tot_text}" } else { "null" }
+    parts.push(
+        f"  \"summary\": {{\"functions\": {len(audits)}, \"leaf_functions\": {leaf_cnt}, \"active_insns\": {sum_act}, \"nop_pad_insns\": {sum_nop}, \"text_bytes\": {sum_txt}, \"reg_moves_total\": {tot_moves}, \"leaf_reg_moves\": {tot_leaf_moves}, \"stack_loads\": {tot_stack_ld}, \"stack_stores\": {tot_stack_st}, \"loop_spills\": {tot_loop_sp}, \"atomic_fence_ops\": {tot_atomics}, \"par_move_lower_bound_sum\": {tot_par_lb}, \"par_move_emitted_sum\": {tot_par_em}}},\n"
+    )
+    parts.push("  \"functions\": [\n")
+    i = 0
+    while i < len(audits) {
+        let a = audits[i]
+        let c = a.cost
+        let rm = c.reg_moves
+        let is_lf = if a.is_leaf { "true" } else { "false" }
+        parts.push("    {\n")
+        parts.push(
+            f"      \"fn_name\": {cost_json_str(a.fn_name)}, \"is_leaf\": {is_lf}, \"mir_insts\": {a.mir_insts}, \"blocks\": {a.blocks},\n"
+        )
+        parts.push(
+            f"      \"cost_vector\": {{\"active_insns\": {cost_opt_int_json(c.active_insns)}, \"nop_pad_insns\": {cost_opt_int_json(c.nop_pad_insns)}, \"text_bytes\": {cost_opt_int_json(c.text_bytes)}, \"active_text_bytes\": {cost_opt_int_json(c.active_text_bytes)}, \"frame_bytes\": {c.frame_bytes}, \"reg_moves\": {{\"param\": {rm.param}, \"call_arg\": {rm.call_arg}, \"call_ret\": {rm.call_ret}, \"fn_ret\": {rm.fn_ret}, \"phi_body\": {rm.phi_body}, \"total\": {rm.total}}}, \"stack_loads\": {c.stack_loads}, \"stack_stores\": {c.stack_stores}, \"loop_reloads\": {c.loop_reloads}, \"loop_spills\": {c.loop_spills}, \"atomic_fence_ops\": {c.atomic_fence_ops}, \"critical_path_span\": {cost_opt_int_json(c.critical_path_span)}}},\n"
+        )
+        parts.push(
+            f"      \"par_move_lower_bound_sum\": {a.par_move_lower_bound_sum}, \"par_move_emitted_sum\": {a.par_move_emitted_sum},\n"
+        )
+        parts.push("      \"callsites\": [")
+        var cj = 0
+        while cj < len(a.callsites) {
+            let cs = a.callsites[cj]
+            let sep = if cj > 0 { ", " } else { "" }
+            parts.push(
+                f"{sep}{{\"block\": {cs.block}, \"inst\": {cs.inst}, \"loop_depth\": {cs.loop_depth}, \"callee\": {cost_json_str(cs.callee)}, \"non_trivial_edges\": {cs.non_trivial_edges}, \"pure_cycles\": {cs.pure_cycles}, \"lower_bound\": {cs.lower_bound}, \"emitted_moves\": {cs.emitted_moves}, \"excess_moves\": {cs.excess_moves}}}"
+            )
+            cj += 1
+        }
+        parts.push("]\n")
+        let fsep = if i + 1 < len(audits) { "," } else { "" }
+        parts.push(f"    }}{fsep}\n")
+        i += 1
+    }
+    if include_cc {
+        parts.push("  ],\n")
+        parts.push("  \"cc_audit\": [\n")
+        var ci = 0
+        while ci < len(cc_cands) {
+            let cc = cc_cands[ci]
+            let pm = if cc.preserve_most_candidate { "true" } else { "false" }
+            parts.push("    {\n")
+            parts.push(
+                f"      \"fn_name\": {cost_json_str(cc.fn_name)}, \"param_count\": {cc.param_count}, \"callsite_count\": {cc.callsite_count}, \"total_weight\": {cc.total_weight}, \"current_c_abi_moves\": {cc.current_c_abi_moves}, \"col_max_lower_bound\": {cc.col_max_lower_bound}, \"bipartite_lower_bound\": {cc.bipartite_lower_bound}, \"best_assign_moves\": {cc.best_assign_moves}, \"potential_move_savings\": {cc.potential_move_savings}, \"preserve_most_candidate\": {pm},\n"
+            )
+            parts.push("      \"best_reg_assignment\": [")
+            var bi = 0
+            while bi < len(cc.best_reg_assignment) {
+                let sep = if bi > 0 { ", " } else { "" }
+                parts.push(f"{sep}{cc.best_reg_assignment[bi]}")
+                bi += 1
+            }
+            parts.push("],\n")
+            parts.push("      \"arg_reg_histogram\": [")
+            var hi = 0
+            while hi < len(cc.histogram) {
+                let he = cc.histogram[hi]
+                let sep = if hi > 0 { ", " } else { "" }
+                parts.push(f"{sep}{{\"param\": {he.param_idx}, \"reg\": {he.phys_reg}, \"weight\": {he.weight}}}")
+                hi += 1
+            }
+            parts.push("]\n")
+            let csep = if ci + 1 < len(cc_cands) { "," } else { "" }
+            parts.push(f"    }}{csep}\n")
+            ci += 1
+        }
+        parts.push("  ]\n")
+    } else {
+        parts.push("  ]\n")
+    }
+    parts.push("}")
+    var buf = Bytes.with_capacity(1024)
+    var pi = 0
+    while pi < len(parts) {
+        buf.append(parts[pi].to_bytes())
+        pi += 1
+    }
+    buf.to_text()
+}

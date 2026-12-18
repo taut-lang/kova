@@ -1087,6 +1087,343 @@ pure fn finish_write(
     }
 }
 
+// Lookup per-instruction 3-op fallback scratch register resolved by `resolve_3op_fallback_regs`.
+pure fn lookup_3op_fallback(fb_pos List[Int32], fb_reg List[Int32], pos Int, default_reg Int) Int {
+    var i = 0
+    while i < len(fb_pos) {
+        if (fb_pos[i].as(Int)) == pos {
+            return fb_reg[i].as(Int)
+        }
+        i += 1
+    }
+    default_reg
+}
+
+pure fn reg_live_at_inst_pos(
+    mf mir.MirFunc,
+    holders RegHolders,
+    tidx VregTouchIndex,
+    live_in List[Int],
+    live_out List[Int],
+    words Int,
+    cand Int,
+    b_pos Int,
+    pos Int
+) Bool {
+    if cand < 0 || cand >= PHYS_REG_BUCKETS {
+        return true
+    }
+    var u = holders.head[cand].as(Int)
+    while u >= 0 {
+        let pk = tidx.blk_live_range_packed(mf, b_pos, u, live_in, live_out, words)
+        if pk >= 0 {
+            let lo = (pk >> 32) - 1
+            let hi = (pk & 4294967295) - 1
+            if lo <= pos && hi >= pos {
+                return true
+            }
+        }
+        u = holders.next[u].as(Int)
+    }
+    false
+}
+
+// Phase 4.1 (Win 3A): On-demand 3-op fallback register resolver!
+// Replaces the unconditional `fixed_occ` reservation of `arg_regs[0]` (`x0`) / `fp_arg_regs[0]` (`d0`)
+// at every `mir_has_aux0_vreg` instruction (`M_SELECT`, `M_MADD`, `M_FMADD`, `M_ATOMIC_CAS`,
+// `M_STORE_IDX`, `M_INTRIN3`) so leaf functions keep `x0` unblocked when < 3 operands are spilled.
+// When all 3 distinct same-bank operands ARE simultaneously unallocated (spilled or rematerialized),
+// selects a genuinely dead physical register at `pos`, or—under 100% saturation—evicts the lowest-weight
+// live holder of a legal candidate register in a monotone fixpoint loop (100% Track-C verified).
+pure fn resolve_3op_fallback_regs(
+    mf mir.MirFunc,
+    p target.TargetPack,
+    has_fp Bool,
+    slot_bytes Int,
+    use_weight List[Int32],
+    def_count List[Int32],
+    imm_def_idx List[Int32],
+    imm_def_bw List[Int32],
+    live_in List[Int],
+    live_out List[Int],
+    inst_blk List[Int32],
+    words Int,
+    fixed_idx FixedOccIndex,
+    tidx VregTouchIndex,
+    inout vreg_reg List[Int32],
+    inout vreg_slot List[Int32],
+    inout vreg_remat_imm List[Int32],
+    inout vreg_remat_bw List[Int32],
+    inout vreg_cold_split List[Bool],
+    inout cold_save_slot List[Int32],
+    inout cold_split_vregs List[Int32],
+    inout holders RegHolders,
+    inout spill_count Int,
+    inout cur_spill_bytes Int,
+    inout spill_slot_off List[Int32],
+    inout spill_slot_bytes List[Int32]
+) (List[Int32], List[Int32]) {
+    let ni = len(mf.insts)
+    let nv = mf.vreg_count
+    var need_any = false
+    var pos = 0
+    while pos < ni {
+        let ins = mf.insts[pos]
+        if mir.mir_has_aux0_vreg(ins.op.as(Int)) {
+            let a0 = ins.aux0.as(Int)
+            let s0 = ins.src0.as(Int)
+            let s1 = ins.src1.as(Int)
+            if a0 >= 0 && a0 < nv && s0 >= 0 && s0 < nv && s1 >= 0 && s1 < nv
+                && s0 != a0 && s1 != a0 && s1 != s0
+                && (vreg_reg[a0].as(Int)) < 0
+                && (vreg_reg[s0].as(Int)) < 0
+                && (vreg_reg[s1].as(Int)) < 0
+            {
+                let a0_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(a0))
+                let s0_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(s0))
+                let s1_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(s1))
+                if a0_fp == s0_fp && s0_fp == s1_fp {
+                    need_any = true
+                    break
+                }
+            }
+        }
+        pos += 1
+    }
+    if !need_any {
+        return ([], [])
+    }
+
+    let s0_reg = p.abi.scratch0_reg.as(Int)
+    let s1_reg = p.abi.scratch1_reg.as(Int)
+    let fs0_reg = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch0_reg.as(Int)) } else { s0_reg }
+    let fs1_reg = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch1_reg.as(Int)) } else { s1_reg }
+    let is_naked = (mf.sym_flags & ir.SYM_NAKED) != 0
+    let is_x64 = (p.arch_id.as(Int)) == target.ARCH_X86_64
+
+    // Ordered candidate pools: non-preserve temporaries -> non-preserve arg/ret -> preserved callee-saved
+    var gpr_cands List[Int32] = []
+    var pass = 0
+    while pass < 3 {
+        var ri = 0
+        while ri < len(p.abi.alloc_regs) {
+            let r = p.abi.alloc_regs[ri].as(Int)
+            let pr = mir.PhysReg.from_int(r)
+            if r != s0_reg && r != s1_reg
+                && !contains_i32(p.abi.pinned_regs, r)
+                && !contains_i32(p.abi.reserved_regs, r)
+            {
+                let must_save = fn_must_preserve_reg(mf, p.abi, pr)
+                let is_abi = is_arg_or_ret_reg(p.abi, pr)
+                let match_pass = if pass == 0 {
+                    !must_save && !is_abi
+                } else if pass == 1 {
+                    !must_save && is_abi
+                } else {
+                    must_save && !is_naked
+                }
+                if match_pass && !contains_i32(gpr_cands, r) {
+                    gpr_cands.push(r.as!(Int32))
+                }
+            }
+            ri += 1
+        }
+        pass += 1
+    }
+    var fpr_cands List[Int32] = []
+    if has_fp {
+        pass = 0
+        while pass < 3 {
+            var ri = 0
+            while ri < len(p.abi.fp_alloc_regs) {
+                let r = target.FPR_REG_BASE + (p.abi.fp_alloc_regs[ri].as(Int))
+                let pr = mir.PhysReg.from_int(r)
+                if r != fs0_reg && r != fs1_reg
+                    && !contains_i32(p.abi.pinned_regs, r)
+                    && !contains_i32(p.abi.reserved_regs, r)
+                {
+                    let must_save = fn_must_preserve_reg(mf, p.abi, pr)
+                    let is_abi = is_arg_or_ret_reg(p.abi, pr)
+                    let match_pass = if pass == 0 {
+                        !must_save && !is_abi
+                    } else if pass == 1 {
+                        !must_save && is_abi
+                    } else {
+                        must_save && !is_naked
+                    }
+                    if match_pass && !contains_i32(fpr_cands, r) {
+                        fpr_cands.push(r.as!(Int32))
+                    }
+                }
+                ri += 1
+            }
+            pass += 1
+        }
+    }
+
+    var fb_pos List[Int32] = []
+    var fb_reg List[Int32] = []
+    var evicted_any_cold = false
+    var iter = 0
+    var changed = true
+    while changed && iter <= nv + 1 {
+        changed = false
+        iter += 1
+        pos = 0
+        while pos < ni {
+            let ins = mf.insts[pos]
+            let op = ins.op.as(Int)
+            if mir.mir_has_aux0_vreg(op) && lookup_3op_fallback(fb_pos, fb_reg, pos, -1) < 0 {
+                let a0 = ins.aux0.as(Int)
+                let s0 = ins.src0.as(Int)
+                let s1 = ins.src1.as(Int)
+                if a0 >= 0 && a0 < nv && s0 >= 0 && s0 < nv && s1 >= 0 && s1 < nv
+                    && s0 != a0 && s1 != a0 && s1 != s0
+                    && (vreg_reg[a0].as(Int)) < 0
+                    && (vreg_reg[s0].as(Int)) < 0
+                    && (vreg_reg[s1].as(Int)) < 0
+                {
+                    let a0_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(a0))
+                    let s0_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(s0))
+                    let s1_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(s1))
+                    if a0_fp == s0_fp && s0_fp == s1_fp {
+                        let b_pos = inst_blk[pos].as(Int)
+                        let dst = ins.dst.as(Int)
+                        let dst_reg = if dst >= 0 && dst < nv { vreg_reg[dst].as(Int) } else { -1 }
+                        let avoid_x64_impl = !a0_fp && is_x64
+                            && (op == target.M_ATOMIC_CAS || op == target.M_INTRIN3)
+                        let cands = if a0_fp { fpr_cands } else { gpr_cands }
+
+                        // Pass A: pick a genuinely dead candidate register at `pos` (zero evictions!)
+                        var chosen = -1
+                        var ci = 0
+                        while ci < len(cands) && chosen < 0 {
+                            let cand = cands[ci].as(Int)
+                            if cand != dst_reg
+                                && !(avoid_x64_impl && (cand == 0 || cand == 1 || cand == 2))
+                                && !fixed_idx.conflicts(cand, pos, pos)
+                                && !reg_live_at_inst_pos(mf, holders, tidx, live_in, live_out, words, cand, b_pos, pos)
+                            {
+                                chosen = cand
+                            }
+                            ci += 1
+                        }
+                        if chosen >= 0 {
+                            fb_pos.push(pos.as!(Int32))
+                            fb_reg.push(chosen.as!(Int32))
+                        } else {
+                            // Pass B: 100% register saturation at `pos` — evict lowest-weight live holder(s)
+                            var best_r = -1
+                            var best_score = 9223372036854775807
+                            ci = 0
+                            while ci < len(cands) {
+                                let cand = cands[ci].as(Int)
+                                if cand != dst_reg
+                                    && !(avoid_x64_impl && (cand == 0 || cand == 1 || cand == 2))
+                                    && !fixed_idx.conflicts(cand, pos, pos)
+                                {
+                                    var score = 0
+                                    var u = holders.head[cand].as(Int)
+                                    while u >= 0 {
+                                        let pk = tidx.blk_live_range_packed(mf, b_pos, u, live_in, live_out, words)
+                                        if pk >= 0 {
+                                            let lo = (pk >> 32) - 1
+                                            let hi = (pk & 4294967295) - 1
+                                            if lo <= pos && hi >= pos {
+                                                let w = use_weight[u].as(Int)
+                                                score += if w > 0 { w } else { 1 }
+                                                if vreg_cold_split[u] {
+                                                    score += 100000
+                                                }
+                                            }
+                                        }
+                                        u = holders.next[u].as(Int)
+                                    }
+                                    if best_r < 0 || score < best_score {
+                                        best_r = cand
+                                        best_score = score
+                                    }
+                                }
+                                ci += 1
+                            }
+                            // Relax `avoid_x64_impl` / `dst_reg` only if no other candidate exists
+                            if best_r < 0 {
+                                ci = 0
+                                while ci < len(cands) && best_r < 0 {
+                                    let cand = cands[ci].as(Int)
+                                    if !fixed_idx.conflicts(cand, pos, pos) {
+                                        best_r = cand
+                                    }
+                                    ci += 1
+                                }
+                            }
+                            if best_r >= 0 {
+                                var to_evict List[Int32] = []
+                                var u = holders.head[best_r].as(Int)
+                                while u >= 0 {
+                                    let pk = tidx.blk_live_range_packed(mf, b_pos, u, live_in, live_out, words)
+                                    if pk >= 0 {
+                                        let lo = (pk >> 32) - 1
+                                        let hi = (pk & 4294967295) - 1
+                                        if lo <= pos && hi >= pos {
+                                            to_evict.push(u.as!(Int32))
+                                        }
+                                    }
+                                    u = holders.next[u].as(Int)
+                                }
+                                var ei = 0
+                                while ei < len(to_evict) {
+                                    let ev = to_evict[ei].as(Int)
+                                    holders.remove(best_r, ev)
+                                    vreg_reg[ev] = -1i32
+                                    if vreg_cold_split[ev] {
+                                        vreg_cold_split[ev] = false
+                                        vreg_slot[ev] = cold_save_slot[ev]
+                                        cold_save_slot[ev] = -1i32
+                                        evicted_any_cold = true
+                                    } else if (vreg_remat_imm[ev].as(Int)) >= 0 {
+                                        // Already rematerializable
+                                    } else if (def_count[ev].as(Int)) == 1 && (imm_def_idx[ev].as(Int)) >= 0 {
+                                        vreg_remat_imm[ev] = imm_def_idx[ev]
+                                        vreg_remat_bw[ev] = imm_def_bw[ev]
+                                    } else if (vreg_slot[ev].as(Int)) < 0 {
+                                        let sl = alloc_spill_slot(
+                                            mf.get_vreg_class(ev), slot_bytes,
+                                            spill_count, cur_spill_bytes, spill_slot_off, spill_slot_bytes
+                                        )
+                                        vreg_slot[ev] = sl.as!(Int32)
+                                    }
+                                    ei += 1
+                                }
+                                fb_pos.push(pos.as!(Int32))
+                                fb_reg.push(best_r.as!(Int32))
+                                if len(to_evict) > 0 {
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            pos += 1
+        }
+    }
+
+    if evicted_any_cold {
+        var kept List[Int32] = []
+        var ki = 0
+        while ki < len(cold_split_vregs) {
+            let cv = cold_split_vregs[ki].as(Int)
+            if cv >= 0 && cv < nv && vreg_cold_split[cv] {
+                kept.push(cv.as!(Int32))
+            }
+            ki += 1
+        }
+        cold_split_vregs = kept
+    }
+    (fb_pos, fb_reg)
+}
+
 pure fn ra_finalize_frame_and_verify(
     mod_funcs List[mir.MirFunc],
     mf mir.MirFunc,
