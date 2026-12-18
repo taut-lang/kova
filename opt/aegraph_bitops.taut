@@ -1,0 +1,719 @@
+// opt/aegraph_bitops.taut — Wave 1 (B3) AEGraph Mod-2^32 Masked Narrowing & Variable Hardware Rotate Recognition
+// Pure target-independent bitvector equivalences proved by Track-B QF_BV (`verify/rule_prover.taut`, `verify/smt_export.taut`):
+//   1. `and.i64(binop.wrap.i64(a, b), 0xffffffff)` -> `zext.i64(binop.wrap.i32(peel32(a), peel32(b)))`
+//      for `add`, `sub`, `mul`, `and`, `or`, `xor`, `neg`, and `shl(a, 1..31)` (peeling pre-masked `& 0xffffffff` inputs).
+//   2. Variable-count hardware rotate recognition (`INTRIN_ROTL` / `INTRIN_ROTR`) for:
+//      - Masked OR rotate: `(x << (s & m)) | (x >>> ((-s) & m))` (strictly `OP_OR` only; XOR/ADD fail at `s == 0`!)
+//      - Guarded complementary shift (Go/Wasm idiom): `(x << s) |/^/+ select(bw - s < bw, x >>> (bw - s), 0)`
+//      - Guarded select rotate: `select(s == 0, x, (x << s) |/^/+ (x >>> (bw - s)))`
+//      - Rotate intrinsic normalization: peel `& (bw - 1)`, fold `rot(x, 0) -> x`, flip `rotl(x, -k) <-> rotr(x, k)`.
+
+import ir
+
+pure fn ae_get_or_emit_i32_const(
+    inout st_f ir.KirFunc,
+    inout enodes List[EnodeEntry],
+    inout ht_head List[Int32],
+    inout enode_next List[Int32],
+    ht_mask Int,
+    idom List[ir.BlockId],
+    b Int,
+    cv_in Int,
+    inout is_const List[Bool],
+    inout const_val List[Int],
+    inout known_mask List[Int]
+) Int {
+    let cv = ae_mask_width(cv_in, 32)
+    let chit = ae_find_gvn(
+        enodes, ht_head, enode_next, ht_mask, idom, b,
+        ir.OP_CONST_INT, 0, ir.TY_I32, 0, cv & 2147483647, 0
+    )
+    if chit >= 0 && chit < len(is_const) && is_const[chit]
+        && ae_same_type(st_f, chit, ir.TY_I32) && const_val[chit] == cv
+    {
+        return chit
+    }
+    let ci = st_f.add_const(cv)
+    let cid = st_f.emit6(ir.OP_CONST_INT, 0, ir.TY_I32, 0, ci, 0)
+    is_const.push(true)
+    const_val.push(cv)
+    known_mask.push(cv)
+    ae_insert_gvn(
+        enodes, ht_head, enode_next, ht_mask,
+        ir.OP_CONST_INT, 0, ir.TY_I32, 0, cv & 2147483647, 0, b, cid
+    )
+    cid
+}
+
+pure fn ae_peel_i32_from_i64(
+    inout st_f ir.KirFunc,
+    inout enodes List[EnodeEntry],
+    inout ht_head List[Int32],
+    inout enode_next List[Int32],
+    ht_mask Int,
+    idom List[ir.BlockId],
+    b Int,
+    v_in Int,
+    inout is_const List[Bool],
+    inout const_val List[Int],
+    inout known_mask List[Int]
+) Int {
+    var v = v_in
+    if v < 0 || v >= len(st_f.insts) {
+        return -1
+    }
+    // Peel outer `& 0xffffffff` mask when present (`(x & 0xffffffff)`)
+    let ins0 = st_f.insts[v]
+    if ((ins0.op_flags.as(Int)) & 65535) == ir.OP_AND {
+        let a0 = ins0.arg0.as(Int)
+        let a1 = ins0.arg1.as(Int)
+        if a1 >= 0 && a1 < len(is_const) && is_const[a1] && const_val[a1] == 4294967295 {
+            v = a0
+        } else if a0 >= 0 && a0 < len(is_const) && is_const[a0] && const_val[a0] == 4294967295 {
+            v = a1
+        }
+    }
+    if is_const[v] {
+        return ae_get_or_emit_i32_const(
+            st_f, enodes, ht_head, enode_next, ht_mask, idom, b, const_val[v], is_const, const_val, known_mask
+        )
+    }
+    let ins = st_f.insts[v]
+    let vop = (ins.op_flags.as(Int)) & 65535
+    if vop == ir.OP_ZEXT || vop == ir.OP_SEXT {
+        let inner = ins.arg0.as(Int)
+        if inner >= 0 && inner < len(st_f.insts) && ((st_f.insts[inner].ty_extra.as(Int)) & 65535) == ir.TY_I32 {
+            return inner
+        }
+    }
+    let thit = ae_find_gvn(enodes, ht_head, enode_next, ht_mask, idom, b, ir.OP_TRUNC, 0, ir.TY_I32, 0, v, 0)
+    if thit >= 0 && ae_same_type(st_f, thit, ir.TY_I32) {
+        return thit
+    }
+    let tid = st_f.emit6(ir.OP_TRUNC, 0, ir.TY_I32, 0, v, 0)
+    is_const.push(false)
+    const_val.push(0)
+    let km32 = known_mask[v] & 4294967295
+    known_mask.push(km32)
+    ae_insert_gvn(enodes, ht_head, enode_next, ht_mask, ir.OP_TRUNC, 0, ir.TY_I32, 0, v, 0, b, tid)
+    tid
+}
+
+// B3.1: Mod-2^32 Masked-Op Narrowing:
+// `and.i64(binop.wrap.i64(a, b), 0xffffffff)` -> `zext.i64(binop.wrap.i32(peel32(a), peel32(b)))`
+// for `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_AND`, `OP_OR`, `OP_XOR`, `OP_NEG`, and `OP_SHL(a, 1..31)`.
+// Strictly refuses ops with `FLAG_OVF | FLAG_NSW | FLAG_NUW` so traps/poison flags are never dropped.
+pure fn ae_try_narrow_masked32_binop(
+    inout st_f ir.KirFunc,
+    inout enodes List[EnodeEntry],
+    inout ht_head List[Int32],
+    inout enode_next List[Int32],
+    ht_mask Int,
+    idom List[ir.BlockId],
+    b Int,
+    r0 Int,
+    inout is_const List[Bool],
+    inout const_val List[Int],
+    inout known_mask List[Int]
+) Int {
+    if r0 < 0 || r0 >= len(st_f.insts) {
+        return -1
+    }
+    let ins = st_f.insts[r0]
+    if ((ins.ty_extra.as(Int)) & 65535) != ir.TY_I64 {
+        return -1
+    }
+    let bop = (ins.op_flags.as(Int)) & 65535
+    let bfl = ((ins.op_flags.as(Int)) >> 16) & 65535
+    if (bfl & (ir.FLAG_OVF | ir.FLAG_NSW | ir.FLAG_NUW)) != 0 {
+        return -1
+    }
+    let is_ring_binop = bop == ir.OP_ADD || bop == ir.OP_SUB || bop == ir.OP_MUL
+        || bop == ir.OP_AND || bop == ir.OP_OR || bop == ir.OP_XOR
+    let is_neg = bop == ir.OP_NEG
+    var sh_const = -1
+    if bop == ir.OP_SHL && bfl == 0 {
+        let sk = ins.arg1.as(Int)
+        if sk >= 0 && sk < len(is_const) && is_const[sk] {
+            let sv = const_val[sk]
+            if sv >= 1 && sv < 32 {
+                sh_const = sv
+            }
+        }
+    }
+    if !is_ring_binop && !is_neg && sh_const < 0 {
+        return -1
+    }
+    let n0 = ae_peel_i32_from_i64(
+        st_f, enodes, ht_head, enode_next, ht_mask, idom, b, ins.arg0.as(Int), is_const, const_val, known_mask
+    )
+    if n0 < 0 {
+        return -1
+    }
+    var res32 = -1
+    if is_neg {
+        let ghit = ae_find_gvn(
+            enodes,
+            ht_head,
+            enode_next,
+            ht_mask,
+            idom,
+            b,
+            ir.OP_NEG,
+            ir.FLAG_WRAP,
+            ir.TY_I32,
+            0,
+            n0,
+            0
+        )
+        if ghit >= 0 && ae_same_type(st_f, ghit, ir.TY_I32) {
+            res32 = ghit
+        } else {
+            res32 = st_f.emit6(ir.OP_NEG, ir.FLAG_WRAP, ir.TY_I32, 0, n0, 0)
+            is_const.push(false); const_val.push(0); known_mask.push(4294967295)
+            ae_insert_gvn(enodes, ht_head, enode_next, ht_mask, ir.OP_NEG, ir.FLAG_WRAP, ir.TY_I32, 0, n0, 0, b, res32)
+        }
+    } else {
+        let n1 = if sh_const >= 0 {
+            ae_get_or_emit_i32_const(
+                st_f, enodes, ht_head, enode_next, ht_mask, idom, b, sh_const, is_const, const_val, known_mask
+            )
+        } else {
+            ae_peel_i32_from_i64(
+                st_f, enodes, ht_head, enode_next, ht_mask, idom, b, ins.arg1.as(Int), is_const, const_val, known_mask
+            )
+        }
+        if n1 < 0 {
+            return -1
+        }
+        let nfl = if sh_const >= 0 || bop == ir.OP_AND || bop == ir.OP_OR
+            || bop == ir.OP_XOR { 0 } else { ir.FLAG_WRAP }
+        let ghit = ae_find_gvn(enodes, ht_head, enode_next, ht_mask, idom, b, bop, nfl, ir.TY_I32, 0, n0, n1)
+        if ghit >= 0 && ae_same_type(st_f, ghit, ir.TY_I32) {
+            res32 = ghit
+        } else {
+            res32 = st_f.emit6(bop, nfl, ir.TY_I32, 0, n0, n1)
+            is_const.push(false); const_val.push(0)
+            let km32 = match bop {
+                ir.OP_AND => (known_mask[n0] & known_mask[n1]) & 4294967295
+                ir.OP_OR | ir.OP_XOR => (known_mask[n0] | known_mask[n1]) & 4294967295
+                ir.OP_SHL => (known_mask[n0] << sh_const) & 4294967295
+                _ => 4294967295
+            }
+            known_mask.push(km32)
+            ae_insert_gvn(enodes, ht_head, enode_next, ht_mask, bop, nfl, ir.TY_I32, 0, n0, n1, b, res32)
+        }
+    }
+    let zhit = ae_find_gvn(enodes, ht_head, enode_next, ht_mask, idom, b, ir.OP_ZEXT, 0, ir.TY_I64, 0, res32, 0)
+    if zhit >= 0 && ae_same_type(st_f, zhit, ir.TY_I64) {
+        return zhit
+    }
+    let zid = st_f.emit6(ir.OP_ZEXT, 0, ir.TY_I64, 0, res32, 0)
+    is_const.push(false)
+    const_val.push(0)
+    let km_z = known_mask[res32] & 4294967295
+    known_mask.push(km_z)
+    ae_insert_gvn(enodes, ht_head, enode_next, ht_mask, ir.OP_ZEXT, 0, ir.TY_I64, 0, res32, 0, b, zid)
+    zid
+}
+
+pure fn ae_strip_shift_mask(
+    st_f ir.KirFunc,
+    v Int,
+    mask Int,
+    is_const List[Bool],
+    const_val List[Int]
+) (Bool, Int) {
+    if v < 0 || v >= len(st_f.insts) {
+        return (false, v)
+    }
+    let ins = st_f.insts[v]
+    if ((ins.op_flags.as(Int)) & 65535) == ir.OP_AND {
+        let a0 = ins.arg0.as(Int)
+        let a1 = ins.arg1.as(Int)
+        if a1 >= 0 && a1 < len(is_const) && is_const[a1] && const_val[a1] == mask {
+            return (true, a0)
+        }
+        if a0 >= 0 && a0 < len(is_const) && is_const[a0] && const_val[a0] == mask {
+            return (true, a1)
+        }
+    }
+    (false, v)
+}
+
+pure fn ae_match_neg_mod_bw(
+    st_f ir.KirFunc,
+    cand Int,
+    s_base Int,
+    s_masked Int,
+    mask Int,
+    is_const List[Bool],
+    const_val List[Int],
+    known_mask List[Int]
+) Bool {
+    if cand < 0 || cand >= len(st_f.insts) {
+        return false
+    }
+    let (has_m, inner) = ae_strip_shift_mask(st_f, cand, mask, is_const, const_val)
+    if !has_m && (known_mask[cand] & (~mask)) != 0 {
+        return false
+    }
+    if inner < 0 || inner >= len(st_f.insts) {
+        return false
+    }
+    let ins = st_f.insts[inner]
+    let op = (ins.op_flags.as(Int)) & 65535
+    let fl = ((ins.op_flags.as(Int)) >> 16) & 65535
+    if (fl & ir.FLAG_OVF) != 0 {
+        return false
+    }
+    if op == ir.OP_NEG {
+        let u = ins.arg0.as(Int)
+        return u == s_base || u == s_masked
+    }
+    if op == ir.OP_SUB {
+        let c = ins.arg0.as(Int)
+        let u = ins.arg1.as(Int)
+        if c >= 0 && c < len(is_const) && is_const[c] && (const_val[c] & mask) == 0 {
+            return u == s_base || u == s_masked
+        }
+    }
+    false
+}
+
+pure fn ae_icmp_proves_nonzero_or_comp_lt_bw(
+    st_f ir.KirFunc,
+    cond Int,
+    want_true Bool,
+    s Int,
+    comp Int,
+    bw Int,
+    is_const List[Bool],
+    const_val List[Int]
+) Bool {
+    if cond < 0 || cond >= len(st_f.insts) {
+        return false
+    }
+    let ins = st_f.insts[cond]
+    if ((ins.op_flags.as(Int)) & 65535) != ir.OP_ICMP {
+        return false
+    }
+    let pred_raw = ((ins.ty_extra.as(Int)) >> 16) & 65535
+    let pred = if want_true { pred_raw } else { ae_invert_icmp_pred(pred_raw) }
+    let a0 = ins.arg0.as(Int)
+    let a1 = ins.arg1.as(Int)
+    // `comp <u bw` (or `bw >u comp`): since `comp = bw - s` and `0 <= s < bw`, holds iff `s != 0`!
+    if pred == ir.ICMP_ULT && a0 == comp && a1 >= 0 && a1 < len(is_const) && is_const[a1] && const_val[a1] == bw {
+        return true
+    }
+    if pred == ir.ICMP_UGT && a1 == comp && a0 >= 0 && a0 < len(is_const) && is_const[a0] && const_val[a0] == bw {
+        return true
+    }
+    // `s != 0`, `s >u 0`, `s >s 0` (when `0 <= s < bw`, all hold iff `s != 0`!)
+    if pred == ir.ICMP_NE {
+        if a0 == s && a1 >= 0 && a1 < len(is_const) && is_const[a1] && const_val[a1] == 0 { return true }
+        if a1 == s && a0 >= 0 && a0 < len(is_const) && is_const[a0] && const_val[a0] == 0 { return true }
+    }
+    if (pred == ir.ICMP_UGT || pred == ir.ICMP_SGT) && a0 == s
+        && a1 >= 0 && a1 < len(is_const) && is_const[a1] && const_val[a1] == 0
+    {
+        return true
+    }
+    if (pred == ir.ICMP_ULT || pred == ir.ICMP_SLT) && a1 == s
+        && a0 >= 0 && a0 < len(is_const) && is_const[a0] && const_val[a0] == 0
+    {
+        return true
+    }
+    false
+}
+
+pure fn ae_unwrap_inrange_shift(
+    st_f ir.KirFunc,
+    v Int,
+    ty Int,
+    bw Int,
+    mask Int,
+    is_const List[Bool],
+    const_val List[Int],
+    known_mask List[Int]
+) (Int, Int, Int) {
+    if v < 0 || v >= len(st_f.insts) {
+        return (-1, -1, -1)
+    }
+    var sv = v
+    let ins0 = st_f.insts[v]
+    if ((ins0.op_flags.as(Int)) & 65535) == ir.OP_SELECT {
+        let p0 = ins0.arg0.as(Int)
+        let rc = st_f.arg_pool[p0].as(Int)
+        let rt = st_f.arg_pool[p0 + 1].as(Int)
+        let rf = st_f.arg_pool[p0 + 2].as(Int)
+        if rc >= 0 && rc < len(st_f.insts) && ((st_f.insts[rc].op_flags.as(Int)) & 65535) == ir.OP_ICMP {
+            let ci = st_f.insts[rc]
+            let pr = ((ci.ty_extra.as(Int)) >> 16) & 65535
+            let ca0 = ci.arg0.as(Int)
+            let ca1 = ci.arg1.as(Int)
+            let cond_lt = (pr == ir.ICMP_ULT && ca1 >= 0 && ca1 < len(is_const) && is_const[ca1] && const_val[ca1] == bw)
+                || (pr == ir.ICMP_UGT && ca0 >= 0 && ca0 < len(is_const) && is_const[ca0] && const_val[ca0] == bw)
+            let cond_ge = (pr == ir.ICMP_UGE && ca1 >= 0 && ca1 < len(is_const) && is_const[ca1] && const_val[ca1] == bw)
+                || (pr == ir.ICMP_ULE && ca0 >= 0 && ca0 < len(is_const) && is_const[ca0] && const_val[ca0] == bw)
+            let s_chk = if pr == ir.ICMP_ULT || pr == ir.ICMP_UGE { ca0 } else { ca1 }
+            if s_chk >= 0 && s_chk < len(known_mask) && (known_mask[s_chk] & (~mask)) == 0 {
+                if cond_lt && rf >= 0 && rf < len(is_const) && is_const[rf] && const_val[rf] == 0 {
+                    sv = rt
+                } else if cond_ge && rt >= 0 && rt < len(is_const) && is_const[rt] && const_val[rt] == 0 {
+                    sv = rf
+                }
+            }
+        }
+    }
+    let si = st_f.insts[sv]
+    let sop = (si.op_flags.as(Int)) & 65535
+    let sfl = ((si.op_flags.as(Int)) >> 16) & 65535
+    if (sop == ir.OP_SHL || sop == ir.OP_LSHR) && sfl == 0 && ((si.ty_extra.as(Int)) & 65535) == ty {
+        return (sop, si.arg0.as(Int), si.arg1.as(Int))
+    }
+    (-1, -1, -1)
+}
+
+pure fn ae_match_guarded_comp_shift(
+    st_f ir.KirFunc,
+    v Int,
+    want_op Int,
+    want_x Int,
+    s Int,
+    ty Int,
+    bw Int,
+    is_const List[Bool],
+    const_val List[Int]
+) Bool {
+    if v < 0 || v >= len(st_f.insts) {
+        return false
+    }
+    let ins = st_f.insts[v]
+    if ((ins.op_flags.as(Int)) & 65535) != ir.OP_SELECT {
+        return false
+    }
+    let p0 = ins.arg0.as(Int)
+    let rc = st_f.arg_pool[p0].as(Int)
+    let rt = st_f.arg_pool[p0 + 1].as(Int)
+    let rf = st_f.arg_pool[p0 + 2].as(Int)
+    var sh_v = -1
+    var want_true = true
+    if rf >= 0 && rf < len(is_const) && is_const[rf] && const_val[rf] == 0 {
+        sh_v = rt
+        want_true = true
+    } else if rt >= 0 && rt < len(is_const) && is_const[rt] && const_val[rt] == 0 {
+        sh_v = rf
+        want_true = false
+    } else {
+        return false
+    }
+    if sh_v < 0 || sh_v >= len(st_f.insts) {
+        return false
+    }
+    let shi = st_f.insts[sh_v]
+    if ((shi.op_flags.as(Int)) & 65535) != want_op
+        || (((shi.op_flags.as(Int)) >> 16) & 65535) != 0
+        || ((shi.ty_extra.as(Int)) & 65535) != ty
+        || (shi.arg0.as(Int)) != want_x
+    {
+        return false
+    }
+    let comp = shi.arg1.as(Int)
+    if comp < 0 || comp >= len(st_f.insts) {
+        return false
+    }
+    let ci = st_f.insts[comp]
+    if ((ci.op_flags.as(Int)) & 65535) != ir.OP_SUB
+        || ((((ci.op_flags.as(Int)) >> 16) & 65535) & ir.FLAG_OVF) != 0
+        || (ci.arg1.as(Int)) != s
+    {
+        return false
+    }
+    let ca0 = ci.arg0.as(Int)
+    if ca0 < 0 || ca0 >= len(is_const) || !is_const[ca0] || const_val[ca0] != bw {
+        return false
+    }
+    ae_icmp_proves_nonzero_or_comp_lt_bw(st_f, rc, want_true, s, comp, bw, is_const, const_val)
+}
+
+pure fn ae_emit_rot_intrin_gvn(
+    inout st_f ir.KirFunc,
+    inout enodes List[EnodeEntry],
+    inout ht_head List[Int32],
+    inout enode_next List[Int32],
+    ht_mask Int,
+    idom List[ir.BlockId],
+    b Int,
+    iid Int,
+    ty Int,
+    bw Int,
+    x Int,
+    k_in Int,
+    inout is_const List[Bool],
+    inout const_val List[Int],
+    inout known_mask List[Int]
+) Int {
+    let mask = bw - 1
+    var eff_iid = iid
+    let (_, k0) = ae_strip_shift_mask(st_f, k_in, mask, is_const, const_val)
+    var k = k0
+    if k >= 0 && k < len(is_const) && is_const[k] && (const_val[k] & mask) == 0 {
+        return x
+    }
+    // Flip `rotl(x, -u)` <-> `rotr(x, u)` and `rotl(x, bw - u)` <-> `rotr(x, u)`!
+    if k >= 0 && k < len(st_f.insts) {
+        let ki = st_f.insts[k]
+        let kop = (ki.op_flags.as(Int)) & 65535
+        let kfl = ((ki.op_flags.as(Int)) >> 16) & 65535
+        if (kfl & ir.FLAG_OVF) == 0 {
+            if kop == ir.OP_NEG {
+                let (_, u) = ae_strip_shift_mask(st_f, ki.arg0.as(Int), mask, is_const, const_val)
+                k = u
+                eff_iid = if eff_iid == ir.INTRIN_ROTL { ir.INTRIN_ROTR } else { ir.INTRIN_ROTL }
+            } else if kop == ir.OP_SUB {
+                let c0 = ki.arg0.as(Int)
+                if c0 >= 0 && c0 < len(is_const) && is_const[c0] && (const_val[c0] & mask) == 0 {
+                    let (_, u) = ae_strip_shift_mask(st_f, ki.arg1.as(Int), mask, is_const, const_val)
+                    k = u
+                    eff_iid = if eff_iid == ir.INTRIN_ROTL { ir.INTRIN_ROTR } else { ir.INTRIN_ROTL }
+                }
+            }
+        }
+    }
+    let ghit = ae_find_gvn(enodes, ht_head, enode_next, ht_mask, idom, b, ir.OP_INTRIN, 0, ty, eff_iid, x, k)
+    if ghit >= 0 && ae_same_type(st_f, ghit, ty) {
+        return ghit
+    }
+    let ps = st_f.push_args([x.as!(Int32), k.as!(Int32)])
+    let nid = st_f.emit6(ir.OP_INTRIN, 0, ir_clamp_u16(ty), ir_clamp_u16(eff_iid), ps, 2)
+    is_const.push(false)
+    const_val.push(0)
+    known_mask.push(ae_width_mask(bw))
+    ae_insert_gvn(enodes, ht_head, enode_next, ht_mask, ir.OP_INTRIN, 0, ty, eff_iid, x, k, b, nid)
+    nid
+}
+
+// B3.2: Variable-Count Hardware Rotate Recognition:
+//   - Pattern A (strictly `OP_OR`): `(x << (s & m)) | (x >>> ((-s) & m))` -> `INTRIN_ROTL(x, s)` (and `ROTR`)
+//   - Pattern B (`OP_OR` / `OP_XOR` / `OP_ADD.wrap`): Go/Wasm guarded complementary shift
+//     `(x << s) |/^/+ select(bw - s < bw, x >>> (bw - s), 0)` (with `s in 0..bw-1`) -> `INTRIN_ROTL(x, s)` (and `ROTR`)
+pure fn ae_try_var_rotate(
+    inout st_f ir.KirFunc,
+    inout enodes List[EnodeEntry],
+    inout ht_head List[Int32],
+    inout enode_next List[Int32],
+    ht_mask Int,
+    idom List[ir.BlockId],
+    b Int,
+    eff_op Int,
+    eff_flags Int,
+    ty Int,
+    bw Int,
+    r0 Int,
+    r1 Int,
+    inout is_const List[Bool],
+    inout const_val List[Int],
+    inout known_mask List[Int]
+) Int {
+    if ty != ir.TY_I32 && ty != ir.TY_I64 {
+        return -1
+    }
+    if eff_op != ir.OP_OR && eff_op != ir.OP_XOR {
+        if eff_op != ir.OP_ADD || (eff_flags & (ir.FLAG_OVF | ir.FLAG_NSW | ir.FLAG_NUW)) != 0 {
+            return -1
+        }
+    }
+    if r0 < 0 || r0 >= len(st_f.insts) || r1 < 0 || r1 >= len(st_f.insts) {
+        return -1
+    }
+    let mask = bw - 1
+
+    // Pattern A: strictly `OP_OR` on unguarded masked complementary shifts
+    if eff_op == ir.OP_OR {
+        let i0 = st_f.insts[r0]
+        let i1 = st_f.insts[r1]
+        let op0 = (i0.op_flags.as(Int)) & 65535
+        let op1 = (i1.op_flags.as(Int)) & 65535
+        if (((i0.op_flags.as(Int)) >> 16) & 65535) == 0 && (((i1.op_flags.as(Int)) >> 16) & 65535) == 0
+            && ((i0.ty_extra.as(Int)) & 65535) == ty && ((i1.ty_extra.as(Int)) & 65535) == ty
+        {
+            var shl_i = -1
+            var lshr_i = -1
+            if op0 == ir.OP_SHL && op1 == ir.OP_LSHR {
+                shl_i = r0; lshr_i = r1
+            } else if op0 == ir.OP_LSHR && op1 == ir.OP_SHL {
+                lshr_i = r0; shl_i = r1
+            }
+            if shl_i >= 0 {
+                let x = st_f.insts[shl_i].arg0.as(Int)
+                if x >= 0 && x == (st_f.insts[lshr_i].arg0.as(Int)) {
+                    let kl = st_f.insts[shl_i].arg1.as(Int)
+                    let kr = st_f.insts[lshr_i].arg1.as(Int)
+                    if kl >= 0 && kl < len(known_mask) && kr >= 0 && kr < len(known_mask) {
+                        if (known_mask[kl] & (~mask)) == 0 {
+                            let (_, s_base) = ae_strip_shift_mask(st_f, kl, mask, is_const, const_val)
+                            if ae_match_neg_mod_bw(st_f, kr, s_base, kl, mask, is_const, const_val, known_mask) {
+                                return ae_emit_rot_intrin_gvn(
+                                    st_f, enodes, ht_head, enode_next, ht_mask, idom, b,
+                                    ir.INTRIN_ROTL, ty, bw, x, s_base, is_const, const_val, known_mask
+                                )
+                            }
+                        }
+                        if (known_mask[kr] & (~mask)) == 0 {
+                            let (_, s_base) = ae_strip_shift_mask(st_f, kr, mask, is_const, const_val)
+                            if ae_match_neg_mod_bw(st_f, kl, s_base, kr, mask, is_const, const_val, known_mask) {
+                                return ae_emit_rot_intrin_gvn(
+                                    st_f, enodes, ht_head, enode_next, ht_mask, idom, b,
+                                    ir.INTRIN_ROTR, ty, bw, x, s_base, is_const, const_val, known_mask
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern B: Guarded complementary shift (sound for `OP_OR`, `OP_XOR`, and `OP_ADD.wrap`!)
+    let (sop0, x0, s0) = ae_unwrap_inrange_shift(st_f, r0, ty, bw, mask, is_const, const_val, known_mask)
+    if sop0 > 0 && s0 >= 0 && s0 < len(known_mask) && (known_mask[s0] & (~mask)) == 0 {
+        let comp_op = if sop0 == ir.OP_SHL { ir.OP_LSHR } else { ir.OP_SHL }
+        if ae_match_guarded_comp_shift(st_f, r1, comp_op, x0, s0, ty, bw, is_const, const_val) {
+            let iid = if sop0 == ir.OP_SHL { ir.INTRIN_ROTL } else { ir.INTRIN_ROTR }
+            return ae_emit_rot_intrin_gvn(
+                st_f, enodes, ht_head, enode_next, ht_mask, idom, b,
+                iid, ty, bw, x0, s0, is_const, const_val, known_mask
+            )
+        }
+    }
+    let (sop1, x1, s1) = ae_unwrap_inrange_shift(st_f, r1, ty, bw, mask, is_const, const_val, known_mask)
+    if sop1 > 0 && s1 >= 0 && s1 < len(known_mask) && (known_mask[s1] & (~mask)) == 0 {
+        let comp_op = if sop1 == ir.OP_SHL { ir.OP_LSHR } else { ir.OP_SHL }
+        if ae_match_guarded_comp_shift(st_f, r0, comp_op, x1, s1, ty, bw, is_const, const_val) {
+            let iid = if sop1 == ir.OP_SHL { ir.INTRIN_ROTL } else { ir.INTRIN_ROTR }
+            return ae_emit_rot_intrin_gvn(
+                st_f, enodes, ht_head, enode_next, ht_mask, idom, b,
+                iid, ty, bw, x1, s1, is_const, const_val, known_mask
+            )
+        }
+    }
+    -1
+}
+
+// B3.2 Pattern C: Guarded `OP_SELECT` rotate:
+//   `select(s == 0, x, (x << s) |/^/+ (x >>> (bw - s)))` -> `INTRIN_ROTL(x, s)` (and swapped `s != 0` / `ROTR`).
+pure fn ae_try_select_rotate(
+    inout st_f ir.KirFunc,
+    inout enodes List[EnodeEntry],
+    inout ht_head List[Int32],
+    inout enode_next List[Int32],
+    ht_mask Int,
+    idom List[ir.BlockId],
+    b Int,
+    rc Int,
+    rt Int,
+    rf Int,
+    ty Int,
+    inout is_const List[Bool],
+    inout const_val List[Int],
+    inout known_mask List[Int]
+) Int {
+    if ty != ir.TY_I32 && ty != ir.TY_I64 {
+        return -1
+    }
+    if rc < 0 || rc >= len(st_f.insts) || rt < 0 || rt >= len(st_f.insts) || rf < 0 || rf >= len(st_f.insts) {
+        return -1
+    }
+    let bw = ir.int_bit_width(ty)
+    let mask = bw - 1
+    let ci = st_f.insts[rc]
+    if ((ci.op_flags.as(Int)) & 65535) != ir.OP_ICMP {
+        return -1
+    }
+    let pred = ((ci.ty_extra.as(Int)) >> 16) & 65535
+    let ca0 = ci.arg0.as(Int)
+    let ca1 = ci.arg1.as(Int)
+    var s_v = -1
+    var x_v = -1
+    var body_v = -1
+    if pred == ir.ICMP_EQ {
+        if ca1 >= 0 && ca1 < len(is_const) && is_const[ca1] && const_val[ca1] == 0 {
+            s_v = ca0; x_v = rt; body_v = rf
+        } else if ca0 >= 0 && ca0 < len(is_const) && is_const[ca0] && const_val[ca0] == 0 {
+            s_v = ca1; x_v = rt; body_v = rf
+        }
+    } else if pred == ir.ICMP_NE {
+        if ca1 >= 0 && ca1 < len(is_const) && is_const[ca1] && const_val[ca1] == 0 {
+            s_v = ca0; x_v = rf; body_v = rt
+        } else if ca0 >= 0 && ca0 < len(is_const) && is_const[ca0] && const_val[ca0] == 0 {
+            s_v = ca1; x_v = rf; body_v = rt
+        }
+    }
+    if s_v < 0 || s_v >= len(known_mask) || (known_mask[s_v] & (~mask)) != 0 {
+        return -1
+    }
+    let bi = st_f.insts[body_v]
+    let bop = (bi.op_flags.as(Int)) & 65535
+    let bfl = ((bi.op_flags.as(Int)) >> 16) & 65535
+    if bop != ir.OP_OR && bop != ir.OP_XOR
+        && !(bop == ir.OP_ADD && (bfl & (ir.FLAG_OVF | ir.FLAG_NSW | ir.FLAG_NUW)) == 0)
+    {
+        return -1
+    }
+    let ba0 = bi.arg0.as(Int)
+    let ba1 = bi.arg1.as(Int)
+    if ba0 < 0 || ba0 >= len(st_f.insts) || ba1 < 0 || ba1 >= len(st_f.insts) {
+        return -1
+    }
+    let i0 = st_f.insts[ba0]
+    let i1 = st_f.insts[ba1]
+    let op0 = (i0.op_flags.as(Int)) & 65535
+    let op1 = (i1.op_flags.as(Int)) & 65535
+    if (((i0.op_flags.as(Int)) >> 16) & 65535) != 0 || (((i1.op_flags.as(Int)) >> 16) & 65535) != 0 {
+        return -1
+    }
+    var shl_i = -1
+    var lshr_i = -1
+    if op0 == ir.OP_SHL && op1 == ir.OP_LSHR {
+        shl_i = ba0; lshr_i = ba1
+    } else if op0 == ir.OP_LSHR && op1 == ir.OP_SHL {
+        lshr_i = ba0; shl_i = ba1
+    } else {
+        return -1
+    }
+    if (st_f.insts[shl_i].arg0.as(Int)) != x_v || (st_f.insts[lshr_i].arg0.as(Int)) != x_v {
+        return -1
+    }
+    let kl = st_f.insts[shl_i].arg1.as(Int)
+    let kr = st_f.insts[lshr_i].arg1.as(Int)
+    if kl == s_v && kr >= 0 && kr < len(st_f.insts) {
+        let kri = st_f.insts[kr]
+        if ((kri.op_flags.as(Int)) & 65535) == ir.OP_SUB
+            && ((((kri.op_flags.as(Int)) >> 16) & 65535) & ir.FLAG_OVF) == 0
+            && (kri.arg1.as(Int)) == s_v
+            && (kri.arg0.as(Int)) >= 0 && (kri.arg0.as(Int)) < len(is_const)
+            && is_const[kri.arg0.as(Int)] && const_val[kri.arg0.as(Int)] == bw
+        {
+            return ae_emit_rot_intrin_gvn(
+                st_f, enodes, ht_head, enode_next, ht_mask, idom, b,
+                ir.INTRIN_ROTL, ty, bw, x_v, s_v, is_const, const_val, known_mask
+            )
+        }
+    }
+    if kr == s_v && kl >= 0 && kl < len(st_f.insts) {
+        let kli = st_f.insts[kl]
+        if ((kli.op_flags.as(Int)) & 65535) == ir.OP_SUB
+            && ((((kli.op_flags.as(Int)) >> 16) & 65535) & ir.FLAG_OVF) == 0
+            && (kli.arg1.as(Int)) == s_v
+            && (kli.arg0.as(Int)) >= 0 && (kli.arg0.as(Int)) < len(is_const)
+            && is_const[kli.arg0.as(Int)] && const_val[kli.arg0.as(Int)] == bw
+        {
+            return ae_emit_rot_intrin_gvn(
+                st_f, enodes, ht_head, enode_next, ht_mask, idom, b,
+                ir.INTRIN_ROTR, ty, bw, x_v, s_v, is_const, const_val, known_mask
+            )
+        }
+    }
+    -1
+}
