@@ -124,6 +124,23 @@ STANDALONE_LEAN_MODULES = [
             "unsigned_extreme_icmp_tautology",
         ],
     ),
+    (
+        "proofs/lean4/KovaOptimality.lean",
+        "KovaOptimality",
+        [
+            "kova_par_move_lower_bound_m_plus_c",
+            "kova_cc_two_caller_swap_min_3ab",
+            "kova_cc_two_caller_swap_attained",
+            "kova_cc_bipartite_assign_lower_bound",
+            "kova_cc_bipartite_opt_bracket",
+            "a64_bic_orn_eon_bv64_equiv",
+            "a64_bic_orn_eon_bv32_equiv",
+            "a64_arena_align_up_bic_equiv",
+            "a64_subs_cmp_sub_bv64_equiv",
+            "a64_subs_cmp_sub_bv32_equiv",
+            "post_ra_copy_reorder_equiv",
+        ],
+    ),
 ]
 
 STANDARD_AXIOMS_ONLY = {

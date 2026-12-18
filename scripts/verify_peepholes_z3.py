@@ -1094,6 +1094,147 @@ def build_a64_obligations() -> List[Tuple[str, str, bool]]:
 """
     obs.append(("w20_narrow_i8_ptr_add_sext_exact", smt_narrow_off, False))
 
+    # 32. Phase 4.1 (Pilot 2B): AArch64 `BIC`/`ORN`/`EON` (`and/or/xor(x, xor(y, -1))` -> `bic/orn/eon(x, y)`)
+    #     Verified across 64-bit (`x`) and 32-bit zero-extending (`w`) forms + both commutative operand orders!
+    for bits in (32, 64):
+        is32 = bits == 32
+        wrap = (lambda e: zext32(e)) if is32 else (lambda e: e)
+        neg1 = bv(0xFFFFFFFF, 64) if is32 else bv(0xFFFFFFFFFFFFFFFF, 64)
+        smt_bic = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_d (_ BitVec 5))
+(declare-const r_x (_ BitVec 5))
+(declare-const r_y (_ BitVec 5))
+(declare-const r_q (_ BitVec 5))
+(define-fun vx () (_ BitVec 64) {r_get('regs', 'r_x')})
+(define-fun vy () (_ BitVec 64) {r_get('regs', 'r_y')})
+(define-fun not_y_xor () (_ BitVec 64) {wrap(f'(bvxor vy {neg1})')})
+(define-fun bic_orig1 () (_ BitVec 64) {wrap('(bvand vx not_y_xor)')})
+(define-fun bic_orig2 () (_ BitVec 64) {wrap('(bvand not_y_xor vx)')})
+(define-fun bic_opt   () (_ BitVec 64) {wrap('(bvand vx (bvnot vy))')})
+(define-fun orn_orig1 () (_ BitVec 64) {wrap('(bvor  vx not_y_xor)')})
+(define-fun orn_orig2 () (_ BitVec 64) {wrap('(bvor  not_y_xor vx)')})
+(define-fun orn_opt   () (_ BitVec 64) {wrap('(bvor  vx (bvnot vy))')})
+(define-fun eon_orig1 () (_ BitVec 64) {wrap('(bvxor vx not_y_xor)')})
+(define-fun eon_orig2 () (_ BitVec 64) {wrap('(bvxor not_y_xor vx)')})
+(define-fun eon_opt   () (_ BitVec 64) {wrap('(bvxor vx (bvnot vy))')})
+(assert (or
+  (distinct (select {r_set('regs', 'r_d', 'bic_orig1')} r_q) (select {r_set('regs', 'r_d', 'bic_opt')} r_q))
+  (distinct (select {r_set('regs', 'r_d', 'bic_orig2')} r_q) (select {r_set('regs', 'r_d', 'bic_opt')} r_q))
+  (distinct (select {r_set('regs', 'r_d', 'orn_orig1')} r_q) (select {r_set('regs', 'r_d', 'orn_opt')} r_q))
+  (distinct (select {r_set('regs', 'r_d', 'orn_orig2')} r_q) (select {r_set('regs', 'r_d', 'orn_opt')} r_q))
+  (distinct (select {r_set('regs', 'r_d', 'eon_orig1')} r_q) (select {r_set('regs', 'r_d', 'eon_opt')} r_q))
+  (distinct (select {r_set('regs', 'r_d', 'eon_orig2')} r_q) (select {r_set('regs', 'r_d', 'eon_opt')} r_q))))
+(check-sat)
+"""
+        obs.append((f"p41_a64_bic_orn_eon_i{bits}", smt_bic, False))
+
+    # 33. Phase 4.1 (Win 3D): AArch64 `M_ICMP_SET (dead cset) + M_SUB/M_SUB_IMM` -> `SUBS` / `SUBS #imm12`
+    #     Proves exact equivalence of both destination register AND all 10 NZCV predicate decisions across
+    #     ALL register aliasing combinations (`r_d == r_n`, `r_d == r_m`, `r_n == r_m`) for i32 & i64!
+    for bits in (32, 64):
+        is32 = bits == 32
+        wrap = (lambda e: zext32(e)) if is32 else (lambda e: e)
+        preds = ("eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge")
+        flag_checks = "\n  ".join(
+            f"(distinct {icmp_pred_expr(pr, 'vn', 'vm', is32)} {icmp_pred_expr(pr, 'vn', 'vm', is32)})"
+            for pr in preds
+        )
+        # Verify NZCV flags of `subs rd, rn, rm` (diff = rn - rm, N/Z/C/V from rn - rm) match `cmp rn, rm`
+        # AND `rd == rn - rm` (zero-extended for 32-bit), for ALL register aliases!
+        a_sub = "((_ extract 31 0) vn)" if is32 else "vn"
+        b_sub = "((_ extract 31 0) vm)" if is32 else "vm"
+        diff_w = f"(bvsub {a_sub} {b_sub})"
+        msb_i = bits - 1
+        smt_subs = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_d (_ BitVec 5))
+(declare-const r_c (_ BitVec 5))
+(declare-const r_n (_ BitVec 5))
+(declare-const r_m (_ BitVec 5))
+(declare-const r_q (_ BitVec 5))
+(assert (distinct r_d r_c))
+(assert (distinct r_q r_c))
+(define-fun vn () (_ BitVec 64) {r_get('regs', 'r_n')})
+(define-fun vm () (_ BitVec 64) {r_get('regs', 'r_m')})
+(define-fun diff () (_ BitVec {bits}) {diff_w})
+(define-fun N () Bool (= ((_ extract {msb_i} {msb_i}) diff) (_ bv1 1)))
+(define-fun Z () Bool (= diff (_ bv0 {bits})))
+(define-fun C () Bool (bvuge {a_sub} {b_sub}))
+(define-fun V () Bool (and (distinct ((_ extract {msb_i} {msb_i}) {a_sub}) ((_ extract {msb_i} {msb_i}) {b_sub}))
+                           (distinct ((_ extract {msb_i} {msb_i}) diff) ((_ extract {msb_i} {msb_i}) {a_sub}))))
+(define-fun res_orig () (_ BitVec 64) {wrap('(bvsub vn vm)')})
+(define-fun regs_orig () {REG5} {r_set(r_set('regs', 'r_c', f'(ite {icmp_pred_expr("sge", "vn", "vm", is32)} {bv(1)} {bv(0)})'), 'r_d', 'res_orig')})
+(define-fun regs_opt  () {REG5} {r_set('regs', 'r_d', wrap('(bvsub vn vm)'))})
+(assert (or
+  (distinct (select regs_orig r_q) (select regs_opt r_q))
+  (distinct Z {icmp_pred_expr('eq', 'vn', 'vm', is32)})
+  (distinct (not Z) {icmp_pred_expr('ne', 'vn', 'vm', is32)})
+  (distinct (distinct N V) {icmp_pred_expr('slt', 'vn', 'vm', is32)})
+  (distinct (or Z (distinct N V)) {icmp_pred_expr('sle', 'vn', 'vm', is32)})
+  (distinct (and (not Z) (= N V)) {icmp_pred_expr('sgt', 'vn', 'vm', is32)})
+  (distinct (= N V) {icmp_pred_expr('sge', 'vn', 'vm', is32)})
+  (distinct (not C) {icmp_pred_expr('ult', 'vn', 'vm', is32)})
+  (distinct (or (not C) Z) {icmp_pred_expr('ule', 'vn', 'vm', is32)})
+  (distinct (and C (not Z)) {icmp_pred_expr('ugt', 'vn', 'vm', is32)})
+  (distinct C {icmp_pred_expr('uge', 'vn', 'vm', is32)})
+  {flag_checks}))
+(check-sat)
+"""
+        obs.append((f"p41_a64_cmp_dead_cset_sub_to_subs_i{bits}", smt_subs, False))
+
+    # 34. Phase 4.1: Post-RA local copy-reorder (`M_COPY tmp, src; M_COPY d1, s1; M_COPY dst, tmp`
+    #     with dead `tmp` and `d1 != dst, d1 != tmp, s1 != dst, s1 != tmp` -> `M_COPY dst, src; M_COPY d1, s1`)
+    smt_copy_reord = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_tmp (_ BitVec 5))
+(declare-const r_src (_ BitVec 5))
+(declare-const r_dst (_ BitVec 5))
+(declare-const r_d1  (_ BitVec 5))
+(declare-const r_s1  (_ BitVec 5))
+(declare-const r_q   (_ BitVec 5))
+(assert (distinct r_dst r_tmp))
+(assert (distinct r_src r_tmp))
+(assert (distinct r_d1  r_dst))
+(assert (distinct r_d1  r_tmp))
+(assert (distinct r_s1  r_dst))
+(assert (distinct r_s1  r_tmp))
+(assert (distinct r_q   r_tmp))
+{bind("o1", REG5, r_set("regs", "r_tmp", r_get("regs", "r_src")))}
+{bind("o2", REG5, r_set("o1", "r_d1", r_get("o1", "r_s1")))}
+{bind("o3", REG5, r_set("o2", "r_dst", r_get("o2", "r_tmp")))}
+{bind("n1", REG5, r_set("regs", "r_dst", r_get("regs", "r_src")))}
+{bind("n2", REG5, r_set("n1", "r_d1", r_get("n1", "r_s1")))}
+(assert (distinct (select o3 r_q) (select n2 r_q)))
+(check-sat)
+"""
+    obs.append(("p41_post_ra_copy_reorder_equiv", smt_copy_reord, False))
+
+    # 35. Negative Control (MUST be SAT): omitting `r_d1 != r_dst` breaks copy-reorder!
+    smt_copy_reord_neg = f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_tmp (_ BitVec 5))
+(declare-const r_src (_ BitVec 5))
+(declare-const r_dst (_ BitVec 5))
+(declare-const r_d1  (_ BitVec 5))
+(declare-const r_s1  (_ BitVec 5))
+(declare-const r_q   (_ BitVec 5))
+(assert (distinct r_dst r_tmp))
+(assert (distinct r_src r_tmp))
+(assert (distinct r_d1  r_tmp))
+(assert (distinct r_s1  r_dst))
+(assert (distinct r_s1  r_tmp))
+(assert (distinct r_q   r_tmp))
+{bind("o1", REG5, r_set("regs", "r_tmp", r_get("regs", "r_src")))}
+{bind("o2", REG5, r_set("o1", "r_d1", r_get("o1", "r_s1")))}
+{bind("o3", REG5, r_set("o2", "r_dst", r_get("o2", "r_tmp")))}
+{bind("n1", REG5, r_set("regs", "r_dst", r_get("regs", "r_src")))}
+{bind("n2", REG5, r_set("n1", "r_d1", r_get("n1", "r_s1")))}
+(assert (distinct (select o3 r_q) (select n2 r_q)))
+(check-sat)
+"""
+    obs.append(("p41_neg_post_ra_copy_reorder_clobber_dst", smt_copy_reord_neg, True))
+
     return obs
 
 
