@@ -2531,6 +2531,154 @@ def build_wave21_rotate_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_phase4_1g_obligations() -> List[Tuple[str, str, bool]]:
+    """Phase 4.1g (Win 3D): 64-bit QF_BV / QF_ABV proofs + negative controls for:
+      1. `isel_fusion.taut`: `{0, 1}` boolean `select.i1` -> `AND` / `OR` / `BIC` (+ non-bool01 neg ctrl)
+      2. `emit_a64.taut`: `M_FCMP_SET` dead-`cset` elision feeding `b.cond` / `csel` (+ live-cset neg ctrl)
+      3. `post_ra_opt.taut`: local copy-reorder across independent `M_RELOAD`/`M_SLOT_ADDR` (+ clobber neg ctrl)
+    """
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1a. select.i1(c, t, 0) -> and(c, t) when c, t in {0, 1}
+    obs.append(("p41g_select_bool01_to_and", f"""(set-logic QF_BV)
+(declare-const c (_ BitVec 64))
+(declare-const t (_ BitVec 64))
+(assert (or (= c {bv(0)}) (= c {bv(1)})))
+(assert (or (= t {bv(0)}) (= t {bv(1)})))
+(define-fun orig () (_ BitVec 64) (ite (distinct c {bv(0)}) t {bv(0)}))
+(define-fun opt  () (_ BitVec 64) (bvand c t))
+(assert (distinct orig opt))
+(check-sat)
+""", False))
+
+    # 1b. select.i1(c, 1, f) -> or(c, f) when c, f in {0, 1}
+    obs.append(("p41g_select_bool01_to_or", f"""(set-logic QF_BV)
+(declare-const c (_ BitVec 64))
+(declare-const f (_ BitVec 64))
+(assert (or (= c {bv(0)}) (= c {bv(1)})))
+(assert (or (= f {bv(0)}) (= f {bv(1)})))
+(define-fun orig () (_ BitVec 64) (ite (distinct c {bv(0)}) {bv(1)} f))
+(define-fun opt  () (_ BitVec 64) (bvor c f))
+(assert (distinct orig opt))
+(check-sat)
+""", False))
+
+    # 1c. select.i1(c, 0, f) -> bic(f, c) = f & ~c when c, f in {0, 1}
+    obs.append(("p41g_select_bool01_to_bic", f"""(set-logic QF_BV)
+(declare-const c (_ BitVec 64))
+(declare-const f (_ BitVec 64))
+(assert (or (= c {bv(0)}) (= c {bv(1)})))
+(assert (or (= f {bv(0)}) (= f {bv(1)})))
+(define-fun orig () (_ BitVec 64) (ite (distinct c {bv(0)}) {bv(0)} f))
+(define-fun opt  () (_ BitVec 64) (bvand f (bvnot c)))
+(assert (distinct orig opt))
+(check-sat)
+""", False))
+
+    # 1d. Negative control: unguarded non-{0,1} `c` refutes `select(c, t, 0) == and(c, t)`
+    obs.append(("p41g_select_non_bool01_neg_ctrl", f"""(set-logic QF_BV)
+(declare-const c (_ BitVec 64))
+(declare-const t (_ BitVec 64))
+(assert (or (= t {bv(0)}) (= t {bv(1)})))
+(define-fun orig () (_ BitVec 64) (ite (distinct c {bv(0)}) t {bv(0)}))
+(define-fun opt  () (_ BitVec 64) (bvand c t))
+(assert (distinct orig opt))
+(check-sat)
+""", True))
+
+    # 2a. `emit_a64.taut`: M_FCMP_SET dead-cset feeding branch (`cbnz`/`cbz` vs direct `b.cond`/`b.!cond`)
+    obs.append(("p41g_a64_fcmp_dead_cset_branch_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const fcond Bool)
+(declare-const want_nz Bool)
+(declare-const r_d (_ BitVec 5))
+(declare-const r_q (_ BitVec 5))
+(assert (distinct r_q r_d))
+{bind("cset_v", "(_ BitVec 64)", f"(ite fcond {bv(1)} {bv(0)})")}
+{bind("r_orig", REG5, r_set("regs", "r_d", "cset_v"))}
+{bind("br_orig", "Bool", f"(ite want_nz (distinct {r_get('r_orig', 'r_d')} {bv(0)}) (= {r_get('r_orig', 'r_d')} {bv(0)}))")}
+{bind("br_opt",  "Bool", "(ite want_nz fcond (not fcond))")}
+(assert (or (distinct br_orig br_opt) (distinct {r_get("r_orig", "r_q")} {r_get("regs", "r_q")})))
+(check-sat)
+""", False))
+
+    # 2b. `emit_a64.taut`: M_FCMP_SET dead-cset feeding `csel` (all aliases: r_out == r_t, r_f, or r_d!)
+    obs.append(("p41g_a64_fcmp_dead_cset_csel_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const fcond Bool)
+(declare-const r_d (_ BitVec 5))
+(declare-const r_out (_ BitVec 5))
+(declare-const r_t (_ BitVec 5))
+(declare-const r_f (_ BitVec 5))
+(declare-const r_q (_ BitVec 5))
+(assert (distinct r_t r_d))
+(assert (distinct r_f r_d))
+(assert (or (distinct r_q r_d) (= r_out r_d)))
+{bind("cset_v", "(_ BitVec 64)", f"(ite fcond {bv(1)} {bv(0)})")}
+{bind("r1",     REG5, r_set("regs", "r_d", "cset_v"))}
+{bind("v_orig", "(_ BitVec 64)", f"(ite (distinct {r_get('r1', 'r_d')} {bv(0)}) {r_get('r1', 'r_t')} {r_get('r1', 'r_f')})")}
+{bind("r_orig", REG5, r_set("r1", "r_out", "v_orig"))}
+{bind("v_opt",  "(_ BitVec 64)", f"(ite fcond {r_get('regs', 'r_t')} {r_get('regs', 'r_f')})")}
+{bind("r_opt",  REG5, r_set("regs", "r_out", "v_opt"))}
+(assert (distinct {r_get("r_orig", "r_q")} {r_get("r_opt", "r_q")}))
+(check-sat)
+""", False))
+
+    # 2c. Negative control: live `r_d` (`r_q == r_d`) refutes dead-cset elision (`sat`)!
+    obs.append(("p41g_a64_fcmp_live_cset_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const fcond Bool)
+(declare-const r_d (_ BitVec 5))
+{bind("cset_v", "(_ BitVec 64)", f"(ite fcond {bv(1)} {bv(0)})")}
+{bind("r_orig", REG5, r_set("regs", "r_d", "cset_v"))}
+(assert (distinct {r_get("r_orig", "r_d")} {r_get("regs", "r_d")}))
+(check-sat)
+""", True))
+
+    # 3a. `post_ra_opt.taut`: copy-reorder across independent `M_RELOAD` (`mid != dst && mid != tmp`, `tmp` dead!)
+    obs.append(("p41g_post_ra_copy_reorder_across_reload", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const reload_val (_ BitVec 64))
+(declare-const r_tmp (_ BitVec 5))
+(declare-const r_src (_ BitVec 5))
+(declare-const r_mid (_ BitVec 5))
+(declare-const r_dst (_ BitVec 5))
+(declare-const r_q   (_ BitVec 5))
+(assert (distinct r_tmp r_src))
+(assert (distinct r_dst r_tmp))
+(assert (distinct r_mid r_dst))
+(assert (distinct r_mid r_tmp))
+(assert (distinct r_q r_tmp))
+{bind("ro1",    REG5, r_set("regs", "r_tmp", r_get("regs", "r_src")))}
+{bind("ro2",    REG5, r_set("ro1",  "r_mid", "reload_val"))}
+{bind("r_orig", REG5, r_set("ro2",  "r_dst", r_get("ro2", "r_tmp")))}
+{bind("rp1",    REG5, r_set("regs", "r_dst", r_get("regs", "r_src")))}
+{bind("r_opt",  REG5, r_set("rp1",  "r_mid", "reload_val"))}
+(assert (distinct {r_get("r_orig", "r_q")} {r_get("r_opt", "r_q")}))
+(check-sat)
+""", False))
+
+    # 3b. Negative control: unguarded `r_mid == r_dst` refutes copy-reorder (`sat`)!
+    obs.append(("p41g_post_ra_copy_reorder_clobber_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const reload_val (_ BitVec 64))
+(declare-const r_tmp (_ BitVec 5))
+(declare-const r_src (_ BitVec 5))
+(declare-const r_dst (_ BitVec 5))
+(assert (distinct r_tmp r_src))
+(assert (distinct r_dst r_tmp))
+{bind("ro1",    REG5, r_set("regs", "r_tmp", r_get("regs", "r_src")))}
+{bind("ro2",    REG5, r_set("ro1",  "r_dst", "reload_val"))}
+{bind("r_orig", REG5, r_set("ro2",  "r_dst", r_get("ro2", "r_tmp")))}
+{bind("rp1",    REG5, r_set("regs", "r_dst", r_get("regs", "r_src")))}
+{bind("r_opt",  REG5, r_set("rp1",  "r_dst", "reload_val"))}
+(assert (distinct {r_get("r_orig", "r_dst")} {r_get("r_opt", "r_dst")}))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None) -> int:
     z3_bin = z3 or find_z3()
     groups = [
@@ -2541,6 +2689,7 @@ def run_all_peephole_checks(z3: str | None = None) -> int:
         ("RV64C   ", build_rv64_obligations()),
         ("RV64-TOT", build_rv64_decoder_totality_obligations()),
         ("W21-ROT ", build_wave21_rotate_obligations()),
+        ("P41G-OPT", build_phase4_1g_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     total = 0
