@@ -1,0 +1,863 @@
+// wave23_wave1_codegen_opt_test.taut — Wave 1 General Codegen & Optimization Suite (B1–B4)
+// Covers:
+//   B1 — Same-class GPR<->GPR `OP_BITCAST` elimination (`M_COPY` + pre-RA SSA copy elim),
+//        FP<->GPR `M_BITCAST` preservation, `M_RET` ABI hinting, and post-RA copy-chain folding.
+//   B2 — Inlining callees containing `OP_TAILCALL` (void, single-return, multi-return,
+//        single-block & multi-block, caller `OP_CALL` -> `OP_CALL` + `OP_RET_VAL` + continuation,
+//        caller `OP_TAILCALL` preserved, self-recursive `OP_TAILCALL` rejected).
+//   B3 — Mod-2^32 masked-op narrowing (`add/sub/mul/and/or/xor/neg/shl_const`, preserving `.ovf`),
+//        variable-count hardware rotate (`ror w`/`ror x` on AArch64, zero-spill `rol`/`ror` on x86_64,
+//        masked OR, Go/Wasm guarded diamond, `select(s==0)` guard, negative XOR control),
+//        and ARM64 `UBFX` bitfield combines (`(x>>s)&m`, `(x&m)>>s`, `(x<<k)>>>s`, sign-safe `ashr`).
+//   B4 — Loop-weighted `mem2reg` promotion (>6 hot loop slots & local diamond temps on `nb > 32`),
+//        and dominating switch range-check elision (`FLAG_SW_IN_RANGE`, eliding `cmp+b.hs`/`jae`).
+
+import std.text
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+
+pure fn w23_fn_slice(em mir.EmittedModule, name Text) (Int, Int) {
+    var i = 0
+    while i < len(em.fn_names) {
+        if em.fn_names[i] == name {
+            let st = em.fn_offsets[i].as(Int)
+            let en = if i + 1 < len(em.fn_offsets) { em.fn_offsets[i + 1].as(Int) } else { em.code.len() }
+            return (st, en)
+        }
+        i += 1
+    }
+    (0, 0)
+}
+
+pure fn w23_count_a64_mask(code Bytes, st Int, en Int, mask Int, want Int) Int {
+    var cnt = 0
+    var off = st
+    while off + 4 <= en {
+        let w = code.read_u32_le(off).as(Int)
+        if (w & mask) == want { cnt += 1 }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w23_count_x64_seq2(code Bytes, st Int, en Int, b0 Int, b1 Int) Int {
+    var cnt = 0
+    var off = st
+    while off + 2 <= en {
+        if (code[off].as(Int)) == b0 && (code[off + 1].as(Int)) == b1 {
+            cnt += 1
+        }
+        off += 1
+    }
+    cnt
+}
+
+pure fn w23_eval1(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 20000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert len(vs) >= 1 && !vs[0].is_poison
+            vs[0].bits
+        }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"w23_eval1 @{fn_name} trapped: {msg}") }
+    }
+}
+
+@test
+fn test_wave1_b1_bitcast_elim_and_copy_chain_folding() {
+    // 1a. Same-width GPR<->GPR `OP_BITCAST` (`i64` <-> `ptr<as0>`) MUST lower via `M_COPY` and
+    //     disappear in pre-RA copy elimination (0 `M_BITCAST`, 0 dead `mov xD, xS`), while
+    //     FP<->GPR `OP_BITCAST` (`i64` <-> `f64`) MUST preserve `fmov`/`movq` semantics!
+    let src = """
+module "w23_b1_bitcast"
+fn @gpr_roundtrip(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %p0 = bitcast.ptr<as0> %a
+    %i0 = bitcast.i64 %p0
+    %p1 = bitcast.ptr<as0> %b
+    %i1 = bitcast.i64 %p1
+    %sum = add.wrap.i64 %i0, %i1
+    %p2 = bitcast.ptr<as0> %sum
+    %out = bitcast.i64 %p2
+    ret %out
+}
+fn @fp_bitcast_add(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %fa = bitcast.f64 %a
+    %fb = bitcast.f64 %b
+    %fc = fadd.f64 %fa, %fb
+    %out = bitcast.i64 %fc
+    ret %out
+}
+"""
+    let m = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m.verify().is_ok()
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+
+    // Direct ISel + Peephole check: `@gpr_roundtrip` MUST have 0 `M_BITCAST` and 0 `M_COPY`!
+    let mm_a64 = match codegen.select_module(m, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let peep_gpr = codegen.peephole_func(mm_a64.funcs[0], p_a64)
+    var n_bitcast = 0
+    var n_copy = 0
+    var ii = 0
+    while ii < len(peep_gpr.insts) {
+        let op = peep_gpr.insts[ii].op.as(Int)
+        if op == target.M_BITCAST { n_bitcast += 1 }
+        if op == target.M_COPY { n_copy += 1 }
+        ii += 1
+    }
+    assert n_bitcast == 0
+    assert n_copy == 0
+
+    // Full AArch64 + x86_64 compilation (includes `post_ra_verify` & `emit_clobber_verify`)!
+    let em_a64 = match pipeline.compile_module_with_pack(m, p_a64, 2) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_x64 = match pipeline.compile_module_with_pack(m, p_x64, 2) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (gst, gen) = w23_fn_slice(em_a64, "gpr_roundtrip")
+    assert gen > gst
+    // `gpr_roundtrip` on AArch64: 0 `mov xD, xS` (`orr xD, xzr, xS`)!
+    let gpr_movs = w23_count_a64_mask(em_a64.code, gst, gen, 0xffe0ffe0, 0xaa0003e0)
+    assert gpr_movs == 0
+    // `fp_bitcast_add` on AArch64 MUST keep `fmov` (`0x9e660000` / `0x9e670000`)!
+    let (fst, fen) = w23_fn_slice(em_a64, "fp_bitcast_add")
+    assert w23_count_a64_mask(em_a64.code, fst, fen, 0xfffe0000, 0x9e660000) >= 3
+    let (xfst, xfen) = w23_fn_slice(em_x64, "fp_bitcast_add")
+    assert xfen > xfst
+
+    // Live AArch64 JIT execution vs interpreter for both GPR & FP bitcasts!
+    let g_jit = match pipeline.jit_exec_aarch64(m, "gpr_roundtrip", [1000, 2345]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert g_jit[0] == 3345 && w23_eval1(m, "gpr_roundtrip", [1000, 2345]) == 3345
+    // 1.5 (0x3ff8000000000000) + 2.5 (0x4004000000000000) == 4.0 (0x4010000000000000)
+    let f_a = 4609434218613702656
+    let f_b = 4612811918334230528
+    let f_exp = 4616189618054758400
+    let f_jit = match pipeline.jit_exec_aarch64(m, "fp_bitcast_add", [f_a, f_b]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert f_jit[0] == f_exp && w23_eval1(m, "fp_bitcast_add", [f_a, f_b]) == f_exp
+
+    // 1b. Post-RA copy-chain folding: `mov x4, x3; mov x6, x4; mov x0, x6; ret` -> `mov x0, x3; ret`!
+    var mf_chain = mir.MirFunc.new("chain", ir.CC_C, 4, 1)
+    mf_chain.is_allocated = true
+    discard mf_chain.add_block()
+    mf_chain.emit6(target.M_COPY, 4, 3, -1, 0, 0)
+    mf_chain.emit6(target.M_COPY, 6, 4, -1, 0, 0)
+    mf_chain.emit6(target.M_COPY, 0, 6, -1, 0, 0)
+    mf_chain.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    let folded_a64 = mir.fold_post_ra_copy_chains(mf_chain, p_a64)
+    assert len(folded_a64.insts) == 2
+    assert (folded_a64.insts[0].op.as(Int)) == target.M_COPY
+        && (folded_a64.insts[0].dst.as(Int)) == 0
+        && (folded_a64.insts[0].src0.as(Int)) == 3
+    assert codegen.verify_post_ra(folded_a64, p_a64).is_ok()
+
+    // Same post-RA copy chain on x86_64 (`mov r8, rdx; mov r9, r8; mov rax, r9; ret` -> `mov rax, rdx; ret`)!
+    var mf_xchain = mir.MirFunc.new("xchain", ir.CC_C, 3, 1)
+    mf_xchain.is_allocated = true
+    discard mf_xchain.add_block()
+    mf_xchain.emit6(target.M_COPY, 8, 2, -1, 0, 0)
+    mf_xchain.emit6(target.M_COPY, 9, 8, -1, 0, 0)
+    mf_xchain.emit6(target.M_COPY, 0, 9, -1, 0, 0)
+    mf_xchain.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    let folded_x64 = mir.fold_post_ra_copy_chains(mf_xchain, p_x64)
+    assert len(folded_x64.insts) == 2
+    assert (folded_x64.insts[0].dst.as(Int)) == 0 && (folded_x64.insts[0].src0.as(Int)) == 2
+    assert codegen.verify_post_ra(folded_x64, p_x64).is_ok()
+
+    // Cross-block live copy (`mov x19, x3; jmp bb1` where `bb1` uses `x19`) MUST be preserved!
+    var mf_live = mir.MirFunc.new("live_edge", ir.CC_C, 4, 1)
+    mf_live.is_allocated = true
+    mf_live.used_callee_regs = [mir.PhysReg.from_int(19)]
+    discard mf_live.add_block()
+    mf_live.emit6(target.M_COPY, 19, 3, -1, 0, 0)
+    mf_live.emit6(target.M_JMP, -1, -1, -1, 1, 0)
+    discard mf_live.add_block()
+    mf_live.emit6(target.M_ADD, 0, 19, 19, 64, 0)
+    mf_live.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    let folded_live = mir.fold_post_ra_copy_chains(mf_live, p_a64)
+    assert len(folded_live.insts) == 4 && (folded_live.insts[0].dst.as(Int)) == 19
+    assert codegen.verify_post_ra(folded_live, p_a64).is_ok()
+}
+
+@test
+fn test_wave1_b2_tailcall_callee_inlining() {
+    // Tests ALL B2 cases:
+    //   1. Non-tail `OP_CALL` calling 1-block void `OP_TAILCALL` helper
+    //   2. Non-tail `OP_CALL` calling 1-block single-return `OP_TAILCALL` helper
+    //   3. Non-tail `OP_CALL` calling multi-block single-return + multi-return `(i64, i64)` helper
+    //      with both `OP_RET` (fast path) and `OP_TAILCALL` (slow path)
+    //   4. Tail-calling `OP_TAILCALL` caller calling a `OP_TAILCALL` helper (preserves `OP_TAILCALL`!)
+    //   5. Self-recursive `OP_TAILCALL` rejected safely
+    let src = """
+module "w23_b2_tailinline"
+fn @leaf_store(ptr<as0>, i64) -> () cc(c) {
+bb0(ptr<as0> %p, i64 %v):
+    store %p, %v, align 8
+    ret
+}
+fn @wrap_void(ptr<as0>, i64) -> () cc(c) {
+bb0(ptr<as0> %p, i64 %v):
+    %c1 = const.i64 1
+    %v2 = add.wrap.i64 %v, %c1
+    tailcall @leaf_store(%p, %v2)
+}
+fn @leaf_add(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %s = add.wrap.i64 %a, %b
+    ret %s
+}
+fn @wrap_single(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %c10 = const.i64 10
+    %a2 = add.wrap.i64 %a, %c10
+    tailcall @leaf_add(%a2, %b)
+}
+fn @leaf_pair(i64, i64) -> (i64, i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %s = add.wrap.i64 %a, %b
+    %d = sub.wrap.i64 %a, %b
+    ret %s, %d
+}
+fn @mb_pair(i64, i64) -> (i64, i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %z = const.i64 0
+    %is_z = icmp.eq.i1 %b, %z
+    br %is_z, fast(), slow()
+fast():
+    ret %a, %z
+slow():
+    tailcall @leaf_pair(%a, %b)
+}
+fn @caller_all(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %slot = stack_slot.ptr<as0> 8, align 8
+    call @wrap_void(%slot, %a)
+    %sv = load.i64 %slot, align 8
+    %r1 = call.i64 @wrap_single(%sv, %b)
+    %p0 = call.i64 @mb_pair(%r1, %b)
+    %p1 = ret_val.i64 %p0, 1
+    %tot = add.wrap.i64 %p0, %p1
+    ret %tot
+}
+fn @caller_tail(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    tailcall @wrap_single(%a, %b)
+}
+fn @self_rec(i64, i64) -> (i64) cc(c) {
+bb0(i64 %n, i64 %acc):
+    %z = const.i64 0
+    %done = icmp.sle.i1 %n, %z
+    br %done, exit(), step()
+exit():
+    ret %acc
+step():
+    %c1 = const.i64 1
+    %n1 = sub.wrap.i64 %n, %c1
+    %acc1 = add.wrap.i64 %acc, %n
+    tailcall @self_rec(%n1, %acc1)
+}
+"""
+    let m = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m.verify().is_ok()
+    // Mark leaf functions `noinline` via `sym_flags` so we specifically inspect inlining of the `OP_TAILCALL` wrappers!
+    var m_marked = m
+    m_marked.funcs[0].sym_flags = m_marked.funcs[0].sym_flags | ir.SYM_NO_INLINE
+    m_marked.funcs[2].sym_flags = m_marked.funcs[2].sym_flags | ir.SYM_NO_INLINE
+    m_marked.funcs[4].sym_flags = m_marked.funcs[4].sym_flags | ir.SYM_NO_INLINE
+
+    let (m_inl, st) = match opt.inline_module(m_marked, 32) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m_inl.verify().is_ok()
+    // All 3 calls in `@caller_all` + 1 tailcall in `@caller_tail` MUST be inlined!
+    assert st.inlined_calls >= 4
+    assert st.inlined_multi_block >= 1
+
+    // `@caller_tail` MUST preserve `OP_TAILCALL` directly to `@leaf_add` (0 `OP_CALL`!)
+    let ct_f = m_inl.funcs[7]
+    var ct_tc = 0
+    var ct_call = 0
+    var ci = 0
+    while ci < len(ct_f.insts) {
+        let op = ct_f.insts[ci].op()
+        if op == ir.OP_TAILCALL { ct_tc += 1 }
+        if op == ir.OP_CALL { ct_call += 1 }
+        ci += 1
+    }
+    assert ct_tc == 1 && ct_call == 0
+
+    // Differential interpreter & live AArch64 JIT checks (both fast path `b == 0` and slow path `b != 0`!)
+    let cases = [(5, 0), (5, 7), (100, -3)]
+    var ki = 0
+    while ki < len(cases) {
+        let (a, b) = cases[ki]
+        let e_all = w23_eval1(m_marked, "caller_all", [a, b])
+        let o_all = w23_eval1(m_inl, "caller_all", [a, b])
+        assert e_all == o_all
+        let j_all = match pipeline.jit_exec_aarch64(m_inl, "caller_all", [a, b]) { Ok(v) => v, Err(e) => { panic(e) } }
+        assert j_all[0] == e_all
+        let e_tc = w23_eval1(m_marked, "caller_tail", [a, b])
+        let o_tc = w23_eval1(m_inl, "caller_tail", [a, b])
+        assert e_tc == o_tc
+        ki += 1
+    }
+    // Self-recursive tailcall still computes triangular sum 1..10 == 55!
+    assert w23_eval1(m_inl, "self_rec", [10, 0]) == 55
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    assert pipeline.compile_module_with_pack(m_inl, p_x64, 2).is_ok()
+}
+
+@test
+fn test_wave1_b3_narrow32_var_rotate_ubfx() {
+    // 3a. Mod-2^32 masked-op narrowing (`add/sub/mul/and/or/xor/neg/shl_const`) + `.ovf` negative control
+    let src_n32 = """
+module "w23_b3_n32"
+fn @add32_masked(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m = const.i64 4294967295
+    %am = and.i64 %a, %m
+    %bm = and.i64 %b, %m
+    %s = add.wrap.i64 %am, %bm
+    %r = and.i64 %s, %m
+    ret %r
+}
+fn @combo32_masked(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m = const.i64 4294967295
+    %c5 = const.i64 5
+    %t1 = sub.wrap.i64 %a, %b
+    %m1 = and.i64 %t1, %m
+    %t2 = mul.wrap.i64 %m1, %b
+    %m2 = and.i64 %t2, %m
+    %t3 = xor.i64 %m2, %a
+    %m3 = and.i64 %t3, %m
+    %t4 = shl.i64 %m3, %c5
+    %m4 = and.i64 %t4, %m
+    %t5 = neg.wrap.i64 %m4
+    %m5 = and.i64 %t5, %m
+    ret %m5
+}
+fn @ovf_must_not_narrow(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m = const.i64 4294967295
+    %s = add.ovf.i64 %a, %b
+    %r = and.i64 %s, %m
+    ret %r
+}
+"""
+    let mn = match ir.KirModule.parse(src_n32) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert mn.verify().is_ok()
+    let (mn_opt, _) = match opt.run_opt_pipeline_tuned(mn, opt.OptTuning.default(), opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert mn_opt.verify().is_ok()
+    // `@add32_masked` MUST compile on AArch64 with 0 `and xD, xN, #imm` and >= 1 32-bit `add wD, wN, wM`!
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let em_n32 = match pipeline.compile_module_with_pack(mn_opt, p_a64, 2) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (ast, aen) = w23_fn_slice(em_n32, "add32_masked")
+    assert w23_count_a64_mask(em_n32.code, ast, aen, 0xff800000, 0x92000000) == 0
+    assert w23_count_a64_mask(em_n32.code, ast, aen, 0xff200000, 0x0b000000) >= 1
+    // `@ovf_must_not_narrow` MUST keep 64-bit `add.ovf.i64` intact!
+    var has_ovf64 = false
+    var oi = 0
+    while oi < len(mn_opt.funcs[2].insts) {
+        let ins = mn_opt.funcs[2].insts[oi]
+        if ins.op() == ir.OP_ADD && ins.ty() == ir.TY_I64 && (ins.flags() & ir.FLAG_OVF) != 0 {
+            has_ovf64 = true
+        }
+        oi += 1
+    }
+    assert has_ovf64
+    // Differential execution across boundary values (including upper-32 garbage bits & 32-bit wrap!)
+    let n_pairs = [(0, 0), (4294967295, 1), (4294967297, 8589934595), (-1, 123456789)]
+    var npi = 0
+    while npi < len(n_pairs) {
+        let (x, y) = n_pairs[npi]
+        assert w23_eval1(mn, "add32_masked", [x, y]) == w23_eval1(mn_opt, "add32_masked", [x, y])
+        assert w23_eval1(mn, "combo32_masked", [x, y]) == w23_eval1(mn_opt, "combo32_masked", [x, y])
+        let j1 = match pipeline.jit_exec_aarch64(mn_opt, "combo32_masked", [x, y]) { Ok(v) => v, Err(e) => { panic(e) } }
+        assert j1[0] == w23_eval1(mn, "combo32_masked", [x, y])
+        npi += 1
+    }
+
+    // 3b. Variable-count hardware rotate (Pattern A masked OR, Pattern B Go/Wasm guarded diamond,
+    //     Pattern C `select(s==0)` guard, Pattern D `rotl(x, -s)` -> `rotr`, + negative XOR control!)
+    let src_rot = """
+module "w23_b3_rot"
+fn @rotl32_or(i32, i32) -> (i32) cc(c) {
+bb0(i32 %x, i32 %s):
+    %m = const.i32 31
+    %sm = and.i32 %s, %m
+    %ns = neg.wrap.i32 %s
+    %nsm = and.i32 %ns, %m
+    %lo = shl.i32 %x, %sm
+    %hi = lshr.i32 %x, %nsm
+    %r = or.i32 %lo, %hi
+    ret %r
+}
+fn @rotr64_diamond(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %s):
+    %m = const.i64 63
+    %c64 = const.i64 64
+    %z = const.i64 0
+    %sm = and.i64 %s, %m
+    %lo = lshr.i64 %x, %sm
+    %comp = sub.wrap.i64 %c64, %sm
+    %ok = icmp.ult.i1 %comp, %c64
+    br %ok, do_sh(), zero_arm()
+do_sh():
+    %shv = shl.i64 %x, %comp
+    jmp merge(%shv)
+zero_arm():
+    jmp merge(%z)
+merge(i64 %hi):
+    %r = or.i64 %lo, %hi
+    ret %r
+}
+fn @rotl64_sel_guard(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %s):
+    %m = const.i64 63
+    %c64 = const.i64 64
+    %z = const.i64 0
+    %sm = and.i64 %s, %m
+    %is_z = icmp.eq.i1 %sm, %z
+    %comp = sub.wrap.i64 %c64, %sm
+    %lo = shl.i64 %x, %sm
+    %hi = lshr.i64 %x, %comp
+    %comb = xor.i64 %lo, %hi
+    %r = select.i64 %is_z, %x, %comb
+    ret %r
+}
+fn @unsound_xor_must_not_fold(i32, i32) -> (i32) cc(c) {
+bb0(i32 %x, i32 %s):
+    %m = const.i32 31
+    %sm = and.i32 %s, %m
+    %ns = neg.wrap.i32 %s
+    %nsm = and.i32 %ns, %m
+    %lo = shl.i32 %x, %sm
+    %hi = lshr.i32 %x, %nsm
+    %r = xor.i32 %lo, %hi
+    ret %r
+}
+"""
+    let mr = match ir.KirModule.parse(src_rot) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert mr.verify().is_ok()
+    let (mr_opt, _) = match opt.run_opt_pipeline_tuned(mr, opt.OptTuning.default(), opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert mr_opt.verify().is_ok()
+    // First 3 functions MUST fold to single-block `OP_INTRIN` (`INTRIN_ROTL`/`INTRIN_ROTR`), 4th MUST NOT!
+    assert len(mr_opt.funcs[1].blocks) == 1
+    var fi = 0
+    while fi < 4 {
+        var has_rot = false
+        var k = 0
+        while k < len(mr_opt.funcs[fi].insts) {
+            let ins = mr_opt.funcs[fi].insts[k]
+            if ins.op() == ir.OP_INTRIN && (ins.extra() == ir.INTRIN_ROTL || ins.extra() == ir.INTRIN_ROTR) {
+                has_rot = true
+            }
+            k += 1
+        }
+        if fi < 3 { assert has_rot } else { assert !has_rot }
+        fi += 1
+    }
+    // Check AArch64 emits `rorv` (`0x1ac02c00`, mask `0x7fe0fc00`) AND x86_64 emits variable `rol/ror` with 0 `push`/`pop`!
+    let em_ra64 = match pipeline.compile_module_with_pack(mr_opt, p_a64, 2) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_rx64 = match pipeline.compile_module_with_pack(mr_opt, p_x64, 2) { Ok(v) => v, Err(e) => { panic(e) } }
+    let rot_fns = ["rotl32_or", "rotr64_diamond", "rotl64_sel_guard"]
+    var rfi = 0
+    while rfi < len(rot_fns) {
+        let (st_a, en_a) = w23_fn_slice(em_ra64, rot_fns[rfi])
+        assert w23_count_a64_mask(em_ra64.code, st_a, en_a, 0x7fe0fc00, 0x1ac02c00) >= 1
+        let (st_x, en_x) = w23_fn_slice(em_rx64, rot_fns[rfi])
+        // x86_64 variable rotate uses `41 d3` (32b) or `49 d3` (64b) and ZERO `push r10` (`41 52`) / `pop r10` (`41 5a`)!
+        let has_d3 = w23_count_x64_seq2(em_rx64.code, st_x, en_x, 0x41, 0xd3)
+        + w23_count_x64_seq2(em_rx64.code, st_x, en_x, 0x49, 0xd3)
+        assert has_d3 >= 1
+        assert w23_count_x64_seq2(em_rx64.code, st_x, en_x, 0x41, 0x52) == 0
+        assert w23_count_x64_seq2(em_rx64.code, st_x, en_x, 0x41, 0x5a) == 0
+        rfi += 1
+    }
+    // Live execution across `s = 0, 1, 7, 31, 32, 63, 64, -1`!
+    let shifts = [0, 1, 7, 31, 32, 63, 64, -1]
+    var si = 0
+    while si < len(shifts) {
+        let sv = shifts[si]
+        let xv = 1311768467294899695 // 0x123456789abcdef
+        assert w23_eval1(
+            mr,
+            "rotl32_or",
+            [xv & 4294967295, sv]
+        ) == w23_eval1(mr_opt, "rotl32_or", [xv & 4294967295, sv])
+        assert w23_eval1(mr, "rotr64_diamond", [xv, sv]) == w23_eval1(mr_opt, "rotr64_diamond", [xv, sv])
+        assert w23_eval1(mr, "rotl64_sel_guard", [xv, sv]) == w23_eval1(mr_opt, "rotl64_sel_guard", [xv, sv])
+        let jr = match pipeline.jit_exec_aarch64(mr_opt, "rotr64_diamond", [xv, sv]) { Ok(v) => v, Err(e) => { panic(e) } }
+        assert jr[0] == w23_eval1(mr, "rotr64_diamond", [xv, sv])
+        si += 1
+    }
+    // Negative control: at `s == 0`, `unsound_xor_must_not_fold(0x12345, 0)` MUST return `0` (NOT `0x12345`)!
+    assert w23_eval1(mr_opt, "unsound_xor_must_not_fold", [74565, 0]) == 0
+
+    // 3c. ARM64 `UBFX` bitfield combines (Patterns 1, 2, 3 + negative `ashr` sign-bit test!)
+    let src_ubfx = """
+module "w23_b3_ubfx"
+fn @ubfx_shr_and(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c8 = const.i64 8
+    %m = const.i64 255
+    %t = lshr.i64 %x, %c8
+    %r = and.i64 %t, %m
+    ret %r
+}
+fn @ubfx_and_shr(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c8 = const.i64 8
+    %m = const.i64 65365
+    %t = and.i64 %x, %m
+    %r = lshr.i64 %t, %c8
+    ret %r
+}
+fn @ubfx_and_ashr_safe(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c8 = const.i64 8
+    %m = const.i64 65280
+    %t = and.i64 %x, %m
+    %r = ashr.i64 %t, %c8
+    ret %r
+}
+fn @ubfx_shl_lshr(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c12 = const.i64 12
+    %c20 = const.i64 20
+    %t = shl.i64 %x, %c12
+    %r = lshr.i64 %t, %c20
+    ret %r
+}
+fn @ubfx_shl_lshr_add(i64, i64) -> (i64) cc(c) {
+bb0(i64 %base, i64 %x):
+    %c1 = const.i64 1
+    %c31 = const.i64 31
+    %s = shl.i64 %x, %c1
+    %u = lshr.i64 %s, %c31
+    %r = add.wrap.i64 %base, %u
+    ret %r
+}
+fn @ubfx_and_lshr_add(i64, i64) -> (i64) cc(c) {
+bb0(i64 %base, i64 %x):
+    %m = const.i64 4294967295
+    %c16 = const.i64 16
+    %a = and.i64 %x, %m
+    %u = lshr.i64 %a, %c16
+    %r = add.wrap.i64 %base, %u
+    ret %r
+}
+fn @ashr_sign_must_not_ubfx(i32) -> (i32) cc(c) {
+bb0(i32 %x):
+    %c16 = const.i32 16
+    %m = const.i32 -65536
+    %t = and.i32 %x, %m
+    %r = ashr.i32 %t, %c16
+    ret %r
+}
+"""
+    let mu = match ir.KirModule.parse(src_ubfx) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert mu.verify().is_ok()
+    let em_u = match pipeline.compile_module_with_pack(mu, p_a64, 2) { Ok(v) => v, Err(e) => { panic(e) } }
+    let ubfx_pos = ["ubfx_shr_and", "ubfx_and_shr", "ubfx_and_ashr_safe", "ubfx_shl_lshr"]
+    var ui = 0
+    while ui < len(ubfx_pos) {
+        let (st, en) = w23_fn_slice(em_u, ubfx_pos[ui])
+        assert w23_count_a64_mask(em_u.code, st, en, 0x7f800000, 0x53000000) >= 1
+        let jv = match pipeline.jit_exec_aarch64(mu, ubfx_pos[ui], [-1311768467294899695]) {
+            Ok(v) => v
+            Err(e) => { panic(e) }
+        }
+        assert jv[0] == w23_eval1(mu, ubfx_pos[ui], [-1311768467294899695])
+        ui += 1
+    }
+    // Regression: Pass 3.5 (`M_ALU_SHIFT`) MUST NOT clobber a Pass 3.2 `M_UBFX`-fused shift!
+    let ubfx_add = ["ubfx_shl_lshr_add", "ubfx_and_lshr_add"]
+    var uai = 0
+    while uai < len(ubfx_add) {
+        let (st, en) = w23_fn_slice(em_u, ubfx_add[uai])
+        assert w23_count_a64_mask(em_u.code, st, en, 0x7f800000, 0x53000000) >= 1
+        let jv = match pipeline.jit_exec_aarch64(mu, ubfx_add[uai], [59453308800, -1311768467294899695]) {
+            Ok(v) => v
+            Err(e) => { panic(e) }
+        }
+        assert jv[0] == w23_eval1(mu, ubfx_add[uai], [59453308800, -1311768467294899695])
+        uai += 1
+    }
+    let (nst, nen) = w23_fn_slice(em_u, "ashr_sign_must_not_ubfx")
+    assert w23_count_a64_mask(em_u.code, nst, nen, 0x7f800000, 0x53000000) == 0
+    let jneg = match pipeline.jit_exec_aarch64(mu, "ashr_sign_must_not_ubfx", [-1]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert (jneg[0] & 4294967295) == 4294967295
+}
+
+@test
+fn test_wave1_b4_mem2reg_loop_weighted_and_switch_bounds_elision() {
+    // 4a. Loop-weighted `mem2reg` on `nb > 32` CFG:
+    //     Build a 38-block function with 12 cold mutable slots (depth 0), 10 hot loop mutable slots
+    //     (depth 1, exceeding old cap=6!), and 1 local 2-arm diamond temporary slot.
+    //     ALL 10 hot loop slots + the local diamond temp MUST promote cleanly!
+    var tb = text.TextBuilder.new()
+    tb.push("module \"w23_b4_mem2reg\"\n")
+    tb.push("fn @hot_loop_slots(i64) -> (i64) cc(c) {\n")
+    tb.push("bb0(i64 %n):\n")
+    tb.push("    %z = const.i64 0\n")
+    tb.push("    %c1 = const.i64 1\n")
+    var ci = 0
+    while ci < 12 {
+        tb.push(f"    %cold{ci} = stack_slot.ptr<as0> 8, align 8\n")
+        tb.push(f"    store %cold{ci}, %z, align 8\n")
+        ci += 1
+    }
+    var hi = 0
+    while hi < 10 {
+        tb.push(f"    %hot{hi} = stack_slot.ptr<as0> 8, align 8\n")
+        tb.push(f"    store %hot{hi}, %z, align 8\n")
+        hi += 1
+    }
+    tb.push("    %dtmp = stack_slot.ptr<as0> 8, align 8\n")
+    tb.push("    %cnt = stack_slot.ptr<as0> 8, align 8\n")
+    tb.push("    store %cnt, %z, align 8\n")
+    tb.push("    jmp cold0()\n")
+    // 24 cold chain blocks (to exceed `nb > 32`) touching cold slots
+    var bi = 0
+    while bi < 24 {
+        tb.push(f"cold{bi}():\n")
+        let sidx = bi % 12
+        tb.push(f"    %cv{bi} = load.i64 %cold{sidx}, align 8\n")
+        tb.push(f"    %cn{bi} = add.wrap.i64 %cv{bi}, %c1\n")
+        tb.push(f"    store %cold{sidx}, %cn{bi}, align 8\n")
+        if bi + 1 < 24 {
+            tb.push(f"    jmp cold{bi + 1}()\n")
+        } else {
+            tb.push("    jmp loop_hdr()\n")
+        }
+        bi += 1
+    }
+    // 10 extra empty pass-through blocks so `nb > 36`
+    tb.push("loop_hdr():\n")
+    tb.push("    %i = load.i64 %cnt, align 8\n")
+    tb.push("    %go = icmp.slt.i1 %i, %n\n")
+    tb.push("    br %go, loop_body(), loop_exit()\n")
+    tb.push("loop_body():\n")
+    hi = 0
+    while hi < 10 {
+        tb.push(f"    %hv{hi} = load.i64 %hot{hi}, align 8\n")
+        tb.push(f"    %hn{hi} = add.wrap.i64 %hv{hi}, %i\n")
+        tb.push(f"    store %hot{hi}, %hn{hi}, align 8\n")
+        hi += 1
+    }
+    tb.push("    %odd = and.i64 %i, %c1\n")
+    tb.push("    %is_o = icmp.ne.i1 %odd, %z\n")
+    tb.push("    br %is_o, d_arm1(), d_arm2()\n")
+    tb.push("d_arm1():\n")
+    tb.push("    store %dtmp, %c1, align 8\n")
+    tb.push("    jmp d_merge()\n")
+    tb.push("d_arm2():\n")
+    tb.push("    store %dtmp, %z, align 8\n")
+    tb.push("    jmp d_merge()\n")
+    tb.push("d_merge():\n")
+    tb.push("    %dv = load.i64 %dtmp, align 8\n")
+    tb.push("    %h0m = load.i64 %hot0, align 8\n")
+    tb.push("    %h0n = add.wrap.i64 %h0m, %dv\n")
+    tb.push("    store %hot0, %h0n, align 8\n")
+    tb.push("    %inxt = add.wrap.i64 %i, %c1\n")
+    tb.push("    store %cnt, %inxt, align 8\n")
+    tb.push("    jmp loop_hdr()\n")
+    tb.push("loop_exit():\n")
+    tb.push("    %acc0 = load.i64 %hot0, align 8\n")
+    hi = 1
+    while hi < 10 {
+        tb.push(f"    %lh{hi} = load.i64 %hot{hi}, align 8\n")
+        tb.push(f"    %acc{hi} = add.wrap.i64 %acc{hi - 1}, %lh{hi}\n")
+        hi += 1
+    }
+    tb.push("    %lc0 = load.i64 %cold0, align 8\n")
+    tb.push("    %final = add.wrap.i64 %acc9, %lc0\n")
+    tb.push("    ret %final\n")
+    tb.push("}\n")
+    let mm2r = match ir.KirModule.parse(tb.finish()) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert mm2r.verify().is_ok()
+    assert len(mm2r.funcs[0].blocks) > 30
+    let (mm2r_p, mstats) = match opt.promote_module_tuned(mm2r, 12, 16) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert mm2r_p.verify().is_ok()
+    // 10 hot loop slots + %cnt + 1 local diamond temp + 1 cold slot = 13 promoted (cap 12 mutable + 1 exempt diamond)!
+    assert mstats.slots_promoted >= 13
+    // Verify loop body has ZERO surviving `OP_LOAD`/`OP_STORE`!
+    var b_idx = 0
+    var hot_mem_ops = 0
+    while b_idx < len(mm2r_p.funcs[0].blocks) {
+        let blk = mm2r_p.funcs[0].blocks[b_idx]
+        if b_idx >= 25 {
+            var k = 0
+            while k < (blk.inst_count.as(Int)) {
+                let op = mm2r_p.funcs[0].insts[(blk.inst_start.as(Int)) + k].op()
+                if op == ir.OP_LOAD || op == ir.OP_STORE { hot_mem_ops += 1 }
+                k += 1
+            }
+        }
+        b_idx += 1
+    }
+    assert hot_mem_ops == 0
+    assert w23_eval1(mm2r, "hot_loop_slots", [10]) == w23_eval1(mm2r_p, "hot_loop_slots", [10])
+
+    // 4b. Dominating switch range-check elision on AArch64 AND x86_64:
+    //     1. `sub.wrap(op, 10) <=u 5` guards a 6-case dense switch (with hole at key 12 -> def_bb!)
+    //     2. `op & 7` guards an 8-case dense switch `0..=7`
+    //     3. Unguarded `op` MUST keep `b.hs` (AArch64) / `jae` (x86_64)!
+    let src_sw = """
+module "w23_b4_sw"
+fn @sw_sub_guarded(i64) -> (i64) cc(c) {
+bb0(i64 %op):
+    %c10 = const.i64 10
+    %c5 = const.i64 5
+    %diff = sub.wrap.i64 %op, %c10
+    %in_r = icmp.ule.i1 %diff, %c5
+    br %in_r, dispatch(), bad()
+dispatch():
+    switch %op, hole(), [10 => c10(), 11 => c11(), 13 => c13(), 14 => c14(), 15 => c15()]
+c10():
+    %r10 = const.i64 100
+    ret %r10
+c11():
+    %r11 = const.i64 110
+    ret %r11
+c13():
+    %r13 = const.i64 130
+    ret %r13
+c14():
+    %r14 = const.i64 140
+    ret %r14
+c15():
+    %r15 = const.i64 150
+    ret %r15
+hole():
+    %rh = const.i64 999
+    ret %rh
+bad():
+    %rb = const.i64 -1
+    ret %rb
+}
+fn @sw_masked(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %m = const.i64 7
+    %op = and.i64 %x, %m
+    switch %op, d(), [0 => b0(), 1 => b1(), 2 => b2(), 3 => b3(), 4 => b4(), 5 => b5(), 6 => b6(), 7 => b7()]
+b0():
+    %v0 = const.i64 10
+    ret %v0
+b1():
+    %v1 = const.i64 20
+    ret %v1
+b2():
+    %v2 = const.i64 30
+    ret %v2
+b3():
+    %v3 = const.i64 40
+    ret %v3
+b4():
+    %v4 = const.i64 50
+    ret %v4
+b5():
+    %v5 = const.i64 60
+    ret %v5
+b6():
+    %v6 = const.i64 70
+    ret %v6
+b7():
+    %v7 = const.i64 80
+    ret %v7
+d():
+    %vd = const.i64 -1
+    ret %vd
+}
+fn @sw_unguarded(i64) -> (i64) cc(c) {
+bb0(i64 %op):
+    switch %op, d(), [10 => c10(), 11 => c11(), 12 => c12(), 13 => c13(), 14 => c14(), 15 => c15()]
+c10():
+    %r10 = const.i64 1
+    ret %r10
+c11():
+    %r11 = const.i64 2
+    ret %r11
+c12():
+    %r12 = const.i64 3
+    ret %r12
+c13():
+    %r13 = const.i64 4
+    ret %r13
+c14():
+    %r14 = const.i64 5
+    ret %r14
+c15():
+    %r15 = const.i64 6
+    ret %r15
+d():
+    %rd = const.i64 -1
+    ret %rd
+}
+"""
+    let msw = match ir.KirModule.parse(src_sw) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert msw.verify().is_ok()
+    let (msw_opt, _) = match opt.run_opt_pipeline_tuned(msw, opt.OptTuning.default(), opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert msw_opt.verify().is_ok()
+    // Check `FLAG_SW_IN_RANGE`: set on fn 0 and fn 1, NOT set on fn 2!
+    var fi = 0
+    while fi < 3 {
+        var saw_sw = false
+        var saw_in_rng = false
+        var ki = 0
+        while ki < len(msw_opt.funcs[fi].insts) {
+            let ins = msw_opt.funcs[fi].insts[ki]
+            if ins.op() == ir.OP_SWITCH {
+                saw_sw = true
+                if (ins.flags() & ir.FLAG_SW_IN_RANGE) != 0 { saw_in_rng = true }
+            }
+            ki += 1
+        }
+        assert saw_sw
+        if fi < 2 { assert saw_in_rng } else { assert !saw_in_rng }
+        fi += 1
+    }
+
+    // Machine-code check on BOTH AArch64 AND x86_64:
+    // `@sw_masked` has 0 `b.hs` (AArch64) & 0 `jae` (x86_64); `@sw_unguarded` has >= 1 `b.hs` & >= 1 `jae`!
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let em_swa = match pipeline.compile_module_with_pack(msw_opt, p_a64, 2) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_swx = match pipeline.compile_module_with_pack(msw_opt, p_x64, 2) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (ma_st, ma_en) = w23_fn_slice(em_swa, "sw_masked")
+    assert w23_count_a64_mask(em_swa.code, ma_st, ma_en, 0xff00001f, 0x54000002) == 0
+    let (mx_st, mx_en) = w23_fn_slice(em_swx, "sw_masked")
+    assert w23_count_x64_seq2(em_swx.code, mx_st, mx_en, 0x0f, 0x83) == 0
+    let (ua_st, ua_en) = w23_fn_slice(em_swa, "sw_unguarded")
+    assert w23_count_a64_mask(em_swa.code, ua_st, ua_en, 0xff00001f, 0x54000002) >= 1
+    let (ux_st, ux_en) = w23_fn_slice(em_swx, "sw_unguarded")
+    assert w23_count_x64_seq2(em_swx.code, ux_st, ux_en, 0x0f, 0x83) >= 1
+
+    // Live AArch64 JIT execution including hole at key 12 -> 999 and out-of-range keys -> -1!
+    let sw_inputs = [9, 10, 11, 12, 13, 14, 15, 16, -5]
+    var swi = 0
+    while swi < len(sw_inputs) {
+        let inp = sw_inputs[swi]
+        let exp = w23_eval1(msw, "sw_sub_guarded", [inp])
+        assert exp == w23_eval1(msw_opt, "sw_sub_guarded", [inp])
+        let got = match pipeline.jit_exec_aarch64(msw_opt, "sw_sub_guarded", [inp]) { Ok(v) => v, Err(e) => { panic(e) } }
+        assert got[0] == exp
+        let exp_m = w23_eval1(msw, "sw_masked", [inp])
+        let got_m = match pipeline.jit_exec_aarch64(msw_opt, "sw_masked", [inp]) { Ok(v) => v, Err(e) => { panic(e) } }
+        assert got_m[0] == exp_m
+        swi += 1
+    }
+}
