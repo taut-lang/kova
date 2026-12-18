@@ -1,0 +1,1792 @@
+// opt/internal_cc.taut — Phase 4.1g Closed-World Internal Calling Convention Inference
+//
+// Strictly Closed-World C-ABI Zero-Breakage Invariant:
+//   ONLY rewrites functions satisfying ALL of:
+//     - `!is_extern && len(blocks) > 0`
+//     - `(sym_flags & SYM_LINK_LOCAL) != 0` (never exported across object files!)
+//     - zero weak/ctor/common/returns_twice/naked/used flags, non-variadic, `CC_C`/`CC_FAST`
+//     - not `main` / `_main` / `_start`
+//     - zero `OP_SYM_ADDR` references anywhere in the module
+//     - zero `.data`/`.rodata`/`.tls` relocation references (vtables, function tables)
+//     - zero `OP_TAILCALL` / `OP_INVOKE` targeting the callee, and not called by `has_rt` fns
+//
+// Delivers two formal-cost-model wins cleanly on top of KIR:
+//   - Win 3C: Automatic `SYM_PRESERVE_MOST` inference for strictly cold / slow-path internal callees
+//             (eliminates hot-loop `cold_tainted_vregs` & loop spills across callers!).
+//   - Win 3B: Closed-world `ctx(k)` promotion for invariant call-crossing context/self parameters +
+//             exact Hungarian bipartite-guided GPR parameter permutation (strictly move-reducing!).
+
+import std.collections as col
+import ir
+
+pub record InternalCcStats {
+    pub eligible_funcs       Int
+    pub preserve_most_added  Int
+    pub ctx_params_promoted  Int
+    pub params_permuted_funs Int
+}
+
+impl InternalCcStats {
+    pub pure fn empty() InternalCcStats {
+        InternalCcStats {
+            eligible_funcs = 0,
+            preserve_most_added = 0,
+            ctx_params_promoted = 0,
+            params_permuted_funs = 0,
+        }
+    }
+}
+
+pure fn icc_weight_for_depth(depth Int) Int {
+    if depth <= 0 {
+        1
+    } else if depth == 1 {
+        10
+    } else if depth == 2 {
+        100
+    } else {
+        1000
+    }
+}
+
+pure fn icc_is_gpr_param(ty Int, pattr Int) Bool {
+    !ir.is_float_type(ty) && ty != ir.TY_V128 && ty != ir.TY_VOID && !ir.attr_is_byval(pattr)
+}
+
+pure fn icc_is_materializable_val(f ir.KirFunc, v Int) Bool {
+    if v < 0 || v >= len(f.insts) {
+        return true
+    }
+    let op = f.insts[v].op()
+    op == ir.OP_CONST_INT || op == ir.OP_CONST_FLOAT || op == ir.OP_SYM_ADDR || op == ir.OP_STACK_SLOT
+}
+
+pure fn icc_push_succs(f ir.KirFunc, b Int, nb Int, inout out List[Int32]) {
+    let st = f.blocks[b].inst_start.as(Int)
+    let ic = f.blocks[b].inst_count.as(Int)
+    if ic <= 0 {
+        return
+    }
+    let term = f.insts[st + ic - 1]
+    let op = term.op()
+    let a0 = term.arg0.as(Int)
+    let a1 = term.arg1.as(Int)
+    let extra = term.extra()
+    if op == ir.OP_JMP {
+        if extra >= 0 && extra < nb {
+            out.push(extra.as!(Int32))
+        }
+    } else if op == ir.OP_BR {
+        if a1 >= 0 && a1 + 5 < len(f.arg_pool) {
+            let t_bb = f.arg_pool[a1].as(Int)
+            let f_bb = f.arg_pool[a1 + 3].as(Int)
+            if t_bb >= 0 && t_bb < nb {
+                out.push(t_bb.as!(Int32))
+            }
+            if f_bb >= 0 && f_bb < nb && f_bb != t_bb {
+                out.push(f_bb.as!(Int32))
+            }
+        }
+    } else if op == ir.OP_SWITCH {
+        if a1 >= 0 && a1 < len(f.arg_pool) {
+            let def_bb = f.arg_pool[a1].as(Int)
+            if def_bb >= 0 && def_bb < nb {
+                out.push(def_bb.as!(Int32))
+            }
+            var si = 0
+            while si < extra && a1 + 2 + si * 2 < len(f.arg_pool) {
+                let cb = f.arg_pool[a1 + 2 + si * 2].as(Int)
+                if cb >= 0 && cb < nb {
+                    out.push(cb.as!(Int32))
+                }
+                si += 1
+            }
+        }
+    } else if op == ir.OP_INVOKE {
+        let dp = a0 + a1
+        if dp >= 0 && dp + 5 < len(f.arg_pool) {
+            let n_bb = f.arg_pool[dp].as(Int)
+            let u_bb = f.arg_pool[dp + 3].as(Int)
+            if n_bb >= 0 && n_bb < nb {
+                out.push(n_bb.as!(Int32))
+            }
+            if u_bb >= 0 && u_bb < nb && u_bb != n_bb {
+                out.push(u_bb.as!(Int32))
+            }
+        }
+    }
+}
+
+record KirBlockTemp {
+    loop_depth     List[Int32]
+    is_trap_only   List[Bool]
+    is_branch_cold List[Bool]
+    is_slow_call   List[Bool]
+    has_any_loop   Bool
+}
+
+pure fn icc_classify_blocks(f ir.KirFunc) KirBlockTemp {
+    let nb = len(f.blocks)
+    if nb == 0 {
+        return KirBlockTemp {
+            loop_depth = [],
+            is_trap_only = [],
+            is_branch_cold = [],
+            is_slow_call = [],
+            has_any_loop = false,
+        }
+    }
+    let li = analyze_loops(f)
+    let loop_depth = li.loop_depth
+    var has_any_loop = len(li.loops) > 0
+
+    // Precompute CSR successors and block call/terminator flags
+    var s_off = List.filled(nb + 1, 0i32)
+    var succs List[Int32] = []
+    var blk_has_call = List.filled(nb, false)
+    var is_trap_only = List.filled(nb, false)
+    var b = 0
+    while b < nb {
+        s_off[b] = len(succs).as!(Int32)
+        icc_push_succs(f, b, nb, succs)
+        let st = f.blocks[b].inst_start.as(Int)
+        let ic = f.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let op = f.insts[st + k].op()
+            if op == ir.OP_CALL || op == ir.OP_CALL_INDIRECT || op == ir.OP_INVOKE {
+                blk_has_call[b] = true
+            }
+            k += 1
+        }
+        if ic > 0 {
+            let top = f.insts[st + ic - 1].op()
+            if top == ir.OP_TRAP || top == ir.OP_UNREACHABLE {
+                is_trap_only[b] = true
+            }
+        }
+        b += 1
+    }
+    s_off[nb] = len(succs).as!(Int32)
+
+    // Backward fixed-point for `is_trap_only` (every successor inevitably traps!)
+    var changed = true
+    var rounds = 0
+    while changed && rounds < nb + 2 {
+        changed = false
+        b = nb - 1
+        while b >= 0 {
+            if !is_trap_only[b] {
+                let s0 = s_off[b].as(Int)
+                let s1 = s_off[b + 1].as(Int)
+                if s1 > s0 {
+                    var all_t = true
+                    var si = s0
+                    while si < s1 {
+                        if !is_trap_only[succs[si].as(Int)] {
+                            all_t = false
+                            break
+                        }
+                        si += 1
+                    }
+                    if all_t {
+                        is_trap_only[b] = true
+                        changed = true
+                    }
+                }
+            }
+            b -= 1
+        }
+        rounds += 1
+    }
+
+    // Detect explicitly biased cold blocks (`OP_BR` with `FLAG_COLD` / `FLAG_HOT`) AND
+    // Tier-1 slow-call blocks (matches `perf_invariants.taut::compute_mir_slow_call_blocks`!).
+    var pred_cnt = List.filled(nb, 0i32)
+    var all_preds_cold_edge = List.filled(nb, true)
+    var all_hot_sib = List.filled(nb, true)
+    b = 0
+    while b < nb {
+        let st = f.blocks[b].inst_start.as(Int)
+        let ic = f.blocks[b].inst_count.as(Int)
+        if ic > 0 {
+            let term = f.insts[st + ic - 1]
+            let op = term.op()
+            let fl = term.flags()
+            let a1 = term.arg1.as(Int)
+            if op == ir.OP_BR && a1 >= 0 && a1 + 5 < len(f.arg_pool) {
+                let t_bb = f.arg_pool[a1].as(Int)
+                let f_bb = f.arg_pool[a1 + 3].as(Int)
+                let t_cold = (fl & ir.FLAG_COLD) != 0
+                let f_cold = (fl & ir.FLAG_HOT) != 0
+                if t_bb >= 0 && t_bb < nb {
+                    pred_cnt[t_bb] = ((pred_cnt[t_bb].as(Int)) + 1).as!(Int32)
+                    if !t_cold {
+                        all_preds_cold_edge[t_bb] = false
+                    }
+                    let sib_ok = f_bb >= 0 && f_bb < nb && f_bb != t_bb
+                        && !blk_has_call[f_bb] && !is_trap_only[f_bb]
+                    if !sib_ok {
+                        all_hot_sib[t_bb] = false
+                    }
+                }
+                if f_bb >= 0 && f_bb < nb && f_bb != t_bb {
+                    pred_cnt[f_bb] = ((pred_cnt[f_bb].as(Int)) + 1).as!(Int32)
+                    if !f_cold {
+                        all_preds_cold_edge[f_bb] = false
+                    }
+                    let sib_ok = t_bb >= 0 && t_bb < nb && t_bb != f_bb
+                        && !blk_has_call[t_bb] && !is_trap_only[t_bb]
+                    if !sib_ok {
+                        all_hot_sib[f_bb] = false
+                    }
+                }
+            } else {
+                var si = s_off[b].as(Int)
+                let se = s_off[b + 1].as(Int)
+                while si < se {
+                    let sb = succs[si].as(Int)
+                    pred_cnt[sb] = ((pred_cnt[sb].as(Int)) + 1).as!(Int32)
+                    all_preds_cold_edge[sb] = false
+                    all_hot_sib[sb] = false
+                    si += 1
+                }
+            }
+        }
+        b += 1
+    }
+
+    var is_branch_cold = List.filled(nb, false)
+    var is_slow_call = List.filled(nb, false)
+    b = 1
+    while b < nb {
+        let pc = pred_cnt[b].as(Int)
+        if pc > 0 && all_preds_cold_edge[b] {
+            is_branch_cold[b] = true
+        }
+        if pc > 0 && !is_trap_only[b] && blk_has_call[b] && all_hot_sib[b] {
+            is_slow_call[b] = true
+        }
+        b += 1
+    }
+
+    // Forward propagate `is_branch_cold` to blocks dominated by cold-branch subgraphs
+    // (every predecessor is `is_branch_cold` or `is_trap_only`, excluding entry `b == 0`).
+    let (p_st, p_cn, p_pool) = ir_collect_cfg_preds_csr(f)
+    changed = true
+    rounds = 0
+    while changed && rounds < nb + 2 {
+        changed = false
+        b = 1
+        while b < nb {
+            if !is_branch_cold[b] && !is_trap_only[b] {
+                let ps = p_st[b].as(Int)
+                let pc = p_cn[b].as(Int)
+                if pc > 0 {
+                    var all_c = true
+                    var pi = 0
+                    while pi < pc {
+                        let pb = p_pool[ps + pi].as(Int)
+                        if pb < 0 || pb >= nb || (!is_branch_cold[pb] && !is_trap_only[pb]) {
+                            all_c = false
+                            break
+                        }
+                        pi += 1
+                    }
+                    if all_c {
+                        is_branch_cold[b] = true
+                        changed = true
+                    }
+                }
+            }
+            b += 1
+        }
+        rounds += 1
+    }
+
+    KirBlockTemp {
+        loop_depth = loop_depth,
+        is_trap_only = is_trap_only,
+        is_branch_cold = is_branch_cold,
+        is_slow_call = is_slow_call,
+        has_any_loop = has_any_loop,
+    }
+}
+
+record ClosedWorldInfo {
+    eligible            List[Bool]
+    has_tailcall_target List[Bool]
+    has_invoke_target   List[Bool]
+    has_tailcall_body   List[Bool]
+    has_invoke_or_top   List[Bool]
+    called_by_rt        List[Bool]
+}
+
+// Fail-closed C-ABI Zero-Breakage eligibility scan across the entire module (`O(total_insts + |relocs|)`).
+pub pure fn icc_analyze_closed_world(m ir.KirModule, has_rt List[Bool]) ClosedWorldInfo {
+    let nf = len(m.funcs)
+    var eligible = List.filled(nf, false)
+    var addr_taken = List.filled(nf, false)
+    var has_tc_target = List.filled(nf, false)
+    var has_inv_target = List.filled(nf, false)
+    var has_tc_body = List.filled(nf, false)
+    var has_inv_or_top = List.filled(nf, false)
+    var called_by_rt = List.filled(nf, false)
+
+    var name_to_fi = col.Map[Text, Int].new()
+    let bad_flags = ir.SYM_LINK_WEAK | ir.SYM_INIT_CTOR | ir.SYM_LINK_COMMON | ir.SYM_RETURNS_TWICE | ir.SYM_NAKED | ir.SYM_USED
+
+    var fi = 0
+    while fi < nf {
+        let f = m.funcs[fi]
+        name_to_fi.set(f.name, fi)
+        let is_rt = fi < len(has_rt) && has_rt[fi]
+        if !f.is_extern
+            && len(f.blocks) > 0
+            && !is_rt
+            && (f.sym_flags & ir.SYM_LINK_LOCAL) != 0
+            && (f.sym_flags & bad_flags) == 0
+            && f.fixed_param_count < 0
+            && (f.cc == ir.CC_C || f.cc == ir.CC_FAST)
+            && f.name != "main" && f.name != "_main" && f.name != "_start"
+        {
+            eligible[fi] = true
+        }
+        var ii = 0
+        while ii < len(f.insts) {
+            let ins = f.insts[ii]
+            let op = ins.op()
+            let extra = ins.extra()
+            if op == ir.OP_SYM_ADDR && (ins.arg0.as(Int)) == 1 {
+                if extra >= 0 && extra < nf {
+                    addr_taken[extra] = true
+                }
+            } else if op == ir.OP_TAILCALL {
+                has_tc_body[fi] = true
+                if extra >= 0 && extra < nf {
+                    has_tc_target[extra] = true
+                    if is_rt {
+                        called_by_rt[extra] = true
+                    }
+                }
+            } else if op == ir.OP_TAILCALL_INDIRECT {
+                has_tc_body[fi] = true
+            } else if op == ir.OP_INVOKE {
+                has_inv_or_top[fi] = true
+                if extra >= 0 && extra < nf {
+                    has_inv_target[extra] = true
+                    if is_rt {
+                        called_by_rt[extra] = true
+                    }
+                }
+            } else if op == ir.OP_LANDINGPAD || op == ir.OP_TARGET_OP {
+                has_inv_or_top[fi] = true
+            } else if op == ir.OP_CALL && is_rt {
+                if extra >= 0 && extra < nf {
+                    called_by_rt[extra] = true
+                }
+            }
+            ii += 1
+        }
+        fi += 1
+    }
+
+    // Exclude any function referenced by `.rodata`/`.data`/`.tls` relocations (vtables / fn tables)
+    var bi = 0
+    while bi < len(m.data_blobs) {
+        let rels = m.data_blobs[bi].relocs
+        var ri = 0
+        while ri < len(rels) {
+            let ts = rels[ri].target_sym
+            match name_to_fi.get(ts) {
+                Some(k) => {
+                    if k >= 0 && k < nf {
+                        addr_taken[k] = true
+                    }
+                }
+                None => {}
+            }
+            let bs = rels[ri].base_sym
+            if bs.len() > 0 {
+                match name_to_fi.get(bs) {
+                    Some(k) => {
+                        if k >= 0 && k < nf {
+                            addr_taken[k] = true
+                        }
+                    }
+                    None => {}
+                }
+            }
+            ri += 1
+        }
+        bi += 1
+    }
+
+    fi = 0
+    while fi < nf {
+        if addr_taken[fi] || called_by_rt[fi] {
+            eligible[fi] = false
+        }
+        fi += 1
+    }
+
+    ClosedWorldInfo {
+        eligible = eligible,
+        has_tailcall_target = has_tc_target,
+        has_invoke_target = has_inv_target,
+        has_tailcall_body = has_tc_body,
+        has_invoke_or_top = has_inv_or_top,
+        called_by_rt = called_by_rt,
+    }
+}
+
+// =========================================================================
+// Win 3C: Closed-World Automatic `SYM_PRESERVE_MOST` Inference
+// =========================================================================
+
+pure fn icc_fn_has_non_pmost_subcall(m ir.KirModule, fi Int) Bool {
+    let f = m.funcs[fi]
+    let nf = len(m.funcs)
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        let op = ins.op()
+        if op == ir.OP_CALL {
+            let cid = ins.extra()
+            if cid < 0 || cid >= nf || (m.funcs[cid].sym_flags & ir.SYM_PRESERVE_MASK) == 0 {
+                return true
+            }
+        } else if op == ir.OP_CALL_INDIRECT || op == ir.OP_INVOKE || op == ir.OP_TAILCALL
+            || op == ir.OP_TAILCALL_INDIRECT {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn icc_run_preserve_most(
+    inout m ir.KirModule,
+    cw ClosedWorldInfo,
+    temps List[KirBlockTemp],
+    t OptTuning
+) Int {
+    if !t.internal_cc_preserve_most {
+        return 0
+    }
+    let nf = len(m.funcs)
+    var call_total = List.filled(nf, 0i32)
+    var call_hot = List.filled(nf, 0i32)
+    var call_cold_hard = List.filled(nf, 0i32) // `is_trap_only || is_branch_cold`
+    var call_slow_loop = List.filled(nf, 0i32) // `is_slow_call && loop_depth > 0`
+    var call_slow_in_loop_fn = List.filled(nf, 0i32) // `is_slow_call && caller.has_any_loop`
+
+    var fi = 0
+    while fi < nf {
+        let f = m.funcs[fi]
+        if !f.is_extern && len(f.blocks) > 0 {
+            let bt = temps[fi]
+            var b = 0
+            while b < len(f.blocks) {
+                let st = f.blocks[b].inst_start.as(Int)
+                let ic = f.blocks[b].inst_count.as(Int)
+                let b_hard_cold = bt.is_trap_only[b] || bt.is_branch_cold[b]
+                let b_slow = bt.is_slow_call[b]
+                let b_ld = bt.loop_depth[b].as(Int)
+                var k = 0
+                while k < ic {
+                    let ins = f.insts[st + k]
+                    if ins.op() == ir.OP_CALL {
+                        let cid = ins.extra()
+                        if cid >= 0 && cid < nf {
+                            call_total[cid] = ((call_total[cid].as(Int)) + 1).as!(Int32)
+                            if b_hard_cold {
+                                call_cold_hard[cid] = ((call_cold_hard[cid].as(Int)) + 1).as!(Int32)
+                            } else if b_slow {
+                                if b_ld > 0 {
+                                    call_slow_loop[cid] = ((call_slow_loop[cid].as(Int)) + 1).as!(Int32)
+                                }
+                                if bt.has_any_loop {
+                                    call_slow_in_loop_fn[cid] = ((call_slow_in_loop_fn[cid].as(Int)) + 1).as!(Int32)
+                                }
+                            } else {
+                                call_hot[cid] = ((call_hot[cid].as(Int)) + 1).as!(Int32)
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                b += 1
+            }
+        }
+        fi += 1
+    }
+
+    // 2 rounds so Round 1 promotes leaf cold helpers (0 extra prologue saves!) which then
+    // unlocks 1-hop `slow_call` wrappers that only call those leaf `preserve_most` helpers!
+    var added = 0
+    var round = 0
+    while round < 2 {
+        var round_added = 0
+        fi = 0
+        while fi < nf {
+            let f = m.funcs[fi]
+            let eligible = cw.eligible[fi]
+                && (f.sym_flags & ir.SYM_PRESERVE_MASK) == 0
+                && len(f.ret_tys) <= 1
+                && !cw.has_tailcall_target[fi]
+                && !cw.has_tailcall_body[fi]
+                && !cw.has_invoke_target[fi]
+                && !cw.has_invoke_or_top[fi]
+            if eligible {
+                let tot = call_total[fi].as(Int)
+                let hot = call_hot[fi].as(Int)
+                let hard = call_cold_hard[fi].as(Int)
+                let sloop = call_slow_loop[fi].as(Int)
+                let sfnloop = call_slow_in_loop_fn[fi].as(Int)
+                if tot >= 1 && hot == 0 {
+                    let has_sub = icc_fn_has_non_pmost_subcall(m, fi)
+                    var promote = false
+                    if t.internal_cc_pmost_strict {
+                        // Narrow-register ISA (e.g. x86_64 where arg regs overlap `preserve_most_saved_regs`):
+                        // strictly require ALL call sites be hard-cold (`is_trap_only || is_branch_cold`)!
+                        promote = hard == tot && (!t.opt_size || tot >= 2 || !has_sub)
+                    } else {
+                        // Wide-register ISA (AArch64 / RV64 where `x9..x15` / `t0..t6` are disjoint from args):
+                        if !has_sub {
+                            // Leaf or pmost-only callee: 0 bulk save overhead; promote whenever called from
+                            // hard-cold branches or any slow-call block in a loop-bearing caller!
+                            promote = hard > 0 || sfnloop > 0
+                        } else {
+                            // Non-leaf cold callee saves `x9..x15` once in its cold prologue (~32B):
+                            // require all sites hard-cold (or >=2 sites with loop slow-call benefit).
+                            if hard == tot {
+                                promote = !t.opt_size || tot >= 2
+                            } else if sloop > 0 && tot >= 2 && !t.opt_size {
+                                promote = true
+                            }
+                        }
+                    }
+                    if promote {
+                        var nf_f = m.funcs[fi]
+                        nf_f.sym_flags = nf_f.sym_flags | ir.SYM_PRESERVE_MOST
+                        m.funcs[fi] = nf_f
+                        added += 1
+                        round_added += 1
+                    }
+                }
+            }
+            fi += 1
+        }
+        if round_added == 0 {
+            break
+        }
+        round += 1
+    }
+    added
+}
+
+// =========================================================================
+// Win 3B Part 1: Closed-World Internal `ctx(k)` Promotion
+// =========================================================================
+
+// Lightweight exact-ish per-function check: returns `val_crosses_call[v]` (true iff SSA value `v`
+// is live across at least one normal/indirect call in `f`, or is passed as an arg to >=2 calls in `f`,
+// or is defined outside a loop containing a call that uses `v`).
+pure fn icc_compute_call_crossing_vals(f ir.KirFunc, bt KirBlockTemp, m ir.KirModule) List[Bool] {
+    let ni = len(f.insts)
+    let nb = len(f.blocks)
+    var crosses = List.filled(ni, false)
+    if ni == 0 || nb == 0 {
+        return crosses
+    }
+    var val_blk = List.filled(ni, -1i32)
+    var blk_has_norm_call = List.filled(nb, false)
+    var total_norm_calls = 0
+    var b = 0
+    while b < nb {
+        let st = f.blocks[b].inst_start.as(Int)
+        let ic = f.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let idx = st + k
+            val_blk[idx] = b.as!(Int32)
+            let ins = f.insts[idx]
+            let op = ins.op()
+            if op == ir.OP_CALL {
+                let cid = ins.extra()
+                let is_pmost = cid >= 0 && cid < len(m.funcs)
+                    && (m.funcs[cid].sym_flags & ir.SYM_PRESERVE_MASK) != 0
+                if !is_pmost {
+                    blk_has_norm_call[b] = true
+                    total_norm_calls += 1
+                }
+            } else if op == ir.OP_CALL_INDIRECT || op == ir.OP_INVOKE {
+                blk_has_norm_call[b] = true
+                total_norm_calls += 1
+            }
+            k += 1
+        }
+        b += 1
+    }
+    if total_norm_calls == 0 {
+        return crosses
+    }
+
+    // Track per-val: last use index in its defining block, count of call-arg uses, and whether used outside def block
+    var call_use_cnt = List.filled(ni, 0i32)
+    var last_use_same_blk = List.filled(ni, -1i32)
+    var used_other_blk = List.filled(ni, false)
+    var used_in_call_loop = List.filled(ni, false)
+    var first_norm_call_in_blk = List.filled(nb, 2147483647i32)
+
+    b = 0
+    while b < nb {
+        let st = f.blocks[b].inst_start.as(Int)
+        let ic = f.blocks[b].inst_count.as(Int)
+        let b_ld = bt.loop_depth[b].as(Int)
+        var k = 0
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            let op = ins.op()
+            let a0 = ins.arg0.as(Int)
+            let a1 = ins.arg1.as(Int)
+            let extra = ins.extra()
+            if op == ir.OP_CALL {
+                let cid = extra
+                let is_pmost = cid >= 0 && cid < len(m.funcs)
+                    && (m.funcs[cid].sym_flags & ir.SYM_PRESERVE_MASK) != 0
+                if !is_pmost && idx < (first_norm_call_in_blk[b].as(Int)) {
+                    first_norm_call_in_blk[b] = idx.as!(Int32)
+                }
+                var ai = 0
+                while ai < a1 && a0 + ai >= 0 && a0 + ai < len(f.arg_pool) {
+                    let v = f.arg_pool[a0 + ai].as(Int)
+                    if v >= 0 && v < ni {
+                        call_use_cnt[v] = ((call_use_cnt[v].as(Int)) + 1).as!(Int32)
+                        if (val_blk[v].as(Int)) == b {
+                            last_use_same_blk[v] = idx.as!(Int32)
+                        } else {
+                            used_other_blk[v] = true
+                        }
+                        if b_ld > 0 && (val_blk[v].as(Int)) >= 0
+                            && (bt.loop_depth[val_blk[v].as(Int)].as(Int)) < b_ld
+                        {
+                            used_in_call_loop[v] = true
+                        }
+                    }
+                    ai += 1
+                }
+            } else if op == ir.OP_CALL_INDIRECT || op == ir.OP_TAILCALL_INDIRECT {
+                if op == ir.OP_CALL_INDIRECT && idx < (first_norm_call_in_blk[b].as(Int)) {
+                    first_norm_call_in_blk[b] = idx.as!(Int32)
+                }
+                if a0 >= 0 && a0 < ni {
+                    if (val_blk[a0].as(Int)) == b { last_use_same_blk[a0] = idx.as!(Int32) } else { used_other_blk[a0] = true }
+                }
+                var ai = 0
+                while ai < extra && a1 + ai >= 0 && a1 + ai < len(f.arg_pool) {
+                    let v = f.arg_pool[a1 + ai].as(Int)
+                    if v >= 0 && v < ni {
+                        call_use_cnt[v] = ((call_use_cnt[v].as(Int)) + 1).as!(Int32)
+                        if (val_blk[v].as(Int)) == b { last_use_same_blk[v] = idx.as!(Int32) } else { used_other_blk[v] = true }
+                    }
+                    ai += 1
+                }
+            } else if op == ir.OP_INVOKE {
+                if idx < (first_norm_call_in_blk[b].as(Int)) {
+                    first_norm_call_in_blk[b] = idx.as!(Int32)
+                }
+                var ai = 0
+                while ai < a1 && a0 + ai >= 0 && a0 + ai < len(f.arg_pool) {
+                    let v = f.arg_pool[a0 + ai].as(Int)
+                    if v >= 0 && v < ni {
+                        call_use_cnt[v] = ((call_use_cnt[v].as(Int)) + 1).as!(Int32)
+                        if (val_blk[v].as(Int)) == b { last_use_same_blk[v] = idx.as!(Int32) } else { used_other_blk[v] = true }
+                    }
+                    ai += 1
+                }
+            } else if ir.is_binary_val_op(op) {
+                if a0 >= 0 && a0 < ni {
+                    if (val_blk[a0].as(Int)) == b { last_use_same_blk[a0] = idx.as!(Int32) } else { used_other_blk[a0] = true }
+                }
+                if a1 >= 0 && a1 < ni {
+                    if (val_blk[a1].as(Int)) == b { last_use_same_blk[a1] = idx.as!(Int32) } else { used_other_blk[a1] = true }
+                }
+            } else if ir.is_unary_val_op(op) {
+                if a0 >= 0 && a0 < ni {
+                    if (val_blk[a0].as(Int)) == b { last_use_same_blk[a0] = idx.as!(Int32) } else { used_other_blk[a0] = true }
+                }
+            } else if op == ir.OP_JMP || ir.is_pool_args_op(op) {
+                var ai = 0
+                while ai < a1 && a0 + ai >= 0 && a0 + ai < len(f.arg_pool) {
+                    let v = f.arg_pool[a0 + ai].as(Int)
+                    if v >= 0 && v < ni {
+                        if (val_blk[v].as(Int)) == b { last_use_same_blk[v] = idx.as!(Int32) } else { used_other_blk[v] = true }
+                    }
+                    ai += 1
+                }
+            } else if op == ir.OP_BR {
+                if a0 >= 0 && a0 < ni {
+                    if (val_blk[a0].as(Int)) == b { last_use_same_blk[a0] = idx.as!(Int32) } else { used_other_blk[a0] = true }
+                }
+                if a1 >= 0 && a1 + 5 < len(f.arg_pool) {
+                    let ts = f.arg_pool[a1 + 1].as(Int)
+                    let tc = f.arg_pool[a1 + 2].as(Int)
+                    var ti = 0
+                    while ti < tc && ts + ti >= 0 && ts + ti < len(f.arg_pool) {
+                        let v = f.arg_pool[ts + ti].as(Int)
+                        if v >= 0 && v < ni {
+                            if (val_blk[v].as(Int)) == b { last_use_same_blk[v] = idx.as!(Int32) } else { used_other_blk[v] = true }
+                        }
+                        ti += 1
+                    }
+                    let fs = f.arg_pool[a1 + 4].as(Int)
+                    let fc = f.arg_pool[a1 + 5].as(Int)
+                    var fi2 = 0
+                    while fi2 < fc && fs + fi2 >= 0 && fs + fi2 < len(f.arg_pool) {
+                        let v = f.arg_pool[fs + fi2].as(Int)
+                        if v >= 0 && v < ni {
+                            if (val_blk[v].as(Int)) == b { last_use_same_blk[v] = idx.as!(Int32) } else { used_other_blk[v] = true }
+                        }
+                        fi2 += 1
+                    }
+                }
+            } else if op == ir.OP_SWITCH || op == ir.OP_ATOMIC_CAS {
+                if a0 >= 0 && a0 < ni {
+                    if (val_blk[a0].as(Int)) == b { last_use_same_blk[a0] = idx.as!(Int32) } else { used_other_blk[a0] = true }
+                }
+                if op == ir.OP_ATOMIC_CAS && a1 >= 0 && a1 + 1 < len(f.arg_pool) {
+                    let v1 = f.arg_pool[a1].as(Int)
+                    let v2 = f.arg_pool[a1 + 1].as(Int)
+                    if v1 >= 0 && v1 < ni {
+                        if (val_blk[v1].as(Int)) == b { last_use_same_blk[v1] = idx.as!(Int32) } else { used_other_blk[v1] = true }
+                    }
+                    if v2 >= 0 && v2 < ni {
+                        if (val_blk[v2].as(Int)) == b { last_use_same_blk[v2] = idx.as!(Int32) } else { used_other_blk[v2] = true }
+                    }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    var v = 0
+    while v < ni {
+        let vb = val_blk[v].as(Int)
+        if vb >= 0 && vb < nb {
+            if (call_use_cnt[v].as(Int)) >= 2 || used_in_call_loop[v] {
+                crosses[v] = true
+            } else if (call_use_cnt[v].as(Int)) >= 1 {
+                if used_other_blk[v] && total_norm_calls >= 2 {
+                    crosses[v] = true
+                } else {
+                    let fc = first_norm_call_in_blk[vb].as(Int)
+                    if fc < 2147483647 && fc > v && (last_use_same_blk[v].as(Int)) > fc {
+                        crosses[v] = true
+                    }
+                }
+            } else if v < (f.blocks[0].param_count.as(Int)) && vb == 0 {
+                // Entry parameter used AFTER a call inside `f` (callee call-crossing bonus!)
+                let fc = first_norm_call_in_blk[0].as(Int)
+                if used_other_blk[v] || (fc < 2147483647 && (last_use_same_blk[v].as(Int)) > fc) {
+                    crosses[v] = true
+                }
+            }
+        }
+        v += 1
+    }
+    crosses
+}
+
+pure fn icc_fn_has_existing_ctx(f ir.KirFunc) Bool {
+    var i = 0
+    while i < len(f.param_attrs) {
+        if ir.attr_has_ctx(f.param_attrs[i].as(Int)) {
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < len(f.ret_attrs) {
+        if ir.attr_has_ctx(f.ret_attrs[i].as(Int)) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn icc_run_ctx_promotion(
+    inout m ir.KirModule,
+    cw ClosedWorldInfo,
+    temps List[KirBlockTemp],
+    t OptTuning
+) Int {
+    let max_ctx = if t.internal_cc_max_ctx > 4 { 4 } else { t.internal_cc_max_ctx }
+    if max_ctx <= 0 {
+        return 0
+    }
+    let nf = len(m.funcs)
+
+    // Precompute which functions are eligible for `ctx(k)` promotion + per-function call-crossing vals
+    // AND caller call-crossing GPR pressure (hard veto against stealing callee-saved regs from high-pressure callers!).
+    let hi_press = if t.internal_cc_pmost_strict { 4 } else { 7 }
+    var ctx_elig = List.filled(nf, false)
+    var val_cross List[List[Bool]] = []
+    var caller_cc_gprs = List.filled(nf, 0i32)
+    var caller_tc_ctx_mask = List.filled(nf, 0i32)
+    var fi = 0
+    while fi < nf {
+        let f = m.funcs[fi]
+        let ok = cw.eligible[fi]
+            && !cw.has_tailcall_target[fi]
+            && !cw.has_tailcall_body[fi]
+            && !cw.has_invoke_target[fi]
+            && !cw.has_invoke_or_top[fi]
+            && !icc_fn_has_existing_ctx(f)
+            && len(f.param_tys) >= 1 && len(f.param_tys) <= 16
+        ctx_elig[fi] = ok
+        if !f.is_extern && len(f.blocks) > 0 {
+            let vc = icc_compute_call_crossing_vals(f, temps[fi], m)
+            var cc_cnt = 0
+            var vi = 0
+            while vi < len(vc) {
+                if vc[vi] && !icc_is_materializable_val(f, vi) {
+                    let vty = f.insts[vi].ty()
+                    if !ir.is_float_type(vty) && vty != ir.TY_V128 && vty != ir.TY_VOID {
+                        cc_cnt += 1
+                    }
+                }
+                vi += 1
+            }
+            caller_cc_gprs[fi] = cc_cnt.as!(Int32)
+            val_cross.push(vc)
+            // Track any manual `ctx(k)` used by outgoing `OP_TAILCALL` in this caller (P0-11 guard!)
+            var ii = 0
+            while ii < len(f.insts) {
+                if f.insts[ii].op() == ir.OP_TAILCALL {
+                    let cid = f.insts[ii].extra()
+                    if cid >= 0 && cid < nf {
+                        let cpa = m.funcs[cid].param_attrs
+                        var pi = 0
+                        while pi < len(cpa) {
+                            let pa = cpa[pi].as(Int)
+                            if ir.attr_has_ctx(pa) {
+                                let sl = ir.attr_ctx_slot(pa)
+                                caller_tc_ctx_mask[fi] = ((caller_tc_ctx_mask[fi].as(Int)) | (1 << sl)).as!(Int32)
+                            }
+                            pi += 1
+                        }
+                    }
+                }
+                ii += 1
+            }
+        } else {
+            val_cross.push([])
+        }
+        fi += 1
+    }
+
+    // Collect every call site to a `ctx_elig` callee and score each `(callee, param_idx)`!
+    var param_off = List.filled(nf + 1, 0i32)
+    fi = 0
+    while fi < nf {
+        let np = if ctx_elig[fi] { len(m.funcs[fi].param_tys) } else { 0 }
+        param_off[fi + 1] = ((param_off[fi].as(Int)) + np).as!(Int32)
+        fi += 1
+    }
+    let tot_params = param_off[nf].as(Int)
+    if tot_params == 0 {
+        return 0
+    }
+
+    var good_w = List.filled(tot_params, 0)
+    var bad_w = List.filled(tot_params, 0)
+    var good_sites = List.filled(tot_params, 0i32)
+    var bad_sites = List.filled(tot_params, 0i32)
+    var total_w = List.filled(tot_params, 0)
+    var hi_press_veto = List.filled(tot_params, false)
+
+    // Store compact good callsite edges for conflict-aware slot assignment:
+    // `(param_slot_id, caller_fi, arg_v, weight)`
+    var cs_pid List[Int32] = []
+    var cs_caller List[Int32] = []
+    var cs_argv List[Int32] = []
+    var cs_w List[Int] = []
+
+    fi = 0
+    while fi < nf {
+        let f = m.funcs[fi]
+        if !f.is_extern && len(f.blocks) > 0 {
+            let bt = temps[fi]
+            let vc = val_cross[fi]
+            var b = 0
+            while b < len(f.blocks) {
+                let st = f.blocks[b].inst_start.as(Int)
+                let ic = f.blocks[b].inst_count.as(Int)
+                let w = if bt.is_trap_only[b] || bt.is_branch_cold[b] {
+                    1
+                } else {
+                    icc_weight_for_depth(bt.loop_depth[b].as(Int))
+                }
+                var k = 0
+                while k < ic {
+                    let ins = f.insts[st + k]
+                    if ins.op() == ir.OP_CALL {
+                        let cid = ins.extra()
+                        if cid >= 0 && cid < nf && ctx_elig[cid] {
+                            let callee = m.funcs[cid]
+                            let a0 = ins.arg0.as(Int)
+                            let a1 = ins.arg1.as(Int)
+                            let np = len(callee.param_tys)
+                            let pbase = param_off[cid].as(Int)
+                            if a1 == np && a0 >= 0 && a0 + np <= len(f.arg_pool) {
+                                var pi = 0
+                                while pi < np {
+                                    let pty = callee.param_tys[pi].as(Int)
+                                    let pat = callee.param_attr(pi)
+                                    if icc_is_gpr_param(pty, pat) {
+                                        let av = f.arg_pool[a0 + pi].as(Int)
+                                        let pid = pbase + pi
+                                        total_w[pid] = total_w[pid] + w
+                                        let is_good = av >= 0 && av < len(vc)
+                                            && !icc_is_materializable_val(f, av)
+                                            && vc[av]
+                                        let caller_hp = (caller_cc_gprs[fi].as(Int)) >= hi_press
+                                        // In high-pressure callers, ONLY long-lived entry params or values
+                                        // live across loops are safe in `ctx(k)` without spilling a sibling GPR!
+                                        let hp_safe = !caller_hp || (is_good && av < len(f.param_tys))
+                                        if is_good && hp_safe {
+                                            good_w[pid] = good_w[pid] + w
+                                            good_sites[pid] = ((good_sites[pid].as(Int)) + 1).as!(Int32)
+                                            cs_pid.push(pid.as!(Int32))
+                                            cs_caller.push(fi.as!(Int32))
+                                            cs_argv.push(av.as!(Int32))
+                                            cs_w.push(w)
+                                        } else {
+                                            if caller_hp {
+                                                hi_press_veto[pid] = true
+                                            }
+                                            bad_w[pid] = bad_w[pid] + w
+                                            bad_sites[pid] = ((bad_sites[pid].as(Int)) + 1).as!(Int32)
+                                        }
+                                    }
+                                    pi += 1
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                b += 1
+            }
+        }
+        fi += 1
+    }
+
+    // Build CSR index from `pid -> [cs_idx]` for O(1) slot-affinity scoring
+    var pid_cnt = List.filled(tot_params, 0i32)
+    var ei = 0
+    while ei < len(cs_pid) {
+        let pid = cs_pid[ei].as(Int)
+        if pid >= 0 && pid < tot_params {
+            pid_cnt[pid] = ((pid_cnt[pid].as(Int)) + 1).as!(Int32)
+        }
+        ei += 1
+    }
+    var pid_off = List.filled(tot_params + 1, 0i32)
+    var pid_i = 0
+    while pid_i < tot_params {
+        pid_off[pid_i + 1] = ((pid_off[pid_i].as(Int)) + (pid_cnt[pid_i].as(Int))).as!(Int32)
+        pid_i += 1
+    }
+    let tot_edges = pid_off[tot_params].as(Int)
+    var pid_cur = List.filled(tot_params, 0i32)
+    pid_i = 0
+    while pid_i < tot_params {
+        pid_cur[pid_i] = pid_off[pid_i]
+        pid_i += 1
+    }
+    var edge_order = List.filled(tot_edges, 0i32)
+    ei = 0
+    while ei < len(cs_pid) {
+        let pid = cs_pid[ei].as(Int)
+        if pid >= 0 && pid < tot_params {
+            let dst = pid_cur[pid].as(Int)
+            if dst >= 0 && dst < tot_edges {
+                edge_order[dst] = ei.as!(Int32)
+            }
+            pid_cur[pid] = (dst + 1).as!(Int32)
+        }
+        ei += 1
+    }
+
+    // Filter profitable candidates and sort descending by net weighted move savings
+    var cand_fi List[Int32] = []
+    var cand_pi List[Int32] = []
+    var cand_pid List[Int32] = []
+    var cand_score List[Int] = []
+    fi = 0
+    while fi < nf {
+        if ctx_elig[fi] {
+            let f = m.funcs[fi]
+            let vc_f = val_cross[fi]
+            let np = len(f.param_tys)
+            let pbase = param_off[fi].as(Int)
+            var pi = 0
+            while pi < np {
+                let pty = f.param_tys[pi].as(Int)
+                let pat = f.param_attr(pi)
+                if icc_is_gpr_param(pty, pat) {
+                    let pid = pbase + pi
+                    let gs = good_sites[pid].as(Int)
+                    let bs = bad_sites[pid].as(Int)
+                    let gw = good_w[pid]
+                    let bw = bad_w[pid]
+                    let callee_crosses = pi < len(vc_f) && vc_f[pi]
+                    let callee_bonus = if callee_crosses { total_w[pid] } else { 0 }
+                    let net_w = (gw + callee_bonus) - bw * 3
+                    // Strict profitability gate:
+                    //   - Never promote single-site leaf args (avoids extra caller prologue saves!)
+                    //   - Require strictly > 3:1 weighted good vs non-call-crossing ratio
+                    //   - Require strictly more good call sites than bad call sites (static `.text` shrink!)
+                    if !hi_press_veto[pid]
+                        && (gs >= 2 || (gs >= 1 && callee_crosses))
+                        && net_w > 0
+                        && gs > bs
+                    {
+                        cand_fi.push(fi.as!(Int32))
+                        cand_pi.push(pi.as!(Int32))
+                        cand_pid.push(pid.as!(Int32))
+                        cand_score.push(net_w)
+                    }
+                }
+                pi += 1
+            }
+        }
+        fi += 1
+    }
+    let nc = len(cand_pid)
+    if nc == 0 {
+        return 0
+    }
+
+    // Sort candidate indices descending by `cand_score` (O(nc log nc) insertion/heapsort; nc is small!)
+    var ord = List.filled(nc, 0i32)
+    var oi = 0
+    while oi < nc {
+        ord[oi] = oi.as!(Int32)
+        oi += 1
+    }
+    // Bottom-up heapsort descending by `cand_score` (tie-break: smaller `fi`, smaller `pi`)
+    var start = (nc - 2) / 2
+    while start >= 0 {
+        var root = start
+        while true {
+            let left = root * 2 + 1
+            if left >= nc { break }
+            var worst = root
+            let la = ord[left].as(Int)
+            let wa = ord[worst].as(Int)
+            if cand_score[la] < cand_score[wa] || (cand_score[la] == cand_score[wa] && la > wa) {
+                worst = left
+            }
+            let right = left + 1
+            if right < nc {
+                let ra = ord[right].as(Int)
+                let wa2 = ord[worst].as(Int)
+                if cand_score[ra] < cand_score[wa2] || (cand_score[ra] == cand_score[wa2] && ra > wa2) {
+                    worst = right
+                }
+            }
+            if worst == root { break }
+            let tmp = ord[root]
+            ord[root] = ord[worst]
+            ord[worst] = tmp
+            root = worst
+        }
+        start -= 1
+    }
+    var end_h = nc - 1
+    while end_h > 0 {
+        let tmp = ord[0]
+        ord[0] = ord[end_h]
+        ord[end_h] = tmp
+        var root = 0
+        while true {
+            let left = root * 2 + 1
+            if left >= end_h { break }
+            var worst = root
+            let la = ord[left].as(Int)
+            let wa = ord[worst].as(Int)
+            if cand_score[la] < cand_score[wa] || (cand_score[la] == cand_score[wa] && la > wa) {
+                worst = left
+            }
+            let right = left + 1
+            if right < end_h {
+                let ra = ord[right].as(Int)
+                let wa2 = ord[worst].as(Int)
+                if cand_score[ra] < cand_score[wa2] || (cand_score[ra] == cand_score[wa2] && ra > wa2) {
+                    worst = right
+                }
+            }
+            if worst == root { break }
+            let tmp2 = ord[root]
+            ord[root] = ord[worst]
+            ord[worst] = tmp2
+            root = worst
+        }
+        end_h -= 1
+    }
+
+    // Greedy conflict-aware slot assignment across callers!
+    // `caller_slot_val[caller_fi * 4 + slot]`: `-1` unused, `>= 0` dominant `arg_v`, `-2` multi-value conflict!
+    var caller_slot_val = List.filled(nf * 4, -1i32)
+    var fn_used_ctx = List.filled(nf, 0i32)
+    var promoted = 0
+    oi = 0
+    while oi < nc {
+        let idx = ord[oi].as(Int)
+        let cfi = cand_fi[idx].as(Int)
+        let cpi = cand_pi[idx].as(Int)
+        let cpid = cand_pid[idx].as(Int)
+        let base_net = cand_score[idx]
+        let e_st = pid_off[cpid].as(Int)
+        let e_en = pid_off[cpid + 1].as(Int)
+
+        var best_slot = -1
+        var best_total = 0
+        var sl = 0
+        while sl < max_ctx {
+            if ((fn_used_ctx[cfi].as(Int)) & (1 << sl)) == 0 {
+                var slot_ok = true
+                var delta = 0
+                var e_pos = e_st
+                while e_pos < e_en {
+                    let e = edge_order[e_pos].as(Int)
+                    let cf = cs_caller[e].as(Int)
+                    let av = cs_argv[e].as(Int)
+                    let w = cs_w[e]
+                    if ((caller_tc_ctx_mask[cf].as(Int)) & (1 << sl)) != 0 {
+                        slot_ok = false
+                        break
+                    }
+                    let cur_v = caller_slot_val[cf * 4 + sl].as(Int)
+                    if cur_v == av {
+                        delta += w * 2
+                    } else if cur_v != -1 {
+                        if (caller_cc_gprs[cf].as(Int)) >= hi_press {
+                            slot_ok = false
+                            break
+                        }
+                        delta -= w * 3
+                    }
+                    e_pos += 1
+                }
+                if slot_ok {
+                    let tot_s = base_net + delta
+                    if tot_s > 0 && (best_slot < 0 || tot_s > best_total) {
+                        best_slot = sl
+                        best_total = tot_s
+                    }
+                }
+            }
+            sl += 1
+        }
+
+        if best_slot >= 0 {
+            var nf_f = m.funcs[cfi]
+            let np = len(nf_f.param_tys)
+            while len(nf_f.param_attrs) < np {
+                nf_f.param_attrs.push(0i32)
+            }
+            let old_pa = nf_f.param_attrs[cpi].as(Int)
+            nf_f.param_attrs[cpi] = (old_pa | ir.make_ctx_attr(best_slot)).as!(Int32)
+            m.funcs[cfi] = nf_f
+            fn_used_ctx[cfi] = ((fn_used_ctx[cfi].as(Int)) | (1 << best_slot)).as!(Int32)
+            // Record incoming `ctx(best_slot)` parameter `cpi` inside `cfi` itself so chained calls
+            // passing `cpi` onward automatically coalesce into `best_slot`!
+            let self_cur = caller_slot_val[cfi * 4 + best_slot].as(Int)
+            if self_cur == -1 {
+                caller_slot_val[cfi * 4 + best_slot] = cpi.as!(Int32)
+            } else if self_cur != cpi {
+                caller_slot_val[cfi * 4 + best_slot] = -2i32
+            }
+            var e_pos = e_st
+            while e_pos < e_en {
+                let e = edge_order[e_pos].as(Int)
+                let cf = cs_caller[e].as(Int)
+                let av = cs_argv[e].as(Int)
+                let cur_v = caller_slot_val[cf * 4 + best_slot].as(Int)
+                if cur_v == -1 {
+                    caller_slot_val[cf * 4 + best_slot] = av.as!(Int32)
+                } else if cur_v != av {
+                    caller_slot_val[cf * 4 + best_slot] = -2i32
+                }
+                e_pos += 1
+            }
+            promoted += 1
+        }
+        oi += 1
+    }
+    promoted
+}
+
+// =========================================================================
+// Win 3B Part 2: Exact Hungarian Bipartite-Guided GPR Parameter Permutation
+// =========================================================================
+
+// Exact O(k^3) Hungarian solver for square `k x k` non-negative integer cost matrix (`k <= 8`).
+// Returns `(min_cost, row_to_col)` where `row_to_col[r] = c` is a bijection on `0..k-1`.
+pure fn icc_hungarian_square(k Int, cost List[Int]) (Int, List[Int32]) {
+    if k <= 0 || len(cost) < k * k {
+        return (0, [])
+    }
+    let inf = 1000000000000
+    var u = List.filled(k + 1, 0)
+    var v = List.filled(k + 1, 0)
+    var p = List.filled(k + 1, 0i32)
+    var way = List.filled(k + 1, 0i32)
+    var i = 1
+    while i <= k {
+        p[0] = i.as!(Int32)
+        var j0 = 0
+        var minv = List.filled(k + 1, inf)
+        var used = List.filled(k + 1, false)
+        while true {
+            used[j0] = true
+            let i0 = p[j0].as(Int)
+            var delta = inf
+            var j1 = 0
+            var j = 1
+            while j <= k {
+                if !used[j] {
+                    let cur = cost[(i0 - 1) * k + (j - 1)] - u[i0] - v[j]
+                    if cur < minv[j] {
+                        minv[j] = cur
+                        way[j] = j0.as!(Int32)
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j]
+                        j1 = j
+                    }
+                }
+                j += 1
+            }
+            var j2 = 0
+            while j2 <= k {
+                if used[j2] {
+                    u[p[j2].as(Int)] = u[p[j2].as(Int)] + delta
+                    v[j2] = v[j2] - delta
+                } else {
+                    minv[j2] = minv[j2] - delta
+                }
+                j2 += 1
+            }
+            j0 = j1
+            if (p[j0].as(Int)) == 0 {
+                break
+            }
+        }
+        while true {
+            let j1 = way[j0].as(Int)
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0 {
+                break
+            }
+        }
+        i += 1
+    }
+    var row_to_col = List.filled(k, 0i32)
+    var j = 1
+    while j <= k {
+        let r = p[j].as(Int)
+        if r >= 1 && r <= k {
+            row_to_col[r - 1] = (j - 1).as!(Int32)
+        }
+        j += 1
+    }
+    var total = 0
+    var r = 0
+    while r < k {
+        let c = row_to_col[r].as(Int)
+        if c >= 0 && c < k {
+            total += cost[r * k + c]
+        }
+        r += 1
+    }
+    (total, row_to_col)
+}
+
+pure fn icc_bb0_has_preds(f ir.KirFunc) Bool {
+    let nb = len(f.blocks)
+    var succs List[Int32] = []
+    var b = 0
+    while b < nb {
+        succs = []
+        icc_push_succs(f, b, nb, succs)
+        var si = 0
+        while si < len(succs) {
+            if (succs[si].as(Int)) == 0 {
+                return true
+            }
+            si += 1
+        }
+        b += 1
+    }
+    false
+}
+
+// Rewrite callee `f` by permuting its parameters according to `old_to_new` / `new_to_old`.
+pure fn icc_permute_callee_func(f ir.KirFunc, old_to_new List[Int32], new_to_old List[Int32]) ir.KirFunc {
+    let np = len(f.param_tys)
+    let ni = len(f.insts)
+    let nb = len(f.blocks)
+    var new_ptys = List.filled(np, 0i32)
+    var new_pattrs List[Int32] = []
+    let has_pa = len(f.param_attrs) > 0
+    if has_pa {
+        new_pattrs = List.filled(np, 0i32)
+    }
+    var p = 0
+    while p < np {
+        let old_p = new_to_old[p].as(Int)
+        new_ptys[p] = f.param_tys[old_p]
+        if has_pa {
+            new_pattrs[p] = f.param_attr(old_p).as!(Int32)
+        }
+        p += 1
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    out.param_tys = new_ptys
+    out.param_attrs = new_pattrs
+    out.consts = f.consts
+
+    // Identity remap for all non-bb0-param ValIds, permuted remap for `0 .. np - 1`
+    var remap = List.filled(ni, 0i32)
+    var i = 0
+    while i < ni {
+        remap[i] = if i < np { old_to_new[i] } else { i.as!(Int32) }
+        i += 1
+    }
+    let empty_bb List[Int32] = []
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        if b == 0 {
+            discard out.add_block(new_ptys)
+            var pi = 0
+            while pi < np {
+                let old_p = new_to_old[pi].as(Int)
+                let old_pf = f.insts[old_p].flags()
+                if old_pf != 0 {
+                    let cur_p = out.insts[pi]
+                    out.insts[pi] = ir.InstData.new(
+                        ir.OP_PARAM,
+                        old_pf,
+                        cur_p.ty(),
+                        cur_p.extra(),
+                        pi,
+                        0
+                    )
+                }
+                pi += 1
+            }
+            var k = np
+            while k < ic {
+                discard ir_emit_remapped_inst(out, f, st + k, remap, empty_bb)
+                k += 1
+            }
+        } else {
+            var b_ptys List[Int32] = []
+            var pi = 0
+            while pi < pc {
+                b_ptys.push(f.insts[st + pi].ty_i32())
+                pi += 1
+            }
+            let nbase = len(out.insts)
+            discard out.add_block(b_ptys)
+            pi = 0
+            while pi < pc {
+                let old_pf = f.insts[st + pi].flags()
+                if old_pf != 0 {
+                    let np_i = out.insts[nbase + pi]
+                    out.insts[nbase + pi] = ir.InstData.new(
+                        ir.OP_PARAM,
+                        old_pf,
+                        np_i.ty(),
+                        np_i.extra(),
+                        np_i.arg0.as(Int),
+                        np_i.arg1.as(Int)
+                    )
+                }
+                pi += 1
+            }
+            var k = pc
+            while k < ic {
+                discard ir_emit_remapped_inst(out, f, st + k, remap, empty_bb)
+                k += 1
+            }
+        }
+        b += 1
+    }
+
+    if len(f.src_lines) == ni {
+        var nlines = List.filled(ni, 0i32)
+        var li = 0
+        while li < ni {
+            if li < np {
+                nlines[li] = f.src_lines[new_to_old[li].as(Int)]
+            } else {
+                nlines[li] = f.src_lines[li]
+            }
+            li += 1
+        }
+        out.src_lines = nlines
+    }
+    if len(f.dbg_vars) > 0 {
+        var ndbg List[ir.KirDbgVar] = []
+        var di = 0
+        while di < len(f.dbg_vars) {
+            var dv = f.dbg_vars[di]
+            let vid = dv.val_id.as_int()
+            if vid >= 0 && vid < np {
+                dv.val_id = ir.InstIdx.from_int(old_to_new[vid].as(Int))
+            }
+            ndbg.push(dv)
+            di += 1
+        }
+        out.dbg_vars = ndbg
+    }
+    out
+}
+
+pure fn icc_run_bipartite_param_perm(
+    inout m ir.KirModule,
+    cw ClosedWorldInfo,
+    temps List[KirBlockTemp],
+    t OptTuning
+) Int {
+    if t.debug_info || !t.internal_cc_perm_params {
+        return 0
+    }
+    let nf = len(m.funcs)
+
+    // Precompute per-function non-`ctx` non-`byval` GPR parameter index list (`gpr_param_slot[v]`)
+    var perm_elig = List.filled(nf, false)
+    var fn_gpr_params List[List[Int32]] = []
+    var fn_param_gslot List[List[Int32]] = []
+    var fi = 0
+    while fi < nf {
+        let f = m.funcs[fi]
+        let np = len(f.param_tys)
+        var gparams List[Int32] = []
+        var gslot = List.filled(np, -1i32)
+        var pi = 0
+        while pi < np {
+            let pty = f.param_tys[pi].as(Int)
+            let pat = f.param_attr(pi)
+            if icc_is_gpr_param(pty, pat) && !ir.attr_has_ctx(pat) {
+                gslot[pi] = len(gparams).as!(Int32)
+                gparams.push(pi.as!(Int32))
+            }
+            pi += 1
+        }
+        let gk = len(gparams)
+        let ok = cw.eligible[fi]
+            && !cw.has_tailcall_target[fi]
+            && !cw.has_invoke_target[fi]
+            && !cw.has_tailcall_body[fi]
+            && !cw.has_invoke_or_top[fi]
+            && gk >= 2 && gk <= 6
+            && np <= 16
+            && !icc_bb0_has_preds(f)
+        perm_elig[fi] = ok
+        fn_gpr_params.push(gparams)
+        fn_param_gslot.push(gslot)
+        fi += 1
+    }
+
+    // Allocate flat `k * k` preference histogram per eligible callee
+    var hist_off = List.filled(nf + 1, 0i32)
+    var row_off = List.filled(nf + 1, 0i32)
+    fi = 0
+    while fi < nf {
+        let gk = if perm_elig[fi] { len(fn_gpr_params[fi]) } else { 0 }
+        hist_off[fi + 1] = ((hist_off[fi].as(Int)) + gk * gk).as!(Int32)
+        row_off[fi + 1] = ((row_off[fi].as(Int)) + gk).as!(Int32)
+        fi += 1
+    }
+    let tot_hist = hist_off[nf].as(Int)
+    let tot_rows = row_off[nf].as(Int)
+    if tot_hist == 0 {
+        return 0
+    }
+    var hist = List.filled(tot_hist, 0)
+    var row_tot = List.filled(tot_rows, 0)
+
+    // Scan every call site in every function to build exact bipartite preference histograms!
+    fi = 0
+    while fi < nf {
+        let f = m.funcs[fi]
+        if !f.is_extern && len(f.blocks) > 0 {
+            let bt = temps[fi]
+            let caller_gslot = fn_param_gslot[fi]
+            let caller_np = len(f.param_tys)
+            var b = 0
+            while b < len(f.blocks) {
+                let st = f.blocks[b].inst_start.as(Int)
+                let ic = f.blocks[b].inst_count.as(Int)
+                let w = if bt.is_trap_only[b] || bt.is_branch_cold[b] {
+                    1
+                } else {
+                    icc_weight_for_depth(bt.loop_depth[b].as(Int))
+                }
+                var last_call_val = -1
+                var seen_call_in_blk = false
+                var k = 0
+                while k < ic {
+                    let idx = st + k
+                    let ins = f.insts[idx]
+                    let op = ins.op()
+                    if op == ir.OP_CALL {
+                        let cid = ins.extra()
+                        if cid >= 0 && cid < nf && perm_elig[cid] {
+                            let callee = m.funcs[cid]
+                            let a0 = ins.arg0.as(Int)
+                            let a1 = ins.arg1.as(Int)
+                            let np = len(callee.param_tys)
+                            if a1 == np && a0 >= 0 && a0 + np <= len(f.arg_pool) {
+                                let gparams = fn_gpr_params[cid]
+                                let gk = len(gparams)
+                                let hbase = hist_off[cid].as(Int)
+                                let rbase = row_off[cid].as(Int)
+                                var gi = 0
+                                while gi < gk {
+                                    let p_idx = gparams[gi].as(Int)
+                                    let av = f.arg_pool[a0 + p_idx].as(Int)
+                                    var pref_slot = -1
+                                    if !seen_call_in_blk && b == 0 && av >= 0 && av < caller_np {
+                                        let cg = caller_gslot[av].as(Int)
+                                        if cg >= 0 && cg < gk {
+                                            pref_slot = cg
+                                        }
+                                    } else if t.internal_cc_ret0_is_arg0 && last_call_val >= 0 && av == last_call_val {
+                                        pref_slot = 0
+                                    }
+                                    if pref_slot >= 0 && pref_slot < gk {
+                                        hist[hbase + gi * gk + pref_slot] = hist[hbase + gi * gk + pref_slot] + w
+                                        row_tot[rbase + gi] = row_tot[rbase + gi] + w
+                                    }
+                                    gi += 1
+                                }
+                            }
+                        }
+                        last_call_val = idx
+                        seen_call_in_blk = true
+                    } else if op == ir.OP_CALL_INDIRECT || op == ir.OP_INVOKE {
+                        last_call_val = idx
+                        seen_call_in_blk = true
+                    }
+                    k += 1
+                }
+                b += 1
+            }
+        }
+        fi += 1
+    }
+
+    // Solve exact Hungarian matching for each eligible callee and record strictly-improving permutations!
+    var permuted_flag = List.filled(nf, false)
+    var new_to_old_all List[List[Int32]] = []
+    var permuted_count = 0
+    fi = 0
+    while fi < nf {
+        var n2o List[Int32] = []
+        if perm_elig[fi] {
+            let f = m.funcs[fi]
+            let np = len(f.param_tys)
+            let gparams = fn_gpr_params[fi]
+            let gk = len(gparams)
+            let hbase = hist_off[fi].as(Int)
+            let rbase = row_off[fi].as(Int)
+            var cost = List.filled(gk * gk, 0)
+            var cur_cost = 0
+            var gi = 0
+            while gi < gk {
+                let rt = row_tot[rbase + gi]
+                var sl = 0
+                while sl < gk {
+                    cost[gi * gk + sl] = rt - hist[hbase + gi * gk + sl]
+                    sl += 1
+                }
+                cur_cost += cost[gi * gk + gi]
+                gi += 1
+            }
+            let (opt_cost, row_to_col) = icc_hungarian_square(gk, cost)
+            if opt_cost < cur_cost && len(row_to_col) == gk {
+                var is_ident = true
+                gi = 0
+                while gi < gk {
+                    if (row_to_col[gi].as(Int)) != gi {
+                        is_ident = false
+                        break
+                    }
+                    gi += 1
+                }
+                if !is_ident {
+                    var o2n = List.filled(np, 0i32)
+                    var pi = 0
+                    while pi < np {
+                        o2n[pi] = pi.as!(Int32)
+                        pi += 1
+                    }
+                    n2o = List.filled(np, 0i32)
+                    pi = 0
+                    while pi < np {
+                        n2o[pi] = pi.as!(Int32)
+                        pi += 1
+                    }
+                    // Map GPR parameter `gparams[gi]` -> slot `gparams[row_to_col[gi]]`
+                    gi = 0
+                    while gi < gk {
+                        let old_p = gparams[gi].as(Int)
+                        let new_slot_idx = row_to_col[gi].as(Int)
+                        let new_p = gparams[new_slot_idx].as(Int)
+                        o2n[old_p] = new_p.as!(Int32)
+                        n2o[new_p] = old_p.as!(Int32)
+                        gi += 1
+                    }
+                    m.funcs[fi] = icc_permute_callee_func(f, o2n, n2o)
+                    permuted_flag[fi] = true
+                    permuted_count += 1
+                }
+            }
+        }
+        new_to_old_all.push(n2o)
+        fi += 1
+    }
+
+    if permuted_count == 0 {
+        return 0
+    }
+
+    // Update EVERY call site in the module (including self-recursive calls!) to match permuted callees.
+    fi = 0
+    while fi < nf {
+        var f = m.funcs[fi]
+        if !f.is_extern && len(f.insts) > 0 {
+            var dirty = false
+            var ii = 0
+            while ii < len(f.insts) {
+                let ins = f.insts[ii]
+                if ins.op() == ir.OP_CALL {
+                    let cid = ins.extra()
+                    if cid >= 0 && cid < nf && permuted_flag[cid] {
+                        let n2o = new_to_old_all[cid]
+                        let np = len(n2o)
+                        let a0 = ins.arg0.as(Int)
+                        let a1 = ins.arg1.as(Int)
+                        if a1 == np && a0 >= 0 && a0 + np <= len(f.arg_pool) {
+                            // Append fresh permuted slice to `arg_pool` (zero slice-aliasing hazard!)
+                            let new_a0 = len(f.arg_pool)
+                            var p = 0
+                            while p < np {
+                                let old_p = n2o[p].as(Int)
+                                f.arg_pool.push(f.arg_pool[a0 + old_p])
+                                p += 1
+                            }
+                            f.insts[ii] = ir.InstData {
+                                op_flags = ins.op_flags,
+                                ty_extra = ins.ty_extra,
+                                arg0 = new_a0.as!(Int32),
+                                arg1 = ins.arg1,
+                            }
+                            dirty = true
+                        }
+                    }
+                }
+                ii += 1
+            }
+            if dirty {
+                m.funcs[fi] = f
+            }
+        }
+        fi += 1
+    }
+    permuted_count
+}
+
+// =========================================================================
+// Public Module Stage Entrypoints
+// =========================================================================
+
+pub pure fn run_internal_cc_stage_inplace(
+    inout m ir.KirModule,
+    has_rt List[Bool],
+    t OptTuning
+) InternalCcStats {
+    if !t.enable_internal_cc || len(m.funcs) == 0 {
+        return InternalCcStats.empty()
+    }
+    let cw = icc_analyze_closed_world(m, has_rt)
+    var elig_cnt = 0
+    var fi = 0
+    while fi < len(cw.eligible) {
+        if cw.eligible[fi] {
+            elig_cnt += 1
+        }
+        fi += 1
+    }
+    if elig_cnt == 0 {
+        return InternalCcStats.empty()
+    }
+
+    var temps List[KirBlockTemp] = []
+    fi = 0
+    while fi < len(m.funcs) {
+        if !m.funcs[fi].is_extern && len(m.funcs[fi].blocks) > 0 {
+            temps.push(icc_classify_blocks(m.funcs[fi]))
+        } else {
+            temps.push(KirBlockTemp {
+                    loop_depth = [],
+                    is_trap_only = [],
+                    is_branch_cold = [],
+                    is_slow_call = [],
+                    has_any_loop = false,
+            })
+        }
+        fi += 1
+    }
+
+    // 1. Win 3C FIRST so `SYM_PRESERVE_MOST` callees do NOT artificially mark loop vregs as
+    //    `call_crossing` during Win 3B `ctx(k)` analysis!
+    let pmost_added = icc_run_preserve_most(m, cw, temps, t)
+    // 2. Win 3B Part 1: Closed-World `ctx(k)` promotion
+    let ctx_promoted = icc_run_ctx_promotion(m, cw, temps, t)
+    // 3. Win 3B Part 2: Exact Hungarian bipartite-guided GPR parameter permutation
+    let perm_funs = icc_run_bipartite_param_perm(m, cw, temps, t)
+
+    InternalCcStats {
+        eligible_funcs = elig_cnt,
+        preserve_most_added = pmost_added,
+        ctx_params_promoted = ctx_promoted,
+        params_permuted_funs = perm_funs,
+    }
+}
+
+pub pure fn run_internal_cc_stage(m ir.KirModule, t OptTuning) (ir.KirModule, InternalCcStats) {
+    var cur = m
+    let has_rt = List.filled(len(cur.funcs), false)
+    let st = run_internal_cc_stage_inplace(cur, has_rt, t)
+    (cur, st)
+}
