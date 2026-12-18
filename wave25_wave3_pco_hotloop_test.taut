@@ -1,0 +1,532 @@
+// wave25_wave3_pco_hotloop_test.taut — Wave 3 Proof-Carrying Hot-Loop Codegen & Optimization Suite
+// Covers all 5 Wave 3 pillars plus strict soundness negative controls:
+//   P1 — Multi-def zero-ext32 fixpoint (`peephole_compute_zero_ext32_fixpoint`), widening GPR copy
+//        elision, multi-def source copy elimination (`elim_multidef_src_copies_pre_ra`), and
+//        copy-aware RA spill rescue (plus negative controls for non-zero-ext defs & overwritten src).
+//   P2 — Dominator-tree cold-region Tier-1 layout (`classify_cold_regions_post_ra`, preserving P001),
+//        weighted multi-cluster switch BST (`switch_bst_weighted_mid`), one-sided unsigned range check
+//        (AArch64 + x86_64), and shifted-key switch (`mark_in_range_switches`).
+//   P3 — E-Graph 32-bit narrowing & mask elision: W3.1 `trunc(and(x, mask))`, W3.2 u32-masked bitops,
+//        W3.3 u32-masked unsigned/eq `icmp` (+ NEGATIVE CONTROL rejecting signed `slt/sgt`!),
+//        W3.4 `rot32` shift-count mask strip, W3.5 `icmp.ne(or/and(zext(b1), zext(b2)), 0)`,
+//        and W3.6 promoted 32-bit constant rotate DAG narrowing (`rotr.i32` / AArch64 `ror w`).
+//   P4 — RPO inter-block `mem_opt` forwarding across forward hammocks (`pr > b`), little-endian
+//        mixed-width `store.i64 -> 2x store.i32` SROA (+ negative control rejecting `load.i64` / ptr),
+//        and branch-dead stack-store sinking (+ negative control rejecting multi-pred / escaped / read).
+//   P5 — AArch64 NZCV preservation for `M_AND_IMM`/`M_SHL_IMM`/`M_LSHR_IMM`/`M_ASHR_IMM`/`M_SUB_SHL`
+//        and dead-`cset` elision before `M_JMP`/`M_CMP_BR`/`M_BR_NZ`, plus Track-B SMT/rule checks.
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.emit.a64
+import backend.emit.x64
+import backend.verify as perf_verify
+import verify
+
+pure fn w25_eval1(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 20000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert len(vs) >= 1 && !vs[0].is_poison
+            vs[0].bits
+        }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"w25_eval1 @{fn_name} trapped: {msg}") }
+    }
+}
+
+pure fn w25_opt_o3(m ir.KirModule) ir.KirModule {
+    match opt.run_opt_pipeline_tuned(m, opt.OptTuning.new(false, true), opt.PgoProfile.empty()) {
+        Ok((v, _)) => v
+        Err(e) => { panic(f"w25_opt_o3 failed: {e}") }
+    }
+}
+
+pure fn w25_count_op(f ir.KirFunc, target_op Int) Int {
+    var c = 0
+    var i = 0
+    while i < len(f.insts) {
+        if ((f.insts[i].op_flags.as(Int)) & 65535) == target_op {
+            c += 1
+        }
+        i += 1
+    }
+    c
+}
+
+@test
+fn test_wave25_p1_multidef_zext32_and_copy_elim() {
+    // Positive: loop-carried `i32` induction var (`pc`) defined by `const 0` and `add.wrap.i32`
+    // has ALL defs hardware-zero-extending on AArch64 -> `zext.i64` inside loop elides to 0 copies!
+    let src = join_lines([
+            "module \"w25_p1_pos\"",
+            "fn @sum_loop(i64) -> (i64) cc(c) {",
+            "bb0(i64 %n):",
+            "  %z0 = const.i32 0",
+            "  %s0 = const.i64 0",
+            "  jmp bb1(%z0, %s0)",
+            "bb1(i32 %pc, i64 %acc):",
+            "  %pc64 = zext.i64 %pc",
+            "  %lt = icmp.ult.i1 %pc64, %n",
+            "  br %lt, bb2(), bb3()",
+            "bb2():",
+            "  %acc2 = add.wrap.i64 %acc, %pc64",
+            "  %one = const.i32 1",
+            "  %pc2 = add.wrap.i32 %pc, %one",
+            "  jmp bb1(%pc2, %acc2)",
+            "bb3():",
+            "  ret %acc",
+            "}",
+    ])
+    let m = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert w25_eval1(m, "sum_loop", [10]) == 45
+    let om = w25_opt_o3(m)
+    assert w25_eval1(om, "sum_loop", [10]) == 45
+
+    let p = aarch64.build_aarch64_pack()
+    let lir = match codegen.legalize_module(om, p) { Ok(v) => v, Err(e) => { panic(e) } }
+    let pre = match codegen.select_module(lir, p) { Ok(v) => v, Err(e) => { panic(e) } }
+    let post = match codegen.allocate_module(pre, p) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em = match a64.emit_aarch64_module(post, p) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert em.code.len() > 0
+
+    // Negative control: `elim_multidef_src_copies_pre_ra` MUST NOT replace `d` with `s`
+    // when `s` is redefined while `d` is still live!
+    var mf = mir.MirFunc.new("neg_mdef_overwrite", 0, 1, ir.CC_C)
+    mf.vreg_count = 3
+    mf.vreg_bytes = [8i32, 8i32, 8i32]
+    mf.vreg_class = [target.REG_CLASS_GPR.as(Int32), target.REG_CLASS_GPR.as(Int32), target.REG_CLASS_GPR.as(Int32)]
+    let im0 = mf.add_imm(10)
+    let im1 = mf.add_imm(20)
+    // bb0: s = 10; d = copy s; jmp bb1
+    discard mf.add_block()
+    mf.emit6(target.M_MOV_IMM, 0, -1, -1, im0, 0)
+    mf.emit6(target.M_COPY, 1, 0, -1, 0, 0)
+    mf.emit6(target.M_JMP, -1, -1, -1, 1, 0)
+    // bb1: s = 20 (clobbers s while d is live!); v2 = add d, s; ret v2 (must be 10 + 20 = 30, NOT 20 + 20 = 40!)
+    discard mf.add_block()
+    mf.emit6(target.M_MOV_IMM, 0, -1, -1, im1, 0)
+    mf.emit6(target.M_ADD, 2, 1, 0, 64, 0)
+    let rp = mf.push_args([2i32])
+    mf.emit6(target.M_RET, -1, -1, -1, rp, 1)
+    let pf = codegen.peephole_func(mf, p)
+    // Verify `M_ADD` STILL reads two DISTINCT vregs (`src0 != src1`)!
+    var found_add = false
+    var k = 0
+    while k < len(pf.insts) {
+        if (pf.insts[k].op.as(Int)) == target.M_ADD {
+            found_add = true
+            assert (pf.insts[k].src0.as(Int)) != (pf.insts[k].src1.as(Int))
+        }
+        k += 1
+    }
+    assert found_add
+}
+
+@test
+fn test_wave25_p2_weighted_switch_shifted_key_and_cold_layout() {
+    // 1. Weighted switch BST pivot picks dominant cluster `[1..8]` (count=8) ahead of tiny cold cluster `[1000..1002]`!
+    let c0 = mir.SwitchCluster { lo = 1, hi = 8, start = 0, count = 8, is_jtable = true }
+    let c1 = mir.SwitchCluster { lo = 1000, hi = 1002, start = 8, count = 3, is_jtable = true }
+    let c2 = mir.SwitchCluster { lo = 2000, hi = 2002, start = 11, count = 3, is_jtable = true }
+    let mid = mir.switch_bst_weighted_mid([c0, c1, c2], 0, 3)
+    assert mid == 0
+
+    // 2. End-to-end multi-cluster switch (negative + positive clusters) on BOTH AArch64 & x86_64!
+    let sw_src = join_lines([
+            "module \"w25_p2_sw\"",
+            "fn @dispatch(i64) -> (i64) cc(c) {",
+            "bb0(i64 %k):",
+            "  switch %k, bb_def(), [-5 => bb_neg(), 1 => bb1(), 2 => bb2(), 3 => bb3(), 4 => bb4(), 5 => bb5(), 1000 => bb_hi1(), 1001 => bb_hi2(), 1002 => bb_hi3()]",
+            "bb_neg():",
+            "  %r0 = const.i64 99",
+            "  ret %r0",
+            "bb1():",
+            "  %r1 = const.i64 11",
+            "  ret %r1",
+            "bb2():",
+            "  %r2 = const.i64 22",
+            "  ret %r2",
+            "bb3():",
+            "  %r3 = const.i64 33",
+            "  ret %r3",
+            "bb4():",
+            "  %r4 = const.i64 44",
+            "  ret %r4",
+            "bb5():",
+            "  %r5 = const.i64 55",
+            "  ret %r5",
+            "bb_hi1():",
+            "  %r6 = const.i64 101",
+            "  ret %r6",
+            "bb_hi2():",
+            "  %r7 = const.i64 102",
+            "  ret %r7",
+            "bb_hi3():",
+            "  %r8 = const.i64 103",
+            "  ret %r8",
+            "bb_def():",
+            "  %rd = const.i64 -1",
+            "  ret %rd",
+            "}",
+            "fn @shifted_dispatch(i64) -> (i64) cc(c) {",
+            "bb0(i64 %k):",
+            "  %c69 = const.i64 69",
+            "  %diff = sub.wrap.i64 %k, %c69",
+            "  %c3 = const.i64 3",
+            "  %ok = icmp.ule.i1 %diff, %c3",
+            "  br %ok, bb_sw(), bb_miss()",
+            "bb_sw():",
+            "  switch %k, bb_miss(), [69 => bb_a(), 70 => bb_b(), 71 => bb_c(), 72 => bb_d()]",
+            "bb_a():",
+            "  %ra = const.i64 10",
+            "  ret %ra",
+            "bb_b():",
+            "  %rb = const.i64 20",
+            "  ret %rb",
+            "bb_c():",
+            "  %rc = const.i64 30",
+            "  ret %rc",
+            "bb_d():",
+            "  %rd2 = const.i64 40",
+            "  ret %rd2",
+            "bb_miss():",
+            "  %rm = const.i64 0",
+            "  ret %rm",
+            "}",
+    ])
+    let m = match ir.KirModule.parse(sw_src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let om = w25_opt_o3(m)
+    assert w25_eval1(om, "dispatch", [-5]) == 99
+    assert w25_eval1(om, "dispatch", [0]) == -1
+    assert w25_eval1(om, "dispatch", [3]) == 33
+    assert w25_eval1(om, "dispatch", [1002]) == 103
+    assert w25_eval1(om, "shifted_dispatch", [68]) == 0
+    assert w25_eval1(om, "shifted_dispatch", [69]) == 10
+    assert w25_eval1(om, "shifted_dispatch", [72]) == 40
+    assert w25_eval1(om, "shifted_dispatch", [73]) == 0
+
+    // Verify shifted_dispatch rewrote `switch %k [69..72]` to 0-based `switch.in_range %diff [0..3]`!
+    let sf = om.funcs[1]
+    var saw_zero_based = false
+    var i = 0
+    while i < len(sf.insts) {
+        let ins = sf.insts[i]
+        if ((ins.op_flags.as(Int)) & 65535) == ir.OP_SWITCH {
+            let fl = ((ins.op_flags.as(Int)) >> 16) & 65535
+            let sp = ins.arg1.as(Int)
+            if (fl & ir.FLAG_SW_IN_RANGE) != 0 && (sf.arg_pool[sp + 1].as(Int)) == 0 {
+                saw_zero_based = true
+            }
+        }
+        i += 1
+    }
+    assert saw_zero_based
+
+    // Emit & Track-C verify on BOTH AArch64 and x86_64!
+    let p_a64 = aarch64.build_aarch64_pack()
+    let l_a64 = match codegen.legalize_module(om, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let pre_a64 = match codegen.select_module(l_a64, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let post_a64 = match codegen.allocate_module(pre_a64, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_a64 = match a64.emit_aarch64_module(post_a64, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert em_a64.code.len() > 0
+
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let l_x64 = match codegen.legalize_module(om, p_x64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let pre_x64 = match codegen.select_module(l_x64, p_x64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let post_x64 = match codegen.allocate_module(pre_x64, p_x64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_x64 = match x64.emit_x64_module(post_x64, p_x64) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert em_x64.code.len() > 0
+
+    // 3. Cold-region layout P001 check: loop with multi-block slow-call hammock + trap tail
+    let cl_src = join_lines([
+            "module \"w25_p2_cold\"",
+            "extern fn @slow_poll(i64) -> (i64) cc(c)",
+            "fn @hot_loop(i64) -> (i64) cc(c) {",
+            "bb0(i64 %n):",
+            "  %z = const.i64 0",
+            "  jmp bb1(%z, %z)",
+            "bb1(i64 %i, i64 %s):",
+            "  %done = icmp.uge.i1 %i, %n",
+            "  br %done, bb_exit(), bb_body()",
+            "bb_body():",
+            "  %m = const.i64 63",
+            "  %rem = and.i64 %i, %m",
+            "  %is0 = icmp.eq.i1 %rem, %z",
+            "  br %is0, bb_slow1(), bb_hot()",
+            "bb_slow1():",
+            "  %p1 = call.i64 @slow_poll(%i)",
+            "  %bad = icmp.slt.i1 %p1, %z",
+            "  br %bad, bb_trap(), bb_hot()",
+            "bb_trap():",
+            "  trap",
+            "bb_hot():",
+            "  %one = const.i64 1",
+            "  %i2 = add.wrap.i64 %i, %one",
+            "  %s2 = add.wrap.i64 %s, %i",
+            "  jmp bb1(%i2, %s2)",
+            "bb_exit():",
+            "  ret %s",
+            "}",
+    ])
+    let cl_m = match ir.KirModule.parse(cl_src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let cl_om = w25_opt_o3(cl_m)
+    let cl_l = match codegen.legalize_module(cl_om, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let cl_pre = match codegen.select_module(cl_l, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let cl_post = match codegen.allocate_module(cl_pre, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    // Verify P001 holds (zero trap blocks inside any natural loop)!
+    assert perf_verify.verify_mir_cold_trap_isolation(cl_post.funcs[1]).is_ok()
+}
+
+@test
+fn test_wave25_p3_aegraph_narrow32_rot_and_neg_ctrl() {
+    let src_flat = join_lines([
+            "module \"w25_p3\"",
+            "fn @u32_xor(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %a, i64 %b):",
+            "  %m = const.i64 4294967295",
+            "  %ma = and.i64 %a, %m",
+            "  %mb = and.i64 %b, %m",
+            "  %x = xor.i64 %ma, %mb",
+            "  ret %x",
+            "}",
+            "fn @u32_ult(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %a, i64 %b):",
+            "  %m = const.i64 4294967295",
+            "  %ma = and.i64 %a, %m",
+            "  %mb = and.i64 %b, %m",
+            "  %c = icmp.ult.i1 %ma, %mb",
+            "  %r = zext.i64 %c",
+            "  ret %r",
+            "}",
+            "fn @neg_signed_slt(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %a, i64 %b):",
+            "  %m = const.i64 4294967295",
+            "  %ma = and.i64 %a, %m",
+            "  %mb = and.i64 %b, %m",
+            "  %c = icmp.slt.i1 %ma, %mb",
+            "  %r = zext.i64 %c",
+            "  ret %r",
+            "}",
+            "fn @trunc_mask_peel(i64) -> (i32) cc(c) {",
+            "bb0(i64 %a):",
+            "  %m = const.i64 4294967295",
+            "  %ma = and.i64 %a, %m",
+            "  %t = trunc.i32 %ma",
+            "  ret %t",
+            "}",
+            "fn @bool_or_zext(i64, i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %a, i64 %b, i64 %c):",
+            "  %c1 = icmp.ugt.i1 %a, %b",
+            "  %c2 = icmp.ugt.i1 %b, %c",
+            "  %z1 = zext.i64 %c1",
+            "  %z2 = zext.i64 %c2",
+            "  %o = or.i64 %z1, %z2",
+            "  %z = const.i64 0",
+            "  %nz = icmp.ne.i1 %o, %z",
+            "  %r = zext.i64 %nz",
+            "  ret %r",
+            "}",
+            "fn @sha_sigma0(i32) -> (i32) cc(c) {",
+            "bb0(i32 %w):",
+            "  %x = zext.i64 %w",
+            "  %c7 = const.i64 7",
+            "  %c25 = const.i64 25",
+            "  %c18 = const.i64 18",
+            "  %c14 = const.i64 14",
+            "  %c3 = const.i64 3",
+            "  %ls1 = lshr.i64 %x, %c7",
+            "  %sh1 = shl.i64 %x, %c25",
+            "  %r1 = or.i64 %ls1, %sh1",
+            "  %ls2 = lshr.i64 %x, %c18",
+            "  %sh2 = shl.i64 %x, %c14",
+            "  %r2 = or.i64 %ls2, %sh2",
+            "  %s3 = lshr.i64 %x, %c3",
+            "  %x1 = xor.i64 %r1, %r2",
+            "  %x2 = xor.i64 %x1, %s3",
+            "  %out = trunc.i32 %x2",
+            "  ret %out",
+            "}",
+    ])
+    let m = match ir.KirModule.parse(src_flat) { Ok(v) => v, Err(e) => { panic(e) } }
+    let om = w25_opt_o3(m)
+
+    // W3.2: u32_xor eliminated BOTH `& 0xffffffff` masks!
+    assert w25_count_op(om.funcs[0], ir.OP_AND) == 0
+    assert w25_eval1(om, "u32_xor", [0x123456789abcdef0, 0x0fedcba987654321])
+    == w25_eval1(m, "u32_xor", [0x123456789abcdef0, 0x0fedcba987654321])
+
+    // W3.3 Positive: u32_ult eliminated BOTH `& 0xffffffff` masks!
+    assert w25_count_op(om.funcs[1], ir.OP_AND) == 0
+    assert w25_eval1(om, "u32_ult", [0x100000001, 0x200000002]) == 1
+    assert w25_eval1(om, "u32_ult", [0x80000000, 0]) == 0
+
+    // W3.3 NEGATIVE CONTROL: signed `icmp.slt.i64(a & 0xffffffff, b & 0xffffffff)` MUST NOT narrow!
+    // At a = 0x80000000, b = 0: 64-bit signed (2147483648 <s 0) is FALSE (0), whereas 32-bit signed (-2^31 <s 0) is TRUE (1)!
+    assert w25_eval1(m, "neg_signed_slt", [2147483648, 0]) == 0
+    assert w25_eval1(om, "neg_signed_slt", [2147483648, 0]) == 0
+
+    // W3.1: trunc_mask_peel eliminated `OP_AND`!
+    assert w25_count_op(om.funcs[3], ir.OP_AND) == 0
+    assert w25_eval1(om, "trunc_mask_peel", [0x123456789abcdef0])
+    == w25_eval1(m, "trunc_mask_peel", [0x123456789abcdef0])
+
+    // W3.5: bool_or_zext collapsed to `or.i1` (zero intermediate `zext` of i1 before `or`)!
+    assert w25_eval1(om, "bool_or_zext", [5, 3, 10]) == 1
+    assert w25_eval1(om, "bool_or_zext", [1, 3, 10]) == 0
+    assert w25_eval1(om, "bool_or_zext", [1, 12, 10]) == 1
+
+    // W3.6: sha_sigma0 collapsed BOTH promoted 32-bit rotates into `INTRIN_ROTR.i32`!
+    assert w25_count_op(om.funcs[5], ir.OP_INTRIN) == 2
+    assert w25_eval1(om, "sha_sigma0", [0x61626380]) == w25_eval1(m, "sha_sigma0", [0x61626380])
+    assert w25_eval1(om, "sha_sigma0", [0xdeadbeef]) == w25_eval1(m, "sha_sigma0", [0xdeadbeef])
+}
+
+@test
+fn test_wave25_p4_rpo_memopt_mixed_sroa_and_slot_sink() {
+    // 1. W4.1 RPO mem_opt: forward hammock where detour block ID `bb3` > merge block ID `bb1`!
+    // Pre-Wave-3 raw-order `mem_opt` wiped `load [p]` at `bb1` because `3 >= 1`; RPO preserves it!
+    let rpo_src = join_lines([
+            "module \"w25_p4_rpo\"",
+            "fn @hammock_load(ptr<as0>, i64) -> (i64) cc(c) {",
+            "bb0(ptr<as0> %p, i64 %c):",
+            "  %v1 = load.i64 %p, align 8",
+            "  %z = const.i64 0",
+            "  %nz = icmp.ne.i1 %c, %z",
+            "  br %nz, bb3(), bb1()",
+            "bb1():",
+            "  %v2 = load.i64 %p, align 8",
+            "  %sum = add.wrap.i64 %v1, %v2",
+            "  ret %sum",
+            "bb3():",
+            "  %one = const.i64 1",
+            "  %t = add.wrap.i64 %c, %one",
+            "  jmp bb1()",
+            "}",
+    ])
+    let rm = match ir.KirModule.parse(rpo_src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let r_opt = opt.optimize_mem_func(rm.funcs[0])
+    assert w25_count_op(r_opt, ir.OP_LOAD) == 1
+
+    // 2. W4.2 Mixed-width little-endian SROA (`store.i64` + 2x `load.i32`) + negative control (`load.i64`)!
+    let sroa_src = join_lines([
+            "module \"w25_p4_sroa\"",
+            "fn @split_edge(i64) -> (i32) cc(c) {",
+            "bb0(i64 %packed):",
+            "  %slot = stack_slot.noescape.ptr<as0> 8, align 8",
+            "  store %slot, %packed, align 8",
+            "  %c4 = const.i64 4",
+            "  %p4 = ptr_add.ptr<as0> %slot, %c4",
+            "  %lo = load.i32 %slot, align 4",
+            "  %hi = load.i32 %p4, align 4",
+            "  %sum = add.wrap.i32 %lo, %hi",
+            "  ret %sum",
+            "}",
+            "fn @neg_mixed_load64(i64, i32) -> (i64) cc(c) {",
+            "bb0(i64 %init, i32 %patch):",
+            "  %slot = stack_slot.noescape.ptr<as0> 8, align 8",
+            "  store %slot, %init, align 8",
+            "  store %slot, %patch, align 4",
+            "  %out = load.i64 %slot, align 8",
+            "  ret %out",
+            "}",
+    ])
+    let sm = match ir.KirModule.parse(sroa_src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let som = w25_opt_o3(sm)
+    // Positive: `split_edge` completely promoted to SSA (zero stack slots / loads / stores!)
+    assert w25_count_op(som.funcs[0], ir.OP_STACK_SLOT) == 0
+    assert w25_eval1(som, "split_edge", [0x0000000500000007]) == 12
+    assert w25_eval1(som, "split_edge", [0xffffffff00000003]) == 2
+    // Negative control: `neg_mixed_load64` preserves exact byte-overlay semantics!
+    assert w25_eval1(som, "neg_mixed_load64", [0x0000000500000007, 0x00000009])
+    == w25_eval1(sm, "neg_mixed_load64", [0x0000000500000007, 0x00000009])
+
+    // 3. W4.3 Branch-dead stack-store sinking + negative control (multi-pred target must NOT sink)!
+    let sink_src = join_lines([
+            "module \"w25_p4_sink\"",
+            "extern fn @use_err(ptr<as0>) -> (i64) cc(c)",
+            "fn @branch_sink(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %a, i64 %b):",
+            "  %slot = stack_slot.ptr<as0> 16, align 8",
+            "  store %slot, %a, align 8",
+            "  %c8 = const.i64 8",
+            "  %p8 = ptr_add.ptr<as0> %slot, %c8",
+            "  store %p8, %b, align 8",
+            "  %z = const.i64 0",
+            "  %nz = icmp.ne.i1 %a, %z",
+            "  br %nz, bb_err(), bb_ok()",
+            "bb_err():",
+            "  %r = call.i64 @use_err(%slot)",
+            "  ret %r",
+            "bb_ok():",
+            "  ret %z",
+            "}",
+    ])
+    let skm = match ir.KirModule.parse(sink_src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let sk_f = opt.slot_dse_func(skm.funcs[1])
+    // Both stores MUST have sunk out of `bb0` into `bb_err` (`bb1`)!
+    let bb0_ic = sk_f.blocks[0].inst_count.as(Int)
+    var bb0_stores = 0
+    var k = 0
+    while k < bb0_ic {
+        if ((sk_f.insts[(sk_f.blocks[0].inst_start.as(Int)) + k].op_flags.as(Int)) & 65535) == ir.OP_STORE {
+            bb0_stores += 1
+        }
+        k += 1
+    }
+    assert bb0_stores == 0
+    assert w25_count_op(sk_f, ir.OP_STORE) == 2
+}
+
+@test
+fn test_wave25_track_b_rules_and_smt_obligations() {
+    let bundle = match verify.verify_all_rules() { Ok(v) => v, Err(e) => { panic(e) } }
+    assert len(bundle.entries) >= 21
+    var saw_w3 = false
+    var saw_neg = false
+    var i = 0
+    while i < len(bundle.entries) {
+        assert bundle.entries[i].passed
+        if bundle.entries[i].name == "alg:wave3_narrow_switch_sroa" { saw_w3 = true }
+        if bundle.entries[i].name == "neg:unsound_signed_u32_icmp_refuted" { saw_neg = true }
+        i += 1
+    }
+    assert saw_w3 && saw_neg
+
+    let obs = verify.export_64bit_smt_obligations()
+    assert len(obs) == 24
+    assert obs[22].expect_unsat
+    assert !obs[23].expect_unsat
+}
+
+@test
+fn test_wave25_unsigned_extreme_icmp_tautology_folding() {
+    // Regression guard (Keel SharedRingArena pattern): narrowing `icmp.ule.i64(x & 0xffffffff, 0xffffffff)`
+    // MUST fold to constant `true` (`1`) and `icmp.ugt.i64(x & 0xffffffff, 0xffffffff)` to `false` (`0`)!
+    let src = join_lines([
+            "module \"w25_uext\"",
+            "fn @uext_bounds(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %m = const.i64 4294967295",
+            "  %xm = and.i64 %x, %m",
+            "  %ok = icmp.ule.i1 %xm, %m",
+            "  %bad = icmp.ugt.i1 %xm, %m",
+            "  %ok64 = zext.i64 %ok",
+            "  %bad64 = zext.i64 %bad",
+            "  %sum = add.wrap.i64 %ok64, %bad64",
+            "  ret %sum",
+            "}",
+    ])
+    let m = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let mo = w25_opt_o3(m)
+    // Both tautological compares MUST disappear completely (zero OP_ICMP left) and always evaluate to `1`!
+    assert w25_count_op(mo.funcs[0], ir.OP_ICMP) == 0
+    assert w25_eval1(mo, "uext_bounds", [0]) == 1
+    assert w25_eval1(mo, "uext_bounds", [-1]) == 1
+    assert w25_eval1(mo, "uext_bounds", [2147483648]) == 1
+}

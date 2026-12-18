@@ -752,4 +752,402 @@ theorem a64_fp_rel_stack_pair_addr_exact
   have h2 : fpOff + (slotOff - fpOff) = slotOff := by omega
   rw [h1, h2]
 
+-- =========================================================================
+-- 10. Wave 3 Proof-Carrying Hot-Loop Codegen & Optimization Metatheory
+-- =========================================================================
+
+/-- Abstract instruction step for multi-def 32->64 zero-extension fixpoint soundness
+    (`backend/codegen/peephole.taut::peephole_compute_zero_ext32_fixpoint`). -/
+inductive ZExtStep (V : Type) where
+  | zext32Def (dst : V) (val : BitVec 64) (hHi : val >>> 32 = 0)
+  | copyDef (dst src : V)
+  | otherDef (dst : V) (val : BitVec 64)
+
+def applyZExtStep {V : Type} [DecidableEq V] (rf : V → BitVec 64) : ZExtStep V → (V → BitVec 64)
+  | .zext32Def d v _ => regUpdate rf d v
+  | .copyDef d s     => regUpdate rf d (rf s)
+  | .otherDef d v    => regUpdate rf d v
+
+def stepRespectsZExtFixpoint {V : Type} (ok : V → Prop) : ZExtStep V → Prop
+  | .zext32Def _ _ _ => True
+  | .copyDef d s     => ok d → ok s
+  | .otherDef d _    => ¬ ok d
+
+/-- Pillar 1a (`peephole_compute_zero_ext32_fixpoint`):
+    If a vreg set `ok` is closed under the fixpoint condition (every non-copy def of `v ∈ ok`
+    zeros `[63:32]` and every copy def `d := s` of `d ∈ ok` has `s ∈ ok`), then EVERY finite
+    trace preserves `(rf v) >>> 32 = 0` for all `v ∈ ok` (so `M_ZEXT 32->64` elision is sound!). -/
+theorem zext32_multidef_fixpoint_sound
+    {V : Type} [DecidableEq V]
+    (ok : V → Prop)
+    (steps : List (ZExtStep V))
+    (rf0 : V → BitVec 64)
+    (hInit : ∀ v, ok v → rf0 v >>> 32 = 0)
+    (hClosed : ∀ st ∈ steps, stepRespectsZExtFixpoint ok st) :
+    ∀ v, ok v → (steps.foldl applyZExtStep rf0) v >>> 32 = 0 := by
+  induction steps generalizing rf0 with
+  | nil =>
+      exact hInit
+  | cons st rest ih =>
+      simp only [List.foldl_cons]
+      apply ih
+      · intro v hv
+        have hSt : stepRespectsZExtFixpoint ok st := hClosed st (by simp)
+        cases st with
+        | zext32Def d val hHi =>
+            simp only [applyZExtStep, regUpdate]
+            split
+            · exact hHi
+            · exact hInit v hv
+        | copyDef d s =>
+            simp only [applyZExtStep, regUpdate]
+            split
+            · rename_i hEq
+              subst hEq
+              exact hInit s (hSt hv)
+            · exact hInit v hv
+        | otherDef d val =>
+            simp only [applyZExtStep, regUpdate]
+            split
+            · rename_i hEq
+              subst hEq
+              exact False.elim (hSt hv)
+            · exact hInit v hv
+      · intro s hs
+        exact hClosed s (List.mem_cons_of_mem st hs)
+
+/-- Pillar 1b (`elim_multidef_src_copies_pre_ra`):
+    After executing single-def `d := s`, if a sequence of updates `writes` never modifies `d` or `s`,
+    the final register values of `d` and `s` remain bit-for-bit identical. -/
+theorem multidef_copy_elim_sound
+    {V Val : Type} [DecidableEq V]
+    (rf : V → Val)
+    (d s : V)
+    (writes : List (V × Val))
+    (hDisjoint : ∀ p ∈ writes, p.1 ≠ d ∧ p.1 ≠ s) :
+    let rfAfterCopy := regUpdate rf d (rf s)
+    let rfEnd := writes.foldl (fun r p => regUpdate r p.1 p.2) rfAfterCopy
+    rfEnd d = rfEnd s := by
+  intro rfAfterCopy
+  have hInv : ∀ (ws : List (V × Val)) (r : V → Val),
+      r d = r s →
+      (∀ p ∈ ws, p.1 ≠ d ∧ p.1 ≠ s) →
+      (ws.foldl (fun acc p => regUpdate acc p.1 p.2) r) d =
+      (ws.foldl (fun acc p => regUpdate acc p.1 p.2) r) s := by
+    intro ws
+    induction ws with
+    | nil =>
+        intro r hEq _
+        exact hEq
+    | cons p rest ih =>
+        intro r hEq hNo
+        simp only [List.foldl_cons]
+        apply ih
+        · have hp : p.1 ≠ d ∧ p.1 ≠ s := hNo p (by simp)
+          simp [regUpdate, Ne.symm hp.1, Ne.symm hp.2, hEq]
+        · intro q hq
+          exact hNo q (List.mem_cons_of_mem p hq)
+  apply hInv writes rfAfterCopy
+  · by_cases hds : d = s
+    · subst hds; rfl
+    · simp [rfAfterCopy, regUpdate, Ne.symm hds]
+  · exact hDisjoint
+
+/-- Pillar 2a (`classify_cold_regions_post_ra` + `sink_cold_blocks_post_ra`):
+    Any Tier-1 cold-region classifier that leaves `trapTail` blocks in Tier 2 preserves `ThreeTierLayout`
+    and therefore strictly enforces `P001` cold-trap isolation for every natural loop. -/
+theorem three_tier_cold_region_preserves_p001
+    {n split : Nat}
+    (isTrap : Fin n → Bool)
+    (regionSlow : Fin n → Bool)
+    (pos : Fin n → Nat)
+    (inLoop : Fin n → Bool)
+    (hLayout : ∀ b : Fin n,
+      (isTrap b = false → pos b < split) ∧ (isTrap b = true → split ≤ pos b))
+    (hLoop : ∀ b : Fin n, inLoop b = true → isTrap b = false)
+    (a b t : Fin n)
+    (ha : inLoop a = true)
+    (hb : inLoop b = true)
+    (ht : isTrap t = true) :
+    ¬ (pos a ≤ pos t ∧ pos t ≤ pos b) := by
+  let tier : Fin n → BlockTier := fun x =>
+    if isTrap x = true then .trapTail
+    else if regionSlow x = true then .slowCall
+    else .hot
+  have hTL : ThreeTierLayout tier pos split := by
+    intro x
+    constructor
+    · intro hnt
+      have htf : isTrap x = false := by
+        cases h : isTrap x
+        · rfl
+        · exfalso; apply hnt; simp [tier, h]
+      exact (hLayout x).1 htf
+    · intro htt
+      have htr : isTrap x = true := by
+        cases h : isTrap x
+        · exfalso; simp [tier, h] at htt
+          split at htt <;> cases htt
+        · rfl
+      exact (hLayout x).2 htr
+  have hLF : LoopTrapFree tier inLoop := by
+    intro x hx
+    have htf := hLoop x hx
+    simp [tier, htf]
+    split <;> decide
+  have htt : tier t = .trapTail := by simp [tier, ht]
+  exact three_tier_layout_enforces_p001 tier pos inLoop hTL hLF a b t ha hb htt
+
+/-- Pillar 2b (`backend/mir/switch_plan.taut::switch_bst_weighted_mid`):
+    Any pivot `mid` satisfying `lo ≤ mid < hi` strictly shrinks both BST recursive sub-ranges. -/
+theorem switch_weighted_mid_progress (lo mid hi : Nat) (hLo : lo ≤ mid) (hHi : mid < hi) :
+    mid - lo < hi - lo ∧ hi - (mid + 1) < hi - lo := by
+  omega
+
+/-- Pillar 2b (`emit_a64_switch.taut` / `emit_x64_switch.taut` single-range check):
+    For any 64-bit value `rn` and signed 32-bit cluster bounds `lo ≤ hi` with `span = hi - lo + 1 ≤ 256`,
+    the single unsigned range test `(rn - lo) <u span` holds iff signed `lo ≤s rn ≤s hi`! -/
+theorem switch_unsigned_range_iff_signed
+    (rn : BitVec 64) (lo hi : Int)
+    (hLoMin : -2147483648 ≤ lo)
+    (hLoHi : lo ≤ hi)
+    (hHiMax : hi ≤ 2147483647)
+    (hSpan : hi - lo + 1 ≤ 256) :
+    let span : Nat := (hi - lo + 1).toNat
+    BitVec.ult (rn - BitVec.ofInt 64 lo) (BitVec.ofNat 64 span) = true ↔
+      (BitVec.sle (BitVec.ofInt 64 lo) rn = true ∧ BitVec.sle rn (BitVec.ofInt 64 hi) = true) := by
+  intro span
+  have hSpanPos : 1 ≤ span ∧ span ≤ 256 := by omega
+  have hSpanInt : (span : Int) = hi - lo + 1 := by omega
+  have hLoToInt : (BitVec.ofInt 64 lo).toInt = lo := by
+    rw [BitVec.toInt_ofInt]
+    have h1 : (2 : Int) ^ 63 = 9223372036854775808 := by decide
+    have h2 : (2 : Int) ^ 64 = 18446744073709551616 := by decide
+    have hbmod : lo.bmod (2 ^ 64) = lo := by
+      rw [Int.bmod_eq_of_le] <;> omega
+    exact hbmod
+  have hHiToInt : (BitVec.ofInt 64 hi).toInt = hi := by
+    rw [BitVec.toInt_ofInt]
+    have hbmod : hi.bmod (2 ^ 64) = hi := by
+      rw [Int.bmod_eq_of_le] <;> omega
+    exact hbmod
+  have hUlt : BitVec.ult (rn - BitVec.ofInt 64 lo) (BitVec.ofNat 64 span) = true ↔
+      (rn - BitVec.ofInt 64 lo).toNat < span := by
+    simp [BitVec.ult, BitVec.toNat_ofNat]
+    have hlt : span % 2 ^ 64 = span := Nat.mod_eq_of_lt (by omega)
+    rw [hlt]
+  have hSle1 : BitVec.sle (BitVec.ofInt 64 lo) rn = true ↔ lo ≤ rn.toInt := by
+    simp [BitVec.sle, hLoToInt]
+  have hSle2 : BitVec.sle rn (BitVec.ofInt 64 hi) = true ↔ rn.toInt ≤ hi := by
+    simp [BitVec.sle, hHiToInt]
+  rw [hUlt, hSle1, hSle2]
+  have hDiff : (rn - BitVec.ofInt 64 lo).toNat = ((rn.toInt - lo) % (2 ^ 64 : Int)).toNat := by
+    have hSub : rn - BitVec.ofInt 64 lo = BitVec.ofInt 64 (rn.toInt - lo) := by
+      have hNeg : -(BitVec.ofInt 64 lo) = BitVec.ofInt 64 (-lo) := by
+        rw [← BitVec.ofInt_neg]
+      calc rn - BitVec.ofInt 64 lo
+          = BitVec.ofInt 64 rn.toInt + -(BitVec.ofInt 64 lo) := by rw [BitVec.ofInt_toInt, BitVec.sub_eq_add_neg]
+        _ = BitVec.ofInt 64 rn.toInt + BitVec.ofInt 64 (-lo) := by rw [hNeg]
+        _ = BitVec.ofInt 64 (rn.toInt + -lo) := by rw [← BitVec.ofInt_add]
+        _ = BitVec.ofInt 64 (rn.toInt - lo) := by rw [Int.sub_eq_add_neg]
+    rw [hSub, BitVec.toNat_ofInt]
+    rfl
+  have hRnBounds : -(2 ^ 63 : Int) ≤ rn.toInt ∧ rn.toInt < (2 ^ 63 : Int) := by
+    exact ⟨BitVec.le_toInt rn, BitVec.toInt_lt⟩
+  rw [hDiff]
+  constructor
+  · intro hlt
+    have hModNonneg : 0 ≤ (rn.toInt - lo) % (2 ^ 64 : Int) := Int.emod_nonneg _ (by decide)
+    have hModLt : (rn.toInt - lo) % (2 ^ 64 : Int) < span := by omega
+    by_cases hNonneg : 0 ≤ rn.toInt - lo
+    · have hEq : (rn.toInt - lo) % (2 ^ 64 : Int) = rn.toInt - lo :=
+        Int.emod_eq_of_lt hNonneg (by omega)
+      omega
+    · have hEq : (rn.toInt - lo) % (2 ^ 64 : Int) = rn.toInt - lo + 2 ^ 64 := by
+        have hAdd : 0 ≤ rn.toInt - lo + 2 ^ 64 := by omega
+        have hLt : rn.toInt - lo + 2 ^ 64 < 2 ^ 64 := by omega
+        calc (rn.toInt - lo) % (2 ^ 64 : Int)
+            = (rn.toInt - lo + 2 ^ 64) % (2 ^ 64 : Int) := by rw [Int.add_emod_right]
+          _ = rn.toInt - lo + 2 ^ 64 := Int.emod_eq_of_lt hAdd hLt
+      omega
+  · intro ⟨h1, h2⟩
+    have hEq : (rn.toInt - lo) % (2 ^ 64 : Int) = rn.toInt - lo :=
+      Int.emod_eq_of_lt (by omega) (by omega)
+    omega
+
+/-- Pillar 2c (`opt/cfg_switch_opt.taut::mark_in_range_switches`):
+    Shifting a switch scrutinee and every case key by `-lo` mod `2^64` is an exact bijection. -/
+theorem switch_shifted_key_equiv (x k lo : BitVec 64) :
+    (x - lo = k - lo) ↔ (x = k) := by
+  constructor
+  · intro h
+    have h2 := congrArg (fun z => z + lo) h
+    simp [BitVec.sub_add_cancel] at h2
+    exact h2
+  · intro h
+    subst h
+    rfl
+
+/-- Pillar 3 W3.1 (`opt/aegraph_bitops.taut::ae_peel_trunc_mask`):
+    Peeling a low-bit mask under `trunc` when all retained bits of the mask are `1`. -/
+theorem trunc_of_mask_sound (x c : BitVec 64) (hMask : BitVec.truncate 32 c = BitVec.allOnes 32) :
+    BitVec.truncate 32 (x &&& c) = BitVec.truncate 32 x := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hc := congrArg (fun z => z.getLsbD i) hMask
+  rw [BitVec.getLsbD_allOnes] at hc
+  simp [BitVec.truncate, hi] at hc ⊢
+  simp [hc]
+
+/-- Pillar 3 W3.2 (`opt/aegraph_bitops.taut::ae_try_narrow_u32_bitop`):
+    64-bit `and`/`or`/`xor` on values whose upper 32 bits are zero equals `zext64` of the 32-bit op. -/
+theorem narrow32_bitop_u32_sound
+    (a b : BitVec 64)
+    (ha : a >>> 32 = 0)
+    (hb : b >>> 32 = 0) :
+    (a &&& b = BitVec.zeroExtend 64 (BitVec.truncate 32 a &&& BitVec.truncate 32 b)) ∧
+    (a ||| b = BitVec.zeroExtend 64 (BitVec.truncate 32 a ||| BitVec.truncate 32 b)) ∧
+    (a ^^^ b = BitVec.zeroExtend 64 (BitVec.truncate 32 a ^^^ BitVec.truncate 32 b)) := by
+  have hBitZero : ∀ (v : BitVec 64), v >>> 32 = 0 → ∀ i : Nat, 32 ≤ i → i < 64 → v.getLsbD i = false := by
+    intro v hv i hi hlt
+    have hGet := congrArg (fun z => z.getLsbD (i - 32)) hv
+    simp [BitVec.getLsbD_ushiftRight] at hGet
+    have hIdx : 32 + (i - 32) = i := by omega
+    rw [hIdx] at hGet
+    exact hGet
+  have hZa := hBitZero a ha
+  have hZb := hBitZero b hb
+  refine ⟨?_, ?_, ?_⟩ <;>
+  · apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    by_cases h32 : i < 32
+    · simp [BitVec.zeroExtend, BitVec.truncate, h32, hi]
+    · have hge : 32 ≤ i := by omega
+      simp [BitVec.zeroExtend, h32, hZa i hge hi, hZb i hge hi]
+
+/-- Pillar 3 W3.3 (`opt/aegraph_bitops.taut::ae_try_narrow_u32_icmp`):
+    Equality and unsigned comparisons on 64-bit values with upper 32 bits zero reduce exactly to 32-bit. -/
+theorem narrow32_icmp_u32_sound
+    (a b : BitVec 64)
+    (ha : a >>> 32 = 0)
+    (hb : b >>> 32 = 0) :
+    ((a = b) ↔ (BitVec.truncate 32 a = BitVec.truncate 32 b)) ∧
+    (BitVec.ult a b = BitVec.ult (BitVec.truncate 32 a) (BitVec.truncate 32 b)) ∧
+    (BitVec.ule a b = BitVec.ule (BitVec.truncate 32 a) (BitVec.truncate 32 b)) := by
+  have hToNat : ∀ v : BitVec 64, v >>> 32 = 0 → v.toNat < 2 ^ 32 := by
+    intro v hv
+    have h := congrArg BitVec.toNat hv
+    simp [BitVec.toNat_ushiftRight] at h
+    have hdiv : v.toNat / 2 ^ 32 = 0 := by simpa [Nat.shiftRight_eq_div_pow] using h
+    exact (Nat.div_eq_zero_iff_lt (by decide)).mp hdiv
+  have haLt := hToNat a ha
+  have hbLt := hToNat b hb
+  have haTr : (BitVec.truncate 32 a).toNat = a.toNat := by
+    simp [BitVec.truncate, BitVec.toNat_setWidth, Nat.mod_eq_of_lt haLt]
+  have hbTr : (BitVec.truncate 32 b).toNat = b.toNat := by
+    simp [BitVec.truncate, BitVec.toNat_setWidth, Nat.mod_eq_of_lt hbLt]
+  refine ⟨?_, ?_, ?_⟩
+  · constructor
+    · intro h; subst h; rfl
+    · intro h
+      apply BitVec.eq_of_toNat_eq
+      have hn := congrArg BitVec.toNat h
+      rw [haTr, hbTr] at hn
+      exact hn
+  · simp [BitVec.ult, haTr, hbTr]
+  · simp [BitVec.ule, haTr, hbTr]
+
+/-- Pillar 3 W3.3 Negative Control:
+    Narrowing SIGNED `icmp.slt.i64` on u32-masked values is provably UNSOUND! -/
+theorem narrow32_icmp_signed_unsound :
+    ∃ a b : BitVec 64,
+      a >>> 32 = 0 ∧ b >>> 32 = 0 ∧
+      BitVec.slt a b ≠ BitVec.slt (BitVec.truncate 32 a) (BitVec.truncate 32 b) := by
+  refine ⟨BitVec.ofNat 64 0x80000000, BitVec.ofNat 64 0, ?_, ?_, ?_⟩ <;> decide
+
+/-- Pillar 3 W3.4 (`opt/aegraph_bitops.taut::ae_emit_rot_intrin_gvn`):
+    Stripping a shift-count mask `(s &&& c)` under `trunc.i32` preserves `mod 32` when `(c &&& 31) = 31`. -/
+theorem rot32_mask_strip_sound
+    (s c : BitVec 64)
+    (hMask : c &&& BitVec.ofNat 64 31 = BitVec.ofNat 64 31) :
+    (BitVec.truncate 32 (s &&& c)).toNat % 32 = (BitVec.truncate 32 s).toNat % 32 := by
+  have h5 : BitVec.truncate 5 (s &&& c) = BitVec.truncate 5 s := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hGet := congrArg (fun z => z.getLsbD i) hMask
+    simp [BitVec.truncate, hi] at hGet ⊢
+    have h31 : (BitVec.ofNat 64 31).getLsbD i = true := by
+      match i, hi with
+      | 0, _ => decide
+      | 1, _ => decide
+      | 2, _ => decide
+      | 3, _ => decide
+      | 4, _ => decide
+    rw [h31] at hGet
+    simp at hGet
+    rw [hGet]
+    simp
+  have hModEq : ∀ v : BitVec 64, (BitVec.truncate 32 v).toNat % 32 = (BitVec.truncate 5 v).toNat := by
+    intro v
+    simp only [BitVec.truncate, BitVec.toNat_setWidth]
+    have hdiv : 32 ∣ 2 ^ 32 := by decide
+    exact Nat.mod_mod_of_dvd v.toNat hdiv
+  rw [hModEq (s &&& c), hModEq s, h5]
+
+/-- Pillar 3 W3.5 (`opt/aegraph_bitops.taut::ae_try_bool_zext_combine_icmp`):
+    `icmp.ne(or/and(zext(b1), zext(b2)), 0)` is identical to `b1 || b2` / `b1 && b2`. -/
+theorem bool_zext_combine_icmp_sound (b1 b2 : Bool) :
+    (((if b1 then (1 : BitVec 64) else 0) ||| (if b2 then 1 else 0)) != 0) = (b1 || b2) ∧
+    (((if b1 then (1 : BitVec 64) else 0) &&& (if b2 then 1 else 0)) != 0) = (b1 && b2) := by
+  cases b1 <;> cases b2 <;> decide
+
+/-- Pillar 4 W4.2 (`opt/sroa.taut::sroa_try_split_store64_for_i32`):
+    Splitting a 64-bit value into little-endian `(lo32, hi32)` is bit-for-bit invertible. -/
+theorem sroa_split_i64_to_2xi32_le_sound (v : BitVec 64) :
+    let lo : BitVec 32 := BitVec.truncate 32 v
+    let hi : BitVec 32 := BitVec.truncate 32 (v >>> 32)
+    (BitVec.zeroExtend 64 lo) ||| ((BitVec.zeroExtend 64 hi) <<< 32) = v := by
+  intro lo hi
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hiLt
+  by_cases h32 : i < 32
+  · simp [lo, hi, BitVec.zeroExtend, h32, hiLt]
+  · have hSub : i - 32 < 32 := by omega
+    have hAdd : 32 + (i - 32) = i := by omega
+    simp [lo, hi, BitVec.zeroExtend, BitVec.getLsbD_ushiftRight, h32, hSub, hAdd, hiLt]
+
+/-- Pillar 4 W4.3 (`opt/slot_dse.taut` branch-dead stack-store sinking):
+    If a non-trapping store to local slot `s` is unobservable on the `false` branch
+    (`obsFalse (upd m s v) = obsFalse m`), sinking it into the `true` branch preserves exact
+    observable behavior for all branch outcomes `cond : Bool`. -/
+theorem branch_dead_slot_store_sink_sound
+    {Mem Val Obs : Type}
+    (upd : Mem → Val → Mem)
+    (obsTrue obsFalse : Mem → Obs)
+    (m : Mem) (v : Val) (cond : Bool)
+    (hDeadFalse : obsFalse (upd m v) = obsFalse m) :
+    (if cond then obsTrue (upd m v) else obsFalse (upd m v)) =
+    (if cond then obsTrue (upd m v) else obsFalse m) := by
+  cases cond
+  · simpa using hDeadFalse
+  · rfl
+
+/-- Pillar 3 (`opt/aegraph_bitops.taut::ae_try_fold_unsigned_extreme_icmp` & `ir/abstract.taut::abs_eval_icmp`):
+    Universal unsigned extreme-bound bitvector tautologies for any width `w`:
+    `x ≤u allOnes = true`, `x >u allOnes = false`, `x <u 0 = false`, `x ≥u 0 = true` (and symmetric forms). -/
+theorem unsigned_extreme_icmp_tautology (w : Nat) (x : BitVec w) :
+    (BitVec.ule x (BitVec.allOnes w) = true) ∧
+    (BitVec.ult (BitVec.allOnes w) x = false) ∧
+    (BitVec.ult x (0 : BitVec w) = false) ∧
+    (BitVec.ule (0 : BitVec w) x = true) := by
+  have hx : x.toNat < 2 ^ w := x.isLt
+  have hmax : (BitVec.allOnes w).toNat = 2 ^ w - 1 := BitVec.toNat_allOnes
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simp [BitVec.ule, hmax]
+    omega
+  · simp [BitVec.ult, hmax]
+    omega
+  · simp [BitVec.ult]
+  · simp [BitVec.ule]
+
 end KovaMetatheory
