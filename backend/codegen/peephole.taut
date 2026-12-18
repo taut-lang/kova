@@ -490,14 +490,118 @@ pure fn mir_inst_zero_extends_32_to_64(mf mir.MirFunc, ins mir.MirInst, is_a64 B
     }
 }
 
+// Wave 3 (Pillar 1, Lean 4 `zext32_multidef_fixpoint_sound` + SHA-256 pinned):
+// Sound monotonic fixpoint over ALL GPR vregs (including multi-def loop phis like `pc`):
+// `zero_ext32[v]` is true iff `defs[v] >= 1`, EVERY defining instruction of `v` is either
+// hardware-guaranteed 32->64 zero-extending (`mir_inst_zero_extends_32_to_64`) or `M_COPY`
+// from another `zero_ext32` vreg, AND at least one concrete hardware-zero-extending def
+// reaches `v` (rejecting vacuous uninitialized `M_COPY` self-cycles fail-closed!).
+pure fn peephole_compute_zero_ext32_fixpoint(
+    mf mir.MirFunc,
+    is_a64 Bool,
+    defs List[Int32],
+    trunc_cand List[Bool],
+    bad_low32 List[Bool]
+) List[Bool] {
+    let nv = mf.vreg_count
+    let ni = len(mf.insts)
+    let has_tc = len(trunc_cand) == nv && len(bad_low32) == nv
+    var ok = List.filled(nv, false)
+    var seeded = List.filled(nv, false)
+    var v = 0
+    while v < nv {
+        if (defs[v].as(Int)) >= 1 && mf.get_vreg_class(v) == target.REG_CLASS_GPR {
+            ok[v] = true
+        }
+        v += 1
+    }
+    var copy_idxs List[Int32] = []
+    var i = 0
+    while i < ni {
+        let ins = mf.insts[i]
+        let op = ins.op.as(Int)
+        let d = ins.dst.as(Int)
+        if d >= 0 && d < nv
+            && (mir.mir_has_dst(op) || op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_INVOKE)
+        {
+            if op == target.M_COPY {
+                copy_idxs.push(i.as!(Int32))
+            } else if mir_inst_zero_extends_32_to_64(mf, ins, is_a64)
+                || (op == target.M_TRUNC && (ins.aux1.as(Int)) == 32 && !(has_tc && trunc_cand[d] && !bad_low32[d]))
+            {
+                seeded[d] = true
+            } else {
+                ok[d] = false
+            }
+        }
+        i += 1
+    }
+    // Greatest fixpoint: invalidate any `M_COPY d, s` whose source is not `ok` (fail-closed if bounded iter hits)
+    let ncp = len(copy_idxs)
+    var round = 0
+    var ch = true
+    while ch && round < 8 {
+        ch = false
+        var ci = 0
+        while ci < ncp {
+            let ins = mf.insts[copy_idxs[ci].as(Int)]
+            let d = ins.dst.as(Int)
+            let s = ins.src0.as(Int)
+            if ok[d] && (s < 0 || s >= nv || !ok[s]) {
+                ok[d] = false
+                ch = true
+            }
+            ci += 1
+        }
+        round += 1
+    }
+    if ch {
+        // Fail-closed: if not yet converged after 8 rounds, conservatively clear all copy-defined vregs!
+        var ci = 0
+        while ci < ncp {
+            let d = mf.insts[copy_idxs[ci].as(Int)].dst.as(Int)
+            if d >= 0 && d < nv {
+                ok[d] = false
+            }
+            ci += 1
+        }
+    }
+    // Least fixpoint: require at least one concrete hardware-zero-ext base def to reach `v`
+    round = 0
+    ch = true
+    while ch && round < 8 {
+        ch = false
+        var ci = 0
+        while ci < ncp {
+            let ins = mf.insts[copy_idxs[ci].as(Int)]
+            let d = ins.dst.as(Int)
+            let s = ins.src0.as(Int)
+            if ok[d] && !seeded[d] && s >= 0 && s < nv && ok[s] && seeded[s] {
+                seeded[d] = true
+                ch = true
+            }
+            ci += 1
+        }
+        round += 1
+    }
+    v = 0
+    while v < nv {
+        if !seeded[v] {
+            ok[v] = false
+        }
+        v += 1
+    }
+    ok
+}
+
 // FPD-006 (`proofs/lean4/KovaMetatheory.lean`: `zext32_of_zero_extended_32_elision_sound` +
-// `trunc32_of_low32_consumer_elision_sound`):
+// `zext32_multidef_fixpoint_sound` + `trunc32_of_low32_consumer_elision_sound`):
 // On 64-bit zero-extending ISAs (AArch64 & x86-64):
-//   Rule 1: `M_ZEXT(d, s, from=32, sh=0)` where single-def `s` is hardware-guaranteed
-//           zero-extended `[63:32] == 0` -> `M_COPY d, s` (coalesced to 0 insts by RA!).
+//   Rule 1: `M_ZEXT(d, s, from=32, sh=0)` where all defs of `s` are hardware-guaranteed
+//           zero-extended `[63:32] == 0` -> `M_COPY d, s` (substituted/coalesced to 0 insts!).
 //   Rule 2: `M_TRUNC(d, s, to=32)` where single-def `d` is ONLY consumed by operations
 //           that strictly read bits `[31:0]` -> `M_COPY d, s` (coalesced to 0 insts by RA!).
-// Both rules compose 100% soundly because Rule 1 NEVER treats `M_COPY` or `M_TRUNC` as zero-extending.
+// Both rules compose 100% soundly because Rule 1 computes `zero_ext32` strictly BEFORE Rule 2 runs.
 pure fn peephole_elim_redundant_32_64_casts(
     inout mf mir.MirFunc,
     p target.TargetPack,
@@ -515,6 +619,7 @@ pure fn peephole_elim_redundant_32_64_casts(
         return []
     }
     var has_zext32 = false
+    var has_wide_copy = false
     var has_trunc32 = false
     var trunc_cand = List.filled(nv, false)
     var i = 0
@@ -523,6 +628,17 @@ pure fn peephole_elim_redundant_32_64_casts(
         let op = ins.op.as(Int)
         if op == target.M_ZEXT && (ins.aux0.as(Int)) == 32 && (((ins.aux1.as(Int)) >> 8) & 63) == 0 {
             has_zext32 = true
+        } else if op == target.M_COPY {
+            let d = ins.dst.as(Int)
+            let s0 = ins.src0.as(Int)
+            if d >= 0 && d < nv && s0 >= 0 && s0 < nv && d != s0
+                && d < len(mf.vreg_bytes) && s0 < len(mf.vreg_bytes)
+                && (mf.vreg_bytes[d].as(Int)) != (mf.vreg_bytes[s0].as(Int))
+                && mf.get_vreg_class(d) == target.REG_CLASS_GPR
+                && mf.get_vreg_class(s0) == target.REG_CLASS_GPR
+            {
+                has_wide_copy = true
+            }
         } else if op == target.M_TRUNC && (ins.aux1.as(Int)) == 32 {
             let d = ins.dst.as(Int)
             let s0 = ins.src0.as(Int)
@@ -537,19 +653,31 @@ pure fn peephole_elim_redundant_32_64_casts(
         }
         i += 1
     }
-    if !has_zext32 && !has_trunc32 {
+    if !has_zext32 && !has_wide_copy && !has_trunc32 {
         return []
     }
 
-    // Rule 1 precompute: single-def vregs whose producer hardware-zeros bits `[63:32]`
-    var zero_ext32 = List.filled(nv, false)
-    if has_zext32 {
+    // Stack-overflow call-arg membership (`ci >= len(p.abi.arg_regs)`) so Darwin PCS
+    // stack-overflow `vreg_bytes` packing is strictly preserved while register args stay free.
+    let reg_arg_cap = len(p.abi.arg_regs)
+    var used_as_stack_call_arg = List.filled(nv, false)
+    if has_zext32 || has_wide_copy {
         i = 0
         while i < ni {
             let ins = mf.insts[i]
-            let d = ins.dst.as(Int)
-            if d >= 0 && d < nv && (defs[d].as(Int)) == 1 && mir_inst_zero_extends_32_to_64(mf, ins, is_a64) {
-                zero_ext32[d] = true
+            let op = ins.op.as(Int)
+            if op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_TAILCALL
+                || op == target.M_TAILCALL_INDIRECT || op == target.M_INVOKE {
+                let na = ins.src0.as(Int)
+                let p0 = ins.aux1.as(Int)
+                var ci = reg_arg_cap
+                while ci < na {
+                    let av = mf.arg_pool[p0 + ci].as(Int)
+                    if av >= 0 && av < nv {
+                        used_as_stack_call_arg[av] = true
+                    }
+                    ci += 1
+                }
             }
             i += 1
         }
@@ -698,8 +826,15 @@ pure fn peephole_elim_redundant_32_64_casts(
         }
     }
 
+    // Rule 1 precompute (strictly after `bad_low32` so non-elided `M_TRUNC(32)` is known hardware-zero-extending):
+    let zero_ext32 = if has_zext32 {
+        peephole_compute_zero_ext32_fixpoint(mf, is_a64, defs, trunc_cand, bad_low32)
+    } else {
+        List.filled(nv, false)
+    }
+
     // Apply Rule 1 & Rule 2 rewrites in-place (`M_ZEXT`/`M_TRUNC` -> `M_COPY`)
-    var low32_copy = if has_trunc32 { List.filled(nv, false) } else { [] }
+    var low32_copy = List.filled(nv, false)
     i = 0
     while i < ni {
         let ins = mf.insts[i]
@@ -717,6 +852,22 @@ pure fn peephole_elim_redundant_32_64_casts(
             && mf.get_vreg_class(s0) == target.REG_CLASS_GPR
         {
             mf.insts[i] = mir.MirInst.new(target.M_COPY, d, s0, -1, 0, 0)
+            if !used_as_stack_call_arg[d] {
+                low32_copy[d] = true
+            }
+        } else if op == target.M_COPY
+            && has_wide_copy
+            && d >= 0 && d < nv && s0 >= 0 && s0 < nv && d != s0
+            && d < len(mf.vreg_bytes) && s0 < len(mf.vreg_bytes)
+            && (mf.vreg_bytes[d].as(Int)) != (mf.vreg_bytes[s0].as(Int))
+            && !used_as_stack_call_arg[d]
+            && mf.get_vreg_class(d) == target.REG_CLASS_GPR
+            && mf.get_vreg_class(s0) == target.REG_CLASS_GPR
+        {
+            // On 64-bit GPR ISAs, `M_COPY` copies all 64 bits verbatim; width-mismatched
+            // copies (e.g. `isel` zero-ext `load.i8/16/32 -> zext.i64` or `icmp -> zext.i64`)
+            // are bit-identical and safe to substitute unless `d` is a Darwin stack-overflow arg.
+            low32_copy[d] = true
         } else if op == target.M_TRUNC
             && has_trunc32
             && (ins.aux1.as(Int)) == 32
