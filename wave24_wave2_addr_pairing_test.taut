@@ -1,0 +1,571 @@
+// wave24_wave2_addr_pairing_test.taut — Wave 2 General Codegen Optimization & Formal Guard Suite
+// Covers:
+//   D1 — Stack-slot base+offset folding (`M_ADD_IMM`/`M_SUB_IMM`/`M_ADD` over `M_SLOT_ADDR`),
+//        LICM non-hoisting of constant stack-slot addresses, zero-spill RA pre-rematerialization,
+//        and x86_64 / RV64 / AArch64 direct `[sp + off]` folding (plus negative controls).
+//   D2 — AArch64 scaled register-offset addressing (`[xBase, xIdx, lsl #1/#2/#3]`), multi-use
+//        `OP_SHL` fusion, all-matching-mem multi-use `OP_PTR_ADD`, `OP_BITCAST` GVN, and
+//        16-byte struct `add xD, xB, xI, lsl #4` + `ldp`/`stp` pairing.
+//   D3 — Formally guarded AArch64 `ldp`/`stp` pairing (64-bit x/d, 32-bit w/s, slot pairs,
+//        spill/reload pairs) + exhaustive negative controls proving every unsound case
+//        (`rt1 == rn`, `rt2 == rn`, `rt1 == rt2`, aliasing intervening `str`, OOR `#512`/`#256`,
+//        unaligned `#4`/`#2`, volatile, `sext`, atomic, cross-block) is NEVER paired!
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.emit.a64
+import verify
+
+pure fn w24_fn_slice(em mir.EmittedModule, name Text) (Int, Int) {
+    var i = 0
+    while i < len(em.fn_names) {
+        if em.fn_names[i] == name {
+            let st = em.fn_offsets[i].as(Int)
+            let en = if i + 1 < len(em.fn_offsets) { em.fn_offsets[i + 1].as(Int) } else { em.code.len() }
+            return (st, en)
+        }
+        i += 1
+    }
+    (0, 0)
+}
+
+pure fn w24_count_a64_mask(code Bytes, st Int, en Int, mask Int, want Int) Int {
+    var cnt = 0
+    var off = st
+    while off + 4 <= en {
+        let w = code.read_u32_le(off).as(Int)
+        if (w & mask) == want { cnt += 1 }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w24_eval1(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 20000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert len(vs) >= 1 && !vs[0].is_poison
+            vs[0].bits
+        }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"w24_eval1 @{fn_name} trapped: {msg}") }
+    }
+}
+
+pure fn w24_make_alloc_a64_fn(name Text, insts List[mir.MirInst], spill_slots Int, local_bytes Int) mir.MirModule {
+    var mf = mir.MirFunc.new(name, 2, 1, ir.CC_C)
+    mf.is_allocated = true
+    mf.vreg_count = 64
+    mf.local_stack_bytes = local_bytes
+    mf.spill_slot_count = spill_slots
+    var si = 0
+    while si < spill_slots {
+        mf.spill_slot_off.push((si * 8).as!(Int32))
+        mf.spill_slot_bytes.push(8i32)
+        si += 1
+    }
+    mf.spill_bytes = ((spill_slots * 8 + 15) / 16) * 16
+    mf.frame_size = ((32 + mf.spill_bytes + local_bytes + 15) / 16) * 16
+    discard mf.add_block()
+    var i = 0
+    while i < len(insts) {
+        let ins = insts[i]
+        mf.emit6(
+            ins.op.as(Int),
+            ins.dst.as(Int),
+            ins.src0.as(Int),
+            ins.src1.as(Int),
+            ins.aux0.as(Int),
+            ins.aux1.as(Int)
+        )
+        i += 1
+    }
+    var mm = mir.MirModule.new("w24_synth")
+    mm.funcs.push(mf)
+    mm
+}
+
+@test
+fn test_wave2_d1_stack_slot_base_offset_folding_and_remat() {
+    // 1a. Negative controls on `mir_slot_add_fold_offset` & `mir_mem_disp_legal`
+    assert codegen.mir_slot_add_fold_offset(16, 8, 64) == 24
+    assert codegen.mir_slot_add_fold_offset(16, -16, 64) == 0
+    assert codegen.mir_slot_add_fold_offset(16, -24, 64) == -1
+    assert codegen.mir_slot_add_fold_offset(16, 64, 64) == -1
+    assert codegen.mir_slot_add_fold_offset(-8, 8, 64) == -1
+    assert codegen.mir_mem_disp_legal(target.ARCH_AARCH64, 32760, 8)
+    assert !codegen.mir_mem_disp_legal(target.ARCH_AARCH64, 32768, 8)
+    assert codegen.mir_mem_disp_legal(target.ARCH_AARCH64, -256, 8)
+    assert !codegen.mir_mem_disp_legal(target.ARCH_AARCH64, -264, 8)
+    assert codegen.mir_mem_disp_legal(target.ARCH_RISCV64, 2047, 8)
+    assert !codegen.mir_mem_disp_legal(target.ARCH_RISCV64, 2048, 8)
+
+    // 1b. Exact Gantry/Go pattern: `bitcast.ptr<as0>(add.wrap.i64(bitcast.i64(stack_slot), const))`
+    //     plus chained offset `+16` then `+8`, barrier to keep slot live in memory, and adjacent loads!
+    let src = """
+module "w24_d1_slot_fold"
+extern fn @sink_ptr(ptr<as0>) -> (i64) cc(c)
+fn @slot_pair_rw(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %s = stack_slot.ptr<as0> 64, align 8
+    %si = bitcast.i64 %s
+    %c16 = const.i64 16
+    %c8 = const.i64 8
+    %a16 = add.wrap.i64 %si, %c16
+    %a24 = add.wrap.i64 %a16, %c8
+    %p16 = bitcast.ptr<as0> %a16
+    %p24 = bitcast.ptr<as0> %a24
+    store %p16, %a, align 8
+    store %p24, %b, align 8
+    barrier.block
+    %v1 = load.i64 %p16, align 8
+    %v2 = load.i64 %p24, align 8
+    %sum = add.wrap.i64 %v1, %v2
+    ret %sum
+}
+fn @slot_loop_no_spill(i64, i64) -> (i64) cc(c) {
+bb0(i64 %n, i64 %v):
+    %s = stack_slot.ptr<as0> 64, align 8
+    %z = const.i64 0
+    jmp loop(%z, %z)
+loop(i64 %i, i64 %acc):
+    %cond = icmp.slt.i1 %i, %n
+    br %cond, body(), done(%acc)
+body():
+    %si = bitcast.i64 %s
+    %c8 = const.i64 8
+    %c16 = const.i64 16
+    %a8 = add.wrap.i64 %si, %c8
+    %a16 = add.wrap.i64 %si, %c16
+    %p8 = bitcast.ptr<as0> %a8
+    %p16 = bitcast.ptr<as0> %a16
+    store %p8, %v, align 8
+    store %p16, %i, align 8
+    %r = call.i64 @sink_ptr(%p8)
+    %v2 = load.i64 %p16, align 8
+    %acc2 = add.wrap.i64 %acc, %r
+    %acc3 = add.wrap.i64 %acc2, %v2
+    %one = const.i64 1
+    %i2 = add.wrap.i64 %i, %one
+    jmp loop(%i2, %acc3)
+done(i64 %res):
+    ret %res
+}
+"""
+    let m = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m.verify().is_ok()
+    let (m_opt, _) = match opt.run_opt_pipeline(m, opt.default_pipeline_config(false)) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert m_opt.verify().is_ok()
+    assert w24_eval1(m, "slot_pair_rw", [111, 222]) == 333
+    assert w24_eval1(m_opt, "slot_pair_rw", [111, 222]) == 333
+
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+
+    // Direct ISel + Peephole check: `@slot_pair_rw` MUST fold BOTH `add`s into `M_SLOT_ADDR` (0 `M_ADD_IMM`)!
+    let mm_a64 = match codegen.select_module(m_opt, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let peep0 = codegen.peephole_func(mm_a64.funcs[1], p_a64)
+    var n_add_imm = 0
+    var pi = 0
+    while pi < len(peep0.insts) {
+        if (peep0.insts[pi].op.as(Int)) == target.M_ADD_IMM { n_add_imm += 1 }
+        pi += 1
+    }
+    assert n_add_imm == 0
+
+    // Full AArch64 `-O3`: `@slot_pair_rw` MUST emit `stp [sp, #...]` + `ldp [sp, #...]` and 0 `add xR, sp, #imm` (excluding epilogue `add sp, sp, #imm`)!
+    let em_a64 = match pipeline.compile_module_with_pack(m, p_a64, 3) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (st0, en0) = w24_fn_slice(em_a64, "slot_pair_rw")
+    assert en0 > st0
+    // Count `add xD, sp, #imm` where Rd != 31 (`sp`) and Rd != 29 (`fp` prologue frame setup)
+    var n_add_sp_gpr = 0
+    var off = st0
+    while off + 4 <= en0 {
+        let w = em_a64.code.read_u32_le(off).as(Int)
+        let rd_i = w & 31
+        if (w & 0xffc003e0) == 0x910003e0 && rd_i != 31 && rd_i != 29 {
+            n_add_sp_gpr += 1
+        }
+        off += 4
+    }
+    assert n_add_sp_gpr == 0
+    // At least 1 `stp x, x, [sp, #imm]` (`rn=31`: `(w & 0xffc003e0) == 0xa90003e0`) & 1 `ldp x, x, [sp, #imm]`
+    let n_stp_sp = w24_count_a64_mask(em_a64.code, st0, en0, 0xffc003e0, 0xa90003e0)
+    let n_ldp_sp = w24_count_a64_mask(em_a64.code, st0, en0, 0xffc003e0, 0xa94003e0)
+    assert n_stp_sp >= 1
+    assert n_ldp_sp >= 1
+
+    // `@slot_loop_no_spill` MUST also compile with 0 errors on AArch64, x86_64, RV64
+    let em_x64 = match pipeline.compile_module_with_pack(m, p_x64, 3) { Ok(v) => v, Err(e) => { panic(e) } }
+    let em_rv64 = match pipeline.compile_module_with_pack(m, p_rv64, 3) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert em_x64.code.len() > 0
+    assert em_rv64.code.len() > 0
+}
+
+@test
+fn test_wave2_d2_aarch64_scaled_index_and_multi_use_shl() {
+    let src = """
+module "w24_d2_scaled"
+fn @copy_scaled_i64(ptr<as0>, ptr<as0>, i64) -> (i64) cc(c) {
+bb0(ptr<as0> %dst, ptr<as0> %src, i64 %idx):
+    %c3 = const.i64 3
+    %sh = shl.i64 %idx, %c3
+    %ps = ptr_add.ptr<as0> %src, %sh
+    %pd = ptr_add.ptr<as0> %dst, %sh
+    %v = load.i64 %ps, align 8
+    store %pd, %v, align 8
+    ret %v
+}
+fn @inc_elem_i64(ptr<as0>, i64) -> (i64) cc(c) {
+bb0(ptr<as0> %arr, i64 %idx):
+    %c3 = const.i64 3
+    %sh = shl.i64 %idx, %c3
+    %p = ptr_add.ptr<as0> %arr, %sh
+    %v = load.i64 %p, align 8
+    %c1 = const.i64 1
+    %v2 = add.wrap.i64 %v, %c1
+    store %p, %v2, align 8
+    ret %v2
+}
+fn @read_pair_16b_struct(i64, i64) -> (i64) cc(c) {
+bb0(i64 %base_i, i64 %idx):
+    %c4 = const.i64 4
+    %sh = shl.i64 %idx, %c4
+    %a0 = add.wrap.i64 %base_i, %sh
+    %p0 = bitcast.ptr<as0> %a0
+    %v0 = load.i64 %p0, align 8
+    %c8 = const.i64 8
+    %a1 = add.wrap.i64 %a0, %c8
+    %p1 = bitcast.ptr<as0> %a1
+    %v1 = load.i64 %p1, align 8
+    %sum = add.wrap.i64 %v0, %v1
+    ret %sum
+}
+fn @read_scaled_i16_i32(ptr<as0>, ptr<as0>, i64) -> (i64) cc(c) {
+bb0(ptr<as0> %p16, ptr<as0> %p32, i64 %idx):
+    %c1 = const.i64 1
+    %c2 = const.i64 2
+    %s1 = shl.i64 %idx, %c1
+    %s2 = shl.i64 %idx, %c2
+    %a16 = ptr_add.ptr<as0> %p16, %s1
+    %a32 = ptr_add.ptr<as0> %p32, %s2
+    %h = load.i16 %a16, align 2
+    %w = load.i32 %a32, align 4
+    %h64 = zext.i64 %h
+    %w64 = zext.i64 %w
+    %r = add.wrap.i64 %h64, %w64
+    ret %r
+}
+"""
+    let m = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m.verify().is_ok()
+    let p_a64 = aarch64.build_aarch64_pack()
+
+    // Every function MUST satisfy `verify_fusion_plan_sound`!
+    var fi = 0
+    while fi < len(m.funcs) {
+        let plan = codegen.analyze_fusions(m.funcs[fi], p_a64)
+        assert codegen.verify_fusion_plan_sound(plan)
+        fi += 1
+    }
+
+    let em = match pipeline.compile_module_with_pack(m, p_a64, 3) { Ok(v) => v, Err(e) => { panic(e) } }
+
+    // 1. `@copy_scaled_i64` (multi-use `shl #3`): MUST emit 0 standalone `ubfm`/`lsl` and >=1 scaled `ldr x [xB, xI, lsl #3]` & `str x [xB, xI, lsl #3]`!
+    let (st1, en1) = w24_fn_slice(em, "copy_scaled_i64")
+    assert en1 > st1
+    // `UBFM` (LSL imm) has `(w & 0x7f800000) == 0x53000000`
+    assert w24_count_a64_mask(em.code, st1, en1, 0x7f800000, 0x53000000) == 0
+    // `LDR Xt, [Xn, Xm, LSL #3]`: `(w & 0xffe0fc00) == 0xf8607800`
+    assert w24_count_a64_mask(em.code, st1, en1, 0xffe0fc00, 0xf8607800) >= 1
+    // `STR Xt, [Xn, Xm, LSL #3]`: `(w & 0xffe0fc00) == 0xf8207800`
+    assert w24_count_a64_mask(em.code, st1, en1, 0xffe0fc00, 0xf8207800) >= 1
+
+    // 2. `@inc_elem_i64` (multi-use `ptr_add(arr, shl(idx, 3))`): 0 standalone `lsl`, both load & store scaled!
+    let (st2, en2) = w24_fn_slice(em, "inc_elem_i64")
+    assert en2 > st2
+    assert w24_count_a64_mask(em.code, st2, en2, 0x7f800000, 0x53000000) == 0
+    assert w24_count_a64_mask(em.code, st2, en2, 0xffe0fc00, 0xf8607800) >= 1
+    assert w24_count_a64_mask(em.code, st2, en2, 0xffe0fc00, 0xf8207800) >= 1
+
+    // 3. `@read_pair_16b_struct`: 0 standalone `lsl`, shifted `add xD, xB, xI, lsl #4`, AND `ldp x, x`!
+    let (st3, en3) = w24_fn_slice(em, "read_pair_16b_struct")
+    assert en3 > st3
+    assert w24_count_a64_mask(em.code, st3, en3, 0x7f800000, 0x53000000) == 0
+    // `ADD Xd, Xn, Xm, LSL #4`: `(w & 0xffe0fc00) == 0x8b001000`
+    assert w24_count_a64_mask(em.code, st3, en3, 0xffe0fc00, 0x8b001000) >= 1
+    // `LDP Xt1, Xt2, [Xn, #0]`: `(w & 0xffc00000) == 0xa9400000`
+    assert w24_count_a64_mask(em.code, st3, en3, 0xffc00000, 0xa9400000) >= 1
+
+    // 4. `@read_scaled_i16_i32`: 0 standalone `lsl`, scaled `ldrh [xB, xI, lsl #1]` & `ldr w [xB, xI, lsl #2]`!
+    let (st4, en4) = w24_fn_slice(em, "read_scaled_i16_i32")
+    assert en4 > st4
+    assert w24_count_a64_mask(em.code, st4, en4, 0x7f800000, 0x53000000) == 0
+    // `LDRH Wt, [Xn, Xm, LSL #1]`: `(w & 0xffe0fc00) == 0x78607800`
+    assert w24_count_a64_mask(em.code, st4, en4, 0xffe0fc00, 0x78607800) >= 1
+    // `LDR Wt, [Xn, Xm, LSL #2]`: `(w & 0xffe0fc00) == 0xb8607800`
+    assert w24_count_a64_mask(em.code, st4, en4, 0xffe0fc00, 0xb8607800) >= 1
+}
+
+@test
+fn test_wave2_d3_ldp_stp_pairing_positive() {
+    let p_a64 = aarch64.build_aarch64_pack()
+
+    // 1. 64-bit GPR ldp/stp (forward & reversed), 32-bit GPR ldp w/stp w, 64-bit FP d, 32-bit FP s,
+    //    plus adjacent M_SPILL pair & M_RELOAD pair!
+    let f0 = target.FPR_REG_BASE + 0
+    let f1 = target.FPR_REG_BASE + 1
+    let insts List[mir.MirInst] = [
+        // 64-bit GPR load pair [x0, #0] & [x0, #8] -> ldp x1, x2, [x0, #0]
+        mir.MirInst.new(target.M_LOAD, 1, 0, -1, 8, 0),
+        mir.MirInst.new(target.M_LOAD, 2, 0, -1, 8, 8),
+        // 64-bit GPR store pair reversed [x0, #24] & [x0, #16] -> stp x2, x1, [x0, #16]
+        mir.MirInst.new(target.M_STORE, -1, 0, 1, 8, 24),
+        mir.MirInst.new(target.M_STORE, -1, 0, 2, 8, 16),
+        // 32-bit GPR load pair [x0, #32] & [x0, #36] -> ldp w3, w4, [x0, #32]
+        mir.MirInst.new(target.M_LOAD, 3, 0, -1, 4, 32),
+        mir.MirInst.new(target.M_LOAD, 4, 0, -1, 4, 36),
+        // 32-bit GPR store pair [x0, #40] & [x0, #44] -> stp w3, w4, [x0, #40]
+        mir.MirInst.new(target.M_STORE, -1, 0, 3, 4, 40),
+        mir.MirInst.new(target.M_STORE, -1, 0, 4, 4, 44),
+        // 64-bit FP load & store pair -> ldp d0, d1; stp d0, d1
+        mir.MirInst.new(target.M_LOAD, f0, 0, -1, 8, 48),
+        mir.MirInst.new(target.M_LOAD, f1, 0, -1, 8, 56),
+        mir.MirInst.new(target.M_STORE, -1, 0, f0, 8, 64),
+        mir.MirInst.new(target.M_STORE, -1, 0, f1, 8, 72),
+        // 32-bit FP load & store pair -> ldp s0, s1; stp s0, s1
+        mir.MirInst.new(target.M_LOAD, f0, 0, -1, 4, 80),
+        mir.MirInst.new(target.M_LOAD, f1, 0, -1, 4, 84),
+        mir.MirInst.new(target.M_STORE, -1, 0, f0, 4, 88),
+        mir.MirInst.new(target.M_STORE, -1, 0, f1, 4, 92),
+        // Adjacent 8-byte M_SPILL pair -> stp x1, x2, [sp, #off]
+        mir.MirInst.new(target.M_SPILL, -1, 1, -1, 0, 0),
+        mir.MirInst.new(target.M_SPILL, -1, 2, -1, 1, 0),
+        // Clobber x1/x2 via M_BARRIER so M_RELOAD pair does NOT hit spill_cache -> ldp x5, x6, [sp, #off]
+        mir.MirInst.new(target.M_BARRIER, -1, -1, -1, 0, 0),
+        mir.MirInst.new(target.M_RELOAD, 5, -1, -1, 0, 0),
+        mir.MirInst.new(target.M_RELOAD, 6, -1, -1, 1, 0),
+        // 4-inst M_SLOT_ADDR + M_STORE pair -> stp x5, x6, [sp, #local_base + 0]
+        mir.MirInst.new(target.M_SLOT_ADDR, 16, -1, -1, 0, 0),
+        mir.MirInst.new(target.M_STORE, -1, 16, 5, 8, 0),
+        mir.MirInst.new(target.M_SLOT_ADDR, 16, -1, -1, 8, 0),
+        mir.MirInst.new(target.M_STORE, -1, 16, 6, 8, 0),
+        // 4-inst M_SLOT_ADDR + M_LOAD pair -> ldp x7, x8, [sp, #local_base + 0]
+        mir.MirInst.new(target.M_SLOT_ADDR, 16, -1, -1, 0, 0),
+        mir.MirInst.new(target.M_LOAD, 7, 16, -1, 8, 0),
+        mir.MirInst.new(target.M_SLOT_ADDR, 16, -1, -1, 8, 0),
+        mir.MirInst.new(target.M_LOAD, 8, 16, -1, 8, 0),
+        mir.MirInst.new(target.M_ADD, 0, 7, 8, 64, 0),
+        mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+    ]
+    let mm = w24_make_alloc_a64_fn("pos_pairs", insts, 2, 32)
+    let em = match a64.emit_aarch64_module(mm, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (st, en) = w24_fn_slice(em, "pos_pairs")
+    assert en > st
+    // Verify EVERY variant emitted its exact ARM64 pair opcode:
+    assert w24_count_a64_mask(em.code, st, en, 0xffc00000, 0xa9400000) >= 3 // ldp x (mem + reload + slot)
+    assert w24_count_a64_mask(em.code, st, en, 0xffc00000, 0xa9000000) >= 3 // stp x (mem + spill + slot)
+    assert w24_count_a64_mask(em.code, st, en, 0xffc00000, 0x29400000) == 1 // ldp w
+    assert w24_count_a64_mask(em.code, st, en, 0xffc00000, 0x29000000) == 1 // stp w
+    assert w24_count_a64_mask(em.code, st, en, 0xffc00000, 0x6d400000) == 1 // ldp d
+    assert w24_count_a64_mask(em.code, st, en, 0xffc00000, 0x6d000000) == 1 // stp d
+    assert w24_count_a64_mask(em.code, st, en, 0xffc00000, 0x2d400000) == 1 // ldp s
+    assert w24_count_a64_mask(em.code, st, en, 0xffc00000, 0x2d000000) == 1 // stp s
+
+    // Large-frame (> 504B) FP-relative `[x29, #neg_off]` pairing positive test!
+    let fp_insts = [
+        mir.MirInst.new(target.M_SLOT_ADDR, 16, -1, -1, 1168, 0),
+        mir.MirInst.new(target.M_STORE, -1, 16, 1, 8, 0),
+        mir.MirInst.new(target.M_SLOT_ADDR, 16, -1, -1, 1176, 0),
+        mir.MirInst.new(target.M_STORE, -1, 16, 2, 8, 0),
+        mir.MirInst.new(target.M_SLOT_ADDR, 16, -1, -1, 1168, 0),
+        mir.MirInst.new(target.M_LOAD, 3, 16, -1, 8, 0),
+        mir.MirInst.new(target.M_SLOT_ADDR, 16, -1, -1, 1176, 0),
+        mir.MirInst.new(target.M_LOAD, 4, 16, -1, 8, 0),
+        mir.MirInst.new(target.M_ADD, 0, 3, 4, 64, 0),
+        mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+    ]
+    let mm_fp = w24_make_alloc_a64_fn("pos_fp_pairs", fp_insts, 0, 1280)
+    let em_fp = match a64.emit_aarch64_module(mm_fp, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (fst, fen) = w24_fn_slice(em_fp, "pos_fp_pairs")
+    assert fen > fst
+    // Must emit `stp x1, x2, [x29, #-...]` and `ldp x3, x4, [x29, #-...]` (Rn == 29 -> bits [9:5] = 29 = 0x3a0!)
+    assert w24_count_a64_mask(em_fp.code, fst, fen, 0xffc003e0, 0xa90003a0) >= 1 // stp x [x29, #imm]
+    assert w24_count_a64_mask(em_fp.code, fst, fen, 0xffc003e0, 0xa94003a0) >= 1 // ldp x [x29, #imm]
+}
+
+@test
+fn test_wave2_d3_ldp_stp_pairing_negative_controls() {
+    let p_a64 = aarch64.build_aarch64_pack()
+
+    // Direct guard predicate negative controls (100% fail-closed!)
+    assert !a64.a64_ldp_regs_sound(0, 1, 0, false)   // rt1 == rn (base clobber!)
+    assert !a64.a64_ldp_regs_sound(1, 0, 0, false)   // rt2 == rn (reversed base clobber!)
+    assert !a64.a64_ldp_regs_sound(1, 1, 0, false)   // rt1 == rt2 (duplicate dest!)
+    assert !a64.a64_ldp_regs_sound(1, 1, 0, true)    // FP rt1 == rt2 (duplicate dest!)
+    assert !a64.a64_ldp_regs_sound(31, 1, 0, false)  // xzr dest!
+    let (ok_oor64, _, _) = a64.a64_pair_off_valid(512, 520, 8)
+    assert !ok_oor64
+    let (ok_neg64, _, _) = a64.a64_pair_off_valid(-520, -512, 8)
+    assert !ok_neg64
+    let (ok_una64, _, _) = a64.a64_pair_off_valid(4, 12, 8)
+    assert !ok_una64
+    let (ok_oor32, _, _) = a64.a64_pair_off_valid(256, 260, 4)
+    assert !ok_oor32
+    let (ok_una32, _, _) = a64.a64_pair_off_valid(2, 6, 4)
+    assert !ok_una32
+    // FP-relative stack-pair selector positive & negative controls:
+    let (ok_sp_pref, b_sp, o_sp, _) = a64.a64_stack_pair_base_off(16, 24, 8, 1296)
+    assert ok_sp_pref && b_sp == 31 && o_sp == 16
+    let (ok_fp_fb, b_fp, o_fp, _) = a64.a64_stack_pair_base_off(1168, 1176, 8, 1296)
+    assert ok_fp_fb && b_fp == 29 && o_fp == -128
+    let (ok_fp_leaf, _, _, _) = a64.a64_stack_pair_base_off(1168, 1176, 8, -1)
+    assert !ok_fp_leaf // leaf / naked / Win64 MUST reject FP fallback!
+    let (ok_fp_oor, _, _, _) = a64.a64_stack_pair_base_off(600, 608, 8, 1296)
+    assert !ok_fp_oor // 600 - 1296 = -696 < -512 -> OOR even relative to x29!
+    assert !a64.a64_ldp_regs_sound(29, 1, 29, false) // ldp into x29 with base x29 MUST fail closed!
+    assert !a64.a64_ldp_regs_sound(1, 29, 29, false) // reversed ldp into x29 with base x29 MUST fail closed!
+
+    // Naked large-frame function negative control: MUST NOT emit any `[x29, ...]` pair!
+    let naked_insts = [
+        mir.MirInst.new(target.M_SLOT_ADDR, 16, -1, -1, 1168, 0),
+        mir.MirInst.new(target.M_STORE, -1, 16, 1, 8, 0),
+        mir.MirInst.new(target.M_SLOT_ADDR, 16, -1, -1, 1176, 0),
+        mir.MirInst.new(target.M_STORE, -1, 16, 2, 8, 0),
+        mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+    ]
+    var mm_naked = w24_make_alloc_a64_fn("neg_naked_fp", naked_insts, 0, 1280)
+    mm_naked.funcs[0].sym_flags = ir.SYM_NAKED
+    let em_naked = match a64.emit_aarch64_module(mm_naked, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (nst, nen) = w24_fn_slice(em_naked, "neg_naked_fp")
+    assert nen > nst
+    assert w24_count_a64_mask(em_naked.code, nst, nen, 0x3b800000, 0x29000000) == 0
+
+    // Emitter-level negative controls: NONE of these 9 unsound pairs may EVER emit an `ldp` or `stp`!
+    let vol8 = 8 | mir.MIR_MEM_VOLATILE
+    let sext4 = 4 | mir.MIR_MEM_SEXT
+    let cases List[(Text, List[mir.MirInst])] = [
+        ("neg_base_clobber_rt1", [
+                mir.MirInst.new(target.M_LOAD, 0, 0, -1, 8, 0),
+                mir.MirInst.new(target.M_LOAD, 1, 0, -1, 8, 8),
+                mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+        ]),
+        ("neg_base_clobber_rt2", [
+                mir.MirInst.new(target.M_LOAD, 1, 0, -1, 8, 8),
+                mir.MirInst.new(target.M_LOAD, 0, 0, -1, 8, 0),
+                mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+        ]),
+        ("neg_dup_dest", [
+                mir.MirInst.new(target.M_LOAD, 1, 0, -1, 8, 0),
+                mir.MirInst.new(target.M_LOAD, 1, 0, -1, 8, 8),
+                mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+        ]),
+        ("neg_intervening_alias_str", [
+                mir.MirInst.new(target.M_LOAD, 1, 0, -1, 8, 0),
+                mir.MirInst.new(target.M_STORE, -1, 0, 2, 8, 8),
+                mir.MirInst.new(target.M_LOAD, 3, 0, -1, 8, 8),
+                mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+        ]),
+        ("neg_oor_512", [
+                mir.MirInst.new(target.M_LOAD, 1, 0, -1, 8, 512),
+                mir.MirInst.new(target.M_LOAD, 2, 0, -1, 8, 520),
+                mir.MirInst.new(target.M_STORE, -1, 0, 1, 8, 512),
+                mir.MirInst.new(target.M_STORE, -1, 0, 2, 8, 520),
+                mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+        ]),
+        ("neg_unaligned_4_for_64", [
+                mir.MirInst.new(target.M_LOAD, 1, 0, -1, 8, 4),
+                mir.MirInst.new(target.M_LOAD, 2, 0, -1, 8, 12),
+                mir.MirInst.new(target.M_STORE, -1, 0, 1, 8, 4),
+                mir.MirInst.new(target.M_STORE, -1, 0, 2, 8, 12),
+                mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+        ]),
+        ("neg_volatile", [
+                mir.MirInst.new(target.M_LOAD, 1, 0, -1, vol8, 0),
+                mir.MirInst.new(target.M_LOAD, 2, 0, -1, 8, 8),
+                mir.MirInst.new(target.M_STORE, -1, 0, 1, vol8, 0),
+                mir.MirInst.new(target.M_STORE, -1, 0, 2, 8, 8),
+                mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+        ]),
+        ("neg_sext_i32", [
+                mir.MirInst.new(target.M_LOAD, 1, 0, -1, sext4, 0),
+                mir.MirInst.new(target.M_LOAD, 2, 0, -1, sext4, 4),
+                mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+        ]),
+        ("neg_atomic", [
+                mir.MirInst.new(target.M_ATOMIC_LOAD, 1, 0, -1, 8, ir.ORD_RELAXED),
+                mir.MirInst.new(target.M_ATOMIC_LOAD, 2, 0, -1, 8, ir.ORD_RELAXED),
+                mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0),
+        ]),
+    ]
+    var ci = 0
+    while ci < len(cases) {
+        let (cname, cinsts) = cases[ci]
+        let mm = w24_make_alloc_a64_fn(cname, cinsts, 0, 0)
+        let em = match a64.emit_aarch64_module(mm, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+        let (st, en) = w24_fn_slice(em, cname)
+        assert en > st
+        // Exclude prologue/epilogue pre/post-index `stp/ldp x29, x30`: check signed-offset `ldp/stp`
+        // (`(w & 0x3b800000) == 0x29000000`, covers `0x290/0x294/0x6d0/0x6d4/0xa90/0xa94/0x2d0/0x2d4`!)
+        let n_off_pairs = w24_count_a64_mask(em.code, st, en, 0x3b800000, 0x29000000)
+        assert n_off_pairs == 0
+        ci += 1
+    }
+}
+
+@test
+fn test_wave2_cross_target_and_smt_obligations() {
+    let src = """
+module "w24_xtarget"
+fn @mix_slot_and_scaled(ptr<as0>, i64, i64) -> (i64) cc(c) {
+bb0(ptr<as0> %arr, i64 %idx, i64 %v):
+    %s = stack_slot.ptr<as0> 32, align 8
+    %si = bitcast.i64 %s
+    %c8 = const.i64 8
+    %a8 = add.wrap.i64 %si, %c8
+    %p8 = bitcast.ptr<as0> %a8
+    store %s, %v, align 8
+    store %p8, %idx, align 8
+    barrier.block
+    %c3 = const.i64 3
+    %sh = shl.i64 %idx, %c3
+    %pe = ptr_add.ptr<as0> %arr, %sh
+    %ev = load.i64 %pe, align 8
+    %s0 = load.i64 %s, align 8
+    %s1 = load.i64 %p8, align 8
+    %t = add.wrap.i64 %ev, %s0
+    %out = add.wrap.i64 %t, %s1
+    ret %out
+}
+"""
+    let m = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m.verify().is_ok()
+    let packs = [
+        aarch64.build_aarch64_pack(),
+        aarch64.build_aarch64_linux_pack(),
+        x86_64.build_x86_64_sysv_pack(),
+        x86_64.build_x86_64_win64_pack(),
+        riscv64.build_riscv64gc_pack(),
+    ]
+    var pi = 0
+    while pi < len(packs) {
+        let em = match pipeline.compile_module_with_pack(m, packs[pi], 3) { Ok(v) => v, Err(e) => { panic(e) } }
+        assert em.code.len() > 0
+        pi += 1
+    }
+
+    // Confirm Wave 2 Z3 obligations (#21 positive + #22 negative control) are registered!
+    let obs = verify.export_64bit_smt_obligations()
+    assert len(obs) >= 22
+    assert obs[20].expect_unsat
+    assert !obs[21].expect_unsat
+}

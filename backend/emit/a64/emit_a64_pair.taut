@@ -1,0 +1,661 @@
+// backend/emit/a64/emit_a64_pair.taut — Wave 2 Formally Guarded AArch64 `ldp`/`stp` Pairing
+//
+// Pairs consecutive aligned non-volatile loads/stores into single-instruction ARM64 `ldp`/`stp`:
+//   - 64-bit GPR (`x`, `[-512, 504]`, mult of 8) & 32-bit GPR (`w`, `[-256, 252]`, mult of 4, `!sext`)
+//   - 64-bit FP  (`d`, `[-512, 504]`, mult of 8) & 32-bit FP  (`s`, `[-256, 252]`, mult of 4)
+//   - Direct `M_LOAD`+`M_LOAD`, `M_STORE`+`M_STORE` (including `xzr`/`wzr` & post-index writeback),
+//     `M_SLOT_ADDR+M_LOAD/M_STORE` stack pairs (3-inst, 4-inst & 5-inst zero), and `M_SPILL`/`M_RELOAD` pairs.
+// Every architectural constraint (`rt1 != rt2`, `rt1 != rn`, `rt2 != rn` on `ldp`, alignment, imm7 range,
+// non-volatile, non-sext, and Track-C `a64_scratch_dead_after` + `verify_emitted_slice_clobbers`)
+// is enforced fail-closed.
+
+import target
+import target.aarch64
+import backend.mir
+import backend.codegen
+
+// Formally pinned offset predicate for AArch64 `ldp`/`stp` signed-offset pairing.
+// Returns `(valid, min_off, swapped)` where `swapped == true` iff `off1 == off2 + width`.
+pub pure fn a64_pair_off_valid(off1 Int, off2 Int, width Int) (Bool, Int, Bool)
+    ensures !result.0 || (width == 4 || width == 8)
+{
+    if width == 8 {
+        if (off1 % 8) != 0 || (off2 % 8) != 0 {
+            return (false, 0, false)
+        }
+        if off2 == off1 + 8 && off1 >= -512 && off1 <= 504 {
+            return (true, off1, false)
+        }
+        if off1 == off2 + 8 && off2 >= -512 && off2 <= 504 {
+            return (true, off2, true)
+        }
+        return (false, 0, false)
+    }
+    if width == 4 {
+        if (off1 % 4) != 0 || (off2 % 4) != 0 {
+            return (false, 0, false)
+        }
+        if off2 == off1 + 4 && off1 >= -256 && off1 <= 252 {
+            return (true, off1, false)
+        }
+        if off1 == off2 + 4 && off2 >= -256 && off2 <= 252 {
+            return (true, off2, true)
+        }
+        return (false, 0, false)
+    }
+    (false, 0, false)
+}
+
+// Formally pinned ARMv8-A architectural & sequential-equivalence register guard for `ldp`:
+//   - `rt1 != rt2` (ARMv8-A CONSTRAINED UNPREDICTABLE on duplicate destination)
+//   - For GPR (`!is_fp`): `rt1 < 31`, `rt2 < 31`, `rt1 != rn`, AND `rt2 != rn`
+//     (prevents base-clobbering miscompilation in both forward and reversed offset orders!).
+pub pure fn a64_ldp_regs_sound(rt1 Int, rt2 Int, rn Int, is_fp Bool) Bool {
+    if rt1 < 0 || rt1 > 31 || rt2 < 0 || rt2 > 31 || rn < 0 || rn > 31 {
+        return false
+    }
+    if rt1 == rt2 {
+        return false
+    }
+    if !is_fp {
+        if rt1 >= 31 || rt2 >= 31 || rt1 == rn || rt2 == rn {
+            return false
+        }
+    }
+    true
+}
+
+// Formally pinned stack-pair addressing selector: prefers `[sp, #min_off]` (`base_reg = 31`, `min_off >= 0`),
+// and falls back to `[x29, #min_off - fp_sp_off]` (`base_reg = 29`) for large non-leaf frames where
+// `emit_prologue` establishes `x29 == sp + fp_sp_off` (`fp_sp_off >= 0`).
+// Returns `(valid, base_reg, min_off, swapped)`.
+pub pure fn a64_stack_pair_base_off(off1 Int, off2 Int, width Int, fp_sp_off Int) (Bool, Int, Int, Bool)
+    ensures !result.0 || ((result.1 == 31 || result.1 == 29) && (width == 4 || width == 8))
+{
+    if (width != 4 && width != 8) || off1 < 0 || off2 < 0 {
+        return (false, 31, 0, false)
+    }
+    let (ok_sp, min_sp, sw_sp) = a64_pair_off_valid(off1, off2, width)
+    if ok_sp && min_sp >= 0 {
+        return (true, 31, min_sp, sw_sp)
+    }
+    if fp_sp_off >= 0 {
+        let (ok_fp, min_fp, sw_fp) = a64_pair_off_valid(off1 - fp_sp_off, off2 - fp_sp_off, width)
+        if ok_fp {
+            return (true, 29, min_fp, sw_fp)
+        }
+    }
+    (false, 31, 0, false)
+}
+
+// Compute the exact `x29 - sp` frame offset established by `emit_prologue`, or `-1` if `x29` is not guaranteed
+// to equal `sp + (frame_size - 16)` throughout the function body (leaf, naked, Windows ARM64, or pinned x29).
+pub pure fn a64_fp_sp_off(f mir.MirFunc, p target.TargetPack, leaf Bool) Int {
+    if leaf || p.is_windows() || f.frame_size < 16 {
+        return -1
+    }
+    var pi = 0
+    while pi < len(p.abi.pinned_regs) {
+        if (p.abi.pinned_regs[pi].as(Int)) == 29 {
+            return -1
+        }
+        pi += 1
+    }
+    f.frame_size - 16
+}
+
+pure fn a64_reg_bit_raw(raw Int) Int {
+    if raw >= 0 && raw < 31 { 1 << raw } else { 0 }
+}
+
+pure fn clamp_imm7(v Int) aarch64.Imm7Signed {
+    if v < -64 { -64 } else if v > 63 { 63 } else { v }
+}
+
+pure fn emit_a64_ldp_sized(
+    inout code Bytes,
+    r1 aarch64.Reg5,
+    r2 aarch64.Reg5,
+    rn aarch64.Reg5,
+    min_off Int,
+    width Int,
+    is_fp Bool
+) {
+    let imm7 = clamp_imm7(if width == 4 { min_off / 4 } else { min_off / 8 })
+    if is_fp {
+        if width == 4 {
+            emit_u32(code, aarch64.enc_ldp_off_s(r1, r2, rn, imm7))
+        } else {
+            emit_u32(code, aarch64.enc_ldp_off_d(r1, r2, rn, imm7))
+        }
+    } else if width == 4 {
+        emit_u32(code, aarch64.enc_ldp_off_w(r1, r2, rn, imm7))
+    } else {
+        emit_u32(code, aarch64.enc_ldp_off_x(r1, r2, rn, imm7))
+    }
+}
+
+pure fn emit_a64_stp_sized(
+    inout code Bytes,
+    r1 aarch64.Reg5,
+    r2 aarch64.Reg5,
+    rn aarch64.Reg5,
+    min_off Int,
+    width Int,
+    is_fp Bool
+) {
+    let imm7 = clamp_imm7(if width == 4 { min_off / 4 } else { min_off / 8 })
+    if is_fp {
+        if width == 4 {
+            emit_u32(code, aarch64.enc_stp_off_s(r1, r2, rn, imm7))
+        } else {
+            emit_u32(code, aarch64.enc_stp_off_d(r1, r2, rn, imm7))
+        }
+    } else if width == 4 {
+        emit_u32(code, aarch64.enc_stp_off_w(r1, r2, rn, imm7))
+    } else {
+        emit_u32(code, aarch64.enc_stp_off_x(r1, r2, rn, imm7))
+    }
+}
+
+// Pair two adjacent `M_LOAD` instructions into `ldp` (64-bit x/d or 32-bit w/s).
+// Returns `(consumed_insts, allowed_gpr_mask, input_gpr_mask)`.
+pure fn try_emit_a64_ldp_peephole(
+    inout code Bytes,
+    f mir.MirFunc,
+    st Int,
+    eff_ic Int,
+    k Int,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    raw_rd Int,
+    raw_rn Int,
+    rd_fp Bool,
+    a0 Int,
+    a1 Int,
+    inout nzcv_cset_reg Int,
+    inout nzcv_cmp0_reg Int
+) (Int, Int, Int) {
+    let width = mir.mir_mem_bytes(a0)
+    if (width != 4 && width != 8)
+        || mir.mir_mem_is_volatile(a0)
+        || mir.mir_mem_is_sext(a0)
+        || raw_rn < 0 || raw_rn > 31
+        || k + 1 >= eff_ic
+    {
+        return (0, 0, 0)
+    }
+    let nxt = f.insts[st + k + 1]
+    let na0 = nxt.aux0.as(Int)
+    let raw_nrd = nxt.dst.as(Int)
+    let nxt_fp = raw_nrd >= target.FPR_REG_BASE
+    if (nxt.op.as(Int)) != target.M_LOAD
+        || nxt_fp != rd_fp
+        || (nxt.src0.as(Int)) != raw_rn
+        || mir.mir_mem_is_volatile(na0)
+        || mir.mir_mem_is_sext(na0)
+        || mir.mir_mem_bytes(na0) != width
+    {
+        return (0, 0, 0)
+    }
+    let nrd = clamp_reg5(if nxt_fp { raw_nrd - target.FPR_REG_BASE } else { raw_nrd })
+    if !a64_ldp_regs_sound(rd, nrd, rn, rd_fp) {
+        return (0, 0, 0)
+    }
+    let off2 = nxt.aux1.as(Int)
+    let (ok_off, min_off, swapped) = a64_pair_off_valid(a1, off2, width)
+    if !ok_off {
+        return (0, 0, 0)
+    }
+    let r1 = if swapped { nrd } else { rd }
+    let r2 = if swapped { rd } else { nrd }
+    emit_a64_ldp_sized(code, r1, r2, rn, min_off, width, rd_fp)
+    if !rd_fp {
+        if raw_rd == nzcv_cset_reg || raw_nrd == nzcv_cset_reg { nzcv_cset_reg = -1 }
+        if raw_rd == nzcv_cmp0_reg || raw_nrd == nzcv_cmp0_reg { nzcv_cmp0_reg = -1 }
+    }
+    let allow_m = if rd_fp { 0 } else { a64_reg_bit_raw(raw_rd) | a64_reg_bit_raw(raw_nrd) }
+    let in_m = a64_reg_bit_raw(raw_rn)
+    (2, allow_m, in_m)
+}
+
+// Pair two adjacent `M_STORE` instructions into `stp` (64-bit x/xzr/d or 32-bit w/wzr/s, + post-index writeback).
+// Returns `(consumed_insts, allowed_gpr_mask, input_gpr_mask)`.
+pure fn try_emit_a64_stp_peephole(
+    inout code Bytes,
+    f mir.MirFunc,
+    st Int,
+    eff_ic Int,
+    k Int,
+    rn aarch64.Reg5,
+    eff_rm aarch64.Reg5,
+    raw_rn Int,
+    raw_rm Int,
+    st_rm_fp Bool,
+    st_is_zero Bool,
+    width Int,
+    a1 Int,
+    zero_gpr_mask Int,
+    inout nzcv_cset_reg Int,
+    inout nzcv_cmp0_reg Int
+) (Int, Int, Int) {
+    if (width != 4 && width != 8) || raw_rn < 0 || raw_rn > 31 || k + 1 >= eff_ic {
+        return (0, 0, 0)
+    }
+    let nxt = f.insts[st + k + 1]
+    let na0 = nxt.aux0.as(Int)
+    let ns1 = nxt.src1.as(Int)
+    let nxt_z = !st_rm_fp
+        && (mir.mir_mem_is_zero(na0)
+        || (ns1 >= 0 && ns1 < 31 && ns1 != 16 && ns1 != 17 && ((zero_gpr_mask >> ns1) & 1) != 0))
+    let nxt_fp = !nxt_z && ns1 >= target.FPR_REG_BASE
+    if (nxt.op.as(Int)) != target.M_STORE
+        || nxt_fp != st_rm_fp
+        || (nxt.src0.as(Int)) != raw_rn
+        || mir.mir_mem_is_volatile(na0)
+        || mir.mir_mem_bytes(na0) != width
+    {
+        return (0, 0, 0)
+    }
+    let nrm = if nxt_z {
+        31
+    } else {
+        clamp_reg5(if nxt_fp { ns1 - target.FPR_REG_BASE } else { ns1 })
+    }
+    let off2 = nxt.aux1.as(Int)
+    let (ok_off, min_off, swapped) = a64_pair_off_valid(a1, off2, width)
+    if !ok_off {
+        return (0, 0, 0)
+    }
+    let p_r1 = if swapped { nrm } else { eff_rm }
+    let p_r2 = if swapped { eff_rm } else { nrm }
+    var in_m = a64_reg_bit_raw(raw_rn)
+    if !st_rm_fp && !st_is_zero { in_m = in_m | a64_reg_bit_raw(raw_rm) }
+    if !nxt_fp && !nxt_z { in_m = in_m | a64_reg_bit_raw(ns1) }
+    if width == 8 && !st_rm_fp && min_off == 0 && k + 2 < eff_ic && rn != p_r1 && rn != p_r2 {
+        let trd = f.insts[st + k + 2]
+        if (trd.op.as(Int)) == target.M_ADD_IMM
+            && (trd.dst.as(Int)) == raw_rn
+            && (trd.src0.as(Int)) == raw_rn
+            && (trd.aux1.as(Int)) != 32
+        {
+            let stride = trd.aux0.as(Int)
+            if stride != 0 && stride >= -512 && stride <= 504 && (stride % 8) == 0 {
+                emit_u32(code, aarch64.enc_stp_post_x(p_r1, p_r2, rn, clamp_imm7(stride / 8)))
+                if raw_rn == nzcv_cset_reg { nzcv_cset_reg = -1 }
+                if raw_rn == nzcv_cmp0_reg { nzcv_cmp0_reg = -1 }
+                return (3, a64_reg_bit_raw(raw_rn), in_m)
+            }
+        }
+    }
+    emit_a64_stp_sized(code, p_r1, p_r2, rn, min_off, width, st_rm_fp)
+    (2, 0, in_m)
+}
+
+// Pair consecutive scratch `M_SLOT_ADDR` + `M_LOAD` / `M_STORE` patterns directly into `ldp`/`stp [sp, #min_off]`:
+//   - 4-inst: `M_SLOT_ADDR s1; M_LOAD/M_STORE [s1+d1]; M_SLOT_ADDR s2; M_LOAD/M_STORE [s2+d2]`
+//   - 5-inst: `M_SLOT_ADDR s1; M_STORE [s1+d1], v1; M_MOV_IMM z, #0; M_SLOT_ADDR s2; M_STORE [s2+d2], z`
+//   - 3-inst: `M_SLOT_ADDR s1; M_LOAD/M_STORE [s1+d1]; M_LOAD/M_STORE [s1+d2]`
+// Returns `(consumed_insts, elided_scratch_mask, allowed_gpr_mask, input_gpr_mask)`.
+pure fn try_emit_a64_slot_pair_peephole(
+    inout code Bytes,
+    f mir.MirFunc,
+    st Int,
+    ic Int,
+    eff_ic Int,
+    k Int,
+    local_base Int,
+    fp_sp_off Int,
+    zero_gpr_mask Int,
+    inout nzcv_cset_reg Int,
+    inout nzcv_cmp0_reg Int
+) (Int, Int, Int, Int) {
+    if k + 2 >= eff_ic {
+        return (0, 0, 0, 0)
+    }
+    let m0 = f.insts[st + k]
+    let s1 = m0.dst.as(Int)
+    if (m0.op.as(Int)) != target.M_SLOT_ADDR || (s1 != 16 && s1 != 17) {
+        return (0, 0, 0, 0)
+    }
+    let base1 = local_base + (m0.aux0.as(Int))
+    let m1 = f.insts[st + k + 1]
+    let op1 = m1.op.as(Int)
+    let a0_1 = m1.aux0.as(Int)
+    if (op1 != target.M_LOAD && op1 != target.M_STORE) || (m1.src0.as(Int)) != s1 || mir.mir_mem_is_volatile(a0_1) {
+        return (0, 0, 0, 0)
+    }
+    let w1 = mir.mir_mem_bytes(a0_1)
+    if w1 != 4 && w1 != 8 {
+        return (0, 0, 0, 0)
+    }
+    let sp_off1 = base1 + (m1.aux1.as(Int))
+    if sp_off1 < 0 {
+        return (0, 0, 0, 0)
+    }
+
+    if op1 == target.M_LOAD {
+        if mir.mir_mem_is_sext(a0_1) {
+            return (0, 0, 0, 0)
+        }
+        let r1_raw = m1.dst.as(Int)
+        let r1_fp = r1_raw >= target.FPR_REG_BASE
+        if !r1_fp && (r1_raw < 0 || r1_raw >= 31 || r1_raw == 16 || r1_raw == 17) {
+            return (0, 0, 0, 0)
+        }
+        let r1 = clamp_reg5(if r1_fp { r1_raw - target.FPR_REG_BASE } else { r1_raw })
+
+        // Case L4: `M_SLOT_ADDR s1; M_LOAD r1, [s1+d1]; M_SLOT_ADDR s2; M_LOAD r2, [s2+d2]`
+        if k + 3 < eff_ic {
+            let m2 = f.insts[st + k + 2]
+            let m3 = f.insts[st + k + 3]
+            let s2 = m2.dst.as(Int)
+            let a0_3 = m3.aux0.as(Int)
+            if (m2.op.as(Int)) == target.M_SLOT_ADDR
+                && (s2 == 16 || s2 == 17)
+                && (m3.op.as(Int)) == target.M_LOAD
+                && (m3.src0.as(Int)) == s2
+                && !mir.mir_mem_is_volatile(a0_3)
+                && !mir.mir_mem_is_sext(a0_3)
+                && mir.mir_mem_bytes(a0_3) == w1
+            {
+                let r2_raw = m3.dst.as(Int)
+                let r2_fp = r2_raw >= target.FPR_REG_BASE
+                if r2_fp == r1_fp && (r2_fp || (r2_raw >= 0 && r2_raw < 31 && r2_raw != 16 && r2_raw != 17)) {
+                    let r2 = clamp_reg5(if r2_fp { r2_raw - target.FPR_REG_BASE } else { r2_raw })
+                    let sp_off2 = local_base + (m2.aux0.as(Int)) + (m3.aux1.as(Int))
+                    let (ok_off, base_r, min_off, swapped) = a64_stack_pair_base_off(sp_off1, sp_off2, w1, fp_sp_off)
+                    if ok_off && a64_ldp_regs_sound(r1, r2, base_r, r1_fp)
+                        && codegen.a64_scratch_dead_after(f, st, ic, k + 3, s2)
+                        && (s1 == s2 || codegen.a64_scratch_dead_after(f, st, ic, k + 3, s1))
+                    {
+                        let lo_r = if swapped { r2 } else { r1 }
+                        let hi_r = if swapped { r1 } else { r2 }
+                        emit_a64_ldp_sized(code, lo_r, hi_r, clamp_reg5(base_r), min_off, w1, r1_fp)
+                        if !r1_fp {
+                            if r1_raw == nzcv_cset_reg || r2_raw == nzcv_cset_reg { nzcv_cset_reg = -1 }
+                            if r1_raw == nzcv_cmp0_reg || r2_raw == nzcv_cmp0_reg { nzcv_cmp0_reg = -1 }
+                        }
+                        let allow_m = if r1_fp { 0 } else { a64_reg_bit_raw(r1_raw) | a64_reg_bit_raw(r2_raw) }
+                        return (4, (1 << s1) | (1 << s2), allow_m, a64_reg_bit_raw(base_r))
+                    }
+                }
+            }
+        }
+        // Case L3: `M_SLOT_ADDR s1; M_LOAD r1, [s1+d1]; M_LOAD r2, [s1+d2]`
+        let m2 = f.insts[st + k + 2]
+        let a0_2 = m2.aux0.as(Int)
+        if (m2.op.as(Int)) == target.M_LOAD
+            && (m2.src0.as(Int)) == s1
+            && !mir.mir_mem_is_volatile(a0_2)
+            && !mir.mir_mem_is_sext(a0_2)
+            && mir.mir_mem_bytes(a0_2) == w1
+        {
+            let r2_raw = m2.dst.as(Int)
+            let r2_fp = r2_raw >= target.FPR_REG_BASE
+            if r2_fp == r1_fp && (r2_fp || (r2_raw >= 0 && r2_raw < 31 && r2_raw != 16 && r2_raw != 17)) {
+                let r2 = clamp_reg5(if r2_fp { r2_raw - target.FPR_REG_BASE } else { r2_raw })
+                let sp_off2 = base1 + (m2.aux1.as(Int))
+                let (ok_off, base_r, min_off, swapped) = a64_stack_pair_base_off(sp_off1, sp_off2, w1, fp_sp_off)
+                if ok_off && a64_ldp_regs_sound(r1, r2, base_r, r1_fp)
+                    && codegen.a64_scratch_dead_after(f, st, ic, k + 2, s1)
+                {
+                    let lo_r = if swapped { r2 } else { r1 }
+                    let hi_r = if swapped { r1 } else { r2 }
+                    emit_a64_ldp_sized(code, lo_r, hi_r, clamp_reg5(base_r), min_off, w1, r1_fp)
+                    if !r1_fp {
+                        if r1_raw == nzcv_cset_reg || r2_raw == nzcv_cset_reg { nzcv_cset_reg = -1 }
+                        if r1_raw == nzcv_cmp0_reg || r2_raw == nzcv_cmp0_reg { nzcv_cmp0_reg = -1 }
+                    }
+                    let allow_m = if r1_fp { 0 } else { a64_reg_bit_raw(r1_raw) | a64_reg_bit_raw(r2_raw) }
+                    return (3, 1 << s1, allow_m, a64_reg_bit_raw(base_r))
+                }
+            }
+        }
+        return (0, 0, 0, 0)
+    }
+
+    // `op1 == target.M_STORE`
+    let v1_raw = m1.src1.as(Int)
+    if v1_raw == s1 {
+        return (0, 0, 0, 0)
+    }
+    let v1_z = mir.mir_mem_is_zero(a0_1)
+        || (v1_raw >= 0 && v1_raw < 31 && v1_raw != 16 && v1_raw != 17 && ((zero_gpr_mask >> v1_raw) & 1) != 0)
+    let v1_fp = !v1_z && v1_raw >= target.FPR_REG_BASE
+    let v1 = if v1_z { 31 } else { clamp_reg5(if v1_fp { v1_raw - target.FPR_REG_BASE } else { v1_raw }) }
+
+    // Case S4: `M_SLOT_ADDR s1; M_STORE [s1+d1], v1; M_SLOT_ADDR s2; M_STORE [s2+d2], v2`
+    if k + 3 < eff_ic {
+        let m2 = f.insts[st + k + 2]
+        let m3 = f.insts[st + k + 3]
+        let s2 = m2.dst.as(Int)
+        let a0_3 = m3.aux0.as(Int)
+        let v2_raw = m3.src1.as(Int)
+        if (m2.op.as(Int)) == target.M_SLOT_ADDR
+            && (s2 == 16 || s2 == 17)
+            && (m3.op.as(Int)) == target.M_STORE
+            && (m3.src0.as(Int)) == s2
+            && v2_raw != s2
+            && v2_raw != s1
+            && !mir.mir_mem_is_volatile(a0_3)
+            && mir.mir_mem_bytes(a0_3) == w1
+        {
+            let v2_z = !v1_fp
+                && (mir.mir_mem_is_zero(a0_3)
+                || (v2_raw >= 0 && v2_raw < 31 && v2_raw != 16 && v2_raw != 17 && ((zero_gpr_mask >> v2_raw) & 1) != 0))
+            let v2_fp = !v2_z && v2_raw >= target.FPR_REG_BASE
+            if v2_fp == v1_fp {
+                let v2 = if v2_z { 31 } else { clamp_reg5(if v2_fp { v2_raw - target.FPR_REG_BASE } else { v2_raw }) }
+                let sp_off2 = local_base + (m2.aux0.as(Int)) + (m3.aux1.as(Int))
+                let (ok_off, base_r, min_off, swapped) = a64_stack_pair_base_off(sp_off1, sp_off2, w1, fp_sp_off)
+                if ok_off
+                    && codegen.a64_scratch_dead_after(f, st, ic, k + 3, s2)
+                    && (s1 == s2 || codegen.a64_scratch_dead_after(f, st, ic, k + 3, s1))
+                {
+                    let lo_r = if swapped { v2 } else { v1 }
+                    let hi_r = if swapped { v1 } else { v2 }
+                    emit_a64_stp_sized(code, lo_r, hi_r, clamp_reg5(base_r), min_off, w1, v1_fp)
+                    var in_m = a64_reg_bit_raw(base_r)
+                    if !v1_fp && !v1_z { in_m = in_m | a64_reg_bit_raw(v1_raw) }
+                    if !v2_fp && !v2_z { in_m = in_m | a64_reg_bit_raw(v2_raw) }
+                    return (4, (1 << s1) | (1 << s2), 0, in_m)
+                }
+            }
+        }
+    }
+
+    // Case S5z: `M_SLOT_ADDR s1; M_STORE [s1+d1], v1; M_MOV_IMM z, #0; M_SLOT_ADDR s2; M_STORE [s2+d2], z`
+    if !v1_fp && k + 4 < eff_ic {
+        let m2 = f.insts[st + k + 2]
+        let m3 = f.insts[st + k + 3]
+        let m4 = f.insts[st + k + 4]
+        let z_reg = m2.dst.as(Int)
+        let s2 = m3.dst.as(Int)
+        let a0_4 = m4.aux0.as(Int)
+        if (m2.op.as(Int)) == target.M_MOV_IMM
+            && (z_reg == 16 || z_reg == 17)
+            && (m2.aux0.as(Int)) >= 0 && (m2.aux0.as(Int)) < len(f.imms) && f.imms[m2.aux0.as(Int)] == 0
+            && (m3.op.as(Int)) == target.M_SLOT_ADDR
+            && (s2 == 16 || s2 == 17)
+            && s2 != z_reg
+            && (m4.op.as(Int)) == target.M_STORE
+            && (m4.src0.as(Int)) == s2
+            && (m4.src1.as(Int)) == z_reg
+            && !mir.mir_mem_is_volatile(a0_4)
+            && mir.mir_mem_bytes(a0_4) == w1
+        {
+            let sp_off2 = local_base + (m3.aux0.as(Int)) + (m4.aux1.as(Int))
+            let (ok_off, base_r, min_off, swapped) = a64_stack_pair_base_off(sp_off1, sp_off2, w1, fp_sp_off)
+            if ok_off
+                && codegen.a64_scratch_dead_after(f, st, ic, k + 4, s2)
+                && codegen.a64_scratch_dead_after(f, st, ic, k + 4, z_reg)
+                && (s1 == s2 || s1 == z_reg || codegen.a64_scratch_dead_after(f, st, ic, k + 4, s1))
+            {
+                let lo_r = if swapped { 31 } else { v1 }
+                let hi_r = if swapped { v1 } else { 31 }
+                emit_a64_stp_sized(code, lo_r, hi_r, clamp_reg5(base_r), min_off, w1, false)
+                let in_m = a64_reg_bit_raw(base_r) | (if !v1_z { a64_reg_bit_raw(v1_raw) } else { 0 })
+                return (5, (1 << s1) | (1 << s2) | (1 << z_reg), 0, in_m)
+            }
+        }
+    }
+
+    // Case S3: `M_SLOT_ADDR s1; M_STORE [s1+d1], v1; M_STORE [s1+d2], v2`
+    let m2 = f.insts[st + k + 2]
+    let a0_2 = m2.aux0.as(Int)
+    let v2_raw = m2.src1.as(Int)
+    if (m2.op.as(Int)) == target.M_STORE
+        && (m2.src0.as(Int)) == s1
+        && v2_raw != s1
+        && !mir.mir_mem_is_volatile(a0_2)
+        && mir.mir_mem_bytes(a0_2) == w1
+    {
+        let v2_z = !v1_fp
+            && (mir.mir_mem_is_zero(a0_2)
+            || (v2_raw >= 0 && v2_raw < 31 && v2_raw != 16 && v2_raw != 17 && ((zero_gpr_mask >> v2_raw) & 1) != 0))
+        let v2_fp = !v2_z && v2_raw >= target.FPR_REG_BASE
+        if v2_fp == v1_fp {
+            let v2 = if v2_z { 31 } else { clamp_reg5(if v2_fp { v2_raw - target.FPR_REG_BASE } else { v2_raw }) }
+            let sp_off2 = base1 + (m2.aux1.as(Int))
+            let (ok_off, base_r, min_off, swapped) = a64_stack_pair_base_off(sp_off1, sp_off2, w1, fp_sp_off)
+            if ok_off && codegen.a64_scratch_dead_after(f, st, ic, k + 2, s1) {
+                let lo_r = if swapped { v2 } else { v1 }
+                let hi_r = if swapped { v1 } else { v2 }
+                emit_a64_stp_sized(code, lo_r, hi_r, clamp_reg5(base_r), min_off, w1, v1_fp)
+                var in_m = a64_reg_bit_raw(base_r)
+                if !v1_fp && !v1_z { in_m = in_m | a64_reg_bit_raw(v1_raw) }
+                if !v2_fp && !v2_z { in_m = in_m | a64_reg_bit_raw(v2_raw) }
+                return (3, 1 << s1, 0, in_m)
+            }
+        }
+    }
+
+    (0, 0, 0, 0)
+}
+
+// Pair two adjacent 8-byte `M_SPILL` instructions into `stp [sp|x29, #min_off]`.
+// Returns `(paired, in_gpr_mask, slot2, raw_rn2)`.
+pure fn try_emit_a64_spill_pair(
+    inout code Bytes,
+    f mir.MirFunc,
+    st Int,
+    eff_ic Int,
+    k Int,
+    spill_base Int,
+    fp_sp_off Int,
+    slot1 Int,
+    off1 Int,
+    rn1 aarch64.Reg5,
+    raw_rn1 Int,
+    rn1_fp Bool,
+    spill1_zv Bool,
+    zero_gpr_mask Int
+) (Bool, Int, Int, Int) {
+    if k + 1 >= eff_ic || f.spill_size(slot1, 8) != 8 || off1 < 0 {
+        return (false, 0, -1, -1)
+    }
+    let nxt = f.insts[st + k + 1]
+    if (nxt.op.as(Int)) != target.M_SPILL {
+        return (false, 0, -1, -1)
+    }
+    let slot2 = nxt.aux0.as(Int)
+    if f.spill_size(slot2, 8) != 8 {
+        return (false, 0, -1, -1)
+    }
+    let off2 = spill_base + f.spill_offset(slot2, 8)
+    if off2 < 0 {
+        return (false, 0, -1, -1)
+    }
+    let raw_rn2 = nxt.src0.as(Int)
+    let rn2_fp = raw_rn2 >= target.FPR_REG_BASE
+    if rn2_fp != rn1_fp {
+        return (false, 0, -1, -1)
+    }
+    let (ok_off, base_r, min_off, swapped) = a64_stack_pair_base_off(off1, off2, 8, fp_sp_off)
+    if !ok_off {
+        return (false, 0, -1, -1)
+    }
+    let spill2_zv = !rn2_fp && raw_rn2 >= 0 && raw_rn2 < 31 && raw_rn2 != 16 && raw_rn2 != 17
+        && ((zero_gpr_mask >> raw_rn2) & 1) != 0
+    let r1 = if !rn1_fp && spill1_zv { 31 } else { rn1 }
+    let r2 = if !rn2_fp && spill2_zv {
+        31
+    } else {
+        clamp_reg5(if rn2_fp { raw_rn2 - target.FPR_REG_BASE } else { raw_rn2 })
+    }
+    let lo_r = if swapped { r2 } else { r1 }
+    let hi_r = if swapped { r1 } else { r2 }
+    emit_a64_stp_sized(code, lo_r, hi_r, clamp_reg5(base_r), min_off, 8, rn1_fp)
+    var in_m = a64_reg_bit_raw(base_r)
+    if !rn1_fp && !spill1_zv { in_m = in_m | a64_reg_bit_raw(raw_rn1) }
+    if !rn2_fp && !spill2_zv { in_m = in_m | a64_reg_bit_raw(raw_rn2) }
+    (true, in_m, slot2, raw_rn2)
+}
+
+// Pair two adjacent 8-byte `M_RELOAD` instructions into `ldp [sp|x29, #min_off]`
+// (skipped whenever either slot already hits `spill_cache`!).
+// Returns `(paired, allow_gpr_mask, in_gpr_mask, slot2, raw_rd2)`.
+pure fn try_emit_a64_reload_pair(
+    inout code Bytes,
+    f mir.MirFunc,
+    st Int,
+    eff_ic Int,
+    k Int,
+    spill_base Int,
+    fp_sp_off Int,
+    slot1 Int,
+    off1 Int,
+    rd1 aarch64.Reg5,
+    raw_rd1 Int,
+    rd1_fp Bool,
+    spill_cache A64SpillCache,
+    inout nzcv_cset_reg Int,
+    inout nzcv_cmp0_reg Int
+) (Bool, Int, Int, Int, Int) {
+    if k + 1 >= eff_ic || f.spill_size(slot1, 8) != 8 || off1 < 0 {
+        return (false, 0, 0, -1, -1)
+    }
+    let nxt = f.insts[st + k + 1]
+    if (nxt.op.as(Int)) != target.M_RELOAD {
+        return (false, 0, 0, -1, -1)
+    }
+    let slot2 = nxt.aux0.as(Int)
+    if f.spill_size(slot2, 8) != 8 {
+        return (false, 0, 0, -1, -1)
+    }
+    let off2 = spill_base + f.spill_offset(slot2, 8)
+    if off2 < 0 {
+        return (false, 0, 0, -1, -1)
+    }
+    let raw_rd2 = nxt.dst.as(Int)
+    let rd2_fp = raw_rd2 >= target.FPR_REG_BASE
+    if rd2_fp != rd1_fp {
+        return (false, 0, 0, -1, -1)
+    }
+    if !rd1_fp {
+        if raw_rd1 >= 0 && raw_rd1 <= 28 && spill_cache.find_pref(slot1, raw_rd1) >= 0 {
+            return (false, 0, 0, -1, -1)
+        }
+        if raw_rd2 >= 0 && raw_rd2 <= 28 && spill_cache.find_pref(slot2, raw_rd2) >= 0 {
+            return (false, 0, 0, -1, -1)
+        }
+    }
+    let (ok_off, base_r, min_off, swapped) = a64_stack_pair_base_off(off1, off2, 8, fp_sp_off)
+    if !ok_off {
+        return (false, 0, 0, -1, -1)
+    }
+    let rd2 = clamp_reg5(if rd2_fp { raw_rd2 - target.FPR_REG_BASE } else { raw_rd2 })
+    if !a64_ldp_regs_sound(rd1, rd2, base_r, rd1_fp) {
+        return (false, 0, 0, -1, -1)
+    }
+    let lo_r = if swapped { rd2 } else { rd1 }
+    let hi_r = if swapped { rd1 } else { rd2 }
+    emit_a64_ldp_sized(code, lo_r, hi_r, clamp_reg5(base_r), min_off, 8, rd1_fp)
+    if !rd1_fp {
+        if raw_rd1 == nzcv_cset_reg || raw_rd2 == nzcv_cset_reg { nzcv_cset_reg = -1 }
+        if raw_rd1 == nzcv_cmp0_reg || raw_rd2 == nzcv_cmp0_reg { nzcv_cmp0_reg = -1 }
+    }
+    let allow_m = if rd1_fp { 0 } else { a64_reg_bit_raw(raw_rd1) | a64_reg_bit_raw(raw_rd2) }
+    (true, allow_m, a64_reg_bit_raw(base_r), slot2, raw_rd2)
+}

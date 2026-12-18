@@ -1,0 +1,605 @@
+// backend/codegen/peephole_addr.taut — Wave 2 Pre-RA Stack-Slot Base+Offset Folding,
+// Memory-Displacement Folding & Call-Free Intra-Block Address CSE.
+//
+// Strictly single-def SSA + dominance-verified (`mir_vreg_dom_ok`):
+//   1. Folds wrapping pointer-width `M_ADD_IMM`/`M_SUB_IMM` and `M_ADD`/`M_SUB` with constant
+//      operand over dominating `M_SLOT_ADDR(off)` into `M_SLOT_ADDR(off + delta)` (fixpoint),
+//      enabling zero-instruction `[sp, #imm]` folding and zero-spill RA rematerialization.
+//   2. Folds chained pointer-width `M_ADD_IMM`/`M_SUB_IMM` and folds single-def `M_ADD_IMM`/`M_SUB_IMM`
+//      into non-volatile `M_LOAD`/`M_STORE` `[base + new_disp]` whenever target-legal.
+//   3. Eliminates duplicate pure address computations (`M_ADD`, `M_ADD_SHL`, `M_ADD_IMM`,
+//      `M_SUB_IMM`, `M_SHL_IMM`) within call-free intra-block segments without extending live ranges
+//      across calls.
+
+import target
+import backend.mir
+
+// Formally pinned predicate: returns combined stack-slot offset iff non-negative and within
+// the function's local stack frame (`[0, max_local]` and `<= 1 MiB`), else `-1` (fail closed).
+pub pure fn mir_slot_add_fold_offset(slot_off Int, delta Int, max_local Int) Int
+    ensures result == -1 || (result >= 0 && result <= max_local && result <= 1048576)
+{
+    if slot_off < 0 || max_local < 0 {
+        return -1
+    }
+    if delta < -1048576 || delta > 1048576 {
+        return -1
+    }
+    let combined = slot_off + delta
+    if combined >= 0 && combined <= max_local && combined <= 1048576 {
+        combined
+    } else {
+        -1
+    }
+}
+
+// Target-exact memory displacement legality predicate for `M_LOAD` / `M_STORE` folding.
+pub pure fn mir_mem_disp_legal(arch Int, disp Int, nbytes Int) Bool {
+    if nbytes <= 0 {
+        return false
+    }
+    if arch == target.ARCH_AARCH64 {
+        if disp >= -256 && disp <= 255 {
+            return true
+        }
+        return disp >= 0 && (disp % nbytes) == 0 && (disp / nbytes) <= 4095
+    }
+    if arch == target.ARCH_X86_64 {
+        return disp >= -1048576 && disp <= 1048576
+    }
+    if arch == target.ARCH_RISCV64 || arch == target.ARCH_RISCV32 {
+        return disp >= -2048 && disp <= 2047
+    }
+    false
+}
+
+pure fn mir_add_base_valid_at(
+    mf mir.MirFunc,
+    idom List[Int32],
+    def_blk List[Int32],
+    def_pos List[Int32],
+    add_base List[Int32],
+    add_base_dom_ok List[Bool],
+    v Int,
+    b Int,
+    k Int
+) Bool {
+    if !mir_vreg_dom_ok(idom, def_blk, def_pos, v, b, k) {
+        return false
+    }
+    if add_base_dom_ok[v] {
+        return true
+    }
+    if (def_blk[v].as(Int)) != b {
+        return false
+    }
+    let dpos = def_pos[v].as(Int)
+    if dpos < 0 || k <= dpos || k - dpos > 64 {
+        return false
+    }
+    let base_v = add_base[v].as(Int)
+    let st = mf.blocks[b].inst_start.as(Int)
+    var j = dpos + 1
+    while j < k {
+        let mj = mf.insts[st + j]
+        let mop = mj.op.as(Int)
+        if (mj.dst.as(Int)) == base_v
+            && (mir.mir_has_dst(mop) || mop == target.M_CALL || mop == target.M_CALL_INDIRECT || mop == target.M_INVOKE)
+        {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+pure fn fold_slot_and_mem_addrs_pre_ra(
+    inout mf mir.MirFunc,
+    p target.TargetPack,
+    defs_in List[Int32]
+) Bool {
+    let nv = mf.vreg_count
+    let nb = len(mf.blocks)
+    let ni = len(mf.insts)
+    if nv <= 0 || nb == 0 || ni == 0 {
+        return false
+    }
+    let arch = p.arch_id.as(Int)
+    let ptr_bw = (p.caps.ptr_bytes.as(Int)) * 8
+    if ptr_bw != 32 && ptr_bw != 64 {
+        return false
+    }
+
+    var has_cand = false
+    var ci = 0
+    while ci < ni {
+        let cop = mf.insts[ci].op.as(Int)
+        if cop == target.M_SLOT_ADDR
+            || cop == target.M_ADD_IMM
+            || cop == target.M_SUB_IMM
+            || cop == target.M_ADD
+            || cop == target.M_SUB
+            || cop == target.M_ADD_SHL
+            || cop == target.M_SHL_IMM
+        {
+            has_cand = true
+            break
+        }
+        ci += 1
+    }
+    if !has_cand {
+        return false
+    }
+
+    var def_blk = List.filled(nv, -1i32)
+    var def_pos = List.filled(nv, -1i32)
+    var slot_off = List.filled(nv, -1i32)
+    var imm_ok = List.filled(nv, false)
+    var imm_val = List.filled(nv, 0)
+    var has_slot = false
+    var has_add_imm = false
+
+    var b = 0
+    while b < nb {
+        let st = mf.blocks[b].inst_start.as(Int)
+        let ic = mf.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let ins = mf.insts[st + k]
+            let op = ins.op.as(Int)
+            let d = ins.dst.as(Int)
+            if d >= 0 && d < nv && (defs_in[d].as(Int)) == 1
+                && (mir.mir_has_dst(op) || op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_INVOKE)
+            {
+                def_blk[d] = b.as!(Int32)
+                def_pos[d] = k.as!(Int32)
+                if op == target.M_SLOT_ADDR && (ins.aux0.as(Int)) >= 0
+                    && mf.get_vreg_class(d) == target.REG_CLASS_GPR
+                {
+                    slot_off[d] = ins.aux0
+                    has_slot = true
+                } else if op == target.M_MOV_IMM
+                    && mf.get_vreg_class(d) == target.REG_CLASS_GPR
+                    && ((ins.aux1.as(Int)) & 255) == ptr_bw
+                {
+                    let ii = ins.aux0.as(Int)
+                    if ii >= 0 && ii < len(mf.imms) {
+                        imm_ok[d] = true
+                        imm_val[d] = mf.imms[ii]
+                    }
+                } else if (op == target.M_ADD_IMM || op == target.M_SUB_IMM) && (ins.aux1.as(Int)) == ptr_bw {
+                    has_add_imm = true
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    let idom = mf.compute_idom()
+    var changed = false
+
+    // Phase 1: Fixpoint stack-slot base+offset folding (`M_ADD_IMM`/`M_SUB_IMM`/`M_ADD`/`M_SUB` -> `M_SLOT_ADDR`)
+    if has_slot {
+        let max_local = mf.local_stack_bytes
+        var round = 0
+        var r_changed = true
+        while r_changed && round < 4 {
+            r_changed = false
+            round += 1
+            b = 0
+            while b < nb {
+                let st = mf.blocks[b].inst_start.as(Int)
+                let ic = mf.blocks[b].inst_count.as(Int)
+                var k = 0
+                while k < ic {
+                    let idx = st + k
+                    let ins = mf.insts[idx]
+                    let op = ins.op.as(Int)
+                    let d = ins.dst.as(Int)
+                    if (op == target.M_ADD_IMM || op == target.M_SUB_IMM)
+                        && (ins.aux1.as(Int)) == ptr_bw
+                        && d >= 0 && d < nv && mf.get_vreg_class(d) == target.REG_CLASS_GPR
+                    {
+                        let s0 = ins.src0.as(Int)
+                        if s0 >= 0 && s0 < nv && (slot_off[s0].as(Int)) >= 0
+                            && mir_vreg_dom_ok(idom, def_blk, def_pos, s0, b, k)
+                        {
+                            let delta = if op == target.M_ADD_IMM { ins.aux0.as(Int) } else { 0 - (ins.aux0.as(Int)) }
+                            let new_off = mir_slot_add_fold_offset(slot_off[s0].as(Int), delta, max_local)
+                            if new_off >= 0 {
+                                mf.insts[idx] = mir.MirInst.new(target.M_SLOT_ADDR, d, -1, -1, new_off, 0)
+                                if (defs_in[d].as(Int)) == 1 {
+                                    slot_off[d] = new_off.as!(Int32)
+                                }
+                                r_changed = true
+                                changed = true
+                            }
+                        }
+                    } else if (op == target.M_ADD || op == target.M_SUB)
+                        && (ins.aux0.as(Int)) == ptr_bw
+                        && d >= 0 && d < nv && mf.get_vreg_class(d) == target.REG_CLASS_GPR
+                    {
+                        let s0 = ins.src0.as(Int)
+                        let s1 = ins.src1.as(Int)
+                        var new_off = -1
+                        if s0 >= 0 && s0 < nv && s1 >= 0 && s1 < nv {
+                            if (slot_off[s0].as(Int)) >= 0 && imm_ok[s1]
+                                && mir_vreg_dom_ok(idom, def_blk, def_pos, s0, b, k)
+                                && mir_vreg_dom_ok(idom, def_blk, def_pos, s1, b, k)
+                            {
+                                let dv = if op == target.M_ADD { imm_val[s1] } else { 0 - imm_val[s1] }
+                                new_off = mir_slot_add_fold_offset(slot_off[s0].as(Int), dv, max_local)
+                            } else if op == target.M_ADD && (slot_off[s1].as(Int)) >= 0 && imm_ok[s0]
+                                && mir_vreg_dom_ok(idom, def_blk, def_pos, s1, b, k)
+                                && mir_vreg_dom_ok(idom, def_blk, def_pos, s0, b, k)
+                            {
+                                new_off = mir_slot_add_fold_offset(slot_off[s1].as(Int), imm_val[s0], max_local)
+                            }
+                        }
+                        if new_off >= 0 {
+                            mf.insts[idx] = mir.MirInst.new(target.M_SLOT_ADDR, d, -1, -1, new_off, 0)
+                            if (defs_in[d].as(Int)) == 1 {
+                                slot_off[d] = new_off.as!(Int32)
+                            }
+                            r_changed = true
+                            changed = true
+                        }
+                    }
+                    k += 1
+                }
+                b += 1
+            }
+        }
+    }
+
+    // Phase 2: Chained `M_ADD_IMM`/`M_SUB_IMM` folding & `M_ADD_IMM`/`M_SUB_IMM` -> `M_LOAD`/`M_STORE` disp folding
+    if has_add_imm {
+        var add_base = List.filled(nv, -1i32)
+        var add_delta = List.filled(nv, 0)
+        var add_base_dom_ok = List.filled(nv, false)
+        var any_add = false
+        b = 0
+        while b < nb {
+            let st = mf.blocks[b].inst_start.as(Int)
+            let ic = mf.blocks[b].inst_count.as(Int)
+            var k = 0
+            while k < ic {
+                let ins = mf.insts[st + k]
+                let op = ins.op.as(Int)
+                let d = ins.dst.as(Int)
+                let s0 = ins.src0.as(Int)
+                if (op == target.M_ADD_IMM || op == target.M_SUB_IMM)
+                    && (ins.aux1.as(Int)) == ptr_bw
+                    && d >= 0 && d < nv && s0 >= 0 && s0 < nv && d != s0
+                    && (defs_in[d].as(Int)) == 1
+                    && (slot_off[d].as(Int)) < 0
+                    && mf.get_vreg_class(d) == target.REG_CLASS_GPR
+                    && mf.get_vreg_class(s0) == target.REG_CLASS_GPR
+                {
+                    let delta = if op == target.M_ADD_IMM { ins.aux0.as(Int) } else { 0 - (ins.aux0.as(Int)) }
+                    add_base[d] = s0.as!(Int32)
+                    add_delta[d] = delta
+                    add_base_dom_ok[d] = (defs_in[s0].as(Int)) == 1
+                        && mir_vreg_dom_ok(idom, def_blk, def_pos, s0, b, k)
+                    any_add = true
+                }
+                k += 1
+            }
+            b += 1
+        }
+        if any_add {
+            b = 0
+            while b < nb {
+                let st = mf.blocks[b].inst_start.as(Int)
+                let ic = mf.blocks[b].inst_count.as(Int)
+                var k = 0
+                while k < ic {
+                    let idx = st + k
+                    let ins = mf.insts[idx]
+                    let op = ins.op.as(Int)
+                    if (op == target.M_ADD_IMM || op == target.M_SUB_IMM) && (ins.aux1.as(Int)) == ptr_bw {
+                        let d = ins.dst.as(Int)
+                        let s0 = ins.src0.as(Int)
+                        if s0 >= 0 && s0 < nv && (add_base[s0].as(Int)) >= 0
+                            && mir_add_base_valid_at(mf, idom, def_blk, def_pos, add_base, add_base_dom_ok, s0, b, k)
+                        {
+                            let b0 = add_base[s0].as(Int)
+                            let delta = if op == target.M_ADD_IMM { ins.aux0.as(Int) } else { 0 - (ins.aux0.as(Int)) }
+                            let comb = add_delta[s0] + delta
+                            if comb == 0 && d >= 0 && d < nv && mf.get_vreg_class(d) == mf.get_vreg_class(b0)
+                                && d < len(mf.vreg_bytes) && b0 < len(mf.vreg_bytes)
+                                && (mf.vreg_bytes[d].as(Int)) == (mf.vreg_bytes[b0].as(Int))
+                            {
+                                mf.insts[idx] = mir.MirInst.new(target.M_COPY, d, b0, -1, 0, 0)
+                                if (defs_in[d].as(Int)) == 1 {
+                                    add_base[d] = -1i32
+                                }
+                                changed = true
+                            } else if comb >= -2047 && comb <= 2047 && comb != 0 {
+                                let new_op = if comb > 0 { target.M_ADD_IMM } else { target.M_SUB_IMM }
+                                let new_k = if comb > 0 { comb } else { 0 - comb }
+                                mf.insts[idx] = mir.MirInst.new(new_op, d, b0, -1, new_k, ptr_bw)
+                                if d >= 0 && d < nv && (defs_in[d].as(Int)) == 1 {
+                                    add_base[d] = b0.as!(Int32)
+                                    add_delta[d] = comb
+                                    add_base_dom_ok[d] = add_base_dom_ok[s0]
+                                }
+                                changed = true
+                            }
+                        }
+                    } else if (op == target.M_LOAD || op == target.M_STORE)
+                        && !mir.mir_mem_is_volatile(ins.aux0.as(Int))
+                    {
+                        let s0 = ins.src0.as(Int)
+                        if s0 >= 0 && s0 < nv && (add_base[s0].as(Int)) >= 0
+                            && mir_add_base_valid_at(mf, idom, def_blk, def_pos, add_base, add_base_dom_ok, s0, b, k)
+                        {
+                            let b0 = add_base[s0].as(Int)
+                            let new_disp = (ins.aux1.as(Int)) + add_delta[s0]
+                            let nb_m = mir.mir_mem_bytes(ins.aux0.as(Int))
+                            if mir_mem_disp_legal(arch, new_disp, nb_m) {
+                                mf.insts[idx] = mir.MirInst.new(
+                                    op, ins.dst.as(Int), b0, ins.src1.as(Int), ins.aux0.as(Int), new_disp
+                                )
+                                changed = true
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                b += 1
+            }
+        }
+    }
+
+    // Phase 3: Call-free intra-block CSE for pure GPR address/shift computations
+    // (`M_ADD`, `M_ADD_SHL`, `M_ADD_IMM`, `M_SUB_IMM`, `M_SHL_IMM`).
+    var c_op List[Int32] = []
+    var c_s0 List[Int32] = []
+    var c_s1 List[Int32] = []
+    var c_a0 List[Int32] = []
+    var c_a1 List[Int32] = []
+    var c_dst List[Int32] = []
+    var c_wb List[Int32] = []
+
+    b = 0
+    while b < nb {
+        c_op.clear(); c_s0.clear(); c_s1.clear(); c_a0.clear(); c_a1.clear(); c_dst.clear(); c_wb.clear()
+        let st = mf.blocks[b].inst_start.as(Int)
+        let ic = mf.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let idx = st + k
+            let ins = mf.insts[idx]
+            let op = ins.op.as(Int)
+            if op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_INVOKE {
+                c_op.clear(); c_s0.clear(); c_s1.clear(); c_a0.clear(); c_a1.clear(); c_dst.clear(); c_wb.clear()
+                k += 1
+                continue
+            }
+            let d = ins.dst.as(Int)
+            let is_cse_op = op == target.M_ADD
+                || op == target.M_ADD_SHL
+                || op == target.M_ADD_IMM
+                || op == target.M_SUB_IMM
+                || op == target.M_SHL_IMM
+            if is_cse_op && d >= 0 && d < nv && (defs_in[d].as(Int)) == 1
+                && mf.get_vreg_class(d) == target.REG_CLASS_GPR
+                && d < len(mf.vreg_bytes)
+            {
+                let raw_s0 = ins.src0.as(Int)
+                let raw_s1 = ins.src1.as(Int)
+                if raw_s0 != d && raw_s1 != d {
+                    let ks0 = if op == target.M_ADD && raw_s1 < raw_s0 { raw_s1 } else { raw_s0 }
+                    let ks1 = if op == target.M_ADD && raw_s1 < raw_s0 { raw_s0 } else { raw_s1 }
+                    let ka0 = ins.aux0.as(Int)
+                    let ka1 = ins.aux1.as(Int)
+                    let kwb = mf.vreg_bytes[d].as(Int)
+                    var hit = -1
+                    var j = 0
+                    while j < len(c_op) {
+                        if (c_op[j].as(Int)) == op
+                            && (c_s0[j].as(Int)) == ks0
+                            && (c_s1[j].as(Int)) == ks1
+                            && (c_a0[j].as(Int)) == ka0
+                            && (c_a1[j].as(Int)) == ka1
+                            && (c_wb[j].as(Int)) == kwb
+                            && (c_dst[j].as(Int)) != d
+                        {
+                            hit = c_dst[j].as(Int)
+                            break
+                        }
+                        j += 1
+                    }
+                    if hit >= 0 {
+                        mf.insts[idx] = mir.MirInst.new(target.M_COPY, d, hit, -1, 0, 0)
+                        changed = true
+                    } else if len(c_op) < 24 {
+                        c_op.push(op.as!(Int32))
+                        c_s0.push(ks0.as!(Int32))
+                        c_s1.push(ks1.as!(Int32))
+                        c_a0.push(ka0.as!(Int32))
+                        c_a1.push(ka1.as!(Int32))
+                        c_dst.push(d.as!(Int32))
+                        c_wb.push(kwb.as!(Int32))
+                    }
+                }
+            }
+            if d >= 0 && op != target.M_STORE && op != target.M_STORE_IDX && op != target.M_ATOMIC_STORE
+                && op != target.M_SPILL && op != mir.M_STACK_ARG_OUT && op != mir.M_BYVAL_COPY_OUT
+                && op != target.M_PINNED_SET && len(c_op) > 0
+            {
+                var wj = 0
+                var rj = 0
+                while rj < len(c_op) {
+                    if (c_dst[rj].as(Int)) != d && (c_s0[rj].as(Int)) != d && (c_s1[rj].as(Int)) != d {
+                        if wj != rj {
+                            c_op[wj] = c_op[rj]
+                            c_s0[wj] = c_s0[rj]
+                            c_s1[wj] = c_s1[rj]
+                            c_a0[wj] = c_a0[rj]
+                            c_a1[wj] = c_a1[rj]
+                            c_dst[wj] = c_dst[rj]
+                            c_wb[wj] = c_wb[rj]
+                        }
+                        wj += 1
+                    }
+                    rj += 1
+                }
+                while len(c_op) > wj {
+                    discard c_op.pop(); discard c_s0.pop(); discard c_s1.pop()
+                    discard c_a0.pop(); discard c_a1.pop(); discard c_dst.pop(); discard c_wb.pop()
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    changed
+}
+
+// Wave 2: Pre-mark single-def `M_SLOT_ADDR` vregs whose EVERY use is a direct non-volatile
+// `M_LOAD` / `M_STORE` address operand (with in-range `[sp + off + disp]`) as zero-spill
+// rematerializable (`vreg_remat_bw = -2`) BEFORE linear scan.
+// On AArch64, x86_64, RV64 & RV32, the emitter fuses `M_SLOT_ADDR s; M_LOAD/M_STORE [s + disp]`
+// into a single `[sp + off]` instruction (0 extra instructions AND 0 allocated registers!).
+pure fn premark_fusible_slot_remat(
+    mf mir.MirFunc,
+    p target.TargetPack,
+    nv Int,
+    def_count List[Int32],
+    imm_def_idx List[Int32],
+    imm_def_bw List[Int32],
+    vreg_reg List[Int32],
+    inout vreg_remat_imm List[Int32],
+    inout vreg_remat_bw List[Int32]
+) {
+    let arch = p.arch_id.as(Int)
+    let ok_arch = arch == target.ARCH_AARCH64
+        || arch == target.ARCH_X86_64
+        || arch == target.ARCH_RISCV64
+        || arch == target.ARCH_RISCV32
+    if !ok_arch || nv <= 0 {
+        return
+    }
+    let max_slot_off = if arch == target.ARCH_X86_64 {
+        1048576
+    } else if arch == target.ARCH_AARCH64 {
+        8192
+    } else {
+        1024
+    }
+    var cand = List.filled(nv, false)
+    var cand_cnt = 0
+    var v = 0
+    while v < nv {
+        if (def_count[v].as(Int)) == 1
+            && (imm_def_bw[v].as(Int)) == -2
+            && (imm_def_idx[v].as(Int)) >= 0
+            && (imm_def_idx[v].as(Int)) <= max_slot_off
+            && (vreg_reg[v].as(Int)) < 0
+            && mf.get_vreg_class(v) == target.REG_CLASS_GPR
+        {
+            cand[v] = true
+            cand_cnt += 1
+        }
+        v += 1
+    }
+    if cand_cnt == 0 {
+        return
+    }
+    var mem_uses = List.filled(nv, 0i32)
+    var i = 0
+    let ni = len(mf.insts)
+    while i < ni {
+        let ins = mf.insts[i]
+        let op = ins.op.as(Int)
+        if op == target.M_LOAD && !mir.mir_mem_is_volatile(ins.aux0.as(Int))
+            && (arch != target.ARCH_X86_64 || !mir.mir_mem_is_sext(ins.aux0.as(Int)))
+        {
+            let s0 = ins.src0.as(Int)
+            if s0 >= 0 && s0 < nv && cand[s0] {
+                let nb_m = mir.mir_mem_bytes(ins.aux0.as(Int))
+                let off = (imm_def_idx[s0].as(Int)) + (ins.aux1.as(Int))
+                let fits = if arch == target.ARCH_AARCH64 {
+                    off >= 0 && nb_m > 0 && ((off % nb_m) == 0 && (off / nb_m) <= 2048)
+                } else if arch == target.ARCH_X86_64 {
+                    off >= 0 && off <= 1048576
+                } else {
+                    off >= 0 && off <= 1024
+                }
+                if fits {
+                    mem_uses[s0] = ((mem_uses[s0].as(Int)) + 1).as!(Int32)
+                } else {
+                    cand[s0] = false
+                }
+            }
+        } else if op == target.M_STORE && !mir.mir_mem_is_volatile(ins.aux0.as(Int)) {
+            let s0 = ins.src0.as(Int)
+            let s1 = ins.src1.as(Int)
+            if s1 >= 0 && s1 < nv {
+                cand[s1] = false
+            }
+            if s0 >= 0 && s0 < nv && cand[s0] {
+                let nb_m = mir.mir_mem_bytes(ins.aux0.as(Int))
+                let off = (imm_def_idx[s0].as(Int)) + (ins.aux1.as(Int))
+                let fits = if arch == target.ARCH_AARCH64 {
+                    off >= 0 && nb_m > 0 && ((off % nb_m) == 0 && (off / nb_m) <= 2048)
+                } else if arch == target.ARCH_X86_64 {
+                    off >= 0 && off <= 1048576
+                } else {
+                    off >= 0 && off <= 1024
+                }
+                if fits && s0 != s1 {
+                    mem_uses[s0] = ((mem_uses[s0].as(Int)) + 1).as!(Int32)
+                } else {
+                    cand[s0] = false
+                }
+            }
+        } else if op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_TAILCALL
+            || op == target.M_TAILCALL_INDIRECT || op == target.M_INVOKE
+        {
+            if op == target.M_CALL_INDIRECT || op == target.M_TAILCALL_INDIRECT {
+                let fp_v = ins.src1.as(Int)
+                if fp_v >= 0 && fp_v < nv { cand[fp_v] = false }
+            }
+            let na = ins.src0.as(Int)
+            let p0 = ins.aux1.as(Int)
+            var ci = 0
+            while ci < na {
+                let av = mf.arg_pool[p0 + ci].as(Int)
+                if av >= 0 && av < nv { cand[av] = false }
+                ci += 1
+            }
+        } else if op == target.M_RET {
+            let nr = ins.aux1.as(Int)
+            let p0 = ins.aux0.as(Int)
+            var ri = 0
+            while ri < nr {
+                let rv = mf.arg_pool[p0 + ri].as(Int)
+                if rv >= 0 && rv < nv { cand[rv] = false }
+                ri += 1
+            }
+        } else if !mir.mir_reads_no_vregs(op) {
+            let s0 = ins.src0.as(Int)
+            let s1 = ins.src1.as(Int)
+            if s0 >= 0 && s0 < nv { cand[s0] = false }
+            if s1 >= 0 && s1 < nv { cand[s1] = false }
+            if mir.mir_has_aux0_vreg(op) {
+                let a0 = ins.aux0.as(Int)
+                if a0 >= 0 && a0 < nv { cand[a0] = false }
+            }
+        }
+        i += 1
+    }
+    v = 0
+    while v < nv {
+        if cand[v] && (mem_uses[v].as(Int)) > 0 {
+            vreg_remat_imm[v] = imm_def_idx[v]
+            vreg_remat_bw[v] = -2i32
+        }
+        v += 1
+    }
+}

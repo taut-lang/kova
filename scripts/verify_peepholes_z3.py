@@ -1739,8 +1739,8 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "enc_stlxr_b", "enc_stlxr_h", "enc_stlxr_w", "enc_stlxr_x",
     ),
     "pair_ldp_stp": (
-        "enc_ldp_off_d", "enc_ldp_off_x", "enc_ldp_post_x",
-        "enc_stp_off_d", "enc_stp_off_x", "enc_stp_post_x", "enc_stp_pre_x",
+        "enc_ldp_off_d", "enc_ldp_off_s", "enc_ldp_off_w", "enc_ldp_off_x", "enc_ldp_post_x",
+        "enc_stp_off_d", "enc_stp_off_s", "enc_stp_off_w", "enc_stp_off_x", "enc_stp_post_x", "enc_stp_pre_x",
     ),
     "single_ldr_gpr": (
         "enc_ldr_reg_b", "enc_ldr_reg_h", "enc_ldr_reg_uxtw_b", "enc_ldr_reg_uxtw_h",
