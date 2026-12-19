@@ -1008,4 +1008,153 @@ theorem post_ra_copy_reorder_equiv (st : RegState) (tmp src dst : Nat) (mid : Li
   · simp only [hqd, ↓reduceIte]
     exact h_other q hq hqd
 
+-- =========================================================================
+-- 7. Win64 Frameless Leaf `affine(x, y) = k*x + y` (k ∈ {3, 5, 9})
+--    Exact Emitted Machine-Code Verification & Strict 7-Insn / 19-Byte Savings
+-- =========================================================================
+
+abbrev Word64 := BitVec 64
+
+structure Win64Cpu where
+  rcx : Word64
+  rdx : Word64
+  rax : Word64
+  r8  : Word64
+  rbx : Word64
+  rbp : Word64
+  rsi : Word64
+  rdi : Word64
+  r12 : Word64
+  r13 : Word64
+  r14 : Word64
+  r15 : Word64
+  rsp : Int
+  pc  : Word64
+  mem : Int → Word64
+
+inductive Win64Op where
+  | pushBP
+  | setBP
+  | alloc16
+  | lea3     -- `lea rax, [rcx + rcx*2]`
+  | lea5     -- `lea rax, [rcx + rcx*4]`
+  | lea9     -- `lea rax, [rcx + rcx*8]`
+  | moveY    -- `mov r8, rdx`
+  | addTemp  -- `add r8, rax`
+  | fromTemp -- `mov rax, r8`
+  | free16   -- `add rsp, 16`
+  | popBP    -- `pop rbp`
+  | addY     -- `add rax, rdx`
+  | ret      -- `ret`
+  deriving DecidableEq
+
+def win64OpBytes : Win64Op → List Nat
+  | .pushBP   => [0x55]
+  | .setBP    => [0x48, 0x89, 0xe5]
+  | .alloc16  => [0x48, 0x83, 0xec, 0x10]
+  | .lea3     => [0x48, 0x8d, 0x04, 0x49]
+  | .lea5     => [0x48, 0x8d, 0x04, 0x89]
+  | .lea9     => [0x48, 0x8d, 0x04, 0xc9]
+  | .moveY    => [0x49, 0x89, 0xd0]
+  | .addTemp  => [0x49, 0x01, 0xc0]
+  | .fromTemp => [0x4c, 0x89, 0xc0]
+  | .free16   => [0x48, 0x83, 0xc4, 0x10]
+  | .popBP    => [0x5d]
+  | .addY     => [0x48, 0x01, 0xd0]
+  | .ret      => [0xc3]
+
+def win64Step (s : Win64Cpu) : Win64Op → Win64Cpu
+  | .pushBP   => { s with rsp := s.rsp - 8, mem := fun p => if p = s.rsp - 8 then s.rbp else s.mem p }
+  | .setBP    => { s with rbp := BitVec.ofInt 64 s.rsp }
+  | .alloc16  => { s with rsp := s.rsp - 16 }
+  | .lea3     => { s with rax := s.rcx + 2#64 * s.rcx }
+  | .lea5     => { s with rax := s.rcx + 4#64 * s.rcx }
+  | .lea9     => { s with rax := s.rcx + 8#64 * s.rcx }
+  | .moveY    => { s with r8 := s.rdx }
+  | .addTemp  => { s with r8 := s.r8 + s.rax }
+  | .fromTemp => { s with rax := s.r8 }
+  | .free16   => { s with rsp := s.rsp + 16 }
+  | .popBP    => { s with rbp := s.mem s.rsp, rsp := s.rsp + 8 }
+  | .addY     => { s with rax := s.rax + s.rdx }
+  | .ret      => { s with pc := s.mem s.rsp, rsp := s.rsp + 8 }
+
+def win64Affine5Baseline : List Win64Op :=
+  [.pushBP, .setBP, .alloc16, .lea5, .moveY, .addTemp, .fromTemp, .free16, .popBP, .ret]
+
+def win64Affine5Leaf : List Win64Op := [.lea5, .addY, .ret]
+def win64Affine3Leaf : List Win64Op := [.lea3, .addY, .ret]
+def win64Affine9Leaf : List Win64Op := [.lea9, .addY, .ret]
+
+def win64NonvolPreserved (entry final : Win64Cpu) : Prop :=
+  final.rbx = entry.rbx ∧
+  final.rbp = entry.rbp ∧
+  final.rsi = entry.rsi ∧
+  final.rdi = entry.rdi ∧
+  final.r12 = entry.r12 ∧
+  final.r13 = entry.r13 ∧
+  final.r14 = entry.r14 ∧
+  final.r15 = entry.r15
+
+def win64LeafSpec (k : Word64) (entry final : Win64Cpu) : Prop :=
+  final.rax = k * entry.rcx + entry.rdx ∧
+  win64NonvolPreserved entry final ∧
+  final.rsp = entry.rsp + 8 ∧
+  final.pc = entry.mem entry.rsp ∧
+  ∀ addr, final.mem addr = entry.mem addr
+
+private theorem bv64_scale_add (x : Word64) (a : Word64) : x + a * x = (1#64 + a) * x := by
+  rw [BitVec.add_mul, BitVec.one_mul]
+
+/-- Kova W2-1 3-instruction / 8-byte Win64 leaf `affine(x, y) = 5*x + y` satisfies full Win64 ABI
+    (`rax' = 5*rcx + rdx mod 2^64`, all nonvolatile GPRs & every memory address untouched, `rsp' = rsp + 8`). -/
+theorem win64_affine5_leaf_correct (s : Win64Cpu) :
+    win64LeafSpec 5#64 s (win64Affine5Leaf.foldl win64Step s) := by
+  simp [win64LeafSpec, win64NonvolPreserved, win64Affine5Leaf, win64Step]
+  rw [bv64_scale_add s.rcx 4#64]
+  rfl
+
+/-- Exact semantic refinement: the 3-insn leaf matches the 10-insn baseline on `rax`, `pc`, `rsp`,
+    every Win64 nonvolatile register, and every memory location outside the baseline's spill word `[rsp-8]`. -/
+theorem win64_affine5_leaf_refines_baseline (s : Win64Cpu) :
+    let opt := win64Affine5Leaf.foldl win64Step s
+    let base := win64Affine5Baseline.foldl win64Step s
+    opt.rax = base.rax ∧
+    opt.pc = base.pc ∧
+    opt.rsp = base.rsp ∧
+    win64NonvolPreserved s opt ∧
+    win64NonvolPreserved s base ∧
+    (∀ addr, addr ≠ s.rsp - 8 → opt.mem addr = base.mem addr) := by
+  have hne : s.rsp ≠ s.rsp - 8 := by omega
+  have hrsp : s.rsp - 8 - 16 + 16 = s.rsp - 8 := by omega
+  have hrsp2 : s.rsp - 8 + 8 = s.rsp := by omega
+  simp [win64Affine5Leaf, win64Affine5Baseline, win64Step, win64NonvolPreserved, hrsp, hrsp2, hne]
+  refine ⟨BitVec.add_comm (s.rcx + 4#64 * s.rcx) s.rdx, ?_⟩
+  intro addr haddr
+  simp [haddr]
+
+theorem win64_affine3_leaf_correct (s : Win64Cpu) :
+    win64LeafSpec 3#64 s (win64Affine3Leaf.foldl win64Step s) := by
+  simp [win64LeafSpec, win64NonvolPreserved, win64Affine3Leaf, win64Step]
+  rw [bv64_scale_add s.rcx 2#64]
+  rfl
+
+theorem win64_affine9_leaf_correct (s : Win64Cpu) :
+    win64LeafSpec 9#64 s (win64Affine9Leaf.foldl win64Step s) := by
+  simp [win64LeafSpec, win64NonvolPreserved, win64Affine9Leaf, win64Step]
+  rw [bv64_scale_add s.rcx 8#64]
+  rfl
+
+/-- Exact emitted Win64 COFF byte witnesses and strict instruction/byte reduction (`10 -> 3`, `27B -> 8B`). -/
+theorem win64_affine5_leaf_exact_bytes_and_savings :
+    win64Affine5Leaf.flatMap win64OpBytes = [0x48, 0x8d, 0x04, 0x89, 0x48, 0x01, 0xd0, 0xc3] ∧
+    win64Affine3Leaf.flatMap win64OpBytes = [0x48, 0x8d, 0x04, 0x49, 0x48, 0x01, 0xd0, 0xc3] ∧
+    win64Affine9Leaf.flatMap win64OpBytes = [0x48, 0x8d, 0x04, 0xc9, 0x48, 0x01, 0xd0, 0xc3] ∧
+    win64Affine5Baseline.length = 10 ∧
+    win64Affine5Leaf.length = 3 ∧
+    win64Affine5Baseline.length - win64Affine5Leaf.length = 7 ∧
+    (win64Affine5Baseline.flatMap win64OpBytes).length = 27 ∧
+    (win64Affine5Leaf.flatMap win64OpBytes).length = 8 ∧
+    (win64Affine5Baseline.flatMap win64OpBytes).length - (win64Affine5Leaf.flatMap win64OpBytes).length = 19 := by
+  decide
+
 end KovaOptimality

@@ -1,0 +1,1012 @@
+// phase4_3_win64_dse_ra_test.taut — Phase 4.3 Wave 2 Verification Suite (W2-1 + LLGO2-3):
+//   - Goal 1 (W2-1): Win64 x86_64 Frameless Leaf Prologue & Redundant Move Elimination
+//       * `affine(x, y) = 5*x + y` (and `y + 5*x`, `3*x + y`, `9*x + y`) compiled to Win64 COFF `.obj`
+//         at `-O2` & `-O3`: EXACT 3 instructions / 8 bytes (`lea rax, [rcx + rcx*4]; add rax, rdx; ret`
+//         = `48 8d 04 89 48 01 d0 c3`), down from 10 instructions / 27 bytes!
+//       * Passes `post_ra_abi_verify` (including byte-level Win64 leaf nonvolatile-GPR/RSP/RBP/XMM audit!)
+//       * Non-leaf Win64 functions (calling externs, using stack slots, touching callee-saved XMM/GPR)
+//         retain full aligned prologue/epilogue + shadow space + COFF SEH `.pdata`/`.xdata`!
+//   - Goal 2 (LLGO2-3): Large-Function Stack-Slot DSE & Loop-Body RA Spill / Reload Coalescing
+//       * Large-function dead entry zero-init & partial-overwrite DSE (>256 slots, 4B/8B struct fields,
+//         single-block & multi-block, `INTRIN_MEMSET` over large 5776B structs)
+//       * Loop-body RA spill weighting (deep inner loop vs outer/cold live values) & intra-block
+//         cross-register spill-slot reload coalescing (AArch64 & x86_64)
+//       * Golden equivalence against KIR Reference Interpreter (`ir.eval_func`) on AArch64 `MAP_JIT`
+//       * Soundness negative controls (escaping/address-taken slots, read-before-overwrite, unaligned read,
+//         clobbered reload cache across re-spill and calls)
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.emit.a64
+import backend.emit.x64
+import backend.obj
+
+pure fn w2_assert_bytes_eq(bs Bytes, off Int, expected List[Int]) {
+    let n = len(expected)
+    assert off + n <= bs.len()
+    var i = 0
+    while i < n {
+        assert (bs[off + i].as(Int)) == expected[i]
+        i += 1
+    }
+}
+
+pure fn w2_compile_with_pack(
+    m0 ir.KirModule,
+    p target.TargetPack,
+    use_o3 Bool
+) (ir.KirModule, mir.MirModule, mir.EmittedModule) {
+    let base = if use_o3 { opt.OptTuning.o3(false) } else { opt.OptTuning.new(false, false) }
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    let (m, _) = match opt.run_opt_pipeline_tuned(m0, eff_t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"w2 opt failed: {e}") }
+    }
+    let eff_p = match codegen.effective_pack_for_mod(m, p) {
+        Ok(v) => v
+        Err(e) => { panic(f"w2 effective_pack failed: {e}") }
+    }
+    let mod_sigs = codegen.build_mod_sigs(m)
+    var alloc_mod = mir.MirModule.new(m.name)
+    alloc_mod.pinned_reg_count = m.pinned_reg_count
+    alloc_mod.target_op_names = m.target_op_names
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        if f.is_extern {
+            discard alloc_mod.add_func(mod_sigs[fi])
+        } else {
+            let lf = match codegen.legalize_func_opts(f, eff_p, false) {
+                Ok(v) => v
+                Err(e) => { panic(f"w2 legalize @{f.name} failed: {e}") }
+            }
+            let sel = match codegen.select_func_with_opts(m, lf, eff_p, eff_t.enable_sched) {
+                Ok(v) => v
+                Err(e) => { panic(f"w2 isel @{f.name} failed: {e}") }
+            }
+            let af = match codegen.allocate_func_mod(mod_sigs, sel, eff_p) {
+                Ok(v) => v
+                Err(e) => { panic(f"w2 regalloc @{f.name} failed: {e}") }
+            }
+            discard alloc_mod.add_func(af)
+        }
+        fi += 1
+    }
+    let em = if (eff_p.arch_id.as(Int)) == target.ARCH_AARCH64 {
+        match a64.emit_aarch64_module(alloc_mod, eff_p) {
+            Ok(v) => v
+            Err(e) => { panic(f"w2 emit_a64 failed: {e}") }
+        }
+    } else {
+        match x64.emit_x64_module(alloc_mod, eff_p) {
+            Ok(v) => v
+            Err(e) => { panic(f"w2 emit_x64 failed: {e}") }
+        }
+    }
+    (m, alloc_mod, em)
+}
+
+pure fn w2_count_a64_sp_mem(code Bytes) Int {
+    var cnt = 0
+    var off = 0
+    while off + 4 <= code.len() {
+        let w = code.read_u32_le(off).as(Int)
+        let rn = (w >> 5) & 31
+        if rn == 31 {
+            let is_pair = (w & 0x3a000000) == 0x28000000
+            let is_uimm = (w & 0x3b000000) == 0x39000000
+            let is_unsc = (w & 0x3b200000) == 0x38000000
+            if is_pair || is_uimm || is_unsc {
+                cnt += 1
+            }
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn w2_count_mir_reloads_spills(mf mir.MirFunc) (Int, Int) {
+    var reloads = 0
+    var spills = 0
+    var i = 0
+    while i < len(mf.insts) {
+        let op = mf.insts[i].op.as(Int)
+        if op == target.M_RELOAD { reloads += 1 }
+        if op == target.M_SPILL { spills += 1 }
+        i += 1
+    }
+    (reloads, spills)
+}
+
+pure fn w2_count_kir_stores(f ir.KirFunc) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        let op = (f.insts[i].op_flags.as(Int)) & 65535
+        let extra = ((f.insts[i].ty_extra.as(Int)) >> 16) & 65535
+        if op == ir.OP_STORE || (op == ir.OP_INTRIN && extra == ir.INTRIN_MEMSET) {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn w2_eval1(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 200000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert len(vs) >= 1 && !vs[0].is_poison
+            vs[0].bits
+        }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"w2_eval1 @{fn_name} trapped: {msg}") }
+    }
+}
+
+fn w2_jit1_o3(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let (m_opt, _, _) = w2_compile_with_pack(m, p_a64, true)
+    match pipeline.jit_exec_aarch64(m_opt, fn_name, args) {
+        Ok(vs) => {
+            assert len(vs) >= 1
+            vs[0]
+        }
+        Err(e) => { panic(f"w2_jit1_o3 @{fn_name} failed: {e}") }
+    }
+}
+
+// =========================================================================
+// Test 1 (W2-1): Win64 Frameless Leaf `affine(x,y) = 5*x+y` -> 3 insns / 8 B
+//                + Non-Leaf SEH Preservation + Post-Emit Negative Controls
+// =========================================================================
+@test
+fn test_p43_w2_win64_affine_3insn_8bytes_and_nonleaf_seh() {
+    let p_win64 = x86_64.build_x86_64_win64_pack()
+
+    // 1. Exact 3-insn / 8-byte Win64 leaf for `affine(x, y) = 5*x + y` at BOTH -O2 and -O3!
+    let src_aff5 = join_lines([
+            "module \"w2_win64_aff5\"",
+            "fn @affine(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %x, i64 %y):",
+            "  %c5 = const.i64 5",
+            "  %p = mul.wrap.i64 %x, %c5",
+            "  %r = add.wrap.i64 %p, %y",
+            "  ret %r",
+            "}",
+    ])
+    let Ok(m_aff5) = ir.KirModule.parse(src_aff5) else { panic("parse aff5") }
+    var o_pass = 0
+    while o_pass < 2 {
+        let (_, _, em) = w2_compile_with_pack(m_aff5, p_win64, o_pass == 1)
+        assert em.code.len() == 8
+        // Exact 3-insn / 8-byte sequence: `lea rax, [rcx + rcx*4]; add rax, rdx; ret`
+        w2_assert_bytes_eq(em.code, 0, [0x48, 0x8d, 0x04, 0x89, 0x48, 0x01, 0xd0, 0xc3])
+        assert len(em.fn_unwind) == 1
+        assert em.fn_unwind[0].is_leaf
+        assert (em.fn_unwind[0].prologue_len.as(Int)) == 0
+        assert (em.fn_unwind[0].frame_size.as(Int)) == 0
+        // Valid Win64 COFF `.obj` with `.pdata`/`.xdata`
+        let coff = match obj.write_coff_object_with_seh_checked(em, obj.IMAGE_FILE_MACHINE_AMD64) {
+            Ok(b) => b
+            Err(e) => { panic(f"coff write affine failed: {e}") }
+        }
+        assert coff.len() > 64
+        o_pass += 1
+    }
+
+    // 2. Commuted `y + 5*x`, `3*x + y`, `9*x + y`, and `x + y` (2 insns / 5 bytes!)
+    let src_variants = join_lines([
+            "module \"w2_win64_variants\"",
+            "fn @affine5_comm(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %x, i64 %y):",
+            "  %c5 = const.i64 5",
+            "  %p = mul.wrap.i64 %x, %c5",
+            "  %r = add.wrap.i64 %y, %p",
+            "  ret %r",
+            "}",
+            "fn @affine3(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %x, i64 %y):",
+            "  %c3 = const.i64 3",
+            "  %p = mul.wrap.i64 %x, %c3",
+            "  %r = add.wrap.i64 %p, %y",
+            "  ret %r",
+            "}",
+            "fn @affine9(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %x, i64 %y):",
+            "  %c9 = const.i64 9",
+            "  %p = mul.wrap.i64 %x, %c9",
+            "  %r = add.wrap.i64 %p, %y",
+            "  ret %r",
+            "}",
+            "fn @add2(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %x, i64 %y):",
+            "  %r = add.wrap.i64 %x, %y",
+            "  ret %r",
+            "}",
+    ])
+    let Ok(m_var) = ir.KirModule.parse(src_variants) else { panic("parse variants") }
+    let (_, _, em_var) = w2_compile_with_pack(m_var, p_win64, true)
+    assert len(em_var.fn_offsets) == 4
+    // `affine5_comm` @ fn 0: `48 8d 04 89 48 01 d0 c3`
+    w2_assert_bytes_eq(em_var.code, em_var.fn_offsets[0].as(Int), [0x48, 0x8d, 0x04, 0x89, 0x48, 0x01, 0xd0, 0xc3])
+    // `affine3` @ fn 1: `lea rax, [rcx + rcx*2]; add rax, rdx; ret` = `48 8d 04 49 48 01 d0 c3`
+    w2_assert_bytes_eq(em_var.code, em_var.fn_offsets[1].as(Int), [0x48, 0x8d, 0x04, 0x49, 0x48, 0x01, 0xd0, 0xc3])
+    // `affine9` @ fn 2: `lea rax, [rcx + rcx*8]; add rax, rdx; ret` = `48 8d 04 c9 48 01 d0 c3`
+    w2_assert_bytes_eq(em_var.code, em_var.fn_offsets[2].as(Int), [0x48, 0x8d, 0x04, 0xc9, 0x48, 0x01, 0xd0, 0xc3])
+    // `add2` @ fn 3: `lea rax, [rcx + rdx]; ret` = `48 8d 04 11 c3` (2 insns / 5 bytes!)
+    let off3 = em_var.fn_offsets[3].as(Int)
+    assert em_var.code.len() - off3 == 5
+    w2_assert_bytes_eq(em_var.code, off3, [0x48, 0x8d, 0x04, 0x11, 0xc3])
+
+    // 3. Non-leaf Win64 functions MUST keep full prologue (`push rbp; mov rbp, rsp; ...`) + shadow space + SEH!
+    let src_nonleaf = join_lines([
+            "module \"w2_win64_nonleaf\"",
+            "extern fn @ext_work(i64) -> (i64) cc(c)",
+            "extern fn @ext_sink_ptr(ptr<as0>) -> (i64) cc(c)",
+            "fn @nonleaf_call(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %x, i64 %y):",
+            "  %r = call.i64 @ext_work(%x)",
+            "  %s = add.wrap.i64 %r, %y",
+            "  ret %s",
+            "}",
+            "fn @nonleaf_slot(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %sl = stack_slot.ptr<as0> 16, align 8",
+            "  store %sl, %x, align 8",
+            "  %r = call.i64 @ext_sink_ptr(%sl)",
+            "  ret %r",
+            "}",
+    ])
+    let Ok(m_nl) = ir.KirModule.parse(src_nonleaf) else { panic("parse nonleaf") }
+    let (_, _, em_nl) = w2_compile_with_pack(m_nl, p_win64, true)
+    assert len(em_nl.fn_unwind) == 2
+    var nli = 0
+    while nli < 2 {
+        assert !em_nl.fn_unwind[nli].is_leaf
+        assert (em_nl.fn_unwind[nli].prologue_len.as(Int)) >= 4
+        let fn_start = em_nl.fn_offsets[nli].as(Int)
+        // Starts with `push rbp; mov rbp, rsp` (`55 48 89 e5`)
+        w2_assert_bytes_eq(em_nl.code, fn_start, [0x55, 0x48, 0x89, 0xe5])
+        nli += 1
+    }
+    let coff_nl = match obj.write_coff_object_with_seh_checked(em_nl, obj.IMAGE_FILE_MACHINE_AMD64) {
+        Ok(b) => b
+        Err(e) => { panic(f"coff write nonleaf failed: {e}") }
+    }
+    assert coff_nl.len() > 64
+
+    // 4. Fail-closed negative controls on `verify_x64_win64_emitted_xmm_saves` frameless leaf guard:
+    //    Any frameless (`prologue_len = 0`) non-naked Win64 function writing `rbx`, `rsp`, or emitting `call` MUST fail!
+    var dummy_f = mir.MirFunc.new("bad_leaf", ir.CC_C, 0, 0)
+    dummy_f.is_allocated = true
+
+    var bad_rbx = Bytes.new(0)
+    bad_rbx.push(0x53u8); bad_rbx.push(0xc3u8) // `push rbx; ret` (clobbers rsp!)
+    assert codegen.verify_x64_win64_emitted_xmm_saves(bad_rbx, 0, bad_rbx.len(), 0, [], [], dummy_f).is_err()
+
+    var bad_mov_rbx = Bytes.new(0)
+    bad_mov_rbx.push(0x48u8); bad_mov_rbx.push(0x89u8); bad_mov_rbx.push(0xcbu8); bad_mov_rbx.push(0xc3u8) // `mov rbx, rcx; ret`
+    assert codegen.verify_x64_win64_emitted_xmm_saves(bad_mov_rbx, 0, bad_mov_rbx.len(), 0, [], [], dummy_f).is_err()
+
+    var bad_call = Bytes.new(0)
+    bad_call.push(0xe8u8); bad_call.push(0x00u8); bad_call.push(0x00u8); bad_call.push(0x00u8); bad_call.push(0x00u8); bad_call.push(0xc3u8)
+    assert codegen.verify_x64_win64_emitted_xmm_saves(bad_call, 0, bad_call.len(), 0, [], [], dummy_f).is_err()
+}
+
+// =========================================================================
+// Test 2 (LLGO2-3 Part A): Large-Function Stack-Slot DSE (>256 slots,
+//   partial-overwrite pre-escape structs, 4B/8B fields, 5776B memset,
+//   single-block DSE) + Golden Equivalence + Soundness Negative Controls
+// =========================================================================
+pure fn w2_build_realistic_escaping_large_dse_kir() ir.KirModule {
+    var lines List[Text] = []
+    lines.push("module \"w2_real_large_dse\"")
+    // Helper that reads all 8 words of a 64-byte struct (marked noinline so slots genuinely escape!)
+    lines.push("fn @sum_struct64(ptr<as0>) -> (i64) cc(c) {")
+    lines.push("bb0(ptr<as0> %p):")
+    lines.push("  %o8 = const.i64 8")
+    lines.push("  %o16 = const.i64 16")
+    lines.push("  %o24 = const.i64 24")
+    lines.push("  %o32 = const.i64 32")
+    lines.push("  %o40 = const.i64 40")
+    lines.push("  %o48 = const.i64 48")
+    lines.push("  %o56 = const.i64 56")
+    lines.push("  %v0 = load.i64 %p, align 8")
+    lines.push("  %p1 = ptr_add.ptr<as0> %p, %o8")
+    lines.push("  %v1 = load.i64 %p1, align 8")
+    lines.push("  %p2 = ptr_add.ptr<as0> %p, %o16")
+    lines.push("  %v2 = load.i64 %p2, align 8")
+    lines.push("  %p3 = ptr_add.ptr<as0> %p, %o24")
+    lines.push("  %v3 = load.i64 %p3, align 8")
+    lines.push("  %p4 = ptr_add.ptr<as0> %p, %o32")
+    lines.push("  %v4 = load.i64 %p4, align 8")
+    lines.push("  %p5 = ptr_add.ptr<as0> %p, %o40")
+    lines.push("  %v5 = load.i64 %p5, align 8")
+    lines.push("  %p6 = ptr_add.ptr<as0> %p, %o48")
+    lines.push("  %v6 = load.i64 %p6, align 8")
+    lines.push("  %p7 = ptr_add.ptr<as0> %p, %o56")
+    lines.push("  %v7 = load.i64 %p7, align 8")
+    lines.push("  %s0 = add.wrap.i64 %v0, %v1")
+    lines.push("  %s1 = add.wrap.i64 %v2, %v3")
+    lines.push("  %s2 = add.wrap.i64 %v4, %v5")
+    lines.push("  %s3 = add.wrap.i64 %v6, %v7")
+    lines.push("  %s4 = add.wrap.i64 %s0, %s1")
+    lines.push("  %s5 = add.wrap.i64 %s2, %s3")
+    lines.push("  %tot = add.wrap.i64 %s4, %s5")
+    lines.push("  ret %tot")
+    lines.push("}")
+    lines.push("fn @read_i64_ptr(ptr<as0>) -> (i64) cc(c) {")
+    lines.push("bb0(ptr<as0> %p):")
+    lines.push("  %v = load.i64 %p, align 8")
+    lines.push("  ret %v")
+    lines.push("}")
+    // Large function matching `runSlotsLoop$coro` / `sweepNativeHeap`:
+    //   - 268 stack slots (>256!):
+    //     * slots 0..259: 8-byte slots zeroed at bb0; slots 256..259 are overwritten on BOTH branches before escaping!
+    //     * slots 260..267: 64-byte structs zeroed at bb0 (8 stores each), then offsets 0, 8, 16, 24 overwritten
+    //       in-place (offsets 32..56 stay 0!), THEN passed to `@sum_struct64` (escaping!).
+    lines.push("fn @large_escape_dse(i64, i64) -> (i64) cc(c) {")
+    lines.push("bb0(i64 %x, i64 %y):")
+    lines.push("  %z64 = const.i64 0")
+    lines.push("  %o8 = const.i64 8")
+    lines.push("  %o16 = const.i64 16")
+    lines.push("  %o24 = const.i64 24")
+    lines.push("  %o32 = const.i64 32")
+    lines.push("  %o40 = const.i64 40")
+    lines.push("  %o48 = const.i64 48")
+    lines.push("  %o56 = const.i64 56")
+    var s = 0
+    while s < 260 {
+        lines.push(f"  %s{s} = stack_slot.ptr<as0> 8, align 8")
+        s += 1
+    }
+    while s < 268 {
+        lines.push(f"  %s{s} = stack_slot.ptr<as0> 64, align 8")
+        s += 1
+    }
+    // Entry zero-inits for all 260 scalar slots
+    s = 0
+    while s < 260 {
+        lines.push(f"  store %s{s}, %z64, align 8")
+        s += 1
+    }
+    // Entry zero-inits + partial overwrites for 8x 64-byte structs (slots 260..267 — all > 256!)
+    // Total stores here: 8 * (8 zero + 4 overwrite) = 96 stores; 32 zero-stores are provably dead!
+    s = 260
+    while s < 268 {
+        lines.push(f"  %s{s}_p8 = ptr_add.ptr<as0> %s{s}, %o8")
+        lines.push(f"  %s{s}_p16 = ptr_add.ptr<as0> %s{s}, %o16")
+        lines.push(f"  %s{s}_p24 = ptr_add.ptr<as0> %s{s}, %o24")
+        lines.push(f"  %s{s}_p32 = ptr_add.ptr<as0> %s{s}, %o32")
+        lines.push(f"  %s{s}_p40 = ptr_add.ptr<as0> %s{s}, %o40")
+        lines.push(f"  %s{s}_p48 = ptr_add.ptr<as0> %s{s}, %o48")
+        lines.push(f"  %s{s}_p56 = ptr_add.ptr<as0> %s{s}, %o56")
+        // Dead zero-inits (0..24) + live zero-inits (32..56)
+        lines.push(f"  store %s{s}, %z64, align 8")
+        lines.push(f"  store %s{s}_p8, %z64, align 8")
+        lines.push(f"  store %s{s}_p16, %z64, align 8")
+        lines.push(f"  store %s{s}_p24, %z64, align 8")
+        lines.push(f"  store %s{s}_p32, %z64, align 8")
+        lines.push(f"  store %s{s}_p40, %z64, align 8")
+        lines.push(f"  store %s{s}_p48, %z64, align 8")
+        lines.push(f"  store %s{s}_p56, %z64, align 8")
+        // Overwrite fields 0..24 BEFORE escaping to `@sum_struct64`
+        lines.push(f"  store %s{s}, %x, align 8")
+        lines.push(f"  store %s{s}_p8, %y, align 8")
+        lines.push(f"  store %s{s}_p16, %x, align 8")
+        lines.push(f"  store %s{s}_p24, %y, align 8")
+        s += 1
+    }
+    lines.push("  %cmp = icmp.sgt.i1 %x, %z64")
+    lines.push("  br %cmp, bb1(), bb2()")
+    lines.push("bb1():")
+    s = 256
+    while s < 260 {
+        lines.push(f"  store %s{s}, %x, align 8")
+        s += 1
+    }
+    lines.push("  jmp bb3()")
+    lines.push("bb2():")
+    s = 256
+    while s < 260 {
+        lines.push(f"  store %s{s}, %y, align 8")
+        s += 1
+    }
+    lines.push("  jmp bb3()")
+    lines.push("bb3():")
+    lines.push("  %acc0 = const.i64 0")
+    var prev = "%acc0"
+    var acc_i = 1
+    s = 256
+    while s < 260 {
+        lines.push(f"  %r{s} = call.i64 @read_i64_ptr(%s{s})")
+        lines.push(f"  %acc{acc_i} = add.wrap.i64 {prev}, %r{s}")
+        prev = f"%acc{acc_i}"
+        acc_i += 1
+        s += 1
+    }
+    s = 260
+    while s < 268 {
+        lines.push(f"  %r{s} = call.i64 @sum_struct64(%s{s})")
+        lines.push(f"  %acc{acc_i} = add.wrap.i64 {prev}, %r{s}")
+        prev = f"%acc{acc_i}"
+        acc_i += 1
+        s += 1
+    }
+    lines.push(f"  ret {prev}")
+    lines.push("}")
+    let src = join_lines(lines)
+    match ir.KirModule.parse(src) {
+        Ok(m) => {
+            var out = m
+            var f0 = out.funcs[0]
+            f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+            out.funcs[0] = f0
+            var f1 = out.funcs[1]
+            f1.sym_flags = f1.sym_flags | ir.SYM_NO_INLINE
+            out.funcs[1] = f1
+            out
+        }
+        Err(e) => { panic(f"parse large_escape_dse failed: {e}") }
+    }
+}
+
+@test
+fn test_p43_w2_large_fn_slot_dse_and_negative_controls() {
+    let m_dse = w2_build_realistic_escaping_large_dse_kir()
+    assert m_dse.verify().is_ok()
+    let raw_stores = w2_count_kir_stores(m_dse.funcs[2])
+    // Raw function has 260 (scalar zero) + 96 (8*12 struct) + 8 (bb1/bb2 overwrites) = 364 stores!
+    assert raw_stores == 364
+
+    // Direct `slot_dse_func` eliminates ALL 260 dead scalar zero-inits (including slots 256..259 > 256!)
+    // AND ALL 32 partial-overwrite dead zero-inits in slots 260..267 (> 256)!
+    // Leaving strictly: 8*8 = 64 live struct stores + 8 branch overwrites = 72 stores! (364 -> 72 = -80.2%!)
+    let after_sdse = opt.slot_dse_func(m_dse.funcs[2])
+    let post_stores = w2_count_kir_stores(after_sdse)
+    assert post_stores == 72
+
+    // Full -O3 AArch64 compilation & golden equivalence against KIR Reference Interpreter!
+    let p_a64 = aarch64.build_aarch64_pack()
+    let (_, _, em_a64) = w2_compile_with_pack(m_dse, p_a64, true)
+    let sp_mem = w2_count_a64_sp_mem(em_a64.code)
+    // Before our >256-slot + partial-overwrite DSE fix, >100 dead stores survived into machine code;
+    // after our fix, emitted sp_mem is compact (only the live 64 struct stores + 8 branch stores + frame)!
+    assert sp_mem < 110
+
+    let test_cases = [[7, 13], [-5, 19], [0, 42], [1000, -333]]
+    var ci = 0
+    while ci < len(test_cases) {
+        let gold = w2_eval1(m_dse, "large_escape_dse", test_cases[ci])
+        let nat = w2_jit1_o3(m_dse, "large_escape_dse", test_cases[ci])
+        assert nat == gold
+        ci += 1
+    }
+
+    // Large 5776B `INTRIN_MEMSET` dead-init elimination (single-block & multi-block `MemStats`-sized slot!)
+    let src_big_memset = join_lines([
+            "module \"w2_big_memset\"",
+            "fn @dead_big_memset(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %s = stack_slot.ptr<as0> 5776, align 8",
+            "  %z = const.i8 0",
+            "  %n = const.i64 5776",
+            "  intrin.memset %s, %z, %n",
+            "  ret %x",
+            "}",
+    ])
+    let Ok(m_bm) = ir.KirModule.parse(src_big_memset) else { panic("parse big_memset") }
+    assert w2_count_kir_stores(m_bm.funcs[0]) == 1
+    let bm_after = opt.slot_dse_func(m_bm.funcs[0])
+    assert w2_count_kir_stores(bm_after) == 0
+
+    // 4-byte (`i32`) field partial-overwrite DSE inside a 128-byte struct (`60 < slot_sz <= 240`, gran=4!)
+    let src_i32_struct = join_lines([
+            "module \"w2_i32_struct\"",
+            "fn @sink_128(ptr<as0>) -> (i64) cc(c) {",
+            "bb0(ptr<as0> %p):",
+            "  %o4 = const.i64 4",
+            "  %a = load.i32 %p, align 4",
+            "  %p4 = ptr_add.ptr<as0> %p, %o4",
+            "  %b = load.i32 %p4, align 4",
+            "  %ea = sext.i64 %a",
+            "  %eb = sext.i64 %b",
+            "  %r = add.wrap.i64 %ea, %eb",
+            "  ret %r",
+            "}",
+            "fn @partial_i32_dse(i32, i32) -> (i64) cc(c) {",
+            "bb0(i32 %x, i32 %y):",
+            "  %s = stack_slot.ptr<as0> 128, align 8",
+            "  %z32 = const.i32 0",
+            "  %o4 = const.i64 4",
+            "  %p4 = ptr_add.ptr<as0> %s, %o4",
+            "  store %s, %z32, align 4",
+            "  store %p4, %z32, align 4",
+            "  store %s, %x, align 4",
+            "  %r = call.i64 @sink_128(%s)",
+            "  ret %r",
+            "}",
+    ])
+    let Ok(m_i32) = ir.KirModule.parse(src_i32_struct) else { panic("parse i32_struct") }
+    var m_i32_ni = m_i32
+    var f_s128 = m_i32_ni.funcs[0]
+    f_s128.sym_flags = f_s128.sym_flags | ir.SYM_NO_INLINE
+    m_i32_ni.funcs[0] = f_s128
+    assert w2_count_kir_stores(m_i32_ni.funcs[1]) == 3
+    // `store %s, %z32` is overwritten by `store %s, %x` before escape -> deleted!
+    // `store %p4, %z32` is LIVE (read by `@sink_128`) -> MUST be preserved!
+    let i32_after = opt.slot_dse_func(m_i32_ni.funcs[1])
+    assert w2_count_kir_stores(i32_after) == 2
+    assert w2_jit1_o3(m_i32_ni, "partial_i32_dse", [123, 456]) == w2_eval1(m_i32_ni, "partial_i32_dse", [123, 456])
+
+    // NEGATIVE CONTROL 1: Store read BEFORE overwrite MUST NOT be eliminated!
+    let src_neg_read = join_lines([
+            "module \"w2_neg_read\"",
+            "fn @neg_read_before_overwrite(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %x, i64 %y):",
+            "  %s = stack_slot.ptr<as0> 64, align 8",
+            "  %o8 = const.i64 8",
+            "  %p8 = ptr_add.ptr<as0> %s, %o8",
+            "  store %s, %x, align 8",
+            "  store %p8, %y, align 8",
+            "  %first = load.i64 %s, align 8",
+            "  store %s, %y, align 8",
+            "  %second = load.i64 %s, align 8",
+            "  %r = add.wrap.i64 %first, %second",
+            "  ret %r",
+            "}",
+    ])
+    let Ok(m_nr) = ir.KirModule.parse(src_neg_read) else { panic("parse neg_read") }
+    let nr_after = opt.slot_dse_func(m_nr.funcs[0])
+    // `store %s, %x` is read by `%first`, `store %s, %y` is read by `%second`, `store %p8, %y` is dead!
+    assert w2_count_kir_stores(nr_after) == 2
+    assert w2_jit1_o3(m_nr, "neg_read_before_overwrite", [11, 29]) == 40
+    assert w2_eval1(m_nr, "neg_read_before_overwrite", [11, 29]) == 40
+
+    // NEGATIVE CONTROL 2: Unaligned 1-byte read at `[s+3]` overlaps chunk 0 `[0..4)` -> MUST NOT eliminate `store.i32 [s+0]`!
+    let src_neg_unaligned = join_lines([
+            "module \"w2_neg_unaligned\"",
+            "fn @neg_unaligned_byte_read(i32, i32) -> (i64) cc(c) {",
+            "bb0(i32 %x, i32 %y):",
+            "  %s = stack_slot.ptr<as0> 128, align 8",
+            "  %o3 = const.i64 3",
+            "  %p3 = ptr_add.ptr<as0> %s, %o3",
+            "  store %s, %x, align 4",
+            "  %b3 = load.i8 %p3, align 1",
+            "  store %s, %y, align 4",
+            "  %v2 = load.i32 %s, align 4",
+            "  %eb = zext.i64 %b3",
+            "  %ev = zext.i64 %v2",
+            "  %r = add.wrap.i64 %eb, %ev",
+            "  ret %r",
+            "}",
+    ])
+    let Ok(m_nu) = ir.KirModule.parse(src_neg_unaligned) else { panic("parse neg_unaligned") }
+    let nu_after = opt.slot_dse_func(m_nu.funcs[0])
+    assert w2_count_kir_stores(nu_after) == 2
+    let nu_args = [0x12345678, 0x00000005]
+    assert w2_jit1_o3(m_nu, "neg_unaligned_byte_read", nu_args) == w2_eval1(m_nu, "neg_unaligned_byte_read", nu_args)
+
+    // NEGATIVE CONTROL 3: Store BEFORE escape (read by callee!) followed by overwrite AFTER escape MUST NOT be eliminated!
+    let src_neg_esc = join_lines([
+            "module \"w2_neg_esc\"",
+            "fn @obs_slot(ptr<as0>) -> (i64) cc(c) {",
+            "bb0(ptr<as0> %p):",
+            "  %v = load.i64 %p, align 8",
+            "  ret %v",
+            "}",
+            "fn @neg_store_before_escape(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %x, i64 %y):",
+            "  %s = stack_slot.ptr<as0> 64, align 8",
+            "  store %s, %x, align 8",
+            "  %a = call.i64 @obs_slot(%s)",
+            "  store %s, %y, align 8",
+            "  %b = call.i64 @obs_slot(%s)",
+            "  %r = add.wrap.i64 %a, %b",
+            "  ret %r",
+            "}",
+    ])
+    let Ok(m_ne0) = ir.KirModule.parse(src_neg_esc) else { panic("parse neg_esc") }
+    var m_ne = m_ne0
+    var f_obs = m_ne.funcs[0]
+    f_obs.sym_flags = f_obs.sym_flags | ir.SYM_NO_INLINE
+    m_ne.funcs[0] = f_obs
+    let ne_after = opt.slot_dse_func(m_ne.funcs[1])
+    assert w2_count_kir_stores(ne_after) == 2
+    assert w2_jit1_o3(m_ne, "neg_store_before_escape", [100, 23]) == 123
+    assert w2_eval1(m_ne, "neg_store_before_escape", [100, 23]) == 123
+}
+
+// =========================================================================
+// Test 3 (LLGO2-3 Part B): Loop-Body RA Spill Weighting & Intra-Block
+//   Cross-Register Spill-Slot Reload Coalescing + Soundness Controls
+// =========================================================================
+pure fn w2_build_high_pressure_loop_ra_kir() ir.KirModule {
+    var lines List[Text] = []
+    lines.push("module \"w2_loop_ra\"")
+    lines.push("fn @cold_sink(i64, i64) -> (i64) cc(c) {")
+    lines.push("bb0(i64 %a, i64 %b):")
+    lines.push("  %r = xor.i64 %a, %b")
+    lines.push("  ret %r")
+    lines.push("}")
+    lines.push("fn @hot_loop_pressure(i64, i64, i64, i64) -> (i64) cc(c) {")
+    lines.push("bb0(i64 %n, i64 %m, i64 %seed0, i64 %seed1):")
+    lines.push("  %c0 = const.i64 0")
+    lines.push("  %c1 = const.i64 1")
+    var oi = 0
+    while oi < 14 {
+        let k = oi * 17 + 3
+        lines.push(f"  %ck{oi} = const.i64 {k}")
+        if (oi % 2) == 0 {
+            lines.push(f"  %out{oi} = add.wrap.i64 %seed0, %ck{oi}")
+        } else {
+            lines.push(f"  %out{oi} = xor.i64 %seed1, %ck{oi}")
+        }
+        oi += 1
+    }
+    lines.push("  jmp bb_outer(%c0, %seed0, %seed1)")
+    lines.push("bb_outer(i64 %i, i64 %oa, i64 %ob):")
+    lines.push("  %ocond = icmp.slt.i1 %i, %n")
+    lines.push("  br %ocond, bb_outer_body(), bb_exit()")
+    lines.push("bb_outer_body():")
+    lines.push("  %oc = call.i64 @cold_sink(%oa, %ob)")
+    lines.push("  %i_next = add.wrap.i64 %i, %c1")
+    lines.push("  jmp bb_inner(%c0, %oc, %oa, %ob, %seed0, %seed1, %out0, %out1, %out2, %out3)")
+    lines.push("bb_inner(i64 %j, i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %a7, i64 %a8):")
+    lines.push("  %icond = icmp.slt.i1 %j, %m")
+    lines.push("  br %icond, bb_inner_body(), bb_outer_latch()")
+    lines.push("bb_inner_body():")
+    lines.push("  %t0 = add.wrap.i64 %a0, %out4")
+    lines.push("  %t1 = xor.i64 %a1, %out4")
+    lines.push("  %t2 = add.wrap.i64 %a2, %out5")
+    lines.push("  %t3 = xor.i64 %a3, %out5")
+    lines.push("  %t4 = add.wrap.i64 %a4, %out6")
+    lines.push("  %t5 = xor.i64 %a5, %out6")
+    lines.push("  %t6 = add.wrap.i64 %a6, %out7")
+    lines.push("  %t7 = xor.i64 %a7, %out7")
+    lines.push("  %t8 = add.wrap.i64 %a8, %out8")
+    lines.push("  %n0 = add.wrap.i64 %t0, %t1")
+    lines.push("  %n1 = add.wrap.i64 %t2, %t3")
+    lines.push("  %n2 = add.wrap.i64 %t4, %t5")
+    lines.push("  %n3 = add.wrap.i64 %t6, %t7")
+    lines.push("  %n4 = xor.i64 %t8, %out4")
+    lines.push("  %n5 = add.wrap.i64 %n0, %out5")
+    lines.push("  %n6 = xor.i64 %n1, %out6")
+    lines.push("  %n7 = add.wrap.i64 %n2, %out7")
+    lines.push("  %n8 = xor.i64 %n3, %out8")
+    lines.push("  %j_next = add.wrap.i64 %j, %c1")
+    lines.push("  jmp bb_inner(%j_next, %n0, %n1, %n2, %n3, %n4, %n5, %n6, %n7, %n8)")
+    lines.push("bb_outer_latch():")
+    lines.push("  %s0 = add.wrap.i64 %a0, %a1")
+    lines.push("  %s1 = add.wrap.i64 %a2, %a3")
+    lines.push("  %s2 = add.wrap.i64 %a4, %a5")
+    lines.push("  %s3 = add.wrap.i64 %a6, %a7")
+    lines.push("  %oa_n = add.wrap.i64 %s0, %s1")
+    lines.push("  %ob_n = add.wrap.i64 %s2, %s3")
+    lines.push("  %ob_n2 = xor.i64 %ob_n, %a8")
+    lines.push("  jmp bb_outer(%i_next, %oa_n, %ob_n2)")
+    lines.push("bb_exit():")
+    lines.push("  %e0 = add.wrap.i64 %oa, %ob")
+    var eprev = "%e0"
+    var ei = 0
+    while ei < 14 {
+        lines.push(f"  %ex{ei} = add.wrap.i64 {eprev}, %out{ei}")
+        eprev = f"%ex{ei}"
+        ei += 1
+    }
+    lines.push(f"  ret {eprev}")
+    lines.push("}")
+    let src = join_lines(lines)
+    match ir.KirModule.parse(src) {
+        Ok(m) => {
+            var out = m
+            var f0 = out.funcs[0]
+            f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+            out.funcs[0] = f0
+            out
+        }
+        Err(e) => { panic(f"parse high_pressure_loop_ra failed: {e}") }
+    }
+}
+
+@test
+fn test_p43_w2_loop_ra_spill_reload_coalescing_and_controls() {
+    let m_ra = w2_build_high_pressure_loop_ra_kir()
+    assert m_ra.verify().is_ok()
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_win64 = x86_64.build_x86_64_win64_pack()
+
+    let (_, mm_a64, em_a64) = w2_compile_with_pack(m_ra, p_a64, true)
+    let (rl_a64, sp_a64) = w2_count_mir_reloads_spills(mm_a64.funcs[1])
+    let sp_mem_a64 = w2_count_a64_sp_mem(em_a64.code)
+    let (_, mm_x64, em_x64) = w2_compile_with_pack(m_ra, p_win64, true)
+    let (rl_x64, sp_x64) = w2_count_mir_reloads_spills(mm_x64.funcs[1])
+    assert sp_a64 >= 0 && sp_x64 >= 0
+
+    // Baseline was: A64 mir_reloads=22, a64_sp_mem=29; X64 mir_reloads=66, x64_bytes=1231!
+    assert rl_a64 < 22
+    assert sp_mem_a64 <= 29
+    assert rl_x64 < 66
+    assert em_x64.code.len() < 1231
+
+    // Deep inner-loop (depth 2) vs outer-loop call-crossing (depth 1) eviction stress test:
+    // 10 depth-1 call-crossing values (3 uses in outer loop -> w=192) vs 18 depth-2 inner-loop values!
+    // Verifies `cv_d > av_d` eviction prioritizes inner-loop registers & keeps AArch64 `sp_mem` low + golden equiv!
+    var dlines List[Text] = []
+    dlines.push("module \"w2_deep_loop_ra\"")
+    dlines.push("fn @outer_call(i64, i64) -> (i64) cc(c) {")
+    dlines.push("bb0(i64 %a, i64 %b):")
+    dlines.push("  %r = add.wrap.i64 %a, %b")
+    dlines.push("  ret %r")
+    dlines.push("}")
+    dlines.push("fn @deep_loop_evict(i64, i64, i64, i64) -> (i64) cc(c) {")
+    dlines.push("bb0(i64 %n, i64 %m, i64 %s0, i64 %s1):")
+    dlines.push("  %c0 = const.i64 0")
+    dlines.push("  %c1 = const.i64 1")
+    var di = 0
+    while di < 10 {
+        let dk = di * 13 + 5
+        dlines.push(f"  %dk{di} = const.i64 {dk}")
+        dlines.push(f"  %ov{di} = add.wrap.i64 %s0, %dk{di}")
+        di += 1
+    }
+    dlines.push("  jmp bb_d1(%c0, %s0, %s1)")
+    dlines.push("bb_d1(i64 %i, i64 %oa, i64 %ob):")
+    dlines.push("  %oc = icmp.slt.i1 %i, %n")
+    dlines.push("  br %oc, bb_d1_body(), bb_done()")
+    dlines.push("bb_d1_body():")
+    dlines.push("  %cr = call.i64 @outer_call(%oa, %ob)")
+    // Use %ov0..%ov9 3 times in depth-1 outer loop (w ~= 192, call-crossing!)
+    dlines.push("  %u0 = add.wrap.i64 %ov0, %ov1")
+    dlines.push("  %u1 = xor.i64 %ov0, %ov2")
+    dlines.push("  %u2 = add.wrap.i64 %ov0, %ov3")
+    dlines.push("  %u3 = xor.i64 %ov1, %ov4")
+    dlines.push("  %u4 = add.wrap.i64 %ov1, %ov5")
+    dlines.push("  %u5 = xor.i64 %ov2, %ov6")
+    dlines.push("  %u6 = add.wrap.i64 %ov2, %ov7")
+    dlines.push("  %u7 = xor.i64 %ov3, %ov8")
+    dlines.push("  %u8 = add.wrap.i64 %ov3, %ov9")
+    dlines.push("  %u9 = xor.i64 %ov4, %ov5")
+    dlines.push("  %u10 = add.wrap.i64 %ov4, %ov6")
+    dlines.push("  %u11 = xor.i64 %ov5, %ov7")
+    dlines.push("  %u12 = add.wrap.i64 %ov6, %ov8")
+    dlines.push("  %u13 = xor.i64 %ov7, %ov9")
+    dlines.push("  %u14 = add.wrap.i64 %ov8, %ov9")
+    dlines.push("  %u15 = add.wrap.i64 %u0, %u1")
+    dlines.push("  %u16 = add.wrap.i64 %u2, %u3")
+    dlines.push("  %u17 = add.wrap.i64 %u4, %u5")
+    dlines.push("  %u18 = add.wrap.i64 %u6, %u7")
+    dlines.push("  %u19 = add.wrap.i64 %u8, %u9")
+    dlines.push("  %u20 = add.wrap.i64 %u10, %u11")
+    dlines.push("  %u21 = add.wrap.i64 %u12, %u13")
+    dlines.push("  %u22 = add.wrap.i64 %u14, %cr")
+    dlines.push("  %i_n = add.wrap.i64 %i, %c1")
+    // Depth-2 inner loop with 16 simultaneous non-call-crossing live values (w = 640 < 4 * 192!)
+    dlines.push("  jmp bb_d2(%c0, %u15, %u16, %u17, %u18, %u19, %u20, %u21, %u22)")
+    dlines.push("bb_d2(i64 %j, i64 %p0, i64 %p1, i64 %p2, i64 %p3, i64 %p4, i64 %p5, i64 %p6, i64 %p7):")
+    dlines.push("  %ic = icmp.slt.i1 %j, %m")
+    dlines.push("  br %ic, bb_d2_body(), bb_d1_latch()")
+    dlines.push("bb_d2_body():")
+    // 8 extra simultaneous live temps inside depth-2 loop (total ~19 live GPRs inside depth-2!)
+    dlines.push("  %q0 = add.wrap.i64 %p0, %p1")
+    dlines.push("  %q1 = xor.i64 %p1, %p2")
+    dlines.push("  %q2 = add.wrap.i64 %p2, %p3")
+    dlines.push("  %q3 = xor.i64 %p3, %p4")
+    dlines.push("  %q4 = add.wrap.i64 %p4, %p5")
+    dlines.push("  %q5 = xor.i64 %p5, %p6")
+    dlines.push("  %q6 = add.wrap.i64 %p6, %p7")
+    dlines.push("  %q7 = xor.i64 %p7, %p0")
+    dlines.push("  %r0 = add.wrap.i64 %q0, %q4")
+    dlines.push("  %r1 = xor.i64 %q1, %q5")
+    dlines.push("  %r2 = add.wrap.i64 %q2, %q6")
+    dlines.push("  %r3 = xor.i64 %q3, %q7")
+    dlines.push("  %r4 = add.wrap.i64 %r0, %q1")
+    dlines.push("  %r5 = xor.i64 %r1, %q2")
+    dlines.push("  %r6 = add.wrap.i64 %r2, %q3")
+    dlines.push("  %r7 = xor.i64 %r3, %q0")
+    dlines.push("  %j_n = add.wrap.i64 %j, %c1")
+    dlines.push("  jmp bb_d2(%j_n, %r0, %r1, %r2, %r3, %r4, %r5, %r6, %r7)")
+    dlines.push("bb_d1_latch():")
+    dlines.push("  %l0 = add.wrap.i64 %p0, %p1")
+    dlines.push("  %l1 = add.wrap.i64 %p2, %p3")
+    dlines.push("  %l2 = add.wrap.i64 %p4, %p5")
+    dlines.push("  %l3 = add.wrap.i64 %p6, %p7")
+    dlines.push("  %oa_n = add.wrap.i64 %l0, %l1")
+    dlines.push("  %ob_n = add.wrap.i64 %l2, %l3")
+    dlines.push("  jmp bb_d1(%i_n, %oa_n, %ob_n)")
+    dlines.push("bb_done():")
+    dlines.push("  %res = add.wrap.i64 %oa, %ob")
+    dlines.push("  ret %res")
+    dlines.push("}")
+    let Ok(m_dl0) = ir.KirModule.parse(join_lines(dlines)) else { panic("parse deep_loop_evict") }
+    var m_dl = m_dl0
+    var fd0 = m_dl.funcs[0]
+    fd0.sym_flags = fd0.sym_flags | ir.SYM_NO_INLINE
+    m_dl.funcs[0] = fd0
+    let (_, mm_dl_a64, em_dl_a64) = w2_compile_with_pack(m_dl, p_a64, true)
+    let (dl_rl_a64, dl_sp_a64) = w2_count_mir_reloads_spills(mm_dl_a64.funcs[1])
+    let dl_sp_mem_a64 = w2_count_a64_sp_mem(em_dl_a64.code)
+    let (_, mm_dl_x64, em_dl_x64) = w2_compile_with_pack(m_dl, p_win64, true)
+    let (dl_rl_x64, dl_sp_x64) = w2_count_mir_reloads_spills(mm_dl_x64.funcs[1])
+    assert dl_rl_a64 <= 12 && dl_sp_a64 <= 12 && dl_sp_mem_a64 <= 24 && em_dl_a64.code.len() > 0
+    assert dl_rl_x64 <= 50 && dl_sp_x64 <= 32 && em_dl_x64.code.len() > 0
+    let dl_cases = [[0, 0, 3, 7], [2, 4, 11, 29], [3, 5, -9, 100]]
+    var dci = 0
+    while dci < len(dl_cases) {
+        assert w2_jit1_o3(m_dl, "deep_loop_evict", dl_cases[dci]) == w2_eval1(m_dl, "deep_loop_evict", dl_cases[dci])
+        dci += 1
+    }
+
+    // Golden equivalence against KIR Reference Interpreter on AArch64 MAP_JIT!
+    let ra_cases = [[0, 0, 11, 23], [1, 3, 7, 19], [4, 5, 101, 202], [6, 8, -17, 999]]
+    var ci = 0
+    while ci < len(ra_cases) {
+        let gold = w2_eval1(m_ra, "hot_loop_pressure", ra_cases[ci])
+        let nat = w2_jit1_o3(m_ra, "hot_loop_pressure", ra_cases[ci])
+        assert nat == gold
+        ci += 1
+    }
+
+    // Soundness Negative Control: clobbered reload cache across call & re-spill in same block!
+    // 18 live values across a clobbering call forces spills, then mutates them and re-uses them
+    // around another call — any stale reload cache entry would return wrong checksum!
+    var clines List[Text] = []
+    clines.push("module \"w2_reload_clobber_neg\"")
+    clines.push("fn @clobber_call(i64, i64, i64, i64) -> (i64) cc(c) {")
+    clines.push("bb0(i64 %a, i64 %b, i64 %c, i64 %d):")
+    clines.push("  %t1 = add.wrap.i64 %a, %b")
+    clines.push("  %t2 = xor.i64 %c, %d")
+    clines.push("  %r = add.wrap.i64 %t1, %t2")
+    clines.push("  ret %r")
+    clines.push("}")
+    clines.push("fn @reload_clobber_check(i64, i64) -> (i64) cc(c) {")
+    clines.push("bb0(i64 %x, i64 %y):")
+    var vi = 0
+    while vi < 18 {
+        let k = vi * 31 + 7
+        clines.push(f"  %k{vi} = const.i64 {k}")
+        clines.push(f"  %v{vi} = add.wrap.i64 %x, %k{vi}")
+        vi += 1
+    }
+    clines.push("  %c1 = call.i64 @clobber_call(%v0, %v1, %v2, %v3)")
+    clines.push("  %c2 = call.i64 @clobber_call(%v4, %v5, %v6, %v7)")
+    clines.push("  %sum0 = add.wrap.i64 %c1, %c2")
+    var sprev = "%sum0"
+    vi = 0
+    while vi < 18 {
+        clines.push(f"  %u{vi} = xor.i64 %v{vi}, %y")
+        clines.push(f"  %s{vi} = add.wrap.i64 {sprev}, %u{vi}")
+        sprev = f"%s{vi}"
+        vi += 1
+    }
+    clines.push("  %c3 = call.i64 @clobber_call(%v14, %v15, %v16, %v17)")
+    clines.push(f"  %fin = add.wrap.i64 {sprev}, %c3")
+    clines.push("  ret %fin")
+    clines.push("}")
+    let Ok(m_nc0) = ir.KirModule.parse(join_lines(clines)) else { panic("parse reload_clobber") }
+    var m_nc = m_nc0
+    var fc0 = m_nc.funcs[0]
+    fc0.sym_flags = fc0.sym_flags | ir.SYM_NO_INLINE
+    m_nc.funcs[0] = fc0
+    // Verify BOTH AArch64 and Win64 compile cleanly AND AArch64 JIT matches golden oracle!
+    discard w2_compile_with_pack(m_nc, p_win64, true)
+    let nc_cases = [[5, 9], [-123, 456], [999999, -777]]
+    ci = 0
+    while ci < len(nc_cases) {
+        let gold = w2_eval1(m_nc, "reload_clobber_check", nc_cases[ci])
+        let nat = w2_jit1_o3(m_nc, "reload_clobber_check", nc_cases[ci])
+        assert nat == gold
+        ci += 1
+    }
+}
+
+// =========================================================================
+// 4. Cross-PR Soundness: `slot_dse_func` + `-O3` + Win64 Leaf Guard on `OP_INVOKE_INDIRECT`
+// =========================================================================
+
+@test
+fn test_p43_w2_slot_dse_invoke_indirect_soundness() {
+    let src = """
+module "w2_inv_ind_dse"
+extern fn @__gxx_personality_v0() -> () cc(c)
+
+fn @id_callee(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+  %c1 = const.i64 1
+  %r = add.wrap.i64 %x, %c1
+  ret %r
+}
+
+fn @read_slot_callee(ptr<as0>) -> (i64) cc(c) {
+bb0(ptr<as0> %p):
+  %v = load.i64 %p, align 8
+  ret %v
+}
+
+// Case A: Non-escaping slot overwritten before `invoke_indirect`, loaded ONLY in `unwind`!
+// Dead first store (`0`) MUST be deleted; live second store (`42`) MUST be preserved across unwind edge!
+fn @inv_ind_unwind_live(i64) -> (i64) cc(c) personality @__gxx_personality_v0 {
+bb0(i64 %x):
+  %s = stack_slot.ptr<as0> 8, align 8
+  %z0 = const.i64 0
+  %k42 = const.i64 42
+  store %s, %z0, align 8
+  store %s, %k42, align 8
+  %fp = sym_addr.ptr<as0> @id_callee
+  %res = invoke_indirect.i64 %fp(%x) to norm() unwind unw()
+norm():
+  ret %res
+unw():
+  %lp = landingpad.ptr<as0>
+  %lv = load.i64 %s, align 8
+  ret %lv
+}
+
+// Case B: Slot escapes as argument to `invoke_indirect` -> pre-invoke store AND post-invoke stores
+// in both `norm` and `unw` successors MUST ALL be preserved (forward `esc_in` across both edges!).
+fn @inv_ind_escaped_slot(i64) -> (i64) cc(c) personality @__gxx_personality_v0 {
+bb0(i64 %x):
+  %s = stack_slot.ptr<as0> 8, align 8
+  store %s, %x, align 8
+  %fp = sym_addr.ptr<as0> @read_slot_callee
+  %res = invoke_indirect.i64 %fp(%s) to norm() unwind unw()
+norm():
+  %k7 = const.i64 7
+  store %s, %k7, align 8
+  ret %res
+unw():
+  %lp = landingpad.ptr<as0>
+  %k9 = const.i64 9
+  store %s, %k9, align 8
+  ret %k9
+}
+"""
+    let Ok(m0) = ir.KirModule.parse(src) else { panic("parse inv_ind_dse") }
+    assert m0.verify().is_ok()
+
+    // Direct `slot_dse_func` on Case A: 2 stores -> 1 store (dead `0` deleted, unwind-live `42` kept!)
+    let fi_a = m0.find_func("inv_ind_unwind_live")
+    assert fi_a >= 0
+    assert w2_count_kir_stores(m0.funcs[fi_a]) == 2
+    let fa_dse = opt.slot_dse_func(m0.funcs[fi_a])
+    assert fa_dse.verify_ssa_cfg().is_ok()
+    assert w2_count_kir_stores(fa_dse) == 1
+
+    // Direct `slot_dse_func` on Case B: all 3 stores MUST survive (escape at `invoke_indirect` + `esc_in` on both edges!)
+    let fi_b = m0.find_func("inv_ind_escaped_slot")
+    assert fi_b >= 0
+    assert w2_count_kir_stores(m0.funcs[fi_b]) == 3
+    let fb_dse = opt.slot_dse_func(m0.funcs[fi_b])
+    assert fb_dse.verify_ssa_cfg().is_ok()
+    assert w2_count_kir_stores(fb_dse) == 3
+
+    // Full `-O3` pipeline with `verify_each = true` + Golden Oracle parity!
+    var t_v = opt.OptTuning.o3(false)
+    t_v.verify_each = true
+    let Ok((m_opt, _)) = opt.run_opt_pipeline_tuned(m0, t_v, opt.PgoProfile.empty()) else {
+        panic("inv_ind_dse verify_each -O3 failed")
+    }
+    assert m_opt.verify().is_ok()
+    assert w2_eval1(m_opt, "inv_ind_unwind_live", [10]) == 11
+    assert w2_eval1(m_opt, "inv_ind_escaped_slot", [99]) == 99
+
+    // Win64 codegen MUST NOT treat `OP_INVOKE_INDIRECT` functions as frameless leaves!
+    let p_win64 = x86_64.build_x86_64_win64_pack()
+    let (_, _, em_w64) = w2_compile_with_pack(m0, p_win64, true)
+    var wi_a = -1
+    var fi_e = 0
+    while fi_e < len(em_w64.fn_names) {
+        if em_w64.fn_names[fi_e] == "inv_ind_unwind_live" {
+            wi_a = fi_e
+        }
+        fi_e += 1
+    }
+    assert wi_a >= 0
+    assert !em_w64.fn_unwind[wi_a].is_leaf
+    assert (em_w64.fn_unwind[wi_a].prologue_len.as(Int)) > 0
+}

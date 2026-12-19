@@ -604,7 +604,7 @@ pure fn compact_and_color_spill_slots(
         v += 1
     }
     let nsp = len(live_spills)
-    let can_color = nsp > 1 && nsp <= 256 && nv <= 32768 && nb <= 4096
+    let can_color = nsp > 1 && nsp <= 512 && nv <= 32768 && nb <= 4096
     var slot_members List[List[Int32]] = []
     var slot_width List[Int32] = []
     var slot_id_map List[Int32] = []
@@ -1019,6 +1019,219 @@ pure fn eliminate_redundant_reloads_post_ra(mf mir.MirFunc, p target.TargetPack)
             k += 1
         }
         b += 1
+    }
+    out
+}
+
+// LLGO2-3: Post-RA Intra-Block Cross-Register Spill-Slot Reload Coalescing & Forwarding!
+// Runs after `check_post_ra_symbolic_mod` and BEFORE `fold_post_ra_copy_chains_mod`:
+//   1. Tracks `held[0..128]` = spill slot ID currently residing unmodified in physical reg `r`.
+//   2. On `M_RELOAD d, slot`:
+//      - If `held[d] == slot` -> delete completely (0 insns, 0 stack loads!).
+//      - Else if any same-bank `r != d` holds `slot` -> replace with `M_COPY d, r` (0 stack loads!),
+//        feeding directly into `fold_post_ra_copy_chains_mod` to fold/delete copy chains!
+//   3. Preserves non-`ctx`/non-`pinned` callee-saved GPR cache entries across normal calls
+//      (clearing all regs on `M_INVOKE`, `M_CALL_INDIRECT`, `SYM_RETURNS_TWICE`, `M_EXT_OP`, `M_BARRIER`),
+//      and invalidates fail-closed on every register write, `M_SPILL` to same slot, scratch clobber,
+//      and x86_64 implicit GPR/XMM clobber!
+pure fn forward_redundant_reloads_post_ra(
+    mod_funcs List[mir.MirFunc],
+    mf mir.MirFunc,
+    p target.TargetPack
+) mir.MirFunc {
+    if mf.is_extern || mf.spill_slot_count <= 0 || len(mf.blocks) == 0 {
+        return mf
+    }
+    let nregs = 128
+    let s0_reg = p.abi.scratch0_reg.as(Int)
+    let s1_reg = p.abi.scratch1_reg.as(Int)
+    let has_fp = (p.abi.fp_phys_reg_count.as(Int)) > 0
+    let fs0_reg = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch0_reg.as(Int)) } else { -1 }
+    let fs1_reg = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch1_reg.as(Int)) } else { -1 }
+    let is_x64 = (p.arch_id.as(Int)) == target.ARCH_X86_64
+    let is_a64 = (p.arch_id.as(Int)) == target.ARCH_AARCH64
+    let fp_copy_full128 = is_a64 || is_x64
+
+    // Precompute GPR callee-saved mask excluding `ctx_regs` & `pinned_regs` (100% preserved across normal `M_CALL`)
+    var call_keep_gpr = 0
+    var ci_k = 0
+    while ci_k < len(p.abi.callee_saved_regs) {
+        let cr = p.abi.callee_saved_regs[ci_k].as(Int)
+        if cr >= 0 && cr < 62
+            && !contains_i32(p.abi.ctx_regs, cr)
+            && !contains_i32(p.abi.pinned_regs, cr)
+        {
+            call_keep_gpr = call_keep_gpr | (1 << cr)
+        }
+        ci_k += 1
+    }
+
+    var out = mir.MirFunc.new_like(mf)
+    out.vreg_count = mf.vreg_count
+    out.vreg_class = mf.vreg_class
+    out.local_stack_bytes = mf.local_stack_bytes
+    out.spill_slot_count = mf.spill_slot_count
+    out.spill_slot_off = mf.spill_slot_off
+    out.spill_slot_bytes = mf.spill_slot_bytes
+    out.spill_bytes = mf.spill_bytes
+    out.used_callee_regs = mf.used_callee_regs
+    out.out_arg_bytes = mf.out_arg_bytes
+    out.frame_size = mf.frame_size
+    out.imms = mf.imms
+    out.arg_pool = mf.arg_pool
+    out.is_allocated = mf.is_allocated
+
+    var held = List.filled(nregs, -1i32)
+    var changed = false
+    var b = 0
+    while b < len(mf.blocks) {
+        let st = mf.blocks[b].inst_start.as(Int)
+        let ic = mf.blocks[b].inst_count.as(Int)
+        discard out.add_block()
+
+        var ri = 0
+        while ri < nregs {
+            if (held[ri].as(Int)) != -1 { held[ri] = -1i32 }
+            ri += 1
+        }
+        var k = 0
+        while k < ic {
+            let idx = st + k
+            let ins = mf.insts[idx]
+            let op = ins.op.as(Int)
+            let d = ins.dst.as(Int)
+            let s0 = ins.src0.as(Int)
+            let s1 = ins.src1.as(Int)
+            let a0 = ins.aux0.as(Int)
+            let a1 = ins.aux1.as(Int)
+
+            if op == target.M_RELOAD {
+                let d_fp = d >= target.FPR_REG_BASE
+                if d >= 0 && d < nregs && a0 >= 0 && (held[d].as(Int)) == a0 {
+                    changed = true
+                    k += 1
+                    continue
+                }
+                let can_fwd_bank = !d_fp || fp_copy_full128 || mf.spill_size(a0, 8) <= 8
+                var src_r = -1
+                if d >= 0 && d < nregs && a0 >= 0 && can_fwd_bank {
+                    let lo_r = if d_fp { target.FPR_REG_BASE } else { 0 }
+                    let hi_r = if d_fp { nregs } else { target.FPR_REG_BASE }
+                    var rr = lo_r
+                    while rr < hi_r {
+                        if rr != d && (held[rr].as(Int)) == a0 {
+                            src_r = rr
+                            break
+                        }
+                        rr += 1
+                    }
+                }
+                if src_r >= 0 {
+                    out.emit6(target.M_COPY, d, src_r, -1, 0, 0)
+                    held[d] = a0.as!(Int32)
+                    changed = true
+                } else {
+                    if d >= 0 && d < nregs {
+                        held[d] = a0.as!(Int32)
+                    }
+                    let reload_clobbers_s0 = d_fp || !(is_a64 && mf.frame_size <= 32760)
+                    if reload_clobbers_s0 && !is_x64 {
+                        if s0_reg >= 0 && s0_reg < nregs && s0_reg != d { held[s0_reg] = -1i32 }
+                        if s1_reg >= 0 && s1_reg < nregs && s1_reg != d { held[s1_reg] = -1i32 }
+                    }
+                    out.emit_from(mf, idx)
+                }
+            } else if op == target.M_SPILL {
+                var r = 0
+                while r < nregs {
+                    if (held[r].as(Int)) == a0 {
+                        held[r] = -1i32
+                    }
+                    r += 1
+                }
+                if s0 >= 0 && s0 < nregs && a0 >= 0 {
+                    held[s0] = a0.as!(Int32)
+                }
+                let spill_clobbers_s0 = !is_x64
+                    && !(is_a64 && s0 >= 0 && s0 < target.FPR_REG_BASE && mf.frame_size <= 32760)
+                if spill_clobbers_s0 {
+                    if s0_reg >= 0 && s0_reg < nregs && s0_reg != s0 { held[s0_reg] = -1i32 }
+                    if s1_reg >= 0 && s1_reg < nregs && s1_reg != s0 { held[s1_reg] = -1i32 }
+                }
+                out.emit_from(mf, idx)
+            } else if op == target.M_CALL {
+                let keep_g = if a0 >= 0 && a0 < len(mod_funcs)
+                    && (mod_funcs[a0].sym_flags & ir.SYM_RETURNS_TWICE) == 0
+                {
+                    call_keep_gpr
+                } else {
+                    0
+                }
+                var r = 0
+                while r < nregs {
+                    if (held[r].as(Int)) != -1 {
+                        let keep_r = r < 62 && r < target.FPR_REG_BASE && ((keep_g >> r) & 1) != 0 && r != d
+                        if !keep_r {
+                            held[r] = -1i32
+                        }
+                    }
+                    r += 1
+                }
+                out.emit_from(mf, idx)
+            } else if op == target.M_CALL_INDIRECT || op == target.M_INVOKE
+                || op == target.M_TAILCALL || op == target.M_TAILCALL_INDIRECT
+                || op == target.M_EXT_OP || op == target.M_LANDINGPAD || op == target.M_BARRIER
+            {
+                var r = 0
+                while r < nregs {
+                    if (held[r].as(Int)) != -1 { held[r] = -1i32 }
+                    r += 1
+                }
+                out.emit_from(mf, idx)
+            } else if op == target.M_COPY {
+                if d >= 0 && d < nregs {
+                    let same_bank = s0 >= 0 && s0 < nregs && ((d >= target.FPR_REG_BASE) == (s0 >= target.FPR_REG_BASE))
+                    held[d] = if same_bank { held[s0] } else { -1i32 }
+                }
+                out.emit_from(mf, idx)
+            } else {
+                if d >= 0 && d < nregs {
+                    held[d] = -1i32
+                }
+                if op == target.M_PINNED_SET && a0 >= 0 && a0 < len(p.abi.pinned_regs) {
+                    let pr = p.abi.pinned_regs[a0].as(Int)
+                    if pr >= 0 && pr < nregs { held[pr] = -1i32 }
+                }
+                if mir.mir_inst_may_clobber_scratch(p, mf, idx) {
+                    if s0_reg >= 0 && s0_reg < nregs { held[s0_reg] = -1i32 }
+                    if s1_reg >= 0 && s1_reg < nregs { held[s1_reg] = -1i32 }
+                    if fs0_reg >= 0 && fs0_reg < nregs { held[fs0_reg] = -1i32 }
+                    if fs1_reg >= 0 && fs1_reg < nregs { held[fs1_reg] = -1i32 }
+                }
+                if is_x64 {
+                    let cmask = mir.mir_x64_implicit_clobber_mask(op, a0)
+                    if (cmask & mir.CLOBBER_X64_RAX) != 0 { held[0] = -1i32 }
+                    if (cmask & mir.CLOBBER_X64_RCX) != 0 { held[1] = -1i32 }
+                    if (cmask & mir.CLOBBER_X64_RDX) != 0 { held[2] = -1i32 }
+                    let xm = x64_mir_inst_implicit_xmm_clobber_mask(op, a0, a1, d, s0, s1)
+                    if xm != 0 {
+                        var xr = 0
+                        while xr < 16 {
+                            if ((xm >> xr) & 1) != 0 && target.FPR_REG_BASE + xr < nregs {
+                                held[target.FPR_REG_BASE + xr] = -1i32
+                            }
+                            xr += 1
+                        }
+                    }
+                }
+                out.emit_from(mf, idx)
+            }
+            k += 1
+        }
+        b += 1
+    }
+    if !changed {
+        return mf
     }
     out
 }
@@ -1589,7 +1802,8 @@ pure fn ra_finalize_frame_and_verify(
     discard check_post_ra(opt_out, p)?
     discard check_post_ra_symbolic_mod(mod_funcs, mf, opt_out, p)?
     discard check_post_ra_abi_invariants(mod_funcs, mf, opt_out, p)?
-    let folded = mir.fold_post_ra_copy_chains_mod(mod_funcs, opt_out, p)
+    let fwd_out = forward_redundant_reloads_post_ra(mod_funcs, opt_out, p)
+    let folded = mir.fold_post_ra_copy_chains_mod(mod_funcs, fwd_out, p)
     let no_id = strip_identity_copies_post_ra(folded)
     let pruned = prune_untouched_callee_regs_post_ra(mod_funcs, mf, no_id, p, is_win64_x64, slot_bytes, out_arg_bytes)
     let dedup = dedup_trap_blocks_post_ra(pruned)

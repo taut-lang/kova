@@ -9,14 +9,19 @@ import tempfile
 from pathlib import Path
 
 
+# Must stay 1:1 with `libkova/libkova.taut` (`backend/pipeline/driver.taut::build_target_pack_by_id`):
 TARGET_AARCH64_MACOS = 1
-TARGET_AARCH64_LINUX = 2
-TARGET_X86_64_LINUX = 3
-TARGET_X86_64_WIN64 = 4
-TARGET_RISCV32 = 5
-TARGET_RISCV64 = 6
-TARGET_XTENSA = 7
-TARGET_WASM32 = 8
+TARGET_RISCV32 = 2
+TARGET_XTENSA = 3
+TARGET_WASM32 = 4
+TARGET_X86_64_LINUX = 5
+TARGET_X86_64_WIN64 = 6
+TARGET_AARCH64_LINUX = 7
+TARGET_AARCH64_MACOS_DEBUG = 8
+TARGET_RISCV64 = 9
+TARGET_AARCH64_WINDOWS = 10
+TARGET_X86_64_MACOS = 11
+TARGET_ARM32 = 12
 
 
 def _default_lib_candidates() -> list[Path]:
@@ -190,6 +195,14 @@ if __name__ == "__main__":
         out_obj = Path(td) / "mac_rv64.o"
         rc = kova.compile_kir_file(kir, TARGET_RISCV64, 2, out_obj)
         assert rc >= 0 and out_obj.exists() and out_obj.stat().st_size > 128
+        rv64_bytes = out_obj.read_bytes()
+        assert rv64_bytes[:4] == b"\x7fELF" and int.from_bytes(rv64_bytes[18:20], "little") == 243
+
+        out_win64 = Path(td) / "mac_win64.obj"
+        rc_w64 = kova.compile_kir_file(kir, TARGET_X86_64_WIN64, 2, out_win64)
+        assert rc_w64 >= 60 and out_win64.exists()
+        w64_bytes = out_win64.read_bytes()
+        assert int.from_bytes(w64_bytes[0:2], "little") == 0x8664
 
         # Wave 8A: zero-temp-file `compile_kbc_mem` + byte-for-byte parity with `compile_file`!
         in_kir = Path(td) / "mac.kir"
