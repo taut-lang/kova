@@ -2679,6 +2679,148 @@ def build_phase4_1g_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_phase4_3_kp0_kp1_obligations() -> List[Tuple[str, str, bool]]:
+    """Z3 64-bit equivalence proofs + negative controls for K-P0 & K-P1b/K-P1c."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1a. K-P0: `live_scratch_transition` clears every consumed scratch bit (x16/x17) unless redefined,
+    #     and preserves every unconsumed live scratch bit!
+    obs.append(("kp0_live_scratch_transition_sound", f"""(set-logic QF_BV)
+(declare-const live (_ BitVec 64))
+(declare-const consumed (_ BitVec 64))
+(declare-const def_bit (_ BitVec 64))
+(define-fun arch_sc () (_ BitVec 64) {bv((1 << 16) | (1 << 17))})
+(define-fun nxt () (_ BitVec 64)
+  (bvor (bvand live (bvnot (bvand consumed arch_sc))) (bvand def_bit arch_sc)))
+(define-fun leak_consumed () (_ BitVec 64)
+  (bvand (bvand nxt (bvand consumed arch_sc)) (bvnot (bvand def_bit arch_sc))))
+(define-fun lost_unconsumed () (_ BitVec 64)
+  (bvand (bvand (bvand live arch_sc) (bvnot (bvand consumed arch_sc))) (bvnot nxt)))
+(assert (or (distinct leak_consumed {bv(0)}) (distinct lost_unconsumed {bv(0)})))
+(check-sat)
+""", False))
+
+    # 1b. K-P0 negative control: omitting `consumed` from clearing leaks dirty `x16` (`sat`)!
+    obs.append(("kp0_live_scratch_missing_clear_neg_ctrl", f"""(set-logic QF_BV)
+(declare-const live (_ BitVec 64))
+(define-fun arch_sc () (_ BitVec 64) {bv((1 << 16) | (1 << 17))})
+(define-fun consumed () (_ BitVec 64) {bv(1 << 16)})
+(assert (= live {bv(1 << 16)}))
+(define-fun buggy_nxt () (_ BitVec 64) (bvand live (bvnot {bv(0)})))
+(assert (distinct (bvand buggy_nxt (bvand consumed arch_sc)) {bv(0)}))
+(check-sat)
+""", True))
+
+    # 2a. K-P1b: 8-byte `adrp + ldr` (0 `nop`) == 12-byte `adrp + ldr + nop` for all regs & GOT values
+    obs.append(("kp1b_a64_got_load_8b_no_nop_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const got_val (_ BitVec 64))
+(declare-const page_addr (_ BitVec 64))
+(declare-const r_d (_ BitVec 5))
+(declare-const r_q (_ BitVec 5))
+{bind("o1", REG5, r_set("regs", "r_d", "page_addr"))}
+{bind("o2", REG5, r_set("o1",   "r_d", "got_val"))}
+{bind("o3", REG5, "o2")}
+{bind("p1", REG5, r_set("regs", "r_d", "page_addr"))}
+{bind("p2", REG5, r_set("p1",   "r_d", "got_val"))}
+(assert (distinct {r_get("o3", "r_q")} {r_get("p2", "r_q")}))
+(check-sat)
+""", False))
+
+    # 2b. K-P1b: `ext_link` 8-byte `adr rd, rel_b; nop` == 12-byte `adr rd, 0; add/sub hi<<12; add/sub lo`
+    obs.append(("kp1b_a64_ext_link_adr_8b_equiv", f"""(set-logic QF_BV)
+(declare-const pc (_ BitVec 64))
+(declare-const tgt (_ BitVec 64))
+(define-fun rel () (_ BitVec 64) (bvsub tgt pc))
+(assert (bvsge rel {bv((-1048576) & ((1 << 64) - 1))}))
+(assert (bvsle rel {bv(1048575)}))
+(define-fun imm21 () (_ BitVec 64) (bvand rel {bv(2097151)}))
+(define-fun sext21 () (_ BitVec 64) ((_ sign_extend 43) ((_ extract 20 0) imm21)))
+(define-fun opt_addr () (_ BitVec 64) (bvadd pc sext21))
+(assert (distinct opt_addr tgt))
+(check-sat)
+""", False))
+
+    # 2c. K-P1b: `ext_link` 8-byte `adrp rd, page_delta; add rd, rd, tgt & 4095` == `tgt` over +/-4GiB
+    obs.append(("kp1b_a64_ext_link_adrp_add_4gib_equiv", f"""(set-logic QF_BV)
+(declare-const pc (_ BitVec 64))
+(declare-const tgt (_ BitVec 64))
+(define-fun pc_pg () (_ BitVec 64) (bvlshr pc {bv(12)}))
+(define-fun tgt_pg () (_ BitVec 64) (bvlshr tgt {bv(12)}))
+(define-fun delta () (_ BitVec 64) (bvsub tgt_pg pc_pg))
+(assert (bvsge delta {bv((-1048576) & ((1 << 64) - 1))}))
+(assert (bvsle delta {bv(1048575)}))
+(define-fun page_base () (_ BitVec 64) (bvand pc (bvnot {bv(4095)})))
+(define-fun adrp_res () (_ BitVec 64) (bvadd page_base (bvshl delta {bv(12)})))
+(define-fun add_res () (_ BitVec 64) (bvadd adrp_res (bvand tgt {bv(4095)})))
+(assert (distinct add_res tgt))
+(check-sat)
+""", False))
+
+    # 3a. K-P1b: `M_ICMP_SET` dead `cset rd, cond` + `b.<cc>` (with exact `phys_live_in` proving `rd` dead)
+    obs.append(("kp1b_a64_icmp_dead_cset_branch_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const lhs (_ BitVec 64))
+(declare-const rhs (_ BitVec 64))
+(declare-const invert_br Bool)
+(declare-const r_d (_ BitVec 5))
+(declare-const r_q (_ BitVec 5))
+(assert (distinct r_q r_d))
+{bind("cond_ne", "Bool", "(distinct lhs rhs)")}
+{bind("cset_v", "(_ BitVec 64)", f"(ite cond_ne {bv(1)} {bv(0)})")}
+{bind("r_orig", REG5, r_set("regs", "r_d", "cset_v"))}
+{bind("br_orig", "Bool", f"(ite invert_br (= {r_get('r_orig', 'r_d')} {bv(0)}) (distinct {r_get('r_orig', 'r_d')} {bv(0)}))")}
+{bind("br_opt",  "Bool", "(ite invert_br (not cond_ne) cond_ne)")}
+(assert (or (distinct br_orig br_opt) (distinct {r_get("r_orig", "r_q")} {r_get("regs", "r_q")})))
+(check-sat)
+""", False))
+
+    # 3b. K-P1b negative control: live `cset` dst (`r_q == r_d`) MUST NOT be elided (`sat`)!
+    obs.append(("kp1b_a64_icmp_live_cset_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const lhs (_ BitVec 64))
+(declare-const rhs (_ BitVec 64))
+(declare-const r_d (_ BitVec 5))
+{bind("cond_ne", "Bool", "(distinct lhs rhs)")}
+{bind("cset_v", "(_ BitVec 64)", f"(ite cond_ne {bv(1)} {bv(0)})")}
+{bind("r_orig", REG5, r_set("regs", "r_d", "cset_v"))}
+(assert (distinct {r_get("r_orig", "r_d")} {r_get("regs", "r_d")}))
+(check-sat)
+""", True))
+
+    # 4a. K-P1c: Backedge dead-hole coalescing (`next = phi + k; phi = copy(next)` in same reg == distinct regs)
+    obs.append(("kp1c_backedge_dead_hole_coalesce_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const step (_ BitVec 64))
+(declare-const r_phi (_ BitVec 5))
+(declare-const r_nxt (_ BitVec 5))
+(declare-const r_q (_ BitVec 5))
+(assert (distinct r_phi r_nxt))
+(assert (distinct r_q r_nxt))
+{bind("o1", REG5, r_set("regs", "r_nxt", f"(bvadd {r_get('regs', 'r_phi')} step)"))}
+{bind("o2", REG5, r_set("o1",   "r_phi", r_get("o1", "r_nxt")))}
+{bind("p1", REG5, r_set("regs", "r_phi", f"(bvadd {r_get('regs', 'r_phi')} step)"))}
+(assert (distinct {r_get("o2", "r_q")} {r_get("p1", "r_q")}))
+(check-sat)
+""", False))
+
+    # 4b. K-P1c negative control: swap cycle `a, b = b, a` MUST NOT coalesce `a` and `b` (`sat`)!
+    obs.append(("kp1c_swap_cycle_coalesce_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_a (_ BitVec 5))
+(declare-const r_b (_ BitVec 5))
+(assert (distinct r_a r_b))
+{bind("orig_a", "(_ BitVec 64)", r_get("regs", "r_b"))}
+{bind("orig_b", "(_ BitVec 64)", r_get("regs", "r_a"))}
+{bind("bug_a",  "(_ BitVec 64)", r_get("regs", "r_b"))}
+{bind("bug_b",  "(_ BitVec 64)", r_get("regs", "r_b"))}
+(assert (or (distinct orig_a bug_a) (distinct orig_b bug_b)))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None) -> int:
     z3_bin = z3 or find_z3()
     groups = [
@@ -2690,6 +2832,7 @@ def run_all_peephole_checks(z3: str | None = None) -> int:
         ("RV64-TOT", build_rv64_decoder_totality_obligations()),
         ("W21-ROT ", build_wave21_rotate_obligations()),
         ("P41G-OPT", build_phase4_1g_obligations()),
+        ("P43-K01 ", build_phase4_3_kp0_kp1_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     total = 0
