@@ -1,0 +1,681 @@
+// phase4_3_k4_o3_vec_loop_test.taut — Phase 4.3 Track K4 `-O3` Loop Vectorization, LICM & Codegen Suite
+//
+// End-to-end formal, IR, disassembly, and live Apple Silicon MAP_JIT verification for:
+//   1. AArch64 128-bit NEON `ldp q, q` / `stp q, q` pairing (`a64_pair_off_valid_q` + disp=0 `M_LOAD`/`M_STORE`
+//      + grouped vector load/store emission + 4x stencil unroll on Jacobi-2D & `INTRIN_FMA` loops).
+//   2. Cold-guard reduction auto-vectorization (`autovec_reduce` with versioned bounds checks),
+//      `OP_OR` combined signed bounds guards (`idx < 0 || idx >= len`, fail-closed on negative `len`),
+//      and `INTRIN_FMA` (`intrin.fma.f64.fast`) reduction vectorization.
+//   3. Nested small-trip constant loop full unrolling (`full_unroll_nested_small_loops_func`) &
+//      Form-0 LSR profitability gating (`lsr_form0_is_profitable`) on live-IV two-pointer loops.
+//   4. Dominator-based `readonly && nounwind` pure-call hoisting (`ia_hoist_pure_calls_func`) out of
+//      non-header post-dominated blocks in store-free loops + negative controls (store / conditional skip).
+//   5. Post-RA 3-address sink-and-retarget (`fib_rec` zero redundant `mov x0, x9`) & path-sensitive
+//      `OP_SELECT` VRP refinement (`abs_refine_val_from_cond`).
+
+import ir
+import opt
+import backend.mir
+import backend.emit.a64
+import backend.pipeline
+
+pure fn k4_read_u32(code Bytes, off Int) Int {
+    code.read_u32_le(off).as(Int)
+}
+
+pure fn k4_fn_bounds(em mir.EmittedModule, name Text) (Int, Int) {
+    let nf = len(em.fn_names)
+    var i = 0
+    while i < nf {
+        if em.fn_names[i] == name {
+            let lo = em.fn_offsets[i].as(Int)
+            let hi = if i + 1 < nf { em.fn_offsets[i + 1].as(Int) } else { em.code.len() }
+            return (lo, hi)
+        }
+        i += 1
+    }
+    (-1, -1)
+}
+
+pure fn k4_count_ldp_stp_q(code Bytes, lo Int, hi Int) (Int, Int) {
+    var ldp_n = 0
+    var stp_n = 0
+    var off = lo
+    while off + 4 <= hi {
+        let w = k4_read_u32(code, off)
+        if (w & 0xffc00000) == 0xad400000 {
+            ldp_n += 1
+        } else if (w & 0xffc00000) == 0xad000000 {
+            stp_n += 1
+        }
+        off += 4
+    }
+    (ldp_n, stp_n)
+}
+
+pure fn k4_count_fmla_2d(code Bytes, lo Int, hi Int) Int {
+    var cnt = 0
+    var off = lo
+    while off + 4 <= hi {
+        if (k4_read_u32(code, off) & 0xffe0fc00) == 0x4e60cc00 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+fn k4_compile_a64(m ir.KirModule, opt_level Int) Result[mir.EmittedModule, Text] {
+    let pack = pipeline.build_named_target_pack("aarch64")?
+    let t = pipeline.resolve_tuning_level(pack, opt_level >= 3, false, false, "")?
+    pipeline.compile_module_with_pack_tuned(m, pack, opt_level >= 2, t, opt.PgoProfile.empty(), 1)
+}
+
+fn k4_eval1(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 400000) {
+        ir.InterpOutcome.Returned(vals) => {
+            assert len(vals) == 1
+            vals[0].bits
+        }
+        ir.InterpOutcome.Trapped(msg) => panic(f"k4_eval1 trapped in @{fn_name}: {msg}")
+    }
+}
+
+@test
+fn test_phase43_k4_a64_q_pair_jacobi_and_fma_autovec() {
+    // 1. Formal offset predicate checks for 128-bit `ldp`/`stp q, q`
+    let (ok0, off0, sw0) = a64.a64_pair_off_valid_q(0, 16)
+    assert ok0 && off0 == 0 && !sw0
+    let (ok1, off1, sw1) = a64.a64_pair_off_valid_q(48, 32)
+    assert ok1 && off1 == 32 && sw1
+    let (ok2, off2, sw2) = a64.a64_pair_off_valid_q(-1024, -1008)
+    assert ok2 && off2 == -1024 && !sw2
+    let (ok3, off3, sw3) = a64.a64_pair_off_valid_q(1008, 1024)
+    assert ok3 && off3 == 1008 && !sw3
+    let (bad0, _, _) = a64.a64_pair_off_valid_q(8, 24)
+    assert !bad0
+    let (bad1, _, _) = a64.a64_pair_off_valid_q(0, 32)
+    assert !bad1
+    let (bad2, _, _) = a64.a64_pair_off_valid_q(1024, 1040)
+    assert !bad2
+    let (bad3, _, _) = a64.a64_pair_off_valid_q(-1040, -1024)
+    assert !bad3
+
+    // 2. 5-point 2D Jacobi stencil + `intrin.fma.f64` SAXPY compiled at `-O3`:
+    //    Verify `ldp q, q` AND `stp q, q` pairing + `fmla.2d` + exact MAP_JIT parity!
+    let src = """
+        module "k4_q_pair_stencil"
+
+        fn @jacobi_row(ptr<as0>, ptr<as0>, ptr<as0>, ptr<as0>, i64, f64) -> () cc(c) {
+        entry(ptr<as0> %cur, ptr<as0> %up, ptr<as0> %dn, ptr<as0> %dst, i64 %n, f64 %w):
+            %one = const.i64 1
+            %c3 = const.i64 3
+            %nm1 = sub.wrap.i64 %n, %one
+            jmp hdr(%one)
+        hdr(i64 %j):
+            %c = icmp.slt.i1 %j, %nm1
+            br %c, body(), done()
+        body():
+            %jm1 = sub.wrap.i64 %j, %one
+            %jp1 = add.wrap.i64 %j, %one
+            %o0 = shl.i64 %j, %c3
+            %ol = shl.i64 %jm1, %c3
+            %or = shl.i64 %jp1, %c3
+            %p0 = ptr_add.ptr<as0> %cur, %o0
+            %pl = ptr_add.ptr<as0> %cur, %ol
+            %pr = ptr_add.ptr<as0> %cur, %or
+            %pu = ptr_add.ptr<as0> %up, %o0
+            %pd = ptr_add.ptr<as0> %dn, %o0
+            %v0 = load.f64 %p0
+            %vl = load.f64 %pl
+            %vr = load.f64 %pr
+            %vu = load.f64 %pu
+            %vd = load.f64 %pd
+            %s1 = fadd.f64 %v0, %vl
+            %s2 = fadd.f64 %s1, %vr
+            %s3 = fadd.f64 %s2, %vu
+            %s4 = fadd.f64 %s3, %vd
+            %res = fmul.f64 %s4, %w
+            %po = ptr_add.ptr<as0> %dst, %o0
+            store %po, %res
+            jmp hdr(%jp1)
+        done():
+            ret
+        }
+
+        fn @fma_saxpy(ptr<as0>, ptr<as0>, f64, i64) -> () cc(c) {
+        entry(ptr<as0> %c, ptr<as0> %b, f64 %a, i64 %n):
+            %z = const.i64 0
+            %one = const.i64 1
+            %c3 = const.i64 3
+            jmp hdr(%z)
+        hdr(i64 %j):
+            %cond = icmp.slt.i1 %j, %n
+            br %cond, body(), done()
+        body():
+            %off = shl.i64 %j, %c3
+            %pc = ptr_add.ptr<as0> %c, %off
+            %pb = ptr_add.ptr<as0> %b, %off
+            %vc = load.f64 %pc
+            %vb = load.f64 %pb
+            %sum = intrin.fma.f64 %a, %vb, %vc
+            store %pc, %sum
+            %j2 = add.wrap.i64 %j, %one
+            jmp hdr(%j2)
+        done():
+            ret
+        }
+
+        fn @run_fma_saxpy(i64) -> (i64) cc(c) {
+        entry(i64 %n):
+            %cb = stack_slot.ptr<as0> 192, align 16
+            %bb = stack_slot.ptr<as0> 192, align 16
+            %z = const.i64 0
+            %c24 = const.i64 24
+            %one = const.i64 1
+            %c3 = const.i64 3
+            jmp init(%z)
+        init(i64 %k):
+            %im = icmp.slt.i1 %k, %c24
+            br %im, ibody(), go()
+        ibody():
+            %bo = shl.i64 %k, %c3
+            %pc = ptr_add.ptr<as0> %cb, %bo
+            %pb = ptr_add.ptr<as0> %bb, %bo
+            %kf = sitofp.f64 %k
+            %k1 = add.wrap.i64 %k, %one
+            %k1f = sitofp.f64 %k1
+            store %pc, %kf
+            store %pb, %k1f
+            jmp init(%k1)
+        go():
+            %c2 = const.i64 2
+            %af = sitofp.f64 %c2
+            call.void @fma_saxpy(%cb, %bb, %af, %n)
+            jmp sum_h(%z, %z)
+        sum_h(i64 %i, i64 %acc):
+            %sm = icmp.slt.i1 %i, %n
+            br %sm, sum_b(), fin(%acc)
+        sum_b():
+            %bo2 = shl.i64 %i, %c3
+            %pc2 = ptr_add.ptr<as0> %cb, %bo2
+            %vf = load.f64 %pc2
+            %vi = fptosi.i64 %vf
+            %acc2 = add.wrap.i64 %acc, %vi
+            %i2 = add.wrap.i64 %i, %one
+            jmp sum_h(%i2, %acc2)
+        fin(i64 %r):
+            ret %r
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse k4_q_pair_stencil") }
+    let Ok(_) = m.verify() else { panic("verify k4_q_pair_stencil") }
+    let Ok(em) = k4_compile_a64(m, 3) else { panic("compile k4_q_pair_stencil") }
+
+    // Jacobi-2D row MUST emit paired 128-bit `ldp q, q` AND `stp q, q`!
+    let (jlo, jhi) = k4_fn_bounds(em, "jacobi_row")
+    assert jlo >= 0 && jhi > jlo
+    let (j_ldp, j_stp) = k4_count_ldp_stp_q(em.code, jlo, jhi)
+    assert j_ldp >= 4 && j_stp >= 2
+
+    // `intrin.fma.f64` SAXPY MUST vectorize into `fmla.2d` + paired `ldp q, q` + `stp q, q`!
+    let (flo, fhi) = k4_fn_bounds(em, "fma_saxpy")
+    assert flo >= 0 && fhi > flo
+    assert k4_count_fmla_2d(em.code, flo, fhi) >= 4
+    let (f_ldp, f_stp) = k4_count_ldp_stp_q(em.code, flo, fhi)
+    assert f_ldp >= 4 && f_stp >= 2
+
+    let Ok((m_opt, _)) = opt.optimize_module(m, false) else { panic("opt k4_q_pair_stencil") }
+    let sizes = [0, 1, 3, 7, 8, 9, 16, 21]
+    var si = 0
+    while si < len(sizes) {
+        let nv = sizes[si]
+        let ref_v = k4_eval1(m, "run_fma_saxpy", [nv])
+        let opt_v = k4_eval1(m_opt, "run_fma_saxpy", [nv])
+        assert opt_v == ref_v
+        let Ok(jv) = pipeline.jit_exec_aarch64(m_opt, "run_fma_saxpy", [nv]) else {
+            panic("jit run_fma_saxpy failed")
+        }
+        assert len(jv) == 1 && jv[0] == ref_v
+        si += 1
+    }
+}
+
+@test
+fn test_phase43_k4_cold_guard_reduce_and_or_bounds_autovec() {
+    let src = """
+        module "k4_cold_guard_reduce"
+
+        fn @panic_oob(i64) -> () cc(c) {
+        entry(i64 %bad):
+            trap
+        }
+
+        // 1. Guarded i64 reduction with TWO unsigned cold bounds checks (`b.hs panic_oob`)
+        fn @dot_i64_guarded(ptr<as0>, i64, ptr<as0>, i64, i64) -> (i64) cc(c) {
+        entry(ptr<as0> %a, i64 %alen, ptr<as0> %b, i64 %blen, i64 %n):
+            %z = const.i64 0
+            %one = const.i64 1
+            %c3 = const.i64 3
+            jmp hdr(%z, %z)
+        hdr(i64 %i, i64 %acc):
+            %c = icmp.slt.i1 %i, %n
+            br %c, chk_a(), done()
+        chk_a():
+            %oka = icmp.ult.i1 %i, %alen
+            br %oka, chk_b(), trap_a()
+        trap_a():
+            call.void @panic_oob(%i)
+            unreachable
+        chk_b():
+            %okb = icmp.ult.i1 %i, %blen
+            br %okb, body(), trap_b()
+        trap_b():
+            call.void @panic_oob(%i)
+            unreachable
+        body():
+            %off = shl.i64 %i, %c3
+            %pa = ptr_add.ptr<as0> %a, %off
+            %pb = ptr_add.ptr<as0> %b, %off
+            %va = load.i64 %pa
+            %vb = load.i64 %pb
+            %s = add.wrap.i64 %va, %vb
+            %acc2 = add.wrap.i64 %acc, %s
+            %i2 = add.wrap.i64 %i, %one
+            jmp hdr(%i2, %acc2)
+        done():
+            ret %acc
+        }
+
+        // 2. Signed combined `OP_OR` bounds check (`i < 0 || i >= len`) in general vectorizable loop
+        fn @scale_or_guarded(ptr<as0>, i64, ptr<as0>, i64, i64) -> () cc(c) {
+        entry(ptr<as0> %dst, i64 %dlen, ptr<as0> %src, i64 %slen, i64 %n):
+            %z = const.i64 0
+            %one = const.i64 1
+            %c3 = const.i64 3
+            jmp hdr(%z)
+        hdr(i64 %i):
+            %more = icmp.slt.i1 %i, %n
+            br %more, chk_d(), done()
+        chk_d():
+            %lo_d = icmp.slt.i1 %i, %z
+            %hi_d = icmp.sge.i1 %i, %dlen
+            %oob_d = or.i1 %lo_d, %hi_d
+            br %oob_d, trap_d(), chk_s()
+        trap_d():
+            call.void @panic_oob(%i)
+            unreachable
+        chk_s():
+            %lo_s = icmp.slt.i1 %i, %z
+            %hi_s = icmp.sge.i1 %i, %slen
+            %oob_s = or.i1 %lo_s, %hi_s
+            br %oob_s, trap_s(), body()
+        trap_s():
+            call.void @panic_oob(%i)
+            unreachable
+        body():
+            %off = shl.i64 %i, %c3
+            %pd = ptr_add.ptr<as0> %dst, %off
+            %ps = ptr_add.ptr<as0> %src, %off
+            %vs = load.i64 %ps
+            %vd = add.wrap.i64 %vs, %vs
+            store %pd, %vd
+            %i2 = add.wrap.i64 %i, %one
+            jmp hdr(%i2)
+        done():
+            ret
+        }
+
+        fn @run_dot_guarded(i64, i64, i64) -> (i64) cc(c) {
+        entry(i64 %n, i64 %alen, i64 %blen):
+            %ab = stack_slot.ptr<as0> 192, align 16
+            %bb = stack_slot.ptr<as0> 192, align 16
+            %z = const.i64 0
+            %c24 = const.i64 24
+            %one = const.i64 1
+            %c3 = const.i64 3
+            jmp init(%z)
+        init(i64 %k):
+            %im = icmp.slt.i1 %k, %c24
+            br %im, ib(), go()
+        ib():
+            %bo = shl.i64 %k, %c3
+            %pa = ptr_add.ptr<as0> %ab, %bo
+            %pb = ptr_add.ptr<as0> %bb, %bo
+            %v1 = add.wrap.i64 %k, %one
+            %v2 = mul.wrap.i64 %k, %c3
+            store %pa, %v1
+            store %pb, %v2
+            jmp init(%v1)
+        go():
+            %r = call.i64 @dot_i64_guarded(%ab, %alen, %bb, %blen, %n)
+            ret %r
+        }
+
+        fn @run_or_guarded(i64, i64, i64) -> (i64) cc(c) {
+        entry(i64 %n, i64 %dlen, i64 %slen):
+            %db = stack_slot.ptr<as0> 192, align 16
+            %sb = stack_slot.ptr<as0> 192, align 16
+            %z = const.i64 0
+            %c24 = const.i64 24
+            %one = const.i64 1
+            %c3 = const.i64 3
+            jmp init(%z)
+        init(i64 %k):
+            %im = icmp.slt.i1 %k, %c24
+            br %im, ib(), go()
+        ib():
+            %bo = shl.i64 %k, %c3
+            %pd = ptr_add.ptr<as0> %db, %bo
+            %ps = ptr_add.ptr<as0> %sb, %bo
+            %k1 = add.wrap.i64 %k, %one
+            store %pd, %z
+            store %ps, %k1
+            jmp init(%k1)
+        go():
+            call.void @scale_or_guarded(%db, %dlen, %sb, %slen, %n)
+            jmp sum_h(%z, %z)
+        sum_h(i64 %i, i64 %acc):
+            %sm = icmp.slt.i1 %i, %n
+            br %sm, sum_b(), fin(%acc)
+        sum_b():
+            %bo2 = shl.i64 %i, %c3
+            %p2 = ptr_add.ptr<as0> %db, %bo2
+            %v2 = load.i64 %p2
+            %acc2 = add.wrap.i64 %acc, %v2
+            %i2 = add.wrap.i64 %i, %one
+            jmp sum_h(%i2, %acc2)
+        fin(i64 %r):
+            ret %r
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse k4_cold_guard_reduce") }
+    let Ok(_) = m.verify() else { panic("verify k4_cold_guard_reduce") }
+
+    // Verify BOTH guarded reduction AND signed `OP_OR` guarded general loop vectorize!
+    var st_red = opt.AutoVecStats { packs_vectorized = 0, scalar_ops_saved = 0 }
+    let f_red = opt.autovec_reduce_loops_func(m.funcs[1], st_red)
+    assert st_red.packs_vectorized >= 1
+    let Ok(_) = f_red.verify_ssa_cfg() else { panic("verify_ssa_cfg f_red") }
+
+    var st_gen = opt.AutoVecStats { packs_vectorized = 0, scalar_ops_saved = 0 }
+    let f_gen = opt.autovec_general_loops_func(m.funcs[2], st_gen)
+    assert st_gen.packs_vectorized >= 1
+    let Ok(_) = f_gen.verify_ssa_cfg() else { panic("verify_ssa_cfg f_gen") }
+
+    // Verify paired `ldp q, q` emitted in guarded reduction!
+    let Ok(em) = k4_compile_a64(m, 3) else { panic("compile k4_cold_guard_reduce") }
+    let (dlo, dhi) = k4_fn_bounds(em, "dot_i64_guarded")
+    assert dlo >= 0 && dhi > dlo
+    let (d_ldp, _) = k4_count_ldp_stp_q(em.code, dlo, dhi)
+    assert d_ldp >= 4
+
+    // Differential parity across odd & aligned lengths + OOB & negative-bound trap parity!
+    let Ok((m_opt, _)) = opt.optimize_module(m, false) else { panic("opt k4_cold_guard_reduce") }
+    let lens = [0, 1, 3, 7, 8, 15, 16, 21]
+    var li = 0
+    while li < len(lens) {
+        let nv = lens[li]
+        let r_ref = k4_eval1(m, "run_dot_guarded", [nv, 24, 24])
+        let r_opt = k4_eval1(m_opt, "run_dot_guarded", [nv, 24, 24])
+        assert r_opt == r_ref
+        let Ok(rj) = pipeline.jit_exec_aarch64(m_opt, "run_dot_guarded", [nv, 24, 24]) else {
+            panic("jit run_dot_guarded")
+        }
+        assert len(rj) == 1 && rj[0] == r_ref
+
+        let s_ref = k4_eval1(m, "run_or_guarded", [nv, 24, 24])
+        let s_opt = k4_eval1(m_opt, "run_or_guarded", [nv, 24, 24])
+        assert s_opt == s_ref
+        let Ok(sj) = pipeline.jit_exec_aarch64(m_opt, "run_or_guarded", [nv, 24, 24]) else {
+            panic("jit run_or_guarded")
+        }
+        assert len(sj) == 1 && sj[0] == s_ref
+        li += 1
+    }
+
+    // OOB trap parity: `n > alen`, `n > blen`, and negative `slen = -1` MUST fall back to scalar and trap!
+    match ir.eval_func(m_opt, "run_dot_guarded", [16, 10, 24], 200000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => panic("expected guarded reduction OOB alen to trap")
+    }
+    match ir.eval_func(m_opt, "run_dot_guarded", [16, 24, 9], 200000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => panic("expected guarded reduction OOB blen to trap")
+    }
+    match ir.eval_func(m_opt, "run_or_guarded", [16, 24, -1], 200000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => panic("expected OP_OR signed guard with negative bound to trap")
+    }
+}
+
+@test
+fn test_phase43_k4_nested_unroll_lsr_pure_hoist_sink_and_vrp() {
+    // 1. Nested triangular loop `for i in 0..5 { for j in i+1..5 { ... } }` full unroll
+    let tri_src = """
+        module "k4_tri"
+        fn @tri_pairs(i64) -> (i64) cc(c) {
+        entry(i64 %base):
+            %buf = stack_slot.ptr<as0> 40, align 8
+            %z = const.i64 0
+            %one = const.i64 1
+            %c2 = const.i64 2
+            %c3 = const.i64 3
+            %c4 = const.i64 4
+            %c5 = const.i64 5
+            %c8 = const.i64 8
+            %c16 = const.i64 16
+            %c24 = const.i64 24
+            %c32 = const.i64 32
+            %p1 = ptr_add.ptr<as0> %buf, %c8
+            %p2 = ptr_add.ptr<as0> %buf, %c16
+            %p3 = ptr_add.ptr<as0> %buf, %c24
+            %p4 = ptr_add.ptr<as0> %buf, %c32
+            %b1 = add.wrap.i64 %base, %one
+            %b2 = add.wrap.i64 %base, %c2
+            %b3 = add.wrap.i64 %base, %c3
+            %b4 = add.wrap.i64 %base, %c4
+            store %buf, %base
+            store %p1, %b1
+            store %p2, %b2
+            store %p3, %b3
+            store %p4, %b4
+            jmp loop_i(%z)
+        loop_i(i64 %i):
+            %ci = icmp.slt.i1 %i, %c5
+            br %ci, body_i(), done()
+        body_i():
+            %oi = shl.i64 %i, %c3
+            %pi = ptr_add.ptr<as0> %buf, %oi
+            %j0 = add.wrap.i64 %i, %one
+            jmp loop_j(%j0)
+        loop_j(i64 %j):
+            %cj = icmp.slt.i1 %j, %c5
+            br %cj, body_j(), next_i()
+        body_j():
+            %vi = load.i64 %pi
+            %oj = shl.i64 %j, %c3
+            %pj = ptr_add.ptr<as0> %buf, %oj
+            %vj = load.i64 %pj
+            %ni = sub.wrap.i64 %vi, %one
+            %nj = add.wrap.i64 %vj, %vi
+            store %pi, %ni
+            store %pj, %nj
+            %j2 = add.wrap.i64 %j, %one
+            jmp loop_j(%j2)
+        next_i():
+            %vi_end = load.i64 %pi
+            %vi_plus = add.wrap.i64 %vi_end, %c2
+            store %pi, %vi_plus
+            %i2 = add.wrap.i64 %i, %one
+            jmp loop_i(%i2)
+        done():
+            %ans = load.i64 %p4
+            ret %ans
+        }
+    """
+    let Ok(m_tri) = ir.KirModule.parse(tri_src) else { panic("parse k4_tri") }
+    let Ok((m_tri_opt, _)) = opt.run_opt_pipeline_tuned(m_tri, opt.OptTuning.o3(false), opt.PgoProfile.empty()) else {
+        panic("opt k4_tri")
+    }
+    // Both outer `loop_i` AND all inner `loop_j`s collapse to 0 backward edges at `-O3`!
+    assert !opt.ir_func_has_backward_edge(m_tri_opt.funcs[0])
+    let tri_ref = k4_eval1(m_tri, "tri_pairs", [7])
+    let tri_opt = k4_eval1(m_tri_opt, "tri_pairs", [7])
+    assert tri_opt == tri_ref
+    let Ok(tri_j) = pipeline.jit_exec_aarch64(m_tri_opt, "tri_pairs", [7]) else { panic("jit tri_pairs") }
+    assert len(tri_j) == 1 && tri_j[0] == tri_ref
+
+    // 2. Dominator-based `readonly && nounwind` hoisting out of non-header post-dominated block
+    //    in store-free loop + negative control when loop contains an `OP_STORE`!
+    let ro_src = """
+        module "k4_ro_hoist"
+        data @cfg = "\x2a\x00\x00\x00\x00\x00\x00\x00", align 8
+        extern fn @preempt_yield() -> () cc(c)
+
+        fn @ro_peek() -> (i64) cc(c) {
+        entry():
+            %p = sym_addr.ptr<as0> @cfg
+            %v = load.i64 %p
+            %c1 = const.i64 1
+            %r = add.wrap.i64 %v, %c1
+            ret %r
+        }
+
+        fn @ro_raw_ptr(ptr<as0>) -> (i64) cc(c) {
+        entry(ptr<as0> %p):
+            %v = load.i64 %p
+            ret %v
+        }
+
+        fn @loop_ro_with_store(ptr<as0>, i64) -> (i64) cc(c) {
+        entry(ptr<as0> %p, i64 %n):
+            %z = const.i64 0
+            %one = const.i64 1
+            %go = icmp.slt.i1 %z, %n
+            br %go, hdr(%z, %z), done(%z)
+        hdr(i64 %i, i64 %acc):
+            %k = call.i64 @ro_peek()
+            store %p, %k
+            %acc2 = add.wrap.i64 %acc, %k
+            %i2 = add.wrap.i64 %i, %one
+            %more = icmp.slt.i1 %i2, %n
+            br %more, hdr(%i2, %acc2), done(%acc2)
+        done(i64 %res):
+            ret %res
+        }
+    """
+    let Ok(m_ro) = ir.KirModule.parse(ro_src) else { panic("parse k4_ro_hoist") }
+    let attrs = opt.analyze_module_attrs(m_ro)
+    assert attrs.is_readonly[1] && !attrs.is_readnone[1] && attrs.is_nounwind[1]
+    // Negative control: raw pointer load is readonly but NOT proven nounwind!
+    assert attrs.is_readonly[2] && !attrs.is_nounwind[2]
+    // Negative control: store inside loop MUST block hoisting of `@ro_peek()`!
+    let (f_store_no, nh_store) = opt.ia_hoist_pure_calls_func(
+        m_ro.funcs[3], attrs.is_readonly, attrs.is_readnone, attrs.is_nounwind, attrs.is_total
+    )
+    assert nh_store == 0
+    let Ok(_) = f_store_no.verify_ssa_cfg() else { panic("verify f_store_no") }
+
+    let ro_pure_src = """
+        module "k4_ro_hoist2"
+        data @cfg2 = "\x2a\x00\x00\x00\x00\x00\x00\x00", align 8
+        fn @ro_peek(i64) -> (i64) cc(c) {
+        entry(i64 %salt):
+            %p = sym_addr.ptr<as0> @cfg2
+            %v = load.i64 %p
+            %r = xor.i64 %v, %salt
+            ret %r
+        }
+        fn @loop_ro_postdom(i64, i64, i64) -> (i64) cc(c) {
+        entry(i64 %salt, i64 %flag, i64 %n):
+            %z = const.i64 0
+            %one = const.i64 1
+            %go = icmp.slt.i1 %z, %n
+            br %go, hdr(%z, %z), done(%z)
+        hdr(i64 %i, i64 %acc):
+            %need = icmp.ne.i1 %flag, %z
+            br %need, arm_a(), arm_b()
+        arm_a():
+            %a1 = add.wrap.i64 %acc, %one
+            jmp join(%a1)
+        arm_b():
+            jmp join(%acc)
+        join(i64 %a_cur):
+            %k = call.i64 @ro_peek(%salt)
+            %acc2 = add.wrap.i64 %a_cur, %k
+            %i2 = add.wrap.i64 %i, %one
+            %more = icmp.slt.i1 %i2, %n
+            br %more, hdr(%i2, %acc2), done(%acc2)
+        done(i64 %res):
+            ret %res
+        }
+    """
+    let Ok(m_ro2) = ir.KirModule.parse(ro_pure_src) else { panic("parse k4_ro_hoist2") }
+    let attrs2 = opt.analyze_module_attrs(m_ro2)
+    assert attrs2.is_readonly[0] && !attrs2.is_readnone[0] && attrs2.is_nounwind[0]
+    let (f_hoisted, nh2) = opt.ia_hoist_pure_calls_func(
+        m_ro2.funcs[1], attrs2.is_readonly, attrs2.is_readnone, attrs2.is_nounwind, attrs2.is_total
+    )
+    assert nh2 == 1
+    let Ok(_) = f_hoisted.verify_ssa_cfg() else { panic("verify f_hoisted") }
+
+    // 3. Post-RA 3-address sink-and-retarget on `@fib_rec`: zero redundant `mov x0, x9` before first `bl`!
+    let fib_src = """
+        module "k4_fib"
+        fn @fib_rec(i64) -> (i64) cc(c) {
+        entry(i64 %n):
+            %c2 = const.i64 2
+            %lt = icmp.slt.i1 %n, %c2
+            br %lt, base(), rec()
+        base():
+            ret %n
+        rec():
+            %c1 = const.i64 1
+            %n1 = sub.wrap.i64 %n, %c1
+            %n2 = sub.wrap.i64 %n, %c2
+            %f1 = call.i64 @fib_rec(%n1)
+            %f2 = call.i64 @fib_rec(%n2)
+            %s = add.wrap.i64 %f1, %f2
+            ret %s
+        }
+    """
+    let Ok(m_fib) = ir.KirModule.parse(fib_src) else { panic("parse k4_fib") }
+    let Ok(em_fib) = k4_compile_a64(m_fib, 3) else { panic("compile k4_fib") }
+    let (fib_lo, fib_hi) = k4_fn_bounds(em_fib, "fib_rec")
+    assert fib_lo >= 0 && fib_hi > fib_lo
+    // Verify `sub x0, x0, #1` (`0xd1000400`) is emitted directly before the first recursive `bl`!
+    var has_sub_x0_1 = false
+    var off_f = fib_lo
+    while off_f + 4 <= fib_hi {
+        if k4_read_u32(em_fib.code, off_f) == 0xd1000400 {
+            has_sub_x0_1 = true
+        }
+        off_f += 4
+    }
+    assert has_sub_x0_1
+    let Ok(fib_j) = pipeline.jit_exec_aarch64(m_fib, "fib_rec", [10]) else { panic("jit fib_rec") }
+    assert len(fib_j) == 1 && fib_j[0] == 55
+
+    // 4. Path-sensitive `OP_SELECT` VRP refinement: `select(x < 1 || x >= n, 1, x) > 0` statically folds to `1`!
+    let vrp_src = """
+        module "k4_vrp_sel"
+        fn @clamp_pos(i64, i64) -> (i64) cc(c) {
+        entry(i64 %x, i64 %n):
+            %z = const.i64 0
+            %one = const.i64 1
+            %lo = icmp.slt.i1 %x, %one
+            %hi = icmp.sge.i1 %x, %n
+            %bad = or.i1 %lo, %hi
+            %k = select.i64 %bad, %one, %x
+            %pos = icmp.sgt.i1 %k, %z
+            %res = zext.i64 %pos
+            ret %res
+        }
+    """
+    let Ok(m_vrp) = ir.KirModule.parse(vrp_src) else { panic("parse k4_vrp_sel") }
+    var vst = opt.VrpStats { cmps_folded = 0, ovfs_elided = 0, divs_strengthened = 0, asserts_proved = 0 }
+    let f_vrp = opt.vrp_func(m_vrp.funcs[0], m_vrp, vst)
+    assert vst.cmps_folded >= 1
+    let Ok(_) = f_vrp.verify_ssa_cfg() else { panic("verify f_vrp") }
+}

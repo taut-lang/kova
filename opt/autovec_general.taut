@@ -433,6 +433,23 @@ pure fn avg_check_expr_dag(
         if !seen { load_ids.push(v.as!(Int32)) }
         return true
     }
+    if op == ir.OP_INTRIN && ins.extra() == ir.INTRIN_FMA
+        && (elem_ty == ir.TY_F64 || elem_ty == ir.TY_F32)
+    {
+        let ap = ins.arg0.as(Int)
+        if (ins.arg1.as(Int)) == 3 && ap >= 0 && ap + 2 < len(f.arg_pool) {
+            return avg_check_expr_dag(
+                f, f.arg_pool[ap].as(Int), elem_ty, elem_bytes, iv, hdr_st, b_st, b_end, depth + 1, load_ids, splat_ids
+            )
+                && avg_check_expr_dag(
+                f, f.arg_pool[ap + 1].as(Int), elem_ty, elem_bytes, iv, hdr_st, b_st, b_end, depth + 1, load_ids, splat_ids
+            )
+                && avg_check_expr_dag(
+                f, f.arg_pool[ap + 2].as(Int), elem_ty, elem_bytes, iv, hdr_st, b_st, b_end, depth + 1, load_ids, splat_ids
+            )
+        }
+        return false
+    }
     if op == ir.OP_SELECT && elem_ty == ir.TY_I32 {
         let ap = ins.arg0.as(Int)
         if (ins.arg1.as(Int)) == 3 && ap >= 0 && ap + 2 < len(f.arg_pool) {
@@ -627,6 +644,30 @@ pure fn avg_emit_vec_expr(
         let vld = out.emit_with_args(ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_V128, ir.INTRIN_V128_LOAD, [vptr.as!(Int32)])
         vmap[v] = vld.as!(Int32)
         return vld
+    }
+    if op == ir.OP_INTRIN && ins.extra() == ir.INTRIN_FMA
+        && (elem_ty == ir.TY_F64 || elem_ty == ir.TY_F32)
+    {
+        let ap = ins.arg0.as(Int)
+        let va = avg_emit_vec_expr(
+            f, out, f.arg_pool[ap].as(Int), elem_ty, elem_bytes, iv, hdr_st, b_st, b_end, v_iv, c_eb, remap, splat_keys, splat_vals, vmap
+        )
+        let vb = avg_emit_vec_expr(
+            f, out, f.arg_pool[ap + 1].as(Int), elem_ty, elem_bytes, iv, hdr_st, b_st, b_end, v_iv, c_eb, remap, splat_keys, splat_vals, vmap
+        )
+        let vc = avg_emit_vec_expr(
+            f, out, f.arg_pool[ap + 2].as(Int), elem_ty, elem_bytes, iv, hdr_st, b_st, b_end, v_iv, c_eb, remap, splat_keys, splat_vals, vmap
+        )
+        let fma_iid = if elem_ty == ir.TY_F64 { ir.INTRIN_V128_FMA_F64 } else { ir.INTRIN_V128_FMA_F32 }
+        let fma = out.emit_with_args(
+            ir.OP_INTRIN,
+            ir.FLAG_NONE,
+            ir.TY_V128,
+            fma_iid & 65535,
+            [va.as!(Int32), vb.as!(Int32), vc.as!(Int32)]
+        )
+        vmap[v] = fma.as!(Int32)
+        return fma
     }
     if op == ir.OP_SELECT && elem_ty == ir.TY_I32 {
         let ap = ins.arg0.as(Int)
@@ -1260,8 +1301,8 @@ pure fn autovec_one_general_loop(f ir.KirFunc, inout stats AutoVecStats) (Bool, 
     let no_ovf_trip = straight_line && av_trip_add_no_overflow(f, pick_pre, pick_init, pick_iv_ty, const_c)
     let vec_unroll_raw = if straight_line && pick_vl > 0 {
         const_c / pick_vl
-    } else if num_grps <= 3 && len(pick_loads) <= 2
-        && (pick_elem_ty == ir.TY_F64 || pick_elem_ty == ir.TY_I8)
+    } else if (num_grps <= 3 && len(pick_loads) <= 2 && (pick_elem_ty == ir.TY_F64 || pick_elem_ty == ir.TY_I8))
+        || (pick_elem_ty == ir.TY_F64 && num_grps <= 5 && len(pick_loads) <= 6)
     {
         4
     } else if pick_vl == 2 {
@@ -1411,72 +1452,113 @@ pure fn autovec_one_general_loop(f ir.KirFunc, inout stats AutoVecStats) (Bool, 
     var cse_eff List[Int32] = []
     var cse_vid List[Int32] = []
 
-    var u_lane = 0
-    while u_lane < vec_unroll {
-        var vmap = List.filled(len(f.insts), -1i32)
+    // Emit loads grouped by stream `(load_idx)` across `batch_sz` lanes, then vector computes, then
+    // consecutive stores — unlocking 128-bit AArch64 `ldp q, q` / `stp q, q` pairing while keeping
+    // live vector registers comfortably inside caller-saved `v0..v7, v16..v31` (0 callee-saved spills)!
+    let n_loads_g = len(pick_loads)
+    let batch_sz = if n_loads_g * vec_unroll <= 12 {
+        vec_unroll
+    } else if (vec_unroll % 2) == 0 {
+        2
+    } else {
+        1
+    }
+    var u_base = 0
+    while u_base < vec_unroll {
+        let b_end_u = if u_base + batch_sz < vec_unroll { u_base + batch_sz } else { vec_unroll }
+        let b_cnt = b_end_u - u_base
+        var batch_loads = List.filled(b_cnt * n_loads_g, -1i32)
+
+        // Phase 1: Emit vector loads grouped by `vli` across lanes `u_base..b_end_u`
+        // so consecutive `[p_g, #off]` and `[p_g, #off+16]` loads are strictly adjacent!
         var vli = 0
-        while vli < len(pick_loads) {
-            let l_id = pick_loads[vli].as(Int)
+        while vli < n_loads_g {
             let g_idx = load_grp[vli].as(Int)
-            let eff_el = (load_delta[vli].as(Int)) + u_lane * pick_vl
-            var cached = -1
-            var ci = 0
-            while ci < len(cse_grp) && cached < 0 {
-                if (cse_grp[ci].as(Int)) == g_idx && (cse_eff[ci].as(Int)) == eff_el {
-                    cached = cse_vid[ci].as(Int)
+            let p_g = vb_st + 1 + g_idx
+            let spty = (grp_pty[g_idx].as(Int)) & 65535
+            var bi = 0
+            while bi < b_cnt {
+                let u_lane = u_base + bi
+                let eff_el = (load_delta[vli].as(Int)) + u_lane * pick_vl
+                var cached = -1
+                var ci = 0
+                while ci < len(cse_grp) && cached < 0 {
+                    if (cse_grp[ci].as(Int)) == g_idx && (cse_eff[ci].as(Int)) == eff_el {
+                        cached = cse_vid[ci].as(Int)
+                    }
+                    ci += 1
                 }
-                ci += 1
-            }
-            if cached >= 0 {
-                vmap[l_id] = cached.as!(Int32)
-            } else {
-                let p_g = vb_st + 1 + g_idx
-                let spty = (grp_pty[g_idx].as(Int)) & 65535
-                let byte_off = eff_el * pick_elem_bytes
-                let vptr = if byte_off == 0 {
-                    p_g
+                if cached >= 0 {
+                    batch_loads[bi * n_loads_g + vli] = cached.as!(Int32)
                 } else {
-                    let cbo = out.emit_const_int(ir.TY_I64, byte_off)
-                    out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, spty, 0, p_g, cbo))
+                    let byte_off = eff_el * pick_elem_bytes
+                    let vptr = if byte_off == 0 {
+                        p_g
+                    } else {
+                        let cbo = out.emit_const_int(ir.TY_I64, byte_off)
+                        out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, spty, 0, p_g, cbo))
+                    }
+                    let vld = out.emit_with_args(
+                        ir.OP_INTRIN,
+                        ir.FLAG_NONE,
+                        ir.TY_V128,
+                        ir.INTRIN_V128_LOAD,
+                        [vptr.as!(Int32)]
+                    )
+                    batch_loads[bi * n_loads_g + vli] = vld.as!(Int32)
+                    cse_grp.push(g_idx.as(Int32))
+                    cse_eff.push(eff_el.as!(Int32))
+                    cse_vid.push(vld.as!(Int32))
                 }
-                let vld = out.emit_with_args(
-                    ir.OP_INTRIN,
-                    ir.FLAG_NONE,
-                    ir.TY_V128,
-                    ir.INTRIN_V128_LOAD,
-                    [vptr.as!(Int32)]
-                )
-                vmap[l_id] = vld.as!(Int32)
-                cse_grp.push(g_idx.as(Int32))
-                cse_eff.push(eff_el.as!(Int32))
-                cse_vid.push(vld.as!(Int32))
+                bi += 1
             }
             vli += 1
         }
-        let vres = if pick_elem_ty == ir.TY_I8 {
-            avg_emit_i8_vec_expr(f, out, vres_orig, h_st_g, b_st_g, b_end_g, pick_splats, splat_vals, vmap)
-        } else {
-            avg_emit_vec_expr(
-                f, out, vres_orig, pick_elem_ty, pick_elem_bytes, h_st_g, h_st_g, b_st_g, b_end_g,
-                v_iv, c_eb_val, remap, pick_splats, splat_vals, vmap
-            )
+
+        // Phase 2: Emit vector arithmetic for lanes `u_base..b_end_u`
+        var batch_res List[Int32] = []
+        var bi2 = 0
+        while bi2 < b_cnt {
+            var vmap = List.filled(len(f.insts), -1i32)
+            var vli2 = 0
+            while vli2 < n_loads_g {
+                vmap[pick_loads[vli2].as(Int)] = batch_loads[bi2 * n_loads_g + vli2]
+                vli2 += 1
+            }
+            let vres = if pick_elem_ty == ir.TY_I8 {
+                avg_emit_i8_vec_expr(f, out, vres_orig, h_st_g, b_st_g, b_end_g, pick_splats, splat_vals, vmap)
+            } else {
+                avg_emit_vec_expr(
+                    f, out, vres_orig, pick_elem_ty, pick_elem_bytes, h_st_g, h_st_g, b_st_g, b_end_g,
+                    v_iv, c_eb_val, remap, pick_splats, splat_vals, vmap
+                )
+            }
+            batch_res.push(vres.as!(Int32))
+            bi2 += 1
         }
-        let dst_off = (pick_dst_info.delta + u_lane * pick_vl) * pick_elem_bytes
+
+        // Phase 3: Emit consecutive vector stores `[p_dst, #off], [p_dst, #off+16], ...` -> `stp q, q`!
         let p_dst_g = vb_st + 1
-        let v_pdst = if dst_off == 0 {
-            p_dst_g
-        } else {
-            let cdo = out.emit_const_int(ir.TY_I64, dst_off)
-            out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, dpty, 0, p_dst_g, cdo))
+        var bi3 = 0
+        while bi3 < b_cnt {
+            let u_lane = u_base + bi3
+            let dst_off = (pick_dst_info.delta + u_lane * pick_vl) * pick_elem_bytes
+            let v_pdst = if dst_off == 0 {
+                p_dst_g
+            } else {
+                let cdo = out.emit_const_int(ir.TY_I64, dst_off)
+                out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, dpty, 0, p_dst_g, cdo))
+            }
+            discard out.emit_with_args(
+                ir.OP_INTRIN,
+                ir.FLAG_NONE,
+                ir.TY_VOID,
+                ir.INTRIN_V128_STORE,
+                [v_pdst.as!(Int32), batch_res[bi3]]
+            )
+            bi3 += 1
         }
-        discard out.emit_with_args(
-            ir.OP_INTRIN,
-            ir.FLAG_NONE,
-            ir.TY_VOID,
-            ir.INTRIN_V128_STORE,
-            [v_pdst.as!(Int32), vres.as!(Int32)]
-        )
-        u_lane += 1
+        u_base = b_end_u
     }
 
     if straight_line {
