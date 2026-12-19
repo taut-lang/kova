@@ -1880,8 +1880,8 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "enc_stlxr_b", "enc_stlxr_h", "enc_stlxr_w", "enc_stlxr_x",
     ),
     "pair_ldp_stp": (
-        "enc_ldp_off_d", "enc_ldp_off_s", "enc_ldp_off_w", "enc_ldp_off_x", "enc_ldp_post_x",
-        "enc_stp_off_d", "enc_stp_off_s", "enc_stp_off_w", "enc_stp_off_x", "enc_stp_post_x", "enc_stp_pre_x",
+        "enc_ldp_off_d", "enc_ldp_off_q", "enc_ldp_off_s", "enc_ldp_off_w", "enc_ldp_off_x", "enc_ldp_post_x",
+        "enc_stp_off_d", "enc_stp_off_q", "enc_stp_off_s", "enc_stp_off_w", "enc_stp_off_x", "enc_stp_post_x", "enc_stp_pre_x",
     ),
     "single_ldr_gpr": (
         "enc_ldr_reg_b", "enc_ldr_reg_h", "enc_ldr_reg_uxtw_b", "enc_ldr_reg_uxtw_h",
@@ -1915,7 +1915,7 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "enc_fmadd_d", "enc_fmadd_s", "enc_fmax_fp", "enc_fmaxnm_fp", "enc_fmin_fp",
         "enc_fminnm_fp", "enc_fmla_2d", "enc_fmla_4s", "enc_fmov_d_x", "enc_fmov_s_w",
         "enc_fmul_2d", "enc_fmul_4s", "enc_fmul_fp", "enc_fneg_fp", "enc_frint_fp",
-        "enc_fsqrt_fp", "enc_fsub_2d", "enc_fsub_fp", "enc_ins_d_x", "enc_mul_4s",
+        "enc_fsqrt_fp", "enc_fsub_2d", "enc_fsub_fp", "enc_ins_d_x", "enc_movi_zero_16b", "enc_mul_4s",
         "enc_orr_16b", "enc_pmull_1q", "enc_scvtf_w_fp", "enc_scvtf_x_fp", "enc_sdot_4s",
         "enc_sha256h", "enc_sha256su0", "enc_sha256su1", "enc_smax_4s", "enc_smaxv_4s",
         "enc_smin_4s", "enc_sminv_4s", "enc_sub_4s", "enc_tbl2_16b", "enc_ucvtf_w_fp",
