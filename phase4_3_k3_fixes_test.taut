@@ -1,0 +1,759 @@
+// phase4_3_k3_fixes_test.taut — Phase 4.3 Track K3 Verification Suite
+//
+// End-to-end formal, IR, disassembly, and live Apple Silicon MAP_JIT verification for:
+//   1. P0 Signed-Subtraction Overflow Audit & Formal Proofs (`can_narrow_u64_mask_range`,
+//      `rng_conj_span_valid`, `av_safe_const_trip_diff`) with `i64::MIN` inputs through `-O3`!
+//   2. K-P1 Follow-up: Forward-referenced external `OP_SYM_ADDR` zero-`nop` 8-byte `adrp + ldr`,
+//      callee-saved retention/rescue across calls in loops (no `x16` remat), 3-address post-RA
+//      `OP tmp; MOV dst, tmp` coalescing, and adjacent dead non-volatile `M_LOAD` elimination!
+//   3. K-P3 Follow-up: Post-dominator diamond `readnone` call hoisting across
+//      `hdr -> {preempt.slow -> preempt.cont, preempt.cont}` (both dynamic rotated & const-trip)
+//      + negative soundness controls (conditional skip, trap arm, 0-trip guard)!
+//   4. K-P2 & `-O3` vs `-O2` Regression Audit:
+//      4a. Large switch/interpreter register-pressure & spill-count parity (`-O3` vs `-O2`)
+//      4b. Cold side-exit (`panic_bounds` / cold trap) versioned loop guarding in `autovec_general`
+//          proving NEON `fmla.2d` vectorization for valid `n <= len` AND exact scalar trap fallback
+//          when `n > len`!
+
+import ir
+import opt
+import target
+import backend.mir
+import backend.codegen
+import backend.emit.a64
+import backend.pipeline
+
+pure fn k3_read_u32(code Bytes, off Int) Int {
+    code.read_u32_le(off).as(Int)
+}
+
+pure fn k3_fn_bounds(em mir.EmittedModule, name Text) (Int, Int) {
+    let nf = len(em.fn_names)
+    var i = 0
+    while i < nf {
+        if em.fn_names[i] == name {
+            let lo = em.fn_offsets[i].as(Int)
+            let hi = if i + 1 < nf { em.fn_offsets[i + 1].as(Int) } else { em.code.len() }
+            return (lo, hi)
+        }
+        i += 1
+    }
+    (-1, -1)
+}
+
+pure fn k3_count_inner_nops(code Bytes, lo Int, hi Int) Int {
+    var end = hi
+    while end - 4 >= lo && k3_read_u32(code, end - 4) == 0xd503201f {
+        end -= 4
+    }
+    var cnt = 0
+    var off = lo
+    while off + 4 <= end {
+        if k3_read_u32(code, off) == 0xd503201f {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn k3_count_adrp_and_x16_adrp(code Bytes, lo Int, hi Int) (Int, Int) {
+    var total = 0
+    var in_x16 = 0
+    var off = lo
+    while off + 4 <= hi {
+        let w = k3_read_u32(code, off)
+        if (w & 0x9f000000) == 0x90000000 {
+            total += 1
+            if (w & 31) == 16 {
+                in_x16 += 1
+            }
+        }
+        off += 4
+    }
+    (total, in_x16)
+}
+
+pure fn k3_count_fmla_2d(code Bytes, lo Int, hi Int) Int {
+    var cnt = 0
+    var off = lo
+    while off + 4 <= hi {
+        if (k3_read_u32(code, off) & 0xffe0fc00) == 0x4e60cc00 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+pure fn k3_count_q_mem(code Bytes, lo Int, hi Int) (Int, Int) {
+    var ld_n = 0
+    var st_n = 0
+    var off = lo
+    while off + 4 <= hi {
+        let w = k3_read_u32(code, off)
+        if (w & 0xffc00000) == 0x3dc00000 || (w & 0xffc00000) == 0xad400000 {
+            ld_n += 1
+        } else if (w & 0xffc00000) == 0x3d800000 || (w & 0xffc00000) == 0xad000000 {
+            st_n += 1
+        }
+        off += 4
+    }
+    (ld_n, st_n)
+}
+
+pure fn k3_count_op_in_block(f ir.KirFunc, b Int, want_op Int) Int {
+    let blk = f.blocks[b]
+    let st = blk.inst_start.as(Int)
+    let ic = blk.inst_count.as(Int)
+    var cnt = 0
+    var k = blk.param_count.as(Int)
+    while k < ic {
+        if f.insts[st + k].op() == want_op {
+            cnt += 1
+        }
+        k += 1
+    }
+    cnt
+}
+
+fn k3_compile_a64(m ir.KirModule, level Int) Result[mir.EmittedModule, Text] {
+    let p = pipeline.build_named_target_pack("aarch64")?
+    let t = pipeline.resolve_tuning_level(p, level >= 3, false, false, "")?
+    pipeline.compile_module_with_pack_tuned(m, p, level >= 2, t, opt.PgoProfile.empty(), 1)
+}
+
+fn k3_eval1(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 200000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => panic(f"interp @{fn_name} trapped: {msg}")
+    }
+}
+
+// =========================================================================
+// 1. P0 Signed-Subtraction Overflow Audit & Formal Proofs (`i64::MIN`)
+// =========================================================================
+
+@test
+fn test_phase43_k3_aegraph_narrow_i64_min_and_opt_overflow_proofs() {
+    let i64_min = (-9223372036854775807) - 1
+    let i64_max = 9223372036854775807
+
+    // Direct formal contract checks over extreme 64-bit signed boundaries (zero trap!):
+    assert !opt.can_narrow_u64_mask_range(i64_min, 0)
+    assert !opt.can_narrow_u64_mask_range(i64_min, 62)
+    assert !opt.can_narrow_u64_mask_range(i64_min, i64_max)
+    assert !opt.can_narrow_u64_mask_range(i64_max, i64_max)
+    assert opt.can_narrow_u64_mask_range(0, 62)
+    assert opt.can_narrow_u64_mask_range(-100, -38)
+    assert !opt.can_narrow_u64_mask_range(-100, -37)
+
+    let (ok_r0, _) = opt.rng_conj_span_valid(i64_min, 0)
+    let (ok_r1, _) = opt.rng_conj_span_valid(i64_min, i64_max)
+    let (ok_r2, sp2) = opt.rng_conj_span_valid(-10, 20)
+    assert !ok_r0 && !ok_r1 && ok_r2 && sp2 == 30
+
+    assert opt.av_safe_const_trip_diff(i64_min, 10) == -1
+    assert opt.av_safe_const_trip_diff(i64_min, i64_max) == -1
+    assert opt.av_safe_const_trip_diff(i64_min, i64_min + 16) == 16
+    assert opt.av_safe_const_trip_diff(i64_max - 12, i64_max) == 12
+    assert opt.av_safe_const_trip_diff(0, 64) == 64
+
+    // End-to-end `-O3` compilation & JIT parity of `x == i64::MIN || x == 0 || x == 1 || x == 2`
+    // plus range conjunction `x >= i64::MIN && x <= 10` (previously trapped at `aegraph_narrow.taut:1065`!).
+    let src = """
+        module "k3_i64_min_overflow"
+        fn @check_i64_min_or_set(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            %cmin = const.i64 -9223372036854775808
+            %c0 = const.i64 0
+            %c1 = const.i64 1
+            %c2 = const.i64 2
+            %e0 = icmp.eq.i1 %x, %cmin
+            %e1 = icmp.eq.i1 %x, %c0
+            %e2 = icmp.eq.i1 %x, %c1
+            %e3 = icmp.eq.i1 %x, %c2
+            %o01 = or.i1 %e0, %e1
+            %o23 = or.i1 %e2, %e3
+            %all = or.i1 %o01, %o23
+            %res = zext.i64 %all
+            ret %res
+        }
+        fn @check_i64_min_range(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            %cmin = const.i64 -9223372036854775808
+            %c10 = const.i64 10
+            %ge = icmp.sge.i1 %x, %cmin
+            br %ge, check_hi(), ret_zero()
+        check_hi():
+            %le = icmp.sle.i1 %x, %c10
+            br %le, ret_one(), ret_zero()
+        ret_one():
+            %one = const.i64 1
+            ret %one
+        ret_zero():
+            %z = const.i64 0
+            ret %z
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse k3_i64_min") }
+    let Ok(_) = m.verify() else { panic("verify k3_i64_min") }
+    let Ok(em_o3) = k3_compile_a64(m, 3) else { panic("compile k3_i64_min -O3 failed") }
+    assert em_o3.code.len() > 0
+
+    let Ok(p) = pipeline.build_named_target_pack("aarch64") else { panic("pack") }
+    let Ok(t_o3) = pipeline.resolve_tuning_level(p, true, false, false, "") else { panic("tuning") }
+    var m_opt = m
+    let Ok(_) = opt.run_opt_pipeline_tuned_inplace(m_opt, t_o3, opt.PgoProfile.empty()) else {
+        panic("opt -O3 k3_i64_min failed")
+    }
+    let test_vals = [i64_min, -1, 0, 1, 2, 3, 10, 11, i64_max]
+    var ti = 0
+    while ti < len(test_vals) {
+        let xv = test_vals[ti]
+        let ref_s = k3_eval1(m, "check_i64_min_or_set", [xv])
+        let Ok(jit_s) = pipeline.jit_exec_aarch64(m_opt, "check_i64_min_or_set", [xv]) else {
+            panic("jit check_i64_min_or_set failed")
+        }
+        assert len(jit_s) == 1 && jit_s[0] == ref_s
+        let ref_r = k3_eval1(m, "check_i64_min_range", [xv])
+        let Ok(jit_r) = pipeline.jit_exec_aarch64(m_opt, "check_i64_min_range", [xv]) else {
+            panic("jit check_i64_min_range failed")
+        }
+        assert len(jit_r) == 1 && jit_r[0] == ref_r
+        ti += 1
+    }
+}
+
+// =========================================================================
+// 2. K-P1 Follow-up: Forward Extern `OP_SYM_ADDR` Zero-NOP & Hoist + Post-RA Peepholes
+// =========================================================================
+
+@test
+fn test_phase43_k3_extern_sym_zero_nop_hoist_and_postra_peepholes() {
+    // Part A: `extern fn @__llgo2_gc_stw_active` declared AFTER caller (exact llgo2 layout!).
+    // Inside a call-containing loop, must emit:
+    //   1. ZERO inner `NOP` (compact 8-byte `adrp + ldr`, not 12-byte `adrp + ldr + nop`!)
+    //   2. Exactly ONE `ADRP` in a callee-saved register (NEVER rematerialized in `x16`!).
+    let src_ext = """
+        module "k3_fwd_extern_sym"
+        fn @work_step(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            %c3 = const.i64 3
+            %r = mul.wrap.i64 %x, %c3
+            ret %r
+        }
+        fn @loop_with_fwd_extern_poll(i64) -> (i64) cc(c) {
+        entry(i64 %n):
+            %z = const.i64 0
+            %ok = icmp.slt.i1 %z, %n
+            br %ok, hdr(%z, %z), done(%z)
+        hdr(i64 %i, i64 %acc):
+            %stw = sym_addr.ptr<as0> @__llgo2_gc_stw_active
+            %fl = atomic_load.relaxed.i32 %stw
+            %fz = const.i32 0
+            %need = icmp.ne.i1 %fl, %fz
+            br %need, slow(), cont()
+        slow():
+            call.void @__llgo2_gc_safepoint()
+            jmp cont()
+        cont():
+            %w = call.i64 @work_step(%i)
+            %acc2 = add.wrap.i64 %acc, %w
+            %one = const.i64 1
+            %i2 = add.wrap.i64 %i, %one
+            %more = icmp.slt.i1 %i2, %n
+            br %more, hdr(%i2, %acc2), done(%acc2)
+        done(i64 %res):
+            ret %res
+        }
+        extern fn @__llgo2_gc_safepoint() -> () cc(c)
+        extern fn @__llgo2_gc_stw_active() -> () cc(c)
+    """
+    let Ok(m_ext) = ir.KirModule.parse(src_ext) else { panic("parse k3_fwd_extern_sym") }
+    let Ok(_) = m_ext.verify() else { panic("verify k3_fwd_extern_sym") }
+    let Ok(em_ext) = k3_compile_a64(m_ext, 2) else { panic("compile k3_fwd_extern_sym failed") }
+    let (lo, hi) = k3_fn_bounds(em_ext, "loop_with_fwd_extern_poll")
+    assert lo >= 0 && hi > lo
+    assert k3_count_inner_nops(em_ext.code, lo, hi) == 0
+    let (adrp_cnt, adrp_x16) = k3_count_adrp_and_x16_adrp(em_ext.code, lo, hi)
+    assert adrp_cnt == 1 && adrp_x16 == 0
+
+    // Part B: Post-RA MIR peephole proofs (`fold_post_ra_copy_chains_mod`):
+    //   1. `M_XOR x5, x28, x1; M_COPY x28, x5` (with `x5` dead) -> `M_XOR x28, x28, x1` (0 `M_COPY`!)
+    //   2. Adjacent dead load `M_LOAD x7, [x5, #0]; M_LOAD x7, [x5, #8]` -> eliminates dead first load!
+    //   3. Negative control: `M_LOAD x7, [x5, #0]; M_LOAD x7, [x6, #8]` (different base!) keeps BOTH loads!
+    let Ok(p) = pipeline.build_named_target_pack("aarch64") else { panic("pack") }
+    assert mir.mir_dead_load_adj_safe(true, false, 0, 0)
+    assert mir.mir_dead_load_adj_safe(false, true, 0, 8)
+    assert !mir.mir_dead_load_adj_safe(false, false, 0, 8)
+    assert !mir.mir_dead_load_adj_safe(false, true, 0, 256)
+
+    var mf1 = mir.MirFunc.new("peep_3addr_and_dead_ld", ir.CC_C, 0, 1)
+    mf1.is_allocated = true
+    discard mf1.add_block()
+    // Dead load from [x5, #0] immediately overwritten by [x5, #8] into x7 -> first load eliminated!
+    mf1.emit6(target.M_LOAD, 7, 5, -1, 8, 0)
+    mf1.emit6(target.M_LOAD, 7, 5, -1, 8, 8)
+    // 3-address `eor x5, x28, x7; mov x28, x5` -> `eor x28, x28, x7`!
+    mf1.emit6(target.M_XOR, 5, 28, 7, 0, 0)
+    mf1.emit6(target.M_COPY, 28, 5, -1, 0, 0)
+    mf1.emit6(target.M_COPY, 0, 28, -1, 0, 0)
+    mf1.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    let mf1_opt = mir.fold_post_ra_copy_chains(mf1, p)
+    var ld_c1 = 0
+    var xor_c1 = 0
+    var xor_dst1 = -1
+    var copy_c1 = 0
+    var mi1 = 0
+    while mi1 < len(mf1_opt.insts) {
+        let op = mf1_opt.insts[mi1].op.as(Int)
+        if op == target.M_LOAD { ld_c1 += 1 }
+        if op == target.M_XOR {
+            xor_c1 += 1
+            xor_dst1 = mf1_opt.insts[mi1].dst.as(Int)
+        }
+        if op == target.M_COPY { copy_c1 += 1 }
+        mi1 += 1
+    }
+    assert ld_c1 == 1 && xor_c1 == 1 && xor_dst1 == 0 && copy_c1 == 0
+
+    // Negative control: different base registers (`x5` vs `x6`) MUST preserve both loads!
+    var mf_neg = mir.MirFunc.new("peep_diff_base_neg", ir.CC_C, 0, 1)
+    mf_neg.is_allocated = true
+    discard mf_neg.add_block()
+    mf_neg.emit6(target.M_LOAD, 7, 5, -1, 8, 0)
+    mf_neg.emit6(target.M_LOAD, 7, 6, -1, 8, 8)
+    mf_neg.emit6(target.M_COPY, 0, 7, -1, 0, 0)
+    mf_neg.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    let mf_neg_opt = mir.fold_post_ra_copy_chains(mf_neg, p)
+    var ld_neg = 0
+    var min_i = 0
+    while min_i < len(mf_neg_opt.insts) {
+        if (mf_neg_opt.insts[min_i].op.as(Int)) == target.M_LOAD { ld_neg += 1 }
+        min_i += 1
+    }
+    assert ld_neg == 2
+}
+
+// =========================================================================
+// 3. K-P3 Follow-up: Post-Dominator Diamond `readnone` Call Hoisting
+// =========================================================================
+
+@test
+fn test_phase43_k3_diamond_preempt_readnone_call_hoisting() {
+    let src = """
+        module "k3_diamond_hoist"
+        data.mut @stw_flag = "\\x00\\x00\\x00\\x00", align 4
+
+        fn @safepoint_stub() -> () cc(c) {
+        entry():
+            ret
+        }
+
+        // Recursive `readnone && nounwind` (NOT `is_total` because recursive!)
+        fn @fib_rec(i64) -> (i64) cc(c) {
+        entry(i64 %n):
+            %c2 = const.i64 2
+            %base = icmp.slt.i1 %n, %c2
+            br %base, ret_n(), rec()
+        ret_n():
+            ret %n
+        rec():
+            %c1 = const.i64 1
+            %n1 = sub.wrap.i64 %n, %c1
+            %n2 = sub.wrap.i64 %n, %c2
+            %f1 = call.i64 @fib_rec(%n1)
+            %f2 = call.i64 @fib_rec(%n2)
+            %s = add.wrap.i64 %f1, %f2
+            ret %s
+        }
+
+        // POSITIVE 1: Dynamic-trip rotated diamond loop (`hdr -> {preempt_slow -> preempt_cont, preempt_cont}`)!
+        // `call @fib_rec(10)` MUST hoist into dedicated `hoist_pre_bb` on ONLY the `0 < n` edge!
+        fn @bench_fib_diamond_dyn(i64) -> (i64) cc(c) {
+        entry(i64 %n):
+            %z = const.i64 0
+            %ok = icmp.slt.i1 %z, %n
+            br %ok, hdr(%z, %z), done(%z)
+        hdr(i64 %i, i64 %acc):
+            %p = sym_addr.ptr<as0> @stw_flag
+            %fl = atomic_load.relaxed.i32 %p
+            %fz = const.i32 0
+            %need = icmp.ne.i1 %fl, %fz
+            br %need, preempt_slow(), preempt_cont()
+        preempt_slow():
+            call.void @safepoint_stub()
+            jmp preempt_cont()
+        preempt_cont():
+            %c10 = const.i64 10
+            %fv = call.i64 @fib_rec(%c10)
+            %acc2 = add.wrap.i64 %acc, %fv
+            %one = const.i64 1
+            %i2 = add.wrap.i64 %i, %one
+            %more = icmp.slt.i1 %i2, %n
+            br %more, hdr(%i2, %acc2), done(%acc2)
+        done(i64 %res):
+            ret %res
+        }
+
+        // NEGATIVE 1: Conditional skip inside loop (`then` does NOT post-dominate `hdr`) -> MUST NOT hoist!
+        fn @neg_cond_skip_fib(i64, i64) -> (i64) cc(c) {
+        entry(i64 %n, i64 %flag):
+            %z = const.i64 0
+            %ok = icmp.slt.i1 %z, %n
+            br %ok, hdr(%z, %z), done(%z)
+        hdr(i64 %i, i64 %acc):
+            %tz = const.i64 0
+            %take = icmp.ne.i1 %flag, %tz
+            br %take, then_b(), merge_b(%acc)
+        then_b():
+            %c10 = const.i64 10
+            %fv = call.i64 @fib_rec(%c10)
+            %a1 = add.wrap.i64 %acc, %fv
+            jmp merge_b(%a1)
+        merge_b(i64 %acc2):
+            %one = const.i64 1
+            %i2 = add.wrap.i64 %i, %one
+            %more = icmp.slt.i1 %i2, %n
+            br %more, hdr(%i2, %acc2), done(%acc2)
+        done(i64 %res):
+            ret %res
+        }
+
+        // NEGATIVE 2: Trap arm before `preempt_cont` -> MUST NOT hoist past trap!
+        fn @neg_trap_diamond_fib(i64, i64) -> (i64) cc(c) {
+        entry(i64 %n, i64 %bad):
+            %z = const.i64 0
+            %ok = icmp.slt.i1 %z, %n
+            br %ok, hdr(%z, %z), done(%z)
+        hdr(i64 %i, i64 %acc):
+            %tz = const.i64 0
+            %die = icmp.ne.i1 %bad, %tz
+            br %die, trap_b(), cont_b()
+        trap_b():
+            trap
+        cont_b():
+            %c10 = const.i64 10
+            %fv = call.i64 @fib_rec(%c10)
+            %acc2 = add.wrap.i64 %acc, %fv
+            %one = const.i64 1
+            %i2 = add.wrap.i64 %i, %one
+            %more = icmp.slt.i1 %i2, %n
+            br %more, hdr(%i2, %acc2), done(%acc2)
+        done(i64 %res):
+            ret %res
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse k3_diamond_hoist") }
+    let Ok(_) = m.verify() else { panic("verify k3_diamond_hoist") }
+
+    let attrs = opt.analyze_module_attrs(m)
+    // `@fib_rec` (index 1) is inferred `readnone && nounwind`, and NOT `is_total` (recursive!)
+    assert attrs.is_readnone[1] && attrs.is_nounwind[1] && !attrs.is_total[1]
+
+    // Positive: `bench_fib_diamond_dyn` (index 2) MUST hoist `call @fib_rec` out of the loop!
+    let (f_pos, n_pos) = opt.ia_hoist_readnone_calls_func(
+        m.funcs[2], attrs.is_readnone, attrs.is_nounwind, attrs.is_total
+    )
+    assert n_pos == 1
+    let li_pos = opt.analyze_loops(f_pos)
+    assert len(li_pos.loops) == 1
+    // Verify ZERO calls to `@fib_rec` remain inside ANY block of the natural loop!
+    var b_in = 0
+    while b_in < len(f_pos.blocks) {
+        if li_pos.loops[0].contains(b_in) {
+            let blk = f_pos.blocks[b_in]
+            let st = blk.inst_start.as(Int)
+            let ic = blk.inst_count.as(Int)
+            var k = blk.param_count.as(Int)
+            while k < ic - 1 {
+                let ins = f_pos.insts[st + k]
+                if ins.op() == ir.OP_CALL {
+                    assert ins.extra() != 1
+                }
+                k += 1
+            }
+        }
+        b_in += 1
+    }
+
+    // Negative 1 & 2 MUST hoist 0 calls!
+    let (_, n_neg1) = opt.ia_hoist_readnone_calls_func(
+        m.funcs[3], attrs.is_readnone, attrs.is_nounwind, attrs.is_total
+    )
+    assert n_neg1 == 0
+    let (_, n_neg2) = opt.ia_hoist_readnone_calls_func(
+        m.funcs[4], attrs.is_readnone, attrs.is_nounwind, attrs.is_total
+    )
+    assert n_neg2 == 0
+
+    // Live MAP_JIT parity for BOTH 0-trip (`n = 0`) and N-trip (`n = 1, 5, 10`) loops!
+    let Ok((m_opt, _)) = opt.optimize_module(m, false) else { panic("opt diamond") }
+    let ns = [0, 1, 5, 10]
+    var ni = 0
+    while ni < len(ns) {
+        let n_val = ns[ni]
+        let ref_v = k3_eval1(m, "bench_fib_diamond_dyn", [n_val])
+        let Ok(jit_v) = pipeline.jit_exec_aarch64(m_opt, "bench_fib_diamond_dyn", [n_val]) else {
+            panic("jit bench_fib_diamond_dyn failed")
+        }
+        assert len(jit_v) == 1 && jit_v[0] == ref_v && jit_v[0] == n_val * 55
+        ni += 1
+    }
+}
+
+// =========================================================================
+// 4a. `-O3` vs `-O2` Register-Pressure Parity on Large Switch/Interpreter Loops
+// =========================================================================
+
+@test
+fn test_phase43_k3_o3_vs_o2_large_switch_pressure_parity() {
+    let t_o2 = opt.OptTuning.new(false, false)
+    let t_o3 = opt.OptTuning.o3(false)
+    // Guardrail invariants: `-O3` NEVER exceeds `-O2` mutable mem2reg / LSR loop-param caps!
+    assert t_o3.mem2reg_mut_cap_large <= t_o2.mem2reg_mut_cap_large
+    assert t_o3.mem2reg_mut_cap_med <= t_o2.mem2reg_mut_cap_med
+    assert t_o3.lsr_max_loop_params <= t_o2.lsr_max_loop_params
+
+    // Build a 36-block bytecode switch interpreter loop with 20 mutable stack slots + helper calls!
+    var sb = "module \"k3_large_interp\"\n"
+    sb = f"{sb}fn @helper_op(i64, i64) -> (i64) cc(c) {{\nentry(i64 %a, i64 %b):\n"
+    sb = f"{sb}    %c1 = const.i64 3\n    %t0 = mul.wrap.i64 %a, %c1\n    %t1 = xor.i64 %t0, %b\n"
+    sb = f"{sb}    %c2 = const.i64 7\n    %t2 = add.wrap.i64 %t1, %c2\n    ret %t2\n}}\n"
+    sb = f"{sb}fn @interp_switch(i64, i64) -> (i64) cc(c) {{\nentry(i64 %n, i64 %seed):\n"
+    sb = f"{sb}    %z = const.i64 0\n"
+    var si = 0
+    while si < 20 {
+        sb = f"{sb}    %s{si} = stack_slot.ptr<as0> 8, align 8\n"
+        sb = f"{sb}    store %s{si}, %seed\n"
+        si += 1
+    }
+    sb = f"{sb}    jmp loop(%z)\n"
+    sb = f"{sb}loop(i64 %pc):\n"
+    sb = f"{sb}    %done = icmp.sge.i1 %pc, %n\n"
+    sb = f"{sb}    br %done, exit_b(), dispatch()\n"
+    sb = f"{sb}dispatch():\n"
+    sb = f"{sb}    %m15 = const.i64 15\n"
+    sb = f"{sb}    %op = and.i64 %pc, %m15\n"
+    sb = f"{sb}    switch %op, case0(), [0 => case0(), 1 => case1(), 2 => case2(), 3 => case3(), 4 => case4(), 5 => case5(), 6 => case6(), 7 => case7(), 8 => case8(), 9 => case9(), 10 => case10(), 11 => case11(), 12 => case12(), 13 => case13(), 14 => case14(), 15 => case15()]\n"
+    var ci = 0
+    while ci < 16 {
+        let s_a = ci % 20
+        let s_b = (ci + 3) % 20
+        sb = f"{sb}case{ci}():\n"
+        sb = f"{sb}    %va{ci} = load.i64 %s{s_a}\n"
+        sb = f"{sb}    %vb{ci} = load.i64 %s{s_b}\n"
+        sb = f"{sb}    %k{ci} = const.i64 {ci + 1}\n"
+        sb = f"{sb}    %h{ci} = call.i64 @helper_op(%va{ci}, %vb{ci})\n"
+        sb = f"{sb}    %nv{ci} = add.wrap.i64 %h{ci}, %k{ci}\n"
+        sb = f"{sb}    store %s{s_a}, %nv{ci}\n"
+        sb = f"{sb}    jmp step()\n"
+        ci += 1
+    }
+    sb = f"{sb}step():\n"
+    sb = f"{sb}    %one = const.i64 1\n"
+    sb = f"{sb}    %pc2 = add.wrap.i64 %pc, %one\n"
+    sb = f"{sb}    jmp loop(%pc2)\n"
+    sb = f"{sb}exit_b():\n"
+    sb = f"{sb}    %r0 = load.i64 %s0\n"
+    sb = f"{sb}    %r1 = load.i64 %s1\n"
+    sb = f"{sb}    %r2 = load.i64 %s2\n"
+    sb = f"{sb}    %sum01 = add.wrap.i64 %r0, %r1\n"
+    sb = f"{sb}    %sum = add.wrap.i64 %sum01, %r2\n"
+    sb = f"{sb}    ret %sum\n}}\n"
+
+    let Ok(m) = ir.KirModule.parse(sb) else { panic("parse k3_large_interp") }
+    let Ok(_) = m.verify() else { panic("verify k3_large_interp") }
+    let Ok(p) = pipeline.build_named_target_pack("aarch64") else { panic("pack") }
+
+    // Compile at BOTH -O2 and -O3 and inspect frame spill bytes & code size on `@interp_switch`!
+    let Ok(em_o2) = k3_compile_a64(m, 2) else { panic("compile interp -O2") }
+    let Ok(em_o3) = k3_compile_a64(m, 3) else { panic("compile interp -O3") }
+    let (lo2, hi2) = k3_fn_bounds(em_o2, "interp_switch")
+    let (lo3, hi3) = k3_fn_bounds(em_o3, "interp_switch")
+    assert lo2 >= 0 && hi2 > lo2 && lo3 >= 0 && hi3 > lo3
+    // `-O3` must NOT bloat `@interp_switch` code size beyond `-O2`!
+    assert (hi3 - lo3) <= (hi2 - lo2) + 32
+
+    // Check MIR frame size parity (`-O3` frame_size <= `-O2` frame_size)
+    let Ok(to2) = pipeline.resolve_tuning_level(p, false, false, false, "") else { panic("t2") }
+    let Ok(to3) = pipeline.resolve_tuning_level(p, true, false, false, "") else { panic("t3") }
+    var mo2 = m
+    var mo3 = m
+    let Ok(_) = opt.run_opt_pipeline_tuned_inplace(mo2, to2, opt.PgoProfile.empty()) else { panic("opt2") }
+    let Ok(_) = opt.run_opt_pipeline_tuned_inplace(mo3, to3, opt.PgoProfile.empty()) else { panic("opt3") }
+    let Ok(mf2) = codegen.compile_single_func_opts(mo2, codegen.build_mod_sigs(mo2), mo2.funcs[1], p, false, false) else {
+        panic("cg2")
+    }
+    let Ok(mf3) = codegen.compile_single_func_opts(mo3, codegen.build_mod_sigs(mo3), mo3.funcs[1], p, false, false) else {
+        panic("cg3")
+    }
+    assert mf3.frame_size <= mf2.frame_size
+
+    // Live MAP_JIT parity across KIR interpreter, -O2, and -O3!
+    let ref_v = k3_eval1(m, "interp_switch", [32, 17])
+    let Ok(j2) = pipeline.jit_exec_aarch64(mo2, "interp_switch", [32, 17]) else { panic("jit2") }
+    let Ok(j3) = pipeline.jit_exec_aarch64(mo3, "interp_switch", [32, 17]) else { panic("jit3") }
+    assert len(j2) == 1 && j2[0] == ref_v && len(j3) == 1 && j3[0] == ref_v
+}
+
+// =========================================================================
+// 4b. K-P2b Cold Side-Exit (`panic_bounds`) Versioned Loop Guard AutoVec
+// =========================================================================
+
+@test
+fn test_phase43_k3_autovec_cold_bounds_check_versioned_guard() {
+    // Formal soundness contract spot-checks
+    assert opt.av_versioned_bounds_guard_safe(0, 16, 16, 0)
+    assert opt.av_versioned_bounds_guard_safe(0, 16, 16, 15)
+    assert opt.av_versioned_bounds_guard_safe(32, 16, 48, 15)
+
+    // `matmul-f64` inner `j` loop with TWO Go/Taut-style cold bounds checks (`b.hs panic_bounds`):
+    //   for j = 0; j < n; j++ {
+    //       if u64(j) >= u64(len_c) { panic_bounds(); unreachable }
+    //       vc = c[j]
+    //       if u64(j) >= u64(len_b) { panic_bounds(); unreachable }
+    //       vb = b[j]
+    //       c[j] = vc + aik * vb
+    //   }
+    // We also include a driver `@run_checked_matmul(n, len_c, len_b)` on local stack buffers so we can
+    // execute BOTH valid (`n <= len_c && n <= len_b`) AND out-of-bounds (`n > len_b`) directly!
+    let src = """
+        module "k3_autovec_bounds"
+
+        fn @panic_bounds(i64) -> () cc(c) {
+        entry(i64 %bad_j):
+            trap
+        }
+
+        fn @matmul_row_checked(ptr<as0>, ptr<as0>, f64, i64, i64, i64) -> () cc(c) {
+        entry(ptr<as0> %c, ptr<as0> %b, f64 %aik, i64 %n, i64 %len_c, i64 %len_b):
+            %z = const.i64 0
+            jmp hdr(%z)
+        hdr(i64 %j):
+            %more = icmp.slt.i1 %j, %n
+            br %more, chk_c(), done()
+        chk_c():
+            %oob_c = icmp.uge.i1 %j, %len_c
+            br %oob_c, trap_c(), body_c()
+        trap_c():
+            call.void @panic_bounds(%j)
+            unreachable
+        body_c():
+            %c3 = const.i64 3
+            %off_c = shl.i64 %j, %c3
+            %pc = ptr_add.ptr<as0> %c, %off_c
+            %vc = load.f64 %pc
+            %oob_b = icmp.uge.i1 %j, %len_b
+            br %oob_b, trap_b(), body_b()
+        trap_b():
+            call.void @panic_bounds(%j)
+            unreachable
+        body_b():
+            %pb = ptr_add.ptr<as0> %b, %off_c
+            %vb = load.f64 %pb
+            %prod = fmul.f64 %aik, %vb
+            %sum = fadd.f64 %vc, %prod
+            store %pc, %sum
+            %one = const.i64 1
+            %j2 = add.wrap.i64 %j, %one
+            jmp hdr(%j2)
+        done():
+            ret
+        }
+
+        fn @run_checked_matmul(i64, i64, i64) -> (i64) cc(c) {
+        entry(i64 %n, i64 %len_c, i64 %len_b):
+            %cb = stack_slot.ptr<as0> 160, align 16
+            %bb = stack_slot.ptr<as0> 160, align 16
+            %z = const.i64 0
+            %c20 = const.i64 20
+            jmp init_hdr(%z)
+        init_hdr(i64 %k):
+            %im = icmp.slt.i1 %k, %c20
+            br %im, init_body(), run_it()
+        init_body():
+            %sh = const.i64 3
+            %bo = shl.i64 %k, %sh
+            %pc = ptr_add.ptr<as0> %cb, %bo
+            %pb = ptr_add.ptr<as0> %bb, %bo
+            %kf = sitofp.f64 %k
+            %c1 = const.i64 1
+            %k1 = add.wrap.i64 %k, %c1
+            %k1f = sitofp.f64 %k1
+            store %pc, %kf
+            store %pb, %k1f
+            jmp init_hdr(%k1)
+        run_it():
+            %c3 = const.i64 3
+            %aik = sitofp.f64 %c3
+            call.void @matmul_row_checked(%cb, %bb, %aik, %n, %len_c, %len_b)
+            jmp sum_hdr(%z, %z)
+        sum_hdr(i64 %s_i, i64 %acc):
+            %sm = icmp.slt.i1 %s_i, %n
+            br %sm, sum_body(), finish(%acc)
+        sum_body():
+            %sh2 = const.i64 3
+            %bo2 = shl.i64 %s_i, %sh2
+            %pc2 = ptr_add.ptr<as0> %cb, %bo2
+            %vf = load.f64 %pc2
+            %vi = fptosi.i64 %vf
+            %acc2 = add.wrap.i64 %acc, %vi
+            %one = const.i64 1
+            %s_i2 = add.wrap.i64 %s_i, %one
+            jmp sum_hdr(%s_i2, %acc2)
+        finish(i64 %res):
+            ret %res
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse k3_autovec_bounds") }
+    let Ok(_) = m.verify() else { panic("verify k3_autovec_bounds") }
+
+    // 1. Verify `autovec_general_loops_func` vectorizes `@matmul_row_checked` (function index 1)!
+    var av_st = opt.AutoVecStats { packs_vectorized = 0, scalar_ops_saved = 0 }
+    let f_vec = opt.autovec_general_loops_func(m.funcs[1], av_st)
+    assert av_st.packs_vectorized >= 1
+    let Ok(_) = f_vec.verify_ssa_cfg() else { panic("verify_ssa_cfg f_vec") }
+
+    // 2. Compile full `-O2` AArch64 and verify NEON `fmla v.2d` + `ldr/str q` are emitted!
+    let Ok(em_v) = k3_compile_a64(m, 2) else { panic("compile k3_autovec_bounds") }
+    let (vlo, vhi) = k3_fn_bounds(em_v, "matmul_row_checked")
+    assert vlo >= 0 && vhi > vlo
+    assert k3_count_fmla_2d(em_v.code, vlo, vhi) >= 1
+    let (qld, qst) = k3_count_q_mem(em_v.code, vlo, vhi)
+    assert qld >= 2 && qst >= 1
+
+    // 3. Optimize full module and verify BOTH:
+    //    (a) Valid in-bounds `n <= len_c && n <= len_b` across odd & aligned lengths matches bit-for-bit on MAP_JIT!
+    //    (b) Out-of-bounds `n > len_b` (`n = 16, len_c = 20, len_b = 10`) AND `n > len_c` (`n = 16, len_c = 7, len_b = 20`)
+    //        fall back to the original scalar loop and TRAP identically in KIR interpreter!
+    let Ok((m_opt, _)) = opt.optimize_module(m, false) else { panic("opt k3_autovec_bounds") }
+    let lens = [0, 1, 3, 7, 8, 15, 16, 19]
+    var li = 0
+    while li < len(lens) {
+        let nv = lens[li]
+        let ref_v = k3_eval1(m, "run_checked_matmul", [nv, 20, 20])
+        let opt_v = k3_eval1(m_opt, "run_checked_matmul", [nv, 20, 20])
+        assert opt_v == ref_v
+        let Ok(jit_v) = pipeline.jit_exec_aarch64(m_opt, "run_checked_matmul", [nv, 20, 20]) else {
+            panic("jit run_checked_matmul failed")
+        }
+        assert len(jit_v) == 1 && jit_v[0] == ref_v
+        li += 1
+    }
+
+    // Out-of-bounds trap parity: `n = 16, len_c = 20, len_b = 10` MUST trap (NOT run unguarded NEON past len_b)!
+    match ir.eval_func(m, "run_checked_matmul", [16, 20, 10], 200000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => panic("expected unoptimized OOB len_b to trap")
+    }
+    match ir.eval_func(m_opt, "run_checked_matmul", [16, 20, 10], 200000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => panic("expected vectorized OOB len_b to fall back to scalar and trap!")
+    }
+    match ir.eval_func(m_opt, "run_checked_matmul", [16, 7, 20], 200000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => panic("expected vectorized OOB len_c to fall back to scalar and trap!")
+    }
+}
