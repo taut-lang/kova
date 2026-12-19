@@ -1,15 +1,44 @@
-// opt/infer_attrs.taut — Phase C Bottom-Up Interprocedural Attribute Inference (`FLAG_READONLY`)
-// Computes a conservative monotone fixed point over the module's internal call graph:
-// any non-extern function that performs no observable memory stores, atomics, barriers, indirect calls,
-// mutating intrinsics, or calls to non-readonly functions is proved `readonly`, and every `OP_CALL`
-// targeting it receives `ir.FLAG_READONLY` — immediately unlocking cross-call `mem_opt` & `licm`!
+// opt/infer_attrs.taut — Phase C / K-P3a Bottom-Up Interprocedural Attribute Inference & Pure-Call Opts
+// Computes sound module-level fixed points over arbitrary direct & mutually-recursive call graphs:
+//   - `is_readonly`: no observable memory writes, atomics, barriers, indirect/throwing calls, volatile loads,
+//     or mutating intrinsics -> tags every `OP_CALL`/`OP_TAILCALL` targeting it with `ir.FLAG_READONLY`
+//   - `is_readnone`: strictly stronger than `readonly` — zero loads, zero traps/ovf/unsafe div, strictly pure
+//     intrinsics only (handles recursive SCCs like `fib(n)` and mutually recursive `even`/`odd`!)
+//   - `is_nounwind`: cannot throw/unwind/trap (rejects externs, indirect calls, `OP_INVOKE`, traps, ovf,
+//     unsafe div/rem, and non-static pointer loads/stores that could null-trap!) -> lowers `OP_INVOKE`
+//     targeting `nounwind` callees directly to `OP_CALL` + `OP_JMP`!
+//   - `is_total`: least fixed point (`is_readnone && is_nounwind`, acyclic CFG, acyclic call graph) ->
+//     proven finite-step termination!
+// Unlocks:
+//   1. `OP_INVOKE -> OP_CALL` lowering on proven `nounwind` callees (eliminating DWARF EH overhead)
+//   2. Dominated CSE of `is_readnone && is_nounwind` single-return calls (always sound, zero speculation!)
+//   3. Non-speculative loop hoisting of invariant `is_readnone && is_nounwind` calls (hoisting only when
+//      `is_total` OR guaranteed-to-execute on loop entry / guarded dedicated preheader)!
 
 import ir
 import guard
 
 pub record InferAttrsStats {
-    pub readonly_fns_inferred   Int
-    pub readonly_calls_tagged   Int
+    pub readonly_fns_inferred Int
+    pub readonly_calls_tagged Int
+}
+
+pub record ModuleAttrs {
+    pub is_readonly List[Bool]
+    pub is_readnone List[Bool]
+    pub is_nounwind List[Bool]
+    pub is_total    List[Bool]
+}
+
+pub record PureCallOptStats {
+    pub readonly_fns        Int
+    pub readnone_fns        Int
+    pub nounwind_fns        Int
+    pub total_fns           Int
+    pub calls_tagged_ro     Int
+    pub invokes_lowered     Int
+    pub calls_csed          Int
+    pub calls_hoisted       Int
 }
 
 pure fn intrin_mutates_memory(iid Int) Bool {
@@ -25,6 +54,39 @@ pure fn intrin_mutates_memory(iid Int) Bool {
             | ir.INTRIN_ASM_BARRIER => true
         _ => false
     }
+}
+
+// Fail-closed divisor safety check: `udiv`/`urem` requires non-zero const; `sdiv`/`srem` also forbids `-1` (`INT_MIN / -1`).
+pure fn ia_div_divisor_safe(f ir.KirFunc, op Int, rhs Int) Bool {
+    let (ok, cv) = ir_const_int(f, rhs)
+    if !ok || cv == 0 {
+        return false
+    }
+    if (op == ir.OP_SDIV || op == ir.OP_SREM) && cv == -1 {
+        return false
+    }
+    true
+}
+
+// Fail-closed static pointer validity check: returns `true` ONLY for pointers rooted at a local
+// `OP_STACK_SLOT` or static global `OP_SYM_ADDR` (guaranteed non-null; rejects arbitrary pointer params!).
+pure fn ia_ptr_is_static_valid(f ir.KirFunc, ptr_v Int) Bool {
+    var cur = ptr_v
+    var hops = 0
+    while hops < 6 && cur >= 0 && cur < len(f.insts) {
+        let ins = f.insts[cur]
+        let op = ((ins.op_flags.as(Int)) & 65535)
+        if op == ir.OP_STACK_SLOT || op == ir.OP_SYM_ADDR {
+            return true
+        }
+        if op == ir.OP_PTR_ADD || op == ir.OP_FREEZE {
+            cur = ins.arg0.as(Int)
+            hops += 1
+        } else {
+            return false
+        }
+    }
+    false
 }
 
 pure fn func_body_locally_readonly(f ir.KirFunc, cur_ro List[Bool]) Bool {
@@ -73,22 +135,164 @@ pure fn func_body_locally_readonly(f ir.KirFunc, cur_ro List[Bool]) Bool {
     true
 }
 
-@guard.ring0_pass
-@guard.opt_pass
-pub pure fn infer_attrs_module_inplace(inout cur ir.KirModule) InferAttrsStats {
-    let nf = len(cur.funcs)
+// Strict readnone check: zero memory reads or writes, zero traps/ovf/unsafe div, strictly pure intrinsics,
+// and every direct callee is also `readnone` (handles direct & mutually-recursive SCCs via greatest fixed point!).
+pure fn func_body_locally_readnone(f ir.KirFunc, cur_rn List[Bool]) Bool {
+    if f.is_extern || (f.sym_flags & (ir.SYM_RETURNS_TWICE | ir.SYM_NAKED)) != 0 || func_has_eh(f) {
+        return false
+    }
+    var i = 0
+    let ni = len(f.insts)
+    while i < ni {
+        let ins = f.insts[i]
+        let op = ((ins.op_flags.as(Int)) & 65535)
+        let extra = (((ins.ty_extra.as(Int)) >> 16) & 65535)
+        let flags = (((ins.op_flags.as(Int)) >> 16) & 65535)
+        if (flags & ir.FLAG_OVF) != 0 {
+            return false
+        }
+        match op {
+            ir.OP_LOAD
+                | ir.OP_STORE
+                | ir.OP_ATOMIC_LOAD
+                | ir.OP_ATOMIC_STORE
+                | ir.OP_ATOMIC_ADD
+                | ir.OP_ATOMIC_CAS
+                | ir.OP_ATOMIC_XCHG
+                | ir.OP_ATOMIC_AND
+                | ir.OP_ATOMIC_OR
+                | ir.OP_BARRIER
+                | ir.OP_CALL_INDIRECT
+                | ir.OP_TAILCALL_INDIRECT
+                | ir.OP_INVOKE
+                | ir.OP_INVOKE_INDIRECT
+                | ir.OP_LANDINGPAD
+                | ir.OP_RESUME
+                | ir.OP_TRAP
+                | ir.OP_ASSERT
+                | ir.OP_UNREACHABLE
+                | ir.OP_TARGET_OP => return false
+            ir.OP_SDIV | ir.OP_UDIV | ir.OP_SREM | ir.OP_UREM => {
+                if !ia_div_divisor_safe(f, op, ins.arg1.as(Int)) {
+                    return false
+                }
+            }
+            ir.OP_INTRIN => {
+                if !ir.intrin_is_pure(extra) {
+                    return false
+                }
+            }
+            ir.OP_CALL | ir.OP_TAILCALL => {
+                if extra < 0 || extra >= len(cur_rn) || !cur_rn[extra] {
+                    return false
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    true
+}
+
+// Strict nounwind & trap-free check: cannot unwind or trap via EH, indirect calls, externs, traps,
+// overflow, unsafe div/rem, or non-static pointer loads/stores (null deref guard!).
+pure fn func_body_locally_nounwind(f ir.KirFunc, cur_nw List[Bool]) Bool {
+    if f.is_extern || (f.sym_flags & (ir.SYM_RETURNS_TWICE | ir.SYM_NAKED)) != 0 || func_has_eh(f) {
+        return false
+    }
+    var i = 0
+    let ni = len(f.insts)
+    while i < ni {
+        let ins = f.insts[i]
+        let op = ((ins.op_flags.as(Int)) & 65535)
+        let extra = (((ins.ty_extra.as(Int)) >> 16) & 65535)
+        let flags = (((ins.op_flags.as(Int)) >> 16) & 65535)
+        if (flags & ir.FLAG_OVF) != 0 {
+            return false
+        }
+        match op {
+            ir.OP_CALL_INDIRECT
+                | ir.OP_TAILCALL_INDIRECT
+                | ir.OP_INVOKE
+                | ir.OP_INVOKE_INDIRECT
+                | ir.OP_LANDINGPAD
+                | ir.OP_RESUME
+                | ir.OP_TRAP
+                | ir.OP_ASSERT
+                | ir.OP_UNREACHABLE
+                | ir.OP_TARGET_OP => return false
+            ir.OP_SDIV | ir.OP_UDIV | ir.OP_SREM | ir.OP_UREM => {
+                if !ia_div_divisor_safe(f, op, ins.arg1.as(Int)) {
+                    return false
+                }
+            }
+            ir.OP_LOAD | ir.OP_STORE | ir.OP_ATOMIC_LOAD | ir.OP_ATOMIC_STORE
+                | ir.OP_ATOMIC_ADD | ir.OP_ATOMIC_CAS | ir.OP_ATOMIC_XCHG
+                | ir.OP_ATOMIC_AND | ir.OP_ATOMIC_OR => {
+                if !ia_ptr_is_static_valid(f, ins.arg0.as(Int)) {
+                    return false
+                }
+            }
+            ir.OP_INTRIN => {
+                if !ir.intrin_is_pure(extra) {
+                    return false
+                }
+            }
+            ir.OP_CALL | ir.OP_TAILCALL => {
+                if extra < 0 || extra >= len(cur_nw) || !cur_nw[extra] {
+                    return false
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    true
+}
+
+// Least-fixed-point totality check: `is_readnone && is_nounwind`, acyclic CFG (no backward edges),
+// and all direct callees already proven `is_total` (strictly terminating in finite steps!).
+pure fn func_body_locally_total(f ir.KirFunc, cur_tot List[Bool]) Bool {
+    if f.is_extern || ir_func_has_backward_edge(f) {
+        return false
+    }
+    var i = 0
+    let ni = len(f.insts)
+    while i < ni {
+        let ins = f.insts[i]
+        let op = ((ins.op_flags.as(Int)) & 65535)
+        if op == ir.OP_CALL || op == ir.OP_TAILCALL {
+            let extra = (((ins.ty_extra.as(Int)) >> 16) & 65535)
+            if extra < 0 || extra >= len(cur_tot) || !cur_tot[extra] {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+pub pure fn analyze_module_attrs(m ir.KirModule) ModuleAttrs {
+    let nf = len(m.funcs)
+    var is_ro = List.filled(nf, false)
+    var is_rn = List.filled(nf, false)
+    var is_nw = List.filled(nf, false)
+    var is_tot = List.filled(nf, false)
     if nf == 0 {
-        return InferAttrsStats { readonly_fns_inferred = 0, readonly_calls_tagged = 0 }
+        return ModuleAttrs { is_readonly = is_ro, is_readnone = is_rn, is_nounwind = is_nw, is_total = is_tot }
     }
 
-    // Optimistic fixed point: start assuming all internal functions are readonly, iterate until stable!
-    var is_ro = List.filled(nf, false)
     var fi = 0
     while fi < nf {
-        is_ro[fi] = !cur.funcs[fi].is_extern && (cur.funcs[fi].sym_flags & ir.SYM_NAKED) == 0
+        let base_ok = !m.funcs[fi].is_extern
+            && (m.funcs[fi].sym_flags & (ir.SYM_NAKED | ir.SYM_RETURNS_TWICE)) == 0
+        is_ro[fi] = base_ok
+        is_rn[fi] = base_ok
+        is_nw[fi] = base_ok
         fi += 1
     }
 
+    // 1. Greatest fixed point for `is_readonly`
     var changed = true
     var rounds = 0
     while changed && rounds <= nf + 1 {
@@ -96,7 +300,7 @@ pub pure fn infer_attrs_module_inplace(inout cur ir.KirModule) InferAttrsStats {
         rounds += 1
         fi = 0
         while fi < nf {
-            if is_ro[fi] && !func_body_locally_readonly(cur.funcs[fi], is_ro) {
+            if is_ro[fi] && !func_body_locally_readonly(m.funcs[fi], is_ro) {
                 is_ro[fi] = false
                 changed = true
             }
@@ -104,72 +308,854 @@ pub pure fn infer_attrs_module_inplace(inout cur ir.KirModule) InferAttrsStats {
         }
     }
 
-    var ro_cnt = 0
+    // 2. Greatest fixed point for `is_readnone` (strictly subset of `is_readonly`)
     fi = 0
     while fi < nf {
-        if is_ro[fi] { ro_cnt += 1 }
+        if !is_ro[fi] { is_rn[fi] = false }
         fi += 1
     }
-    if ro_cnt == 0 {
-        return InferAttrsStats { readonly_fns_inferred = 0, readonly_calls_tagged = 0 }
+    changed = true
+    rounds = 0
+    while changed && rounds <= nf + 1 {
+        changed = false
+        rounds += 1
+        fi = 0
+        while fi < nf {
+            if is_rn[fi] && !func_body_locally_readnone(m.funcs[fi], is_rn) {
+                is_rn[fi] = false
+                changed = true
+            }
+            fi += 1
+        }
     }
 
-    // Tag all `OP_CALL` sites targeting inferred readonly functions with `ir.FLAG_READONLY` in-place!
-    var calls_tagged = 0
-    fi = 0
-    while fi < nf {
-        let f = cur.funcs[fi]
-        if f.is_extern {
+    // 3. Greatest fixed point for `is_nounwind`
+    changed = true
+    rounds = 0
+    while changed && rounds <= nf + 1 {
+        changed = false
+        rounds += 1
+        fi = 0
+        while fi < nf {
+            if is_nw[fi] && !func_body_locally_nounwind(m.funcs[fi], is_nw) {
+                is_nw[fi] = false
+                changed = true
+            }
             fi += 1
-            continue
         }
-        var f_changed = false
-        var i = 0
-        while i < len(f.insts) {
-            let ins = f.insts[i]
-            if ((ins.op_flags.as(Int)) & 65535) == ir.OP_CALL {
-                let callee = (((ins.ty_extra.as(Int)) >> 16) & 65535)
-                let flags = (((ins.op_flags.as(Int)) >> 16) & 65535)
-                if callee >= 0 && callee < nf && is_ro[callee] && (flags & ir.FLAG_READONLY) == 0 {
-                    f_changed = true
-                    break
+    }
+
+    // 4. Least fixed point for `is_total` (acyclic CFG + acyclic call graph + readnone + nounwind)
+    changed = true
+    rounds = 0
+    while changed && rounds <= nf + 1 {
+        changed = false
+        rounds += 1
+        fi = 0
+        while fi < nf {
+            if !is_tot[fi] && is_rn[fi] && is_nw[fi] && func_body_locally_total(m.funcs[fi], is_tot) {
+                is_tot[fi] = true
+                changed = true
+            }
+            fi += 1
+        }
+    }
+
+    ModuleAttrs { is_readonly = is_ro, is_readnone = is_rn, is_nounwind = is_nw, is_total = is_tot }
+}
+
+// Compute mask `has_rv[vid] == true` for every call/invoke referenced by `OP_RET_VAL`.
+pure fn ia_compute_ret_val_mask(f ir.KirFunc) List[Bool] {
+    let ni = len(f.insts)
+    var has_rv = List.filled(ni, false)
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ((ins.op_flags.as(Int)) & 65535) == ir.OP_RET_VAL {
+            let cid = ins.arg0.as(Int)
+            if cid >= 0 && cid < ni {
+                has_rv[cid] = true
+            }
+        }
+        i += 1
+    }
+    has_rv
+}
+
+// Lower `OP_INVOKE @callee(...) -> normal_bb(...), unwind_bb(...)` to `OP_CALL` + `OP_JMP normal_bb(...)`
+// whenever `is_nounwind[callee]` is proved and the invoke has no `OP_RET_VAL` consumers.
+pure fn ia_lower_nounwind_invokes_func(
+    f ir.KirFunc,
+    is_nw List[Bool],
+    is_ro List[Bool]
+) (ir.KirFunc, Int) {
+    if f.is_extern || !func_has_eh(f) {
+        return (f, 0)
+    }
+    let nf = len(is_nw)
+    let has_rv = ia_compute_ret_val_mask(f)
+    let nb = len(f.blocks)
+    var can_lower = List.filled(nb, false)
+    var lower_cnt = 0
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count.as(Int)
+        if ic > 0 {
+            let tid = (blk.inst_start.as(Int)) + ic - 1
+            let term = f.insts[tid]
+            if ((term.op_flags.as(Int)) & 65535) == ir.OP_INVOKE && !has_rv[tid] {
+                let callee = (((term.ty_extra.as(Int)) >> 16) & 65535)
+                if callee >= 0 && callee < nf && is_nw[callee] {
+                    can_lower[b] = true
+                    lower_cnt += 1
                 }
             }
-            i += 1
         }
-        if f_changed {
-            var insts = f.insts
-            var j = 0
-            while j < len(insts) {
-                let ins = insts[j]
-                if ((ins.op_flags.as(Int)) & 65535) == ir.OP_CALL {
-                    let callee = (((ins.ty_extra.as(Int)) >> 16) & 65535)
-                    let flags = (((ins.op_flags.as(Int)) >> 16) & 65535)
-                    if callee >= 0 && callee < nf && is_ro[callee] && (flags & ir.FLAG_READONLY) == 0 {
-                        insts[j] = ir.InstData.new(
-                            ir.OP_CALL,
-                            (flags | ir.FLAG_READONLY) & 65535,
-                            ((ins.ty_extra.as(Int)) & 65535),
-                            callee,
-                            ins.arg0.as(Int),
-                            ins.arg1.as(Int)
-                        )
-                        calls_tagged += 1
+        b += 1
+    }
+    if lower_cnt == 0 {
+        return (f, 0)
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    var remap = List.filled(len(f.insts), -1i32)
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, false)
+        let copy_end = if can_lower[b] { ic - 1 } else { ic }
+        ir_clone_inst_range(f, st, pc, copy_end, [], true, out, remap)
+        if can_lower[b] {
+            let tid = st + ic - 1
+            let ins = f.insts[tid]
+            let callee = (((ins.ty_extra.as(Int)) >> 16) & 65535)
+            let ty = ((ins.ty_extra.as(Int)) & 65535)
+            var fl = (((ins.op_flags.as(Int)) >> 16) & 65535)
+            if callee >= 0 && callee < len(is_ro) && is_ro[callee] {
+                fl = fl | ir.FLAG_READONLY
+            }
+            let a0 = ins.arg0.as(Int)
+            let argc = ins.arg1.as(Int)
+            var cargs List[Int32] = []
+            var ci = 0
+            while ci < argc {
+                cargs.push(ir_remap_val(remap, f.arg_pool[a0 + ci].as(Int)).as!(Int32))
+                ci += 1
+            }
+            let cid = out.emit_with_args(ir.OP_CALL, fl & 65535, ty, callee & 65535, cargs)
+            remap[tid] = cid.as!(Int32)
+
+            let dp = a0 + argc
+            let n_bb = f.arg_pool[dp].as(Int)
+            let n_st = f.arg_pool[dp + 1].as(Int)
+            let n_cn = f.arg_pool[dp + 2].as(Int)
+            var nargs List[Int32] = []
+            var ni_a = 0
+            while ni_a < n_cn {
+                nargs.push(ir_remap_val(remap, f.arg_pool[n_st + ni_a].as(Int)).as!(Int32))
+                ni_a += 1
+            }
+            discard ir_emit_jmp_with_args(out, ir.FLAG_NONE, n_bb, nargs)
+        }
+        b += 1
+    }
+    match out.verify_ssa_cfg() {
+        Ok(_) => (out, lower_cnt)
+        Err(_) => (f, 0)
+    }
+}
+
+// Dominated CSE of `is_readnone && is_nounwind` single-return calls (100% sound, zero speculation!).
+pure fn ia_cse_readnone_calls_func(
+    f_in ir.KirFunc,
+    is_rn List[Bool],
+    is_nw List[Bool]
+) (ir.KirFunc, Int) {
+    if f_in.is_extern || len(f_in.insts) < 2 {
+        return (f_in, 0)
+    }
+    let nf = len(is_rn)
+    // Fast scan: need at least 2 readnone+nounwind non-void calls in the function
+    var cand_cnt = 0
+    var si = 0
+    while si < len(f_in.insts) {
+        let ins = f_in.insts[si]
+        if ((ins.op_flags.as(Int)) & 65535) == ir.OP_CALL && ((ins.ty_extra.as(Int)) & 65535) != ir.TY_VOID {
+            let c = (((ins.ty_extra.as(Int)) >> 16) & 65535)
+            if c >= 0 && c < nf && is_rn[c] && is_nw[c] {
+                cand_cnt += 1
+                if cand_cnt >= 2 { break }
+            }
+        }
+        si += 1
+    }
+    if cand_cnt < 2 {
+        return (f_in, 0)
+    }
+
+    let f = ir_canonicalize_dom_order_func(f_in)
+    let idom = ir.compute_idoms(f)
+    let has_rv = ia_compute_ret_val_mask(f)
+    let nb = len(f.blocks)
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    var remap = List.filled(len(f.insts), -1i32)
+
+    // Recorded dominating pure calls: `(bb, callee, ty, arg_start, argc, new_vid)`
+    var seen_bb List[Int32] = []
+    var seen_callee List[Int32] = []
+    var seen_ty List[Int32] = []
+    var seen_arg_st List[Int32] = []
+    var seen_argc List[Int32] = []
+    var seen_vid List[Int32] = []
+    var seen_args List[Int32] = []
+    var csed = 0
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, false)
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            let op = ((ins.op_flags.as(Int)) & 65535)
+            let ty = ((ins.ty_extra.as(Int)) & 65535)
+            let callee = (((ins.ty_extra.as(Int)) >> 16) & 65535)
+            var matched = -1
+            if op == ir.OP_CALL && ty != ir.TY_VOID && !has_rv[idx]
+                && callee >= 0 && callee < nf && is_rn[callee] && is_nw[callee]
+            {
+                let a0 = ins.arg0.as(Int)
+                let argc = ins.arg1.as(Int)
+                var cur_args List[Int32] = []
+                var ai = 0
+                while ai < argc {
+                    cur_args.push(ir_remap_val(remap, f.arg_pool[a0 + ai].as(Int)).as!(Int32))
+                    ai += 1
+                }
+                var sj = 0
+                while sj < len(seen_vid) && matched < 0 {
+                    if (seen_callee[sj].as(Int)) == callee
+                        && (seen_ty[sj].as(Int)) == ty
+                        && (seen_argc[sj].as(Int)) == argc
+                        && ir.dominates(idom, ir.BlockId.from_i32(seen_bb[sj]), ir.BlockId.from_int(b))
+                    {
+                        let sst = seen_arg_st[sj].as(Int)
+                        var eq = true
+                        var aj = 0
+                        while aj < argc && eq {
+                            if seen_args[sst + aj] != cur_args[aj] { eq = false }
+                            aj += 1
+                        }
+                        if eq {
+                            matched = seen_vid[sj].as(Int)
+                        }
+                    }
+                    sj += 1
+                }
+                if matched >= 0 {
+                    remap[idx] = matched.as!(Int32)
+                    csed += 1
+                } else {
+                    let nid = opt_clone_inst(f, out, idx, remap, [])
+                    remap[idx] = nid.as!(Int32)
+                    let ast = len(seen_args)
+                    var ak = 0
+                    while ak < argc {
+                        seen_args.push(cur_args[ak])
+                        ak += 1
+                    }
+                    seen_bb.push(b.as!(Int32))
+                    seen_callee.push(callee.as!(Int32))
+                    seen_ty.push(ty.as!(Int32))
+                    seen_arg_st.push(ast.as!(Int32))
+                    seen_argc.push(argc.as!(Int32))
+                    seen_vid.push(nid.as!(Int32))
+                }
+            } else {
+                let nid = opt_clone_inst(f, out, idx, remap, [])
+                remap[idx] = nid.as!(Int32)
+            }
+            k += 1
+        }
+        b += 1
+    }
+    if csed == 0 {
+        return (f_in, 0)
+    }
+    match out.verify_ssa_cfg() {
+        Ok(_) => (out, csed)
+        Err(_) => (f_in, 0)
+    }
+}
+
+// Verify all instructions in `blk` strictly before `end_k` cannot trap, exit, or diverge.
+pure fn ia_prefix_must_reach(f ir.KirFunc, bb Int, end_k Int, is_tot List[Bool]) Bool {
+    let blk = f.blocks[bb]
+    let st = blk.inst_start.as(Int)
+    var k = blk.param_count.as(Int)
+    while k < end_k {
+        let ins = f.insts[st + k]
+        let op = ((ins.op_flags.as(Int)) & 65535)
+        let fl = (((ins.op_flags.as(Int)) >> 16) & 65535)
+        if (fl & ir.FLAG_OVF) != 0 { return false }
+        match op {
+            ir.OP_TRAP | ir.OP_ASSERT | ir.OP_UNREACHABLE
+                | ir.OP_CALL_INDIRECT | ir.OP_TAILCALL_INDIRECT
+                | ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT | ir.OP_RESUME
+                | ir.OP_TARGET_OP | ir.OP_BARRIER => return false
+            ir.OP_SDIV | ir.OP_UDIV | ir.OP_SREM | ir.OP_UREM => {
+                if !ia_div_divisor_safe(f, op, ins.arg1.as(Int)) { return false }
+            }
+            ir.OP_LOAD | ir.OP_STORE => {
+                if !ia_ptr_is_static_valid(f, ins.arg0.as(Int)) { return false }
+            }
+            ir.OP_CALL => {
+                let c = (((ins.ty_extra.as(Int)) >> 16) & 65535)
+                if c < 0 || c >= len(is_tot) || !is_tot[c] { return false }
+            }
+            _ => {}
+        }
+        k += 1
+    }
+    true
+}
+
+// Check if constant-entry counted header `hdr` unconditionally enters `body_bb` on iteration 0!
+pure fn ia_hdr_const_enters_body(f ir.KirFunc, pre_bb Int, hdr_bb Int, body_bb Int) Bool {
+    let pre_blk = f.blocks[pre_bb]
+    let pre_ic = pre_blk.inst_count.as(Int)
+    if pre_ic <= 0 { return false }
+    let pre_term = f.insts[(pre_blk.inst_start.as(Int)) + pre_ic - 1]
+    let hblk = f.blocks[hdr_bb]
+    let h_st = hblk.inst_start.as(Int)
+    let h_ic = hblk.inst_count.as(Int)
+    let h_pc = hblk.param_count.as(Int)
+    if h_pc < 1 || h_ic < h_pc + 2 { return false }
+    if pre_term.op() != ir.OP_JMP || pre_term.extra() != hdr_bb || (pre_term.arg1.as(Int)) != h_pc {
+        return false
+    }
+    let h_term = f.insts[h_st + h_ic - 1]
+    if h_term.op() != ir.OP_BR { return false }
+    let cmp_v = h_term.arg0.as(Int)
+    if cmp_v < h_st + h_pc || cmp_v >= h_st + h_ic - 1 { return false }
+    let cmp_ins = f.insts[cmp_v]
+    if cmp_ins.op() != ir.OP_ICMP { return false }
+    let a0 = cmp_ins.arg0.as(Int)
+    let a1 = cmp_ins.arg1.as(Int)
+    let pred = cmp_ins.extra()
+    let bp = h_term.arg1.as(Int)
+    let t_bb = f.arg_pool[bp].as(Int)
+    let f_bb = f.arg_pool[bp + 3].as(Int)
+    if body_bb != t_bb && body_bb != f_bb { return false }
+    let want_true = body_bb == t_bb
+
+    var iv_slot = -1
+    var lim_v = -1
+    var swapped = false
+    if a0 >= h_st && a0 < h_st + h_pc {
+        iv_slot = a0 - h_st
+        lim_v = a1
+    } else if a1 >= h_st && a1 < h_st + h_pc {
+        iv_slot = a1 - h_st
+        lim_v = a0
+        swapped = true
+    } else {
+        return false
+    }
+    let init_v = f.arg_pool[(pre_term.arg0.as(Int)) + iv_slot].as(Int)
+    let (ik, iv) = ir_const_int(f, init_v)
+    let (lk, lv) = ir_const_int(f, lim_v)
+    if !ik || !lk { return false }
+    let lhs = if swapped { lv } else { iv }
+    let rhs = if swapped { iv } else { lv }
+    let cond_res = match pred {
+        ir.ICMP_EQ => lhs == rhs
+        ir.ICMP_NE => lhs != rhs
+        ir.ICMP_SLT => lhs < rhs
+        ir.ICMP_SLE => lhs <= rhs
+        ir.ICMP_SGT => lhs > rhs
+        ir.ICMP_SGE => lhs >= rhs
+        ir.ICMP_ULT => lhs >= 0 && rhs >= 0 && lhs < rhs
+        ir.ICMP_ULE => lhs >= 0 && rhs >= 0 && lhs <= rhs
+        ir.ICMP_UGT => lhs >= 0 && rhs >= 0 && lhs > rhs
+        ir.ICMP_UGE => lhs >= 0 && rhs >= 0 && lhs >= rhs
+        _ => return false
+    }
+    cond_res == want_true
+}
+
+// Non-speculative loop hoisting of invariant `is_readnone && is_nounwind` single-return calls!
+// Strictly refuses to speculate potentially non-terminating recursive calls past 0-trip loop guards:
+//   - If `pre` ends in `OP_JMP hdr`: hoists into `pre` iff `is_total[callee]` OR call executes unconditionally
+//     on iteration 0 (`b == hdr`, or `ia_hdr_const_enters_body(pre, hdr, b)`).
+//   - If `pre` ends in `OP_BR` targeting `hdr` on ONE arm (e.g. rotated loop `if init < n { hdr }`):
+//     inserts a dedicated `hoist_pre_bb` on ONLY the `pre -> hdr` edge so 0-trip loops NEVER call `@callee`!
+pure fn ia_hoist_one_readnone_loop(
+    f ir.KirFunc,
+    is_rn List[Bool],
+    is_nw List[Bool],
+    is_tot List[Bool]
+) (ir.KirFunc, Int) {
+    if f.is_extern || len(f.blocks) <= 1 || !ir_func_has_backward_edge(f) {
+        return (f, 0)
+    }
+    let nf = len(is_rn)
+    let nb = len(f.blocks)
+    let li = analyze_loops(f)
+    if len(li.loops) == 0 {
+        return (f, 0)
+    }
+    let has_rv = ia_compute_ret_val_mask(f)
+    let def_blk = ir_compute_def_blk(f)
+    let (pred_start, pred_count, pred_pool) = ir_collect_cfg_preds_csr(f)
+
+    var lidx = 0
+    while lidx < len(li.loops) {
+        let lp = li.loops[lidx]
+        let hdr = lp.header.as_int()
+        let pre = lp.preheader.as_int()
+        if hdr > 0 && pre >= 0 && pre != hdr {
+            // Require `pre` to be the UNIQUE non-latch entry predecessor of `hdr`!
+            var ext_preds = 0
+            let ps = pred_start[hdr].as(Int)
+            let pc = pred_count[hdr].as(Int)
+            var pi = 0
+            while pi < pc {
+                let pb = pred_pool[ps + pi].as(Int)
+                if !lp.contains(pb) {
+                    ext_preds += 1
+                }
+                pi += 1
+            }
+            let h_pc = f.blocks[hdr].param_count.as(Int)
+            let (pre_ok, pre_is_br, pre_br_true, _) = av_match_pre_edge(f, pre, hdr, h_pc)
+            if ext_preds == 1 && pre_ok {
+                // Collect hoistable invariant `readnone && nounwind` calls in this loop
+                var hoist_ids List[Int32] = []
+                var b = 0
+                while b < nb {
+                    if lp.contains(b) {
+                        let blk = f.blocks[b]
+                        let st = blk.inst_start.as(Int)
+                        let ic = blk.inst_count.as(Int)
+                        var k = blk.param_count.as(Int)
+                        while k < ic - 1 {
+                            let vid = st + k
+                            let ins = f.insts[vid]
+                            if ((ins.op_flags.as(Int)) & 65535) == ir.OP_CALL
+                                && ((ins.ty_extra.as(Int)) & 65535) != ir.TY_VOID
+                                && !has_rv[vid]
+                            {
+                                let callee = (((ins.ty_extra.as(Int)) >> 16) & 65535)
+                                if callee >= 0 && callee < nf && is_rn[callee] && is_nw[callee] {
+                                    // Verify all args dominate `pre` OR are pure inline constants (`OP_CONST_INT`/`OP_CONST_FLOAT`)
+                                    let a0 = ins.arg0.as(Int)
+                                    let argc = ins.arg1.as(Int)
+                                    var args_ok = true
+                                    var ai = 0
+                                    while ai < argc && args_ok {
+                                        let av = f.arg_pool[a0 + ai].as(Int)
+                                        let ab = def_blk[av].as(Int)
+                                        let aop = ((f.insts[av].op_flags.as(Int)) & 65535)
+                                        let is_const_op = aop == ir.OP_CONST_INT || aop == ir.OP_CONST_FLOAT
+                                        if !is_const_op
+                                            && (ab < 0 || !ir.dominates(li.idom, ir.BlockId.from_int(ab), ir.BlockId.from_int(pre))) {
+                                            args_ok = false
+                                        }
+                                        ai += 1
+                                    }
+                                    if args_ok {
+                                        // Strict non-speculation soundness check!
+                                        let safe_to_hoist = if is_tot[callee] {
+                                            true
+                                        } else if b == hdr {
+                                            ia_prefix_must_reach(f, hdr, k, is_tot)
+                                        } else if !pre_is_br && ia_hdr_const_enters_body(f, pre, hdr, b) {
+                                            ia_prefix_must_reach(f, hdr, (f.blocks[hdr].inst_count.as(Int)) - 1, is_tot)
+                                                && ia_prefix_must_reach(f, b, k, is_tot)
+                                        } else {
+                                            false
+                                        }
+                                        if safe_to_hoist {
+                                            hoist_ids.push(vid.as!(Int32))
+                                        }
+                                    }
+                                }
+                            }
+                            k += 1
+                        }
+                    }
+                    b += 1
+                }
+
+                if len(hoist_ids) > 0 {
+                    var is_hoisted = List.filled(len(f.insts), false)
+                    var hi = 0
+                    while hi < len(hoist_ids) {
+                        is_hoisted[hoist_ids[hi].as(Int)] = true
+                        hi += 1
+                    }
+                    if pre_is_br {
+                        // Insert dedicated `new_hp_bb = pre + 1` on ONLY the `pre -> hdr` edge so
+                        // 0-trip loops never execute hoisted calls, and `remap2[hvid]` is populated
+                        // strictly before `hdr` and all loop blocks!
+                        let pt = f.insts[(f.blocks[pre].inst_start.as(Int)) + (f.blocks[pre].inst_count.as(Int)) - 1]
+                        let pbp = pt.arg1.as(Int)
+                        let h_ast = if pre_br_true { f.arg_pool[pbp + 1].as(Int) } else { f.arg_pool[pbp + 4].as(Int) }
+                        let h_acn = if pre_br_true { f.arg_pool[pbp + 2].as(Int) } else { f.arg_pool[pbp + 5].as(Int) }
+                        var bmap = List.filled(nb, 0i32)
+                        var bi_m = 0
+                        while bi_m < nb {
+                            bmap[bi_m] = (if bi_m > pre { bi_m + 1 } else { bi_m }).as!(Int32)
+                            bi_m += 1
+                        }
+                        let new_hp_bb = pre + 1
+                        var out2 = ir.KirFunc.new_like(f)
+                        out2.consts = f.consts
+                        var remap2 = List.filled(len(f.insts), -1i32)
+                        var bi2 = 0
+                        while bi2 < nb {
+                            let blk2 = f.blocks[bi2]
+                            let st2 = blk2.inst_start.as(Int)
+                            let ic2 = blk2.inst_count.as(Int)
+                            let pc2 = blk2.param_count.as(Int)
+                            ir_copy_block_params(f, bi2, out2, remap2, false)
+                            let cend2 = if bi2 == pre { ic2 - 1 } else { ic2 }
+                            var k2 = pc2
+                            while k2 < cend2 {
+                                let idx2 = st2 + k2
+                                if !is_hoisted[idx2] {
+                                    let nid2 = opt_clone_inst(f, out2, idx2, remap2, bmap)
+                                    remap2[idx2] = nid2.as!(Int32)
+                                }
+                                k2 += 1
+                            }
+                            if bi2 == pre {
+                                let pt2 = f.insts[st2 + ic2 - 1]
+                                let pbp2 = pt2.arg1.as(Int)
+                                let rc2 = ir_remap_val(remap2, pt2.arg0.as(Int))
+                                let tb2 = f.arg_pool[pbp2].as(Int)
+                                let t_st2 = f.arg_pool[pbp2 + 1].as(Int)
+                                let t_cn2 = f.arg_pool[pbp2 + 2].as(Int)
+                                let fb2 = f.arg_pool[pbp2 + 3].as(Int)
+                                let f_st2 = f.arg_pool[pbp2 + 4].as(Int)
+                                let f_cn2 = f.arg_pool[pbp2 + 5].as(Int)
+                                if pre_br_true {
+                                    var fargs2 List[Int32] = []
+                                    var fi2 = 0
+                                    while fi2 < f_cn2 {
+                                        fargs2.push(ir_remap_val(remap2, f.arg_pool[f_st2 + fi2].as(Int)).as!(Int32))
+                                        fi2 += 1
+                                    }
+                                    let fp2 = out2.push_args(fargs2)
+                                    discard ir_emit_br_desc(
+                                        out2, pt2.flags(), rc2, new_hp_bb, 0, 0, bmap[fb2].as(Int), fp2, f_cn2
+                                    )
+                                } else {
+                                    var targs2 List[Int32] = []
+                                    var ti2 = 0
+                                    while ti2 < t_cn2 {
+                                        targs2.push(ir_remap_val(remap2, f.arg_pool[t_st2 + ti2].as(Int)).as!(Int32))
+                                        ti2 += 1
+                                    }
+                                    let tp2 = out2.push_args(targs2)
+                                    discard ir_emit_br_desc(
+                                        out2, pt2.flags(), rc2, bmap[tb2].as(Int), tp2, t_cn2, new_hp_bb, 0, 0
+                                    )
+                                }
+                                discard out2.add_block([])
+                                var hj2 = 0
+                                while hj2 < len(hoist_ids) {
+                                    let hvid2 = hoist_ids[hj2].as(Int)
+                                    let hins2 = f.insts[hvid2]
+                                    let a02 = hins2.arg0.as(Int)
+                                    let argc2 = hins2.arg1.as(Int)
+                                    var cargs2 List[Int32] = []
+                                    var ai2 = 0
+                                    while ai2 < argc2 {
+                                        let av2 = f.arg_pool[a02 + ai2].as(Int)
+                                        let ab2 = def_blk[av2].as(Int)
+                                        if ab2 >= 0
+                                            && ir.dominates(li.idom, ir.BlockId.from_int(ab2), ir.BlockId.from_int(pre))
+                                            && (remap2[av2].as(Int)) >= 0
+                                        {
+                                            cargs2.push(remap2[av2])
+                                        } else {
+                                            let ains2 = f.insts[av2]
+                                            let aop2 = ((ains2.op_flags.as(Int)) & 65535)
+                                            let aty2 = ((ains2.ty_extra.as(Int)) & 65535)
+                                            let cval2 = f.consts[ains2.arg0.as(Int)]
+                                            let cv2 = if aop2 == ir.OP_CONST_FLOAT {
+                                                out2.emit_const_float(aty2, cval2)
+                                            } else {
+                                                out2.emit_const_int(aty2, cval2)
+                                            }
+                                            cargs2.push(cv2.as!(Int32))
+                                        }
+                                        ai2 += 1
+                                    }
+                                    let fl2 = ((((hins2.op_flags.as(Int)) >> 16) & 65535) | ir.FLAG_READONLY) & 65535
+                                    let ty2 = ((hins2.ty_extra.as(Int)) & 65535)
+                                    let callee2 = (((hins2.ty_extra.as(Int)) >> 16) & 65535)
+                                    let nid2 = out2.emit_with_args(ir.OP_CALL, fl2, ty2, callee2 & 65535, cargs2)
+                                    remap2[hvid2] = nid2.as!(Int32)
+                                    hj2 += 1
+                                }
+                                var hargs2 List[Int32] = []
+                                var hai2 = 0
+                                while hai2 < h_acn {
+                                    hargs2.push(ir_remap_val(remap2, f.arg_pool[h_ast + hai2].as(Int)).as!(Int32))
+                                    hai2 += 1
+                                }
+                                discard ir_emit_jmp_with_args(out2, ir.FLAG_NONE, bmap[hdr].as(Int), hargs2)
+                            }
+                            bi2 += 1
+                        }
+                        let out2_can = ir_canonicalize_dom_order_func(out2)
+                        match out2_can.verify_ssa_cfg() {
+                            Ok(_) => return (out2_can, len(hoist_ids))
+                            Err(_) => return (f, 0)
+                        }
+                    }
+
+                    var out = ir.KirFunc.new_like(f)
+                    out.consts = f.consts
+                    var remap = List.filled(len(f.insts), -1i32)
+                    b = 0
+                    while b < nb {
+                        let blk = f.blocks[b]
+                        let st = blk.inst_start.as(Int)
+                        let ic = blk.inst_count.as(Int)
+                        let pc = blk.param_count.as(Int)
+                        ir_copy_block_params(f, b, out, remap, false)
+                        let copy_end = if b == pre { ic - 1 } else { ic }
+                        var k = pc
+                        while k < copy_end {
+                            let idx = st + k
+                            if !is_hoisted[idx] {
+                                let nid = opt_clone_inst(f, out, idx, remap, [])
+                                remap[idx] = nid.as!(Int32)
+                            }
+                            k += 1
+                        }
+                        if b == pre {
+                            var hj = 0
+                            while hj < len(hoist_ids) {
+                                let hvid = hoist_ids[hj].as(Int)
+                                let hins = f.insts[hvid]
+                                let a0 = hins.arg0.as(Int)
+                                let argc = hins.arg1.as(Int)
+                                var cargs List[Int32] = []
+                                var ai = 0
+                                while ai < argc {
+                                    let av = f.arg_pool[a0 + ai].as(Int)
+                                    let ab = def_blk[av].as(Int)
+                                    if ab >= 0
+                                        && ir.dominates(li.idom, ir.BlockId.from_int(ab), ir.BlockId.from_int(pre))
+                                        && (remap[av].as(Int)) >= 0
+                                    {
+                                        cargs.push(remap[av])
+                                    } else {
+                                        let ains = f.insts[av]
+                                        let aop = ((ains.op_flags.as(Int)) & 65535)
+                                        let aty = ((ains.ty_extra.as(Int)) & 65535)
+                                        let cval = f.consts[ains.arg0.as(Int)]
+                                        let cv = if aop == ir.OP_CONST_FLOAT {
+                                            out.emit_const_float(aty, cval)
+                                        } else {
+                                            out.emit_const_int(aty, cval)
+                                        }
+                                        cargs.push(cv.as!(Int32))
+                                    }
+                                    ai += 1
+                                }
+                                let fl = ((((hins.op_flags.as(Int)) >> 16) & 65535) | ir.FLAG_READONLY) & 65535
+                                let ty = ((hins.ty_extra.as(Int)) & 65535)
+                                let callee = (((hins.ty_extra.as(Int)) >> 16) & 65535)
+                                let nid = out.emit_with_args(ir.OP_CALL, fl, ty, callee & 65535, cargs)
+                                remap[hvid] = nid.as!(Int32)
+                                hj += 1
+                            }
+                            let tid = opt_clone_inst(f, out, st + ic - 1, remap, [])
+                            remap[st + ic - 1] = tid.as!(Int32)
+                        }
+                        b += 1
+                    }
+
+                    let out_can = ir_canonicalize_dom_order_func(out)
+                    match out_can.verify_ssa_cfg() {
+                        Ok(_) => return (out_can, len(hoist_ids))
+                        Err(_) => return (f, 0)
                     }
                 }
-                j += 1
             }
-            var nf_out = ir.KirFunc.new_like(f)
-            nf_out.consts = f.consts
-            nf_out.arg_pool = f.arg_pool
-            nf_out.blocks = f.blocks
-            nf_out.insts = insts
-            cur.funcs[fi] = nf_out
+        }
+        lidx += 1
+    }
+    (f, 0)
+}
+
+pub pure fn ia_hoist_readnone_calls_func(
+    f ir.KirFunc,
+    is_rn List[Bool],
+    is_nw List[Bool],
+    is_tot List[Bool]
+) (ir.KirFunc, Int) {
+    var cur = f
+    var total = 0
+    var rounds = 0
+    while rounds < 6 {
+        let (next_f, n) = ia_hoist_one_readnone_loop(cur, is_rn, is_nw, is_tot)
+        if n <= 0 {
+            return (cur, total)
+        }
+        cur = next_f
+        total += n
+        rounds += 1
+    }
+    (cur, total)
+}
+
+// Run full K-P3a IPA optimization pass: attribute inference + `FLAG_READONLY` tagging +
+// `nounwind` `OP_INVOKE -> OP_CALL` lowering + dominated pure-call CSE + non-speculative pure-call LICM!
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn optimize_pure_calls_module_inplace(inout cur ir.KirModule) PureCallOptStats {
+    let nf = len(cur.funcs)
+    if nf == 0 {
+        return PureCallOptStats {
+            readonly_fns = 0, readnone_fns = 0, nounwind_fns = 0, total_fns = 0,
+            calls_tagged_ro = 0, invokes_lowered = 0, calls_csed = 0, calls_hoisted = 0,
+        }
+    }
+    let attrs = analyze_module_attrs(cur)
+    var ro_cnt = 0
+    var rn_cnt = 0
+    var nw_cnt = 0
+    var tot_cnt = 0
+    var fi = 0
+    while fi < nf {
+        if attrs.is_readonly[fi] { ro_cnt += 1 }
+        if attrs.is_readnone[fi] { rn_cnt += 1 }
+        if attrs.is_nounwind[fi] { nw_cnt += 1 }
+        if attrs.is_total[fi] { tot_cnt += 1 }
+        fi += 1
+    }
+
+    var calls_tagged = 0
+    var inv_lowered = 0
+    var calls_csed = 0
+    var calls_hoisted = 0
+
+    fi = 0
+    while fi < nf {
+        if !cur.funcs[fi].is_extern {
+            var f = cur.funcs[fi]
+            // 1. Tag `OP_CALL` / `OP_TAILCALL` targeting inferred readonly functions
+            if ro_cnt > 0 {
+                var f_changed = false
+                var i = 0
+                while i < len(f.insts) {
+                    let ins = f.insts[i]
+                    let op = ((ins.op_flags.as(Int)) & 65535)
+                    if op == ir.OP_CALL || op == ir.OP_TAILCALL {
+                        let callee = (((ins.ty_extra.as(Int)) >> 16) & 65535)
+                        let flags = (((ins.op_flags.as(Int)) >> 16) & 65535)
+                        if callee >= 0 && callee < nf && attrs.is_readonly[callee] && (flags & ir.FLAG_READONLY) == 0 {
+                            f_changed = true
+                            break
+                        }
+                    }
+                    i += 1
+                }
+                if f_changed {
+                    var insts = f.insts
+                    var j = 0
+                    while j < len(insts) {
+                        let ins = insts[j]
+                        let op = ((ins.op_flags.as(Int)) & 65535)
+                        if op == ir.OP_CALL || op == ir.OP_TAILCALL {
+                            let callee = (((ins.ty_extra.as(Int)) >> 16) & 65535)
+                            let flags = (((ins.op_flags.as(Int)) >> 16) & 65535)
+                            if callee >= 0 && callee < nf && attrs.is_readonly[callee]
+                                && (flags & ir.FLAG_READONLY) == 0 {
+                                insts[j] = ir.InstData.new(
+                                    op,
+                                    (flags | ir.FLAG_READONLY) & 65535,
+                                    ((ins.ty_extra.as(Int)) & 65535),
+                                    callee,
+                                    ins.arg0.as(Int),
+                                    ins.arg1.as(Int)
+                                )
+                                calls_tagged += 1
+                            }
+                        }
+                        j += 1
+                    }
+                    var nf_out = ir.KirFunc.new_like(f)
+                    nf_out.consts = f.consts
+                    nf_out.arg_pool = f.arg_pool
+                    nf_out.blocks = f.blocks
+                    nf_out.insts = insts
+                    f = nf_out
+                }
+            }
+            // 2. Lower `OP_INVOKE` targeting proven `nounwind` callees -> `OP_CALL` + `OP_JMP`
+            if nw_cnt > 0 {
+                let (f_inv, nl) = ia_lower_nounwind_invokes_func(f, attrs.is_nounwind, attrs.is_readonly)
+                if nl > 0 {
+                    f = f_inv
+                    inv_lowered += nl
+                }
+            }
+            // 3. Dominated CSE + non-speculative loop hoisting of `readnone && nounwind` calls
+            if rn_cnt > 0 && nw_cnt > 0 {
+                let (f_cse, nc) = ia_cse_readnone_calls_func(f, attrs.is_readnone, attrs.is_nounwind)
+                if nc > 0 {
+                    f = f_cse
+                    calls_csed += nc
+                }
+                let (f_h, nh) = ia_hoist_readnone_calls_func(f, attrs.is_readnone, attrs.is_nounwind, attrs.is_total)
+                if nh > 0 {
+                    f = f_h
+                    calls_hoisted += nh
+                }
+            }
+            cur.funcs[fi] = f
         }
         fi += 1
     }
 
-    InferAttrsStats { readonly_fns_inferred = ro_cnt, readonly_calls_tagged = calls_tagged }
+    PureCallOptStats {
+        readonly_fns = ro_cnt,
+        readnone_fns = rn_cnt,
+        nounwind_fns = nw_cnt,
+        total_fns = tot_cnt,
+        calls_tagged_ro = calls_tagged,
+        invokes_lowered = inv_lowered,
+        calls_csed = calls_csed,
+        calls_hoisted = calls_hoisted,
+    }
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn infer_attrs_module_inplace(inout cur ir.KirModule) InferAttrsStats {
+    let st = optimize_pure_calls_module_inplace(cur)
+    InferAttrsStats {
+        readonly_fns_inferred = st.readonly_fns,
+        readonly_calls_tagged = st.calls_tagged_ro,
+    }
 }
 
 @guard.ring0_pass

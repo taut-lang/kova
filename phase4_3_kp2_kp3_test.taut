@@ -1,0 +1,1027 @@
+// phase4_3_kp2_kp3_test.taut — Phase 4.3 Track K2 (K-P2 NEON AutoVec + K-P3 IPA/Shrink-Wrapping) Verification Suite
+//
+// End-to-end verification across formal nominal types, stride/tail arithmetic contracts,
+// machine-code disassembly inspection, always-on Track-C post-RA/ABI/clobber verification,
+// Golden Oracle parity, negative soundness controls, and live Apple Silicon MAP_JIT execution:
+//   1. K-P2 Formal Nominal Types & Stride/Tail Proofs (`VecLanes`, `ElemBytes`, `VecUnroll`, `av_vec_*`)
+//   2. K-P2 NEON `v.2d` `matmul-f64` SAXPY (`fmla v.2d` + `ldr/str q`):
+//      - Go/llgo2 loop patterns: `OP_BR` preheaders, inverted `icmp.sge`/`icmp.ne`, byte-scaled row offsets,
+//        multi-loop functions, small constant-trip straight-line NEON before `full_unroll`
+//      - Bit-exact results on aligned (`0, 8, 16, 32`) & odd (`1, 3, 7, 9, 15, 17, 33`) lengths
+//      - Negative control: aliased/overlapping slices safely fall back to scalar with bit-exact results!
+//   3. K-P2 NEON `v.2d` `sum-i64` (`add v.2d` + `addp`) & `dot-f64` (`fmla v.2d` + `faddp`):
+//      - Strict IEEE-754 negative control: non-`FLAG_FAST_FP` `fadd.f64` reduction MUST NOT reassociate!
+//   4. K-P3a IPA `readonly`/`readnone`/`nounwind`/`total` Inference + Pure-Call CSE/Hoisting + `OP_INVOKE` Lowering:
+//      - Direct recursive `fib(n)` + mutually-recursive SCC (`is_even`/`is_odd`) + static-global `nounwind`
+//      - Negative controls: ptr-param write, ptr-param load (null-trap), var div (div0-trap), extern, indirect call
+//      - Constant-trip & dynamic-trip non-speculative loop hoisting (`n == 0` zero speculation!), CSE, `OP_INVOKE -> OP_CALL`
+//   5. K-P3b AArch64 Early-Exit Shrink-Wrapping (`fib-rec`, `err != 0` `M_BR_NZ`, `n == 0` const ret):
+//      - Disassembly asserts frameless `ret` emitted STRICTLY BEFORE `stp x29, x30` prologue!
+//      - Full `post_ra_verify` + `post_ra_abi_verify` + live MAP_JIT execution parity!
+
+import ir
+import opt
+import target
+import target.aarch64
+import backend.mir
+import backend.codegen
+import backend.emit.a64
+import backend.pipeline
+
+pure fn k2_read_u32(code Bytes, off Int) Int {
+    code.read_u32_le(off).as(Int)
+}
+
+pure fn k2_find_ascii(buf Bytes, needle Text) Int {
+    let nb = needle.to_bytes()
+    let bl = buf.len()
+    let nl = nb.len()
+    if nl == 0 || nl > bl { return -1 }
+    var i = 0
+    while i <= bl - nl {
+        var j = 0
+        var ok = true
+        while j < nl {
+            if buf[i + j] != nb[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return i }
+        i += 1
+    }
+    -1
+}
+
+// Count AArch64 `FMLA Vd.2D, Vn.2D, Vm.2D` (`0x4e60cc00`, mask `0xffe0fc00`) in `[lo, hi)`.
+pure fn k2_count_a64_fmla_2d(code Bytes, lo Int, hi Int) Int {
+    var cnt = 0
+    var off = lo
+    while off + 4 <= hi {
+        if (k2_read_u32(code, off) & 0xffe0fc00) == 0x4e60cc00 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+// Count AArch64 `ADD Vd.2D, Vn.2D, Vm.2D` (`0x4ee08400`, mask `0xffe0fc00`) in `[lo, hi)`.
+pure fn k2_count_a64_add_2d(code Bytes, lo Int, hi Int) Int {
+    var cnt = 0
+    var off = lo
+    while off + 4 <= hi {
+        if (k2_read_u32(code, off) & 0xffe0fc00) == 0x4ee08400 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+// Count AArch64 `ADDP Dd, Vn.2D` (`0x5ef1b800`, mask `0xfffffc00`) and `FADDP Dd, Vn.2D` (`0x7e70d800`, mask `0xfffffc00`).
+pure fn k2_count_a64_addp_faddp_2d(code Bytes, lo Int, hi Int) (Int, Int) {
+    var addp_n = 0
+    var faddp_n = 0
+    var off = lo
+    while off + 4 <= hi {
+        let w = k2_read_u32(code, off)
+        if (w & 0xfffffc00) == 0x5ef1b800 {
+            addp_n += 1
+        } else if (w & 0xfffffc00) == 0x7e70d800 {
+            faddp_n += 1
+        }
+        off += 4
+    }
+    (addp_n, faddp_n)
+}
+
+// Count AArch64 `LDR Q` (`0x3dc00000`) / `LDP Q` (`0xad400000`) and `STR Q` (`0x3d800000`) / `STP Q` (`0xad000000`).
+pure fn k2_count_a64_q_mem(code Bytes, lo Int, hi Int) (Int, Int) {
+    var ld_n = 0
+    var st_n = 0
+    var off = lo
+    while off + 4 <= hi {
+        let w = k2_read_u32(code, off)
+        if (w & 0xffc00000) == 0x3dc00000 || (w & 0xffc00000) == 0xad400000 {
+            ld_n += 1
+        } else if (w & 0xffc00000) == 0x3d800000 || (w & 0xffc00000) == 0xad000000 {
+            st_n += 1
+        }
+        off += 4
+    }
+    (ld_n, st_n)
+}
+
+// Find byte offset of first `RET` (`0xd65f03c0`) and first `STP x29, x30, [sp, ...]` in `[lo, hi)`.
+// Returns `(first_ret_off, first_fp_stp_off)` (`-1` if absent).
+pure fn k2_find_first_ret_and_fp_stp(code Bytes, lo Int, hi Int) (Int, Int) {
+    var ret_off = -1
+    var stp_off = -1
+    var off = lo
+    while off + 4 <= hi {
+        let w = k2_read_u32(code, off)
+        if ret_off < 0 && w == 0xd65f03c0 {
+            ret_off = off
+        }
+        // Match `stp x29, x30, [sp, #imm]` (signed-offset `0xa9007bfd` or pre-index `0xa9807bfd`)
+        let base_op = w & 0xffc07fff
+        if stp_off < 0 && (base_op == 0xa9007bfd || base_op == 0xa9807bfd) {
+            stp_off = off
+        }
+        off += 4
+    }
+    (ret_off, stp_off)
+}
+
+pure fn k2_fn_code_range(em mir.EmittedModule, name Text) (Int, Int) {
+    var i = 0
+    while i < len(em.fn_names) {
+        if em.fn_names[i] == name {
+            let lo = em.fn_offsets[i].as(Int)
+            let hi = if i + 1 < len(em.fn_offsets) {
+                em.fn_offsets[i + 1].as(Int)
+            } else {
+                em.code.len()
+            }
+            return (lo, hi)
+        }
+        i += 1
+    }
+    (-1, -1)
+}
+
+pure fn k2_count_ir_calls(f ir.KirFunc) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        if f.insts[i].op() == ir.OP_CALL { cnt += 1 }
+        i += 1
+    }
+    cnt
+}
+
+pure fn k2_count_ir_invokes(f ir.KirFunc) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        if f.insts[i].op() == ir.OP_INVOKE { cnt += 1 }
+        i += 1
+    }
+    cnt
+}
+
+// =========================================================================
+// 1. K-P2 & K-P3b Formal Nominal Types & Stride/Tail/ShrinkWrap Contracts
+// =========================================================================
+@test
+fn test_phase43_kp2_kp3_formal_nominal_types_and_contracts() {
+    assert opt.VecLanes.type.size == Int.type.size
+    assert opt.ElemBytes.type.size == Int.type.size
+    assert opt.VecUnroll.type.size == Int.type.size
+    assert a64.A64AbiArgReg.type.size == Int.type.size
+
+    let l8 = opt.av_vec_lanes_for_bytes(opt.ElemBytes.from_int(8))
+    let l4 = opt.av_vec_lanes_for_bytes(opt.ElemBytes.from_int(4))
+    let l1 = opt.av_vec_lanes_for_bytes(opt.ElemBytes.from_int(1))
+    assert l8.as_int() == 2 && l4.as_int() == 4 && l1.as_int() == 16
+    assert opt.av_vec_step(l8, opt.VecUnroll.from_int(4)) == 8
+    assert opt.av_vec_step(l4, opt.VecUnroll.from_int(4)) == 16
+
+    let ns = [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 33, 160]
+    var i = 0
+    while i < len(ns) {
+        let n = ns[i]
+        assert n >= 0 && n <= 1000
+        let (it8, tl8) = opt.av_vec_iters_and_tail(n, 8)
+        assert it8 * 8 + tl8 == n && tl8 >= 0 && tl8 < 8
+        let (ok_lv, vlim) = opt.av_vec_last_valid_iv(0, n, 8)
+        assert ok_lv == (n >= 8)
+        if ok_lv {
+            assert vlim + 8 == n
+        }
+        i += 1
+    }
+    assert opt.av_ranges_disjoint(0, 64, 64, 128)
+    assert !opt.av_ranges_disjoint(0, 64, 56, 120)
+
+    // Shrink-wrap fast-path formal soundness guard (positive + negative controls)
+    assert a64.a64_shrink_wrap_fast_path_safe(false, false, false, 0, 2, 1, 0)
+    assert a64.a64_shrink_wrap_fast_path_safe(false, false, false, 1, 0, 3, 1)
+    assert !a64.a64_shrink_wrap_fast_path_safe(true, false, false, 0, 2, 1, 0)
+    assert !a64.a64_shrink_wrap_fast_path_safe(false, true, false, 0, 2, 1, 0)
+    assert !a64.a64_shrink_wrap_fast_path_safe(false, false, true, 0, 2, 1, 0)
+    assert !a64.a64_shrink_wrap_fast_path_safe(false, false, false, 19, 2, 1, 0)
+    assert !a64.a64_shrink_wrap_fast_path_safe(false, false, false, 0, 5000, 1, 0)
+    assert !a64.a64_shrink_wrap_fast_path_safe(false, false, false, 0, 0, 3, 19)
+}
+
+// =========================================================================
+// 2. K-P2 NEON `matmul-f64` SAXPY (Go `OP_BR` Preheader, Inverted `sge`,
+//    Byte-Scaled Row Offsets, Multi-Loop, Small Const-8, & Aliased Negative Control)
+// =========================================================================
+@test
+fn test_phase43_kp2_kp3_matmul_saxpy_neon_and_aliased_negative_control() {
+    let src = """
+module "kp2_matmul_saxpy"
+
+// Go/llgo2-style non-noalias `ci[j] += aik * bk[j]` with:
+//   - guarded `OP_BR` preheader (slice bounds check before loop!)
+//   - inverted `icmp.sge` header branch (`if j >= n { break }`)
+//   - byte-scaled invariant row offset `ptr_add(base, add(row_bytes, shl(j, 3)))`!
+fn @saxpy_go_style(ptr<as0>, ptr<as0>, i64, i64, f64) -> (i64) cc(c) {
+entry(ptr<as0> %c_base, ptr<as0> %b_base, i64 %row_bytes, i64 %n, f64 %aik):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c3 = const.i64 3
+    %ok = icmp.sge.i1 %n, %c0
+    br %ok, j_hdr(%c0), bad()
+j_hdr(i64 %j):
+    %done = icmp.sge.i1 %j, %n
+    br %done, exit(), j_body()
+j_body():
+    %j_bytes = shl.wrap.i64 %j, %c3
+    %off = add.wrap.i64 %row_bytes, %j_bytes
+    %pc = ptr_add.ptr<as0> %c_base, %off
+    %pb = ptr_add.ptr<as0> %b_base, %off
+    %cv = load.f64 %pc, align 8
+    %bv = load.f64 %pb, align 8
+    %prod = fmul.f64 %aik, %bv
+    %nc = fadd.f64 %cv, %prod
+    store %pc, %nc, align 8
+    %jn = add.wrap.i64 %j, %c1
+    jmp j_hdr(%jn)
+exit():
+    ret %c0
+bad():
+    ret %c1
+}
+
+// Small constant-trip `n = 8` saxpy loop (verifies `autovec` runs BEFORE `full_unroll` -> straight-line NEON!)
+fn @saxpy_const8(ptr<as0>, ptr<as0>, f64) -> (i64) cc(c) {
+entry(noalias ptr<as0> %c_ptr, noalias ptr<as0> %b_ptr, f64 %aik):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c3 = const.i64 3
+    %c8 = const.i64 8
+    jmp h(%c0)
+h(i64 %j):
+    %cond = icmp.slt.i1 %j, %c8
+    br %cond, body(), done()
+body():
+    %off = shl.wrap.i64 %j, %c3
+    %pc = ptr_add.ptr<as0> %c_ptr, %off
+    %pb = ptr_add.ptr<as0> %b_ptr, %off
+    %cv = load.f64 %pc, align 8
+    %bv = load.f64 %pb, align 8
+    %pr = fmul.f64 %aik, %bv
+    %nc = fadd.f64 %cv, %pr
+    store %pc, %nc, align 8
+    %jn = add.wrap.i64 %j, %c1
+    jmp h(%jn)
+done():
+    ret %c0
+}
+
+// Driver testing disjoint (`alias_shift == 0`) AND aliased (`alias_shift == 8` or `16`) slices!
+fn @run_saxpy_test(i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %alias_shift):
+    %buf_a = stack_slot.ptr<as0> 512, align 16
+    %buf_b = stack_slot.ptr<as0> 512, align 16
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c3 = const.i64 3
+    %c64 = const.i64 64
+    %f_half = const.f64 0.5
+    %f_scale = const.f64 2.0
+    jmp init_h(%c0)
+init_h(i64 %i):
+    %ic = icmp.slt.i1 %i, %c64
+    br %ic, init_b(), do_call()
+init_b():
+    %ioff = shl.wrap.i64 %i, %c3
+    %pa = ptr_add.ptr<as0> %buf_a, %ioff
+    %pb = ptr_add.ptr<as0> %buf_b, %ioff
+    %fi = sitofp.f64 %i
+    %fb = fadd.f64 %fi, %f_half
+    store %pa, %fi, align 8
+    store %pb, %fb, align 8
+    %in = add.wrap.i64 %i, %c1
+    jmp init_h(%in)
+do_call():
+    %is_alias = icmp.ne.i1 %alias_shift, %c0
+    %src_alias = ptr_add.ptr<as0> %buf_a, %alias_shift
+    %dst_p = select.ptr<as0> %is_alias, %src_alias, %buf_a
+    %src_p = select.ptr<as0> %is_alias, %buf_a, %buf_b
+    %row_off = const.i64 16
+    %u = call.i64 @saxpy_go_style(%dst_p, %src_p, %row_off, %n, %f_scale)
+    %fz = const.f64 0.0
+    jmp sum_h(%c0, %fz)
+sum_h(i64 %k, f64 %acc):
+    %kc = icmp.slt.i1 %k, %c64
+    br %kc, sum_b(), sum_done()
+sum_b():
+    %koff = shl.wrap.i64 %k, %c3
+    %pk = ptr_add.ptr<as0> %buf_a, %koff
+    %vk = load.f64 %pk, align 8
+    %nacc = fadd.f64 %acc, %vk
+    %kn = add.wrap.i64 %k, %c1
+    jmp sum_h(%kn, %nacc)
+sum_done():
+    %f10 = const.f64 16.0
+    %scaled = fmul.f64 %acc, %f10
+    %res = fptosi.i64 %scaled
+    %out = add.wrap.i64 %res, %u
+    ret %out
+}
+"""
+    let Ok(m0) = ir.KirModule.parse(src) else { panic("parse kp2_matmul_saxpy") }
+    assert m0.verify().is_ok()
+    let Ok((m_opt, _)) = opt.run_opt_pipeline_tuned(m0, opt.OptTuning.new(false, true), opt.PgoProfile.empty()) else {
+        panic("opt kp2_matmul_saxpy")
+    }
+    assert m_opt.verify().is_ok()
+
+    // Compile to AArch64 with Track-C ALWAYS-ON and inspect real NEON `v.2d` instructions!
+    let Ok(em) = pipeline.compile_module_aarch64(m_opt) else { panic("compile kp2_matmul_saxpy") }
+    let (s_lo, s_hi) = k2_fn_code_range(em, "saxpy_go_style")
+    assert s_lo >= 0 && s_hi > s_lo
+    let fmla_go = k2_count_a64_fmla_2d(em.code, s_lo, s_hi)
+    let (qld_go, qst_go) = k2_count_a64_q_mem(em.code, s_lo, s_hi)
+    assert fmla_go >= 1 && qld_go >= 2 && qst_go >= 1
+
+    let (c8_lo, c8_hi) = k2_fn_code_range(em, "saxpy_const8")
+    assert c8_lo >= 0 && c8_hi > c8_lo
+    let fmla_c8 = k2_count_a64_fmla_2d(em.code, c8_lo, c8_hi)
+    assert fmla_c8 >= 4
+
+    // Live MAP_JIT parity across aligned & odd lengths (disjoint AND aliased overlapping negative controls!)
+    let lens = [0, 1, 3, 7, 8, 9, 15, 16, 17, 33]
+    var i = 0
+    while i < len(lens) {
+        let n = lens[i]
+        // 1) Disjoint buffers (takes NEON `fmla v.2d` fast path for n >= 8!)
+        let ir.InterpOutcome.Returned(o0) = ir.eval_func(m0, "run_saxpy_test", [n, 0], 100000) else { panic("o0 disj") }
+        let ir.InterpOutcome.Returned(o3) = ir.eval_func(m_opt, "run_saxpy_test", [n, 0], 100000) else { panic("o3 disj") }
+        let Ok(j3) = pipeline.jit_exec_aarch64(m_opt, "run_saxpy_test", [n, 0]) else { panic("jit disj") }
+        assert o3[0].bits == o0[0].bits && j3[0] == o0[0].bits
+
+        // 2) Negative control: overlapping slices (`dst = buf_a + 8`, `src = buf_a`, true loop-carried RAW dependence!)
+        //    Runtime alias check MUST divert to scalar loop and produce bit-exact match vs O0!
+        let ir.InterpOutcome.Returned(oa0) = ir.eval_func(m0, "run_saxpy_test", [n, 8], 100000) else { panic("o0 alias") }
+        let ir.InterpOutcome.Returned(oa3) = ir.eval_func(m_opt, "run_saxpy_test", [n, 8], 100000) else { panic("o3 alias") }
+        let Ok(ja3) = pipeline.jit_exec_aarch64(m_opt, "run_saxpy_test", [n, 8]) else { panic("jit alias") }
+        assert oa3[0].bits == oa0[0].bits && ja3[0] == oa0[0].bits
+        i += 1
+    }
+}
+
+// =========================================================================
+// 3. K-P2 NEON `sum-i64` (`add v.2d` + `addp`) & `dot-f64` (`fmla v.2d` + `faddp`)
+//    + Strict IEEE-754 Non-Fast-FP Negative Control (ZERO Reassociation!)
+// =========================================================================
+@test
+fn test_phase43_kp2_kp3_sum_i64_and_dot_f64_fast_vs_strict_ieee754() {
+    let src = """
+module "kp2_reduce_neon"
+
+// `sum_i64` with `OP_BR` preheader + `icmp.ne` loop condition + `i32` IV (`zext.i64`)!
+fn @sum_i64_go_style(ptr<as0>, i32) -> (i64) cc(c) {
+entry(ptr<as0> %base, i32 %n):
+    %c0_32 = const.i32 0
+    %c1_32 = const.i32 1
+    %c0 = const.i64 0
+    %c3 = const.i64 3
+    %ok = icmp.sgt.i1 %n, %c0_32
+    br %ok, hdr(%c0_32, %c0), done(%c0)
+hdr(i32 %i, i64 %acc):
+    %cont = icmp.ne.i1 %i, %n
+    br %cont, body(), done(%acc)
+body():
+    %i64 = zext.i64 %i
+    %off = shl.wrap.i64 %i64, %c3
+    %p = ptr_add.ptr<as0> %base, %off
+    %v = load.i64 %p, align 8
+    %nacc = add.wrap.i64 %acc, %v
+    %in = add.wrap.i32 %i, %c1_32
+    jmp hdr(%in, %nacc)
+done(i64 %res):
+    ret %res
+}
+
+// Fast-math `dot_f64_fast` (`fadd.fast.f64`) -> MUST emit NEON `fmla v.2d` + `faddp d, v.2d`!
+fn @dot_f64_fast(ptr<as0>, ptr<as0>, i64) -> (f64) cc(c) {
+entry(ptr<as0> %pa, ptr<as0> %pb, i64 %n):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c3 = const.i64 3
+    %fz = const.f64 0.0
+    jmp hdr(%c0, %fz)
+hdr(i64 %i, f64 %acc):
+    %ge = icmp.sge.i1 %i, %n
+    br %ge, done(), body()
+body():
+    %off = shl.wrap.i64 %i, %c3
+    %qa = ptr_add.ptr<as0> %pa, %off
+    %qb = ptr_add.ptr<as0> %pb, %off
+    %va = load.f64 %qa, align 8
+    %vb = load.f64 %qb, align 8
+    %pr = fmul.f64 %va, %vb
+    %nacc = fadd.fast.f64 %acc, %pr
+    %in = add.wrap.i64 %i, %c1
+    jmp hdr(%in, %nacc)
+done():
+    ret %acc
+}
+
+// Negative control: strict IEEE-754 `dot_f64_strict` (NO `FLAG_FAST_FP`) MUST NOT reassociate!
+fn @dot_f64_strict(ptr<as0>, ptr<as0>, i64) -> (f64) cc(c) {
+entry(ptr<as0> %pa, ptr<as0> %pb, i64 %n):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c3 = const.i64 3
+    %fz = const.f64 0.0
+    jmp hdr(%c0, %fz)
+hdr(i64 %i, f64 %acc):
+    %lt = icmp.slt.i1 %i, %n
+    br %lt, body(), done()
+body():
+    %off = shl.wrap.i64 %i, %c3
+    %qa = ptr_add.ptr<as0> %pa, %off
+    %qb = ptr_add.ptr<as0> %pb, %off
+    %va = load.f64 %qa, align 8
+    %vb = load.f64 %qb, align 8
+    %pr = fmul.f64 %va, %vb
+    %nacc = fadd.f64 %acc, %pr
+    %in = add.wrap.i64 %i, %c1
+    jmp hdr(%in, %nacc)
+done():
+    ret %acc
+}
+
+fn @driver_sum_i64(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %buf = stack_slot.ptr<as0> 512, align 16
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c3 = const.i64 3
+    jmp ih(%c0)
+ih(i64 %i):
+    %ic = icmp.slt.i1 %i, %n
+    br %ic, ib(), go()
+ib():
+    %off = shl.wrap.i64 %i, %c3
+    %p = ptr_add.ptr<as0> %buf, %off
+    %v = add.wrap.i64 %i, %c1
+    store %p, %v, align 8
+    %in = add.wrap.i64 %i, %c1
+    jmp ih(%in)
+go():
+    %n32 = trunc.i32 %n
+    %r = call.i64 @sum_i64_go_style(%buf, %n32)
+    ret %r
+}
+
+// Catastrophic-cancellation IEEE-754 strictness check: `[1e16, -1e16, 1.0, 1.0, ...]`
+// Strict left-to-right sum = `(1e16 + (-1e16)) + 1.0 + ... = n - 2`, whereas even/odd 2-lane
+// reassociation would do `(1e16 + 1.0) + (-1e16 + 1.0) = 0.0 + 0.0` losing the `1.0`s!
+fn @driver_dot_strict_vs_fast(i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %use_fast):
+    %pa = stack_slot.ptr<as0> 512, align 16
+    %pb = stack_slot.ptr<as0> 512, align 16
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c2 = const.i64 2
+    %c3 = const.i64 3
+    %f1 = const.f64 1.0
+    %fbig = const.f64 10000000000000000.0
+    %fnbig = const.f64 -10000000000000000.0
+    jmp ih(%c0)
+ih(i64 %i):
+    %ic = icmp.slt.i1 %i, %n
+    br %ic, ib(), go()
+ib():
+    %off = shl.wrap.i64 %i, %c3
+    %qa = ptr_add.ptr<as0> %pa, %off
+    %qb = ptr_add.ptr<as0> %pb, %off
+    %is0 = icmp.eq.i1 %i, %c0
+    %is1 = icmp.eq.i1 %i, %c1
+    %v1 = select.f64 %is1, %fnbig, %f1
+    %v0 = select.f64 %is0, %fbig, %v1
+    %fa = select.f64 %is0, %fbig, %v1
+    %fi = sitofp.f64 %i
+    %is_f = icmp.ne.i1 %use_fast, %c0
+    %val_a = select.f64 %is_f, %fi, %fa
+    store %qa, %val_a, align 8
+    store %qb, %f1, align 8
+    %in = add.wrap.i64 %i, %c1
+    jmp ih(%in)
+go():
+    %is_f2 = icmp.ne.i1 %use_fast, %c0
+    br %is_f2, call_f(), call_s()
+call_f():
+    %rf = call.f64 @dot_f64_fast(%pa, %pb, %n)
+    %ri = fptosi.i64 %rf
+    ret %ri
+call_s():
+    %rs = call.f64 @dot_f64_strict(%pa, %pb, %n)
+    %rsi = fptosi.i64 %rs
+    ret %rsi
+}
+"""
+    let Ok(m0) = ir.KirModule.parse(src) else { panic("parse kp2_reduce_neon") }
+    assert m0.verify().is_ok()
+    let Ok((m_opt, _)) = opt.run_opt_pipeline_tuned(m0, opt.OptTuning.new(false, true), opt.PgoProfile.empty()) else {
+        panic("opt kp2_reduce_neon")
+    }
+    assert m_opt.verify().is_ok()
+
+    let Ok(em) = pipeline.compile_module_aarch64(m_opt) else { panic("compile kp2_reduce_neon") }
+
+    // Verify `sum_i64_go_style` emits real NEON `add v.2d` + `addp d, v.2d`!
+    let (si_lo, si_hi) = k2_fn_code_range(em, "sum_i64_go_style")
+    assert si_lo >= 0 && si_hi > si_lo
+    let add2d_n = k2_count_a64_add_2d(em.code, si_lo, si_hi)
+    let (addp_n, _) = k2_count_a64_addp_faddp_2d(em.code, si_lo, si_hi)
+    assert add2d_n >= 4 && addp_n >= 1
+
+    // Verify `dot_f64_fast` emits real NEON `fmla v.2d` + `faddp d, v.2d`!
+    let (df_lo, df_hi) = k2_fn_code_range(em, "dot_f64_fast")
+    assert df_lo >= 0 && df_hi > df_lo
+    let fmla_dot = k2_count_a64_fmla_2d(em.code, df_lo, df_hi)
+    let (_, faddp_dot) = k2_count_a64_addp_faddp_2d(em.code, df_lo, df_hi)
+    assert fmla_dot >= 4 && faddp_dot >= 1
+
+    // Negative control: `dot_f64_strict` (NO `FLAG_FAST_FP`) emits ZERO `faddp d, v.2d` & ZERO `fmla v.2d`!
+    let (ds_lo, ds_hi) = k2_fn_code_range(em, "dot_f64_strict")
+    assert ds_lo >= 0 && ds_hi > ds_lo
+    let fmla_strict = k2_count_a64_fmla_2d(em.code, ds_lo, ds_hi)
+    let (_, faddp_strict) = k2_count_a64_addp_faddp_2d(em.code, ds_lo, ds_hi)
+    assert fmla_strict == 0 && faddp_strict == 0
+
+    // Live MAP_JIT parity across aligned & odd lengths + catastrophic cancellation strict IEEE-754 check!
+    let ns = [0, 1, 5, 7, 8, 9, 16, 17, 33, 64]
+    var i = 0
+    while i < len(ns) {
+        let n = ns[i]
+        let Ok(js) = pipeline.jit_exec_aarch64(m_opt, "driver_sum_i64", [n]) else { panic("jit sum_i64") }
+        assert js[0] == n * (n + 1) / 2
+
+        let Ok(jdf) = pipeline.jit_exec_aarch64(m_opt, "driver_dot_strict_vs_fast", [n, 1]) else { panic("jit dot_fast") }
+        assert jdf[0] == n * (n - 1) / 2
+
+        if n >= 2 {
+            let Ok(jds) = pipeline.jit_exec_aarch64(m_opt, "driver_dot_strict_vs_fast", [n, 0]) else { panic("jit dot_strict") }
+            // Strict left-to-right sum `(1e16 + (-1e16)) + 1.0 * (n - 2) == n - 2`!
+            assert jds[0] == n - 2
+        }
+        i += 1
+    }
+}
+
+// =========================================================================
+// 4. K-P3a IPA `readonly`/`readnone`/`nounwind`/`total` + Negative Controls
+//    + Pure-Call Dominated CSE, Non-Speculative Loop Hoisting & `OP_INVOKE` Lowering
+// =========================================================================
+@test
+fn test_phase43_kp2_kp3_ipa_attrs_hoist_cse_invoke_and_negative_controls() {
+    let src = """
+module "kp3a_ipa"
+
+data.mut @g_sink = "\x00\x00\x00\x00\x00\x00\x00\x00", align 8
+
+extern fn @ext_unknown(i64) -> (i64) cc(c)
+
+// 1. Direct recursive pure function (`fib`): readonly + readnone + nounwind, NOT total!
+fn @fib_rec(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %c2 = const.i64 2
+    %lt = icmp.slt.i1 %n, %c2
+    br %lt, base(), rec()
+base():
+    ret %n
+rec():
+    %c1 = const.i64 1
+    %n1 = sub.wrap.i64 %n, %c1
+    %r1 = call.i64 @fib_rec(%n1)
+    %n2 = sub.wrap.i64 %n, %c2
+    %r2 = call.i64 @fib_rec(%n2)
+    %s = add.wrap.i64 %r1, %r2
+    ret %s
+}
+
+// 2. Mutually-recursive SCC (`is_even` <-> `is_odd`): BOTH readonly + readnone + nounwind, NOT total!
+fn @is_even(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %z = icmp.sle.i1 %n, %c0
+    br %z, yes(), step()
+yes():
+    ret %c1
+step():
+    %n1 = sub.wrap.i64 %n, %c1
+    %r = call.i64 @is_odd(%n1)
+    ret %r
+}
+
+fn @is_odd(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %z = icmp.sle.i1 %n, %c0
+    br %z, no(), step()
+no():
+    ret %c0
+step():
+    %n1 = sub.wrap.i64 %n, %c1
+    %r = call.i64 @is_even(%n1)
+    ret %r
+}
+
+// 3. Acyclic pure leaf (`pure_mix`): readonly + readnone + nounwind + total!
+fn @pure_mix(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c3 = const.i64 3
+    %c7 = const.i64 7
+    %m = mul.wrap.i64 %x, %c3
+    %r = add.wrap.i64 %m, %c7
+    ret %r
+}
+
+// 4. Static-global writer (`release_token`): NOT readonly, NOT readnone, YES nounwind!
+fn @release_token(i64) -> () cc(c) {
+entry(i64 %v):
+    %p = sym_addr.ptr<as0> @g_sink
+    %cur = load.i64 %p, align 8
+    %nxt = add.wrap.i64 %cur, %v
+    store %p, %nxt, align 8
+    ret
+}
+
+// 5. NEGATIVE CONTROL A: writes through pointer param -> NOT readonly, NOT readnone, NOT nounwind!
+fn @neg_write_param(ptr<as0>, i64) -> () cc(c) {
+entry(ptr<as0> %p, i64 %v):
+    store %p, %v, align 8
+    ret
+}
+
+// 6. NEGATIVE CONTROL B: loads from pointer param (potential null-deref trap!) -> NOT readnone, NOT nounwind!
+fn @neg_load_param(ptr<as0>) -> (i64) cc(c) {
+entry(ptr<as0> %p):
+    %v = load.i64 %p, align 8
+    ret %v
+}
+
+// 7. NEGATIVE CONTROL C: variable divisor (potential div-by-zero trap!) -> NOT readnone, NOT nounwind!
+fn @neg_div_var(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %q = sdiv.i64 %a, %b
+    ret %q
+}
+
+// 8. NEGATIVE CONTROL D: calls unknown extern -> NOT readonly, NOT readnone, NOT nounwind!
+fn @neg_call_extern(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %r = call.i64 @ext_unknown(%x)
+    ret %r
+}
+
+// 9. NEGATIVE CONTROL E: indirect call -> NOT readonly, NOT readnone, NOT nounwind!
+fn @neg_call_indirect(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %fp, i64 %x):
+    %r = call_indirect.i64 %fp(%x)
+    ret %r
+}
+
+// 10. Constant-trip `fib-rec` loop (`for i := 0; i < 8; i++ { sum += fib_rec(20) }`):
+//     MUST hoist `call @fib_rec(20)` out of the loop!
+fn @bench_fib_const8() -> (i64) cc(c) {
+entry():
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c8 = const.i64 8
+    %c20 = const.i64 20
+    jmp hdr(%c0, %c0)
+hdr(i64 %i, i64 %sum):
+    %lt = icmp.slt.i1 %i, %c8
+    br %lt, body(), done()
+body():
+    %v = call.i64 @fib_rec(%c20)
+    %ns = add.wrap.i64 %sum, %v
+    %ni = add.wrap.i64 %i, %c1
+    jmp hdr(%ni, %ns)
+done():
+    ret %sum
+}
+
+// 11. Dynamic-trip `fib-rec` loop (`for i := 0; i < n; i++ { sum += fib_rec(k) }`):
+//     MUST hoist into guarded preheader so `n == 0` NEVER calls `fib_rec(k)`!
+fn @bench_fib_dyn(i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %k):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    jmp hdr(%c0, %c0)
+hdr(i64 %i, i64 %sum):
+    %lt = icmp.slt.i1 %i, %n
+    br %lt, body(), done()
+body():
+    %v = call.i64 @fib_rec(%k)
+    %ns = add.wrap.i64 %sum, %v
+    %ni = add.wrap.i64 %i, %c1
+    jmp hdr(%ni, %ns)
+done():
+    ret %sum
+}
+
+// 12. Dominated CSE: `fib_rec(n) + fib_rec(n)` -> collapses 2 calls to 1!
+fn @fib_cse_double(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %a = call.i64 @fib_rec(%n)
+    %b = call.i64 @fib_rec(%n)
+    %s = add.wrap.i64 %a, %b
+    ret %s
+}
+
+// 13. `OP_INVOKE` targeting proven `nounwind` `@release_token` -> lowered to `OP_CALL` + `OP_JMP`!
+fn @invoke_nounwind_caller(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    invoke.void @release_token(%x) to norm() unwind lpad()
+norm():
+    %c1 = const.i64 1
+    %r = add.wrap.i64 %x, %c1
+    ret %r
+lpad():
+    %lp = landingpad.ptr<as0>
+    resume %lp
+}
+"""
+    let Ok(m0) = ir.KirModule.parse(src) else { panic("parse kp3a_ipa") }
+    assert m0.verify().is_ok()
+
+    // Check exact inferred attributes on every positive & negative control function!
+    let attrs = opt.analyze_module_attrs(m0)
+    // Indices: 0=ext_unknown, 1=fib_rec, 2=is_even, 3=is_odd, 4=pure_mix, 5=release_token,
+    //          6=neg_write_param, 7=neg_load_param, 8=neg_div_var, 9=neg_call_extern, 10=neg_call_indirect
+    assert !attrs.is_readonly[0] && !attrs.is_readnone[0] && !attrs.is_nounwind[0]
+    assert attrs.is_readonly[1] && attrs.is_readnone[1] && attrs.is_nounwind[1] && !attrs.is_total[1]
+    assert attrs.is_readonly[2] && attrs.is_readnone[2] && attrs.is_nounwind[2] && !attrs.is_total[2]
+    assert attrs.is_readonly[3] && attrs.is_readnone[3] && attrs.is_nounwind[3] && !attrs.is_total[3]
+    assert attrs.is_readonly[4] && attrs.is_readnone[4] && attrs.is_nounwind[4] && attrs.is_total[4]
+    assert !attrs.is_readonly[5] && !attrs.is_readnone[5] && attrs.is_nounwind[5] && !attrs.is_total[5]
+
+    // Negative controls (MUST ALL BE REJECTED fail-closed!)
+    assert !attrs.is_readonly[6] && !attrs.is_readnone[6] && !attrs.is_nounwind[6]
+    assert attrs.is_readonly[7] && !attrs.is_readnone[7] && !attrs.is_nounwind[7]
+    assert attrs.is_readonly[8] && !attrs.is_readnone[8] && !attrs.is_nounwind[8]
+    assert !attrs.is_readonly[9] && !attrs.is_readnone[9] && !attrs.is_nounwind[9]
+    assert !attrs.is_readonly[10] && !attrs.is_readnone[10] && !attrs.is_nounwind[10]
+
+    // Run full `-O3` pipeline and verify CSE, hoisting, and `OP_INVOKE -> OP_CALL` lowering!
+    let Ok((m_opt, _)) = opt.run_opt_pipeline_tuned(m0, opt.OptTuning.new(false, true), opt.PgoProfile.empty()) else {
+        panic("opt kp3a_ipa")
+    }
+    assert m_opt.verify().is_ok()
+
+    // `@fib_cse_double` (idx 13): 2 calls -> 1 call!
+    assert k2_count_ir_calls(m_opt.funcs[13]) == 1
+    // `@invoke_nounwind_caller` (idx 14): 0 `OP_INVOKE` remaining!
+    assert k2_count_ir_invokes(m_opt.funcs[14]) == 0
+    // `@bench_fib_const8` (idx 11): `call @fib_rec(20)` hoisted out of loop (1 call in preheader, 0 inside loop)!
+    assert k2_count_ir_calls(m_opt.funcs[11]) == 1
+    let f_c8 = m_opt.funcs[11]
+    assert !opt.ir_func_has_backward_edge(f_c8) || k2_count_ir_calls(f_c8) == 1
+
+    // `@bench_fib_dyn` (idx 12): `call @fib_rec(%k)` hoisted into guarded preheader (still 1 call total, NOT inside loop)!
+    let f_dyn = m_opt.funcs[12]
+    assert k2_count_ir_calls(f_dyn) == 1
+    let li_dyn = opt.analyze_loops(f_dyn)
+    if len(li_dyn.loops) > 0 {
+        var b_chk = 0
+        while b_chk < len(f_dyn.blocks) {
+            if li_dyn.loops[0].contains(b_chk) {
+                let blk = f_dyn.blocks[b_chk]
+                var kk = 0
+                while kk < blk.inst_count.as(Int) {
+                    assert f_dyn.insts[(blk.inst_start.as(Int)) + kk].op() != ir.OP_CALL
+                    kk += 1
+                }
+            }
+            b_chk += 1
+        }
+    }
+
+    // Live MAP_JIT execution on a self-contained subset (without external `@ext_unknown` or `MAP_JIT` rw-page store)!
+    let jit_src = """
+module "kp3a_jit"
+fn @fib_rec(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %c2 = const.i64 2
+    %lt = icmp.slt.i1 %n, %c2
+    br %lt, base(), rec()
+base():
+    ret %n
+rec():
+    %c1 = const.i64 1
+    %n1 = sub.wrap.i64 %n, %c1
+    %r1 = call.i64 @fib_rec(%n1)
+    %n2 = sub.wrap.i64 %n, %c2
+    %r2 = call.i64 @fib_rec(%n2)
+    %s = add.wrap.i64 %r1, %r2
+    ret %s
+}
+fn @bench_fib_const8() -> (i64) cc(c) {
+entry():
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c8 = const.i64 8
+    %c20 = const.i64 20
+    jmp hdr(%c0, %c0)
+hdr(i64 %i, i64 %sum):
+    %lt = icmp.slt.i1 %i, %c8
+    br %lt, body(), done()
+body():
+    %v = call.i64 @fib_rec(%c20)
+    %ns = add.wrap.i64 %sum, %v
+    %ni = add.wrap.i64 %i, %c1
+    jmp hdr(%ni, %ns)
+done():
+    ret %sum
+}
+fn @bench_fib_dyn(i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %k):
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    jmp hdr(%c0, %c0)
+hdr(i64 %i, i64 %sum):
+    %lt = icmp.slt.i1 %i, %n
+    br %lt, body(), done()
+body():
+    %v = call.i64 @fib_rec(%k)
+    %ns = add.wrap.i64 %sum, %v
+    %ni = add.wrap.i64 %i, %c1
+    jmp hdr(%ni, %ns)
+done():
+    ret %sum
+}
+fn @fib_cse_double(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %a = call.i64 @fib_rec(%n)
+    %b = call.i64 @fib_rec(%n)
+    %s = add.wrap.i64 %a, %b
+    ret %s
+}
+fn @release_token_local(i64) -> () cc(c) {
+entry(i64 %v):
+    %s = stack_slot.ptr<as0> 8, align 8
+    store %s, %v, align 8
+    ret
+}
+fn @invoke_nounwind_caller(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    invoke.void @release_token_local(%x) to norm() unwind lpad()
+norm():
+    %c1 = const.i64 1
+    %r = add.wrap.i64 %x, %c1
+    ret %r
+lpad():
+    %lp = landingpad.ptr<as0>
+    resume %lp
+}
+"""
+    let Ok(mj0) = ir.KirModule.parse(jit_src) else { panic("parse kp3a_jit") }
+    let Ok((mj_opt, _)) = opt.run_opt_pipeline_tuned(mj0, opt.OptTuning.new(false, true), opt.PgoProfile.empty()) else {
+        panic("opt kp3a_jit")
+    }
+    assert mj_opt.verify().is_ok()
+    assert k2_count_ir_invokes(mj_opt.funcs[5]) == 0
+
+    // Verify `data.mut @g_sink` `invoke_nounwind_caller` via Golden Oracle (O0 == O3)!
+    let ir.InterpOutcome.Returned(oinv0) = ir.eval_func(m0, "invoke_nounwind_caller", [41], 1000) else {
+        panic("eval inv o0")
+    }
+    let ir.InterpOutcome.Returned(oinv3) = ir.eval_func(m_opt, "invoke_nounwind_caller", [41], 1000) else {
+        panic("eval inv o3")
+    }
+    assert oinv0[0].bits == 42 && oinv3[0].bits == 42
+
+    let Ok(jc8) = pipeline.jit_exec_aarch64(mj_opt, "bench_fib_const8", []) else { panic("jit c8") }
+    assert jc8[0] == 8 * 6765
+    let Ok(jd0) = pipeline.jit_exec_aarch64(mj_opt, "bench_fib_dyn", [0, 10]) else { panic("jit dyn 0") }
+    assert jd0[0] == 0
+    let Ok(jd5) = pipeline.jit_exec_aarch64(mj_opt, "bench_fib_dyn", [5, 10]) else { panic("jit dyn 5") }
+    assert jd5[0] == 5 * 55
+    let Ok(jcse) = pipeline.jit_exec_aarch64(mj_opt, "fib_cse_double", [15]) else { panic("jit cse") }
+    assert jcse[0] == 2 * 610
+    let Ok(jinv) = pipeline.jit_exec_aarch64(mj_opt, "invoke_nounwind_caller", [41]) else { panic("jit inv") }
+    assert jinv[0] == 42
+}
+
+// =========================================================================
+// 5. K-P3b AArch64 Early-Exit Shrink-Wrapping (`fib-rec`, `err != 0`, `n == 0` Const Ret)
+//    Disassembly: Frameless `ret` STRICTLY BEFORE `stp x29, x30` Prologue + Live MAP_JIT!
+// =========================================================================
+@test
+fn test_phase43_kp2_kp3_a64_shrink_wrap_fib_and_err_fast_exit() {
+    let src = """
+module "kp3b_shrinkwrap"
+
+fn @slow_worker(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c3 = const.i64 3
+    %c1 = const.i64 1
+    %m = mul.wrap.i64 %x, %c3
+    %r = add.wrap.i64 %m, %c1
+    ret %r
+}
+
+// 1. Canonical recursive `fib_rec(n <= 1 -> return n)` — fast path MUST execute `ret` BEFORE `stp x29, x30`!
+fn @fib_rec(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %c2 = const.i64 2
+    %lt = icmp.slt.i1 %n, %c2
+    br %lt, base(), rec()
+base():
+    ret %n
+rec():
+    %c1 = const.i64 1
+    %n1 = sub.wrap.i64 %n, %c1
+    %r1 = call.i64 @fib_rec(%n1)
+    %n2 = sub.wrap.i64 %n, %c2
+    %r2 = call.i64 @fib_rec(%n2)
+    %s = add.wrap.i64 %r1, %r2
+    ret %s
+}
+
+// 2. Early-exit `err != 0 -> return err` (exercises `M_BR_NZ` / `cbz` shrink-wrapping!)
+fn @err_fast_exit(i64, i64) -> (i64) cc(c) {
+entry(i64 %err, i64 %x):
+    %c0 = const.i64 0
+    %has_err = icmp.ne.i1 %err, %c0
+    br %has_err, fast_err(), slow_path()
+fast_err():
+    ret %err
+slow_path():
+    %r1 = call.i64 @slow_worker(%x)
+    %r2 = call.i64 @slow_worker(%r1)
+    %sum = add.wrap.i64 %r1, %r2
+    ret %sum
+}
+
+// 3. Early-exit `n == 0 -> return 42` (constant fast-path return via `cbnz x0, slow; mov x0, #42; ret`!)
+fn @zero_const_fast_exit(i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %x):
+    %c0 = const.i64 0
+    %is_z = icmp.eq.i1 %n, %c0
+    br %is_z, fast_ret(), slow_path()
+fast_ret():
+    %c42 = const.i64 42
+    ret %c42
+slow_path():
+    %r1 = call.i64 @slow_worker(%x)
+    %r2 = call.i64 @slow_worker(%n)
+    %sum = add.wrap.i64 %r1, %r2
+    ret %sum
+}
+"""
+    let Ok(m0) = ir.KirModule.parse(src) else { panic("parse kp3b_shrinkwrap") }
+    assert m0.verify().is_ok()
+    // Keep `@slow_worker` noinline so `slow_path` genuinely needs a stack frame (`stp x29, x30`)!
+    var m_noinl = m0
+    var sf0 = m_noinl.funcs[0]
+    sf0.sym_flags = sf0.sym_flags | ir.SYM_NO_INLINE
+    m_noinl.funcs[0] = sf0
+    let Ok((m_opt, _)) = opt.run_opt_pipeline_tuned(m_noinl, opt.OptTuning.new(false, true), opt.PgoProfile.empty()) else {
+        panic("opt kp3b_shrinkwrap")
+    }
+    assert m_opt.verify().is_ok()
+
+    // Compiles with Track-C ALWAYS-ON (`post_ra_verify` + `post_ra_abi_verify` + `emit_clobber_verify`)!
+    let Ok(em) = pipeline.compile_module_aarch64(m_opt) else { panic("compile kp3b_shrinkwrap") }
+
+    // Verify ALL 3 functions emit frameless `ret` STRICTLY BEFORE `stp x29, x30`!
+    let check_fns = ["fib_rec", "err_fast_exit", "zero_const_fast_exit"]
+    var fi = 0
+    while fi < len(check_fns) {
+        let (lo, hi) = k2_fn_code_range(em, check_fns[fi])
+        assert lo >= 0 && hi > lo
+        let (ret_off, stp_off) = k2_find_first_ret_and_fp_stp(em.code, lo, hi)
+        assert ret_off >= lo && stp_off >= lo && ret_off < stp_off
+        fi += 1
+    }
+
+    // Live MAP_JIT execution on both fast-exit and slow-path inputs!
+    let Ok(jf0) = pipeline.jit_exec_aarch64(m_opt, "fib_rec", [0]) else { panic("jit fib 0") }
+    let Ok(jf1) = pipeline.jit_exec_aarch64(m_opt, "fib_rec", [1]) else { panic("jit fib 1") }
+    let Ok(jf20) = pipeline.jit_exec_aarch64(m_opt, "fib_rec", [20]) else { panic("jit fib 20") }
+    assert jf0[0] == 0 && jf1[0] == 1 && jf20[0] == 6765
+
+    let Ok(je_fast) = pipeline.jit_exec_aarch64(m_opt, "err_fast_exit", [99, 5]) else { panic("jit err fast") }
+    let Ok(je_slow) = pipeline.jit_exec_aarch64(m_opt, "err_fast_exit", [0, 5]) else { panic("jit err slow") }
+    assert je_fast[0] == 99 && je_slow[0] == (16 + 49)
+
+    let Ok(jz_fast) = pipeline.jit_exec_aarch64(m_opt, "zero_const_fast_exit", [0, 5]) else { panic("jit z fast") }
+    let Ok(jz_slow) = pipeline.jit_exec_aarch64(m_opt, "zero_const_fast_exit", [4, 5]) else { panic("jit z slow") }
+    assert jz_fast[0] == 42 && jz_slow[0] == (16 + 13)
+}

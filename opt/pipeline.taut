@@ -71,10 +71,18 @@ pure fn stage2_pre_loop_canon_fn(
     Ok(cur_f)
 }
 
-pure fn stage2_idiom_unroll_fn(f ir.KirFunc, t OptTuning, pgo PgoProfile) (ir.KirFunc, Bool) {
+pure fn stage2_idiom_fn(f ir.KirFunc, t OptTuning, pgo PgoProfile) (ir.KirFunc, Bool) {
     let (ok_id, f_id) = recognize_loop_idioms_func(f)
-    let (ok_fu, f_fu) = full_unroll_small_loops_func(f_id, 16, 160)
-    if ok_id || ok_fu {
+    if ok_id {
+        let (cf_u, _) = cfg_opt_func_tuned(f_id, t, pgo)
+        return (ir_canonicalize_dom_order_func(cf_u), true)
+    }
+    (f, false)
+}
+
+pure fn stage2_full_unroll_fn(f ir.KirFunc, t OptTuning, pgo PgoProfile) (ir.KirFunc, Bool) {
+    let (ok_fu, f_fu) = full_unroll_small_loops_func(f, 16, 160)
+    if ok_fu {
         let (cf_u, _) = cfg_opt_func_tuned(f_fu, t, pgo)
         return (ir_canonicalize_dom_order_func(cf_u), true)
     }
@@ -193,6 +201,7 @@ pure fn optimize_stage2_3_func_inplace(
     t OptTuning,
     pgo PgoProfile,
     rodata_lens List[Int32],
+    attrs ModuleAttrs,
     inout stats OptStats
 ) Result[ir.KirFunc, Text] {
     var cur_f = f
@@ -207,13 +216,20 @@ pure fn optimize_stage2_3_func_inplace(
         if t.enable_licm {
             cur_f = hoist_loop_constants_func_with_rodata(cur_f, t.licm_max_nonconst, rodata_lens)
         }
+        // Run bulk memory idiom recognition (`memset`/`memcpy`) BEFORE autovec, and defer small-loop
+        // full unrolling until AFTER autovec so 4/8/16-trip vectorizable loops emit straight-line NEON
+        // instead of scalar copies!
         if t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
-            let (fu, _) = stage2_idiom_unroll_fn(cur_f, t, pgo)
-            cur_f = fu
+            let (fi_d, _) = stage2_idiom_fn(cur_f, t, pgo)
+            cur_f = fi_d
         }
         if t.enable_autovec {
             var lv_stats = AutoVecStats { packs_vectorized = 0, scalar_ops_saved = 0 }
             cur_f = stage2_autovec_loop_fn(cur_f, t, pgo, rodata_lens, lv_stats)
+        }
+        if t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
+            let (fu, _) = stage2_full_unroll_fn(cur_f, t, pgo)
+            cur_f = fu
         }
         if t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
             cur_f = stage2_unroll4_fn(cur_f, t, pgo, rodata_lens)
@@ -221,6 +237,13 @@ pure fn optimize_stage2_3_func_inplace(
     }
     if t.enable_loop_opt {
         cur_f = stage2_loop_opt_fn(cur_f, may_loop, t, pgo)
+    }
+    // K-P3a: Post-rotation pure-call hoisting catches dynamic-trip loops rotated into guarded preheaders!
+    if may_loop && t.enable_licm && len(attrs.is_readnone) > 0 {
+        let (hf, nh) = ia_hoist_readnone_calls_func(cur_f, attrs.is_readnone, attrs.is_nounwind, attrs.is_total)
+        if nh > 0 {
+            cur_f = hf
+        }
     }
     if t.enable_autovec {
         let (vf, _) = autovec_func(cur_f)
@@ -278,7 +301,8 @@ pub pure fn optimize_func_stage23_rodata(
         before_insts = 0, after_insts = 0, folded_consts = 0, gvn_hits = 0,
         algebraic_rewrites = 0, strength_reduced = 0, dce_removed = 0, inlined_calls = 0,
     }
-    optimize_stage2_3_func_inplace(f, t, pgo, rodata_lens, stats)
+    let empty_attrs = ModuleAttrs { is_readonly = [], is_readnone = [], is_nounwind = [], is_total = [] }
+    optimize_stage2_3_func_inplace(f, t, pgo, rodata_lens, empty_attrs, stats)
 }
 
 // Stage 0 + Stage 1 interprocedural passes (`mem2reg` -> `infer_attrs` -> `mem_opt` -> `inline` -> post-inline).
@@ -387,6 +411,10 @@ pub pure fn run_opt_stage0_1_inplace(
             if t.verify_each { discard check_stage_gate(cur, "Stage1:post_inline_mem_opt")? }
         }
     }
+    // K-P3a: Re-infer `readonly`/`readnone`/`nounwind` after Stage 1 inlining & `mem_opt`,
+    // lowering newly-exposed `nounwind` invokes and CSE/hoisting pure calls before Stage 1.5/2!
+    discard optimize_pure_calls_module_inplace(cur)
+    if t.verify_each { discard check_stage_gate(cur, "Stage1:post_inline_infer_attrs")? }
     Ok((has_rt, inlined_calls))
 }
 
@@ -435,11 +463,12 @@ pure fn run_stage2_3_module_inplace(
 ) Result[Bool, Text] {
     let nf = len(cur.funcs)
     let rodata_lens = build_rodata_lens(cur)
+    let attrs = analyze_module_attrs(cur)
     if !t.verify_each {
         var fi = 0
         while fi < nf {
             if !has_rt[fi] {
-                cur.funcs[fi] = optimize_stage2_3_func_inplace(cur.funcs[fi], t, pgo, rodata_lens, stats)?
+                cur.funcs[fi] = optimize_stage2_3_func_inplace(cur.funcs[fi], t, pgo, rodata_lens, attrs, stats)?
             }
             fi += 1
         }
@@ -457,9 +486,9 @@ pure fn run_stage2_3_module_inplace(
         i += 1
     }
 
-    // Substage 0..8 matching `optimize_stage2_3_func_inplace` 1:1
+    // Substage 0..10 matching `optimize_stage2_3_func_inplace` 1:1
     var phase = 0
-    while phase < 9 {
+    while phase < 11 {
         var did_work = false
         var lv_stats = AutoVecStats { packs_vectorized = 0, scalar_ops_saved = 0 }
         var tag = ""
@@ -476,11 +505,11 @@ pure fn run_stage2_3_module_inplace(
                     did_work = true
                     tag = "Stage2:licm"
                 } else if phase == 2 && ml && t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
-                    let (fu, changed) = stage2_idiom_unroll_fn(cur.funcs[i], t, pgo)
+                    let (fi_d, changed) = stage2_idiom_fn(cur.funcs[i], t, pgo)
                     if changed {
-                        cur.funcs[i] = fu
+                        cur.funcs[i] = fi_d
                         did_work = true
-                        tag = "Stage2:full_unroll"
+                        tag = "Stage2:loop_idiom"
                     }
                 } else if phase == 3 && ml && t.enable_autovec {
                     let before_p = lv_stats.packs_vectorized
@@ -490,23 +519,39 @@ pure fn run_stage2_3_module_inplace(
                         tag = "Stage2:autovec_loop"
                     }
                 } else if phase == 4 && ml && t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
+                    let (fu, changed) = stage2_full_unroll_fn(cur.funcs[i], t, pgo)
+                    if changed {
+                        cur.funcs[i] = fu
+                        did_work = true
+                        tag = "Stage2:full_unroll"
+                    }
+                } else if phase == 5 && ml && t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
                     cur.funcs[i] = stage2_unroll4_fn(cur.funcs[i], t, pgo, rodata_lens)
                     did_work = true
                     tag = "Stage2:loop_unroll4"
-                } else if phase == 5 && t.enable_loop_opt {
+                } else if phase == 6 && t.enable_loop_opt {
                     cur.funcs[i] = stage2_loop_opt_fn(cur.funcs[i], ml, t, pgo)
                     did_work = true
                     tag = "Stage2:loop_opt"
-                } else if phase == 6 && t.enable_autovec {
+                } else if phase == 7 && ml && t.enable_licm && len(attrs.is_readnone) > 0 {
+                    let (hf, nh) = ia_hoist_readnone_calls_func(
+                        cur.funcs[i], attrs.is_readnone, attrs.is_nounwind, attrs.is_total
+                    )
+                    if nh > 0 {
+                        cur.funcs[i] = hf
+                        did_work = true
+                        tag = "Stage2:hoist_pure_calls"
+                    }
+                } else if phase == 8 && t.enable_autovec {
                     let (vf, _) = autovec_func(cur.funcs[i])
                     cur.funcs[i] = vf
                     did_work = true
                     tag = "Stage2:autovec"
-                } else if phase == 7 {
+                } else if phase == 9 {
                     cur.funcs[i] = stage3_aegraph_and_post_dom_fn(cur.funcs[i], t, pgo, rodata_lens, stats)?
                     did_work = true
                     tag = "Stage3:aegraph_post_dom"
-                } else if phase == 8 {
+                } else if phase == 10 {
                     cur.funcs[i] = stage3_range_fold_fn(cur.funcs[i], ml, t)
                     did_work = true
                     tag = "Stage3:range_fold"
