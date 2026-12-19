@@ -427,6 +427,132 @@ theorem kova_cc_two_caller_swap_attained (r0 r1 a b : Nat) (hr : r0 ≠ r1) :
     simp_all
     omega
 
+/-- Any emitted sequence of plain register-to-register `MOV` instructions realizing
+    `(d0, d1) ← (s0, s1)` for distinct targets `d0 ≠ d1` has length `≥ parMoveCost2 d0 d1 s0 s1`. -/
+theorem parMoveCost2_le_prog_length (d0 d1 s0 s1 : Nat) (prog : List MovInst)
+    (hd : d0 ≠ d1)
+    (h0 : execMovs id prog d0 = s0)
+    (h1 : execMovs id prog d1 = s1) :
+    parMoveCost2 d0 d1 s0 s1 ≤ prog.length := by
+  let pi : Nat → Nat := fun r => if r = d0 then s0 else if r = d1 then s1 else r
+  have hpi0 : pi d0 = s0 := by simp [pi]
+  have hpi1 : pi d1 = s1 := by simp [pi, Ne.symm hd]
+  unfold parMoveCost2
+  by_cases h00 : d0 = s0 <;> by_cases h11 : d1 = s1
+  · simp [h00, h11]
+  · simp only [h00, h11, beq_self_eq_true, bne_self_eq_false, Bool.false_and,
+      ↓reduceIte, beq_iff_eq, Nat.zero_add]
+    have hlb := kova_par_move_lower_bound_m_plus_c [d1] pi [] prog
+      (by simp)
+      (by intro d hm; simp at hm; subst hm; rw [hpi1]; exact Ne.symm h11)
+      (by intro d hm; simp at hm; subst hm; rw [hpi1]; exact h1)
+      (by simp) (by simp) (by simp) (by simp) (by intro i; exact Fin.elim0 i)
+    simpa using hlb
+  · simp only [h00, h11, beq_self_eq_true, bne_self_eq_false, Bool.and_false, Bool.false_and,
+      ↓reduceIte, beq_iff_eq, Nat.add_zero]
+    have hlb := kova_par_move_lower_bound_m_plus_c [d0] pi [] prog
+      (by simp)
+      (by intro d hm; simp at hm; subst hm; rw [hpi0]; exact Ne.symm h00)
+      (by intro d hm; simp at hm; subst hm; rw [hpi0]; exact h0)
+      (by simp) (by simp) (by simp) (by simp) (by intro i; exact Fin.elim0 i)
+    simpa using hlb
+  · by_cases hcyc : d0 = s1 ∧ d1 = s0
+    · obtain ⟨h01, h10⟩ := hcyc
+      have hlb := kova_par_move_lower_bound_m_plus_c [d0, d1] pi [[d0, d1]] prog
+        (by simp [hd])
+        (by
+          intro d hm
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+          rcases hm with rfl | rfl
+          · rw [hpi0]; exact Ne.symm h00
+          · rw [hpi1]; exact Ne.symm h11)
+        (by
+          intro d hm
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+          rcases hm with rfl | rfl
+          · rw [hpi0]; exact h0
+          · rw [hpi1]; exact h1)
+        (by intro C hC u hu; simp at hC; subst hC; exact hu)
+        (by intro C hC; simp at hC; subst hC; simp)
+        (by
+          intro C hC u hu
+          simp at hC; subst hC
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hu
+          rcases hu with rfl | rfl
+          · exact ⟨d1, by simp, by rw [hpi1]; exact h01.symm⟩
+          · exact ⟨d0, by simp, by rw [hpi0]; exact h10.symm⟩)
+        (by intro C hC u _ w hw _; simp at hC; subst hC; exact hw)
+        (by
+          intro i j hij
+          have hi : i.val < 1 := i.isLt
+          have hj : j.val < 1 := j.isLt
+          exact absurd (Fin.ext (by omega)) hij)
+      simp only [List.length_cons, List.length_nil] at hlb
+      simp_all
+    · have hlb := kova_par_move_lower_bound_m_plus_c [d0, d1] pi [] prog
+        (by simp [hd])
+        (by
+          intro d hm
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+          rcases hm with rfl | rfl
+          · rw [hpi0]; exact Ne.symm h00
+          · rw [hpi1]; exact Ne.symm h11)
+        (by
+          intro d hm
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+          rcases hm with rfl | rfl
+          · rw [hpi0]; exact h0
+          · rw [hpi1]; exact h1)
+        (by simp) (by simp) (by simp) (by simp) (by intro i; exact Fin.elim0 i)
+      simp only [List.length_cons, List.length_nil] at hlb
+      have hcond : (d0 != s0 && d1 != s1 && d0 == s1 && d1 == s0) = false := by
+        by_cases h01 : d0 = s1 <;> by_cases h10 : d1 = s0
+        · exact absurd ⟨h01, h10⟩ hcyc
+        · simp [h10]
+        · simp [h01]
+        · simp [h01]
+      simp only [hcond, beq_iff_eq, h00, h11, ↓reduceIte, Bool.false_eq_true, Nat.add_zero]
+      omega
+
+/-- Phase 4.3 Emitted-Move Binding Theorem:
+    For ANY calling-convention register assignment `(σ0, σ1)` (`σ0 ≠ σ1`) and ANY emitted plain-`MOV`
+    programs `progA` (realizing `(σ0, σ1) ← (r0, r1)`) and `progB` (realizing `(σ0, σ1) ← (r1, r0)`),
+    the weighted emitted `MOV` instruction count satisfies `3 * min(a, b) ≤ a * progA.length + b * progB.length`. -/
+theorem kova_cc_two_caller_swap_emitted_moves_min_3ab
+    (r0 r1 σ0 σ1 a b : Nat) (progA progB : List MovInst)
+    (hr : r0 ≠ r1) (hσ : σ0 ≠ σ1)
+    (hA0 : execMovs id progA σ0 = r0) (hA1 : execMovs id progA σ1 = r1)
+    (hB0 : execMovs id progB σ0 = r1) (hB1 : execMovs id progB σ1 = r0) :
+    3 * min a b ≤ a * progA.length + b * progB.length := by
+  have hbase := kova_cc_two_caller_swap_min_3ab r0 r1 σ0 σ1 a b hr hσ
+  have hA := parMoveCost2_le_prog_length σ0 σ1 r0 r1 progA hσ hA0 hA1
+  have hB := parMoveCost2_le_prog_length σ0 σ1 r1 r0 progB hσ hB0 hB1
+  have hmA : a * parMoveCost2 σ0 σ1 r0 r1 ≤ a * progA.length := Nat.mul_le_mul_left a hA
+  have hmB : b * parMoveCost2 σ0 σ1 r1 r0 ≤ b * progB.length := Nat.mul_le_mul_left b hB
+  omega
+
+/-- Concrete 1-scratch emitted-move attainment: given any scratch register `tmp ∉ {r0, r1}`,
+    there exist `σ0 ≠ σ1` and concrete `MOV` programs `progA, progB` attaining `3 * min(a, b)`. -/
+theorem kova_cc_two_caller_swap_emitted_attained
+    (r0 r1 tmp a b : Nat) (hr : r0 ≠ r1) (ht0 : tmp ≠ r0) (ht1 : tmp ≠ r1) :
+    ∃ σ0 σ1 progA progB,
+      σ0 ≠ σ1 ∧
+      execMovs id progA σ0 = r0 ∧ execMovs id progA σ1 = r1 ∧
+      execMovs id progB σ0 = r1 ∧ execMovs id progB σ1 = r0 ∧
+      a * progA.length + b * progB.length = 3 * min a b := by
+  let swap01 : List MovInst := [⟨tmp, r0⟩, ⟨r0, r1⟩, ⟨r1, tmp⟩]
+  have hswap0 : execMovs id swap01 r0 = r1 := by
+    simp [swap01, execMovs, stepMov, hr, Ne.symm ht1]
+  have hswap1 : execMovs id swap01 r1 = r0 := by
+    simp [swap01, execMovs, stepMov, ht0]
+  by_cases hle : a ≤ b
+  · refine ⟨r1, r0, swap01, [], hr.symm, hswap1, hswap0, rfl, rfl, ?_⟩
+    simp [swap01]
+    omega
+  · refine ⟨r0, r1, [], swap01, hr, rfl, rfl, hswap0, hswap1, ?_⟩
+    simp [swap01]
+    omega
+
 -- =========================================================================
 -- 3. Theorem 3: General `k`-Arg Multi-Callsite Bipartite Assignment Lower Bound
 -- =========================================================================

@@ -1,0 +1,947 @@
+// backend/verify/leaf_mc_verify.taut — Phase 4.3 Fail-Closed AArch64 Mach-O Heap-Free Leaf Verifier
+//
+// Reads the ACTUAL emitted 32-bit little-endian instruction words for a named symbol directly from
+// a compiled ARM64 Mach-O `MH_OBJECT` `__TEXT,__text` section (zero hand-transcribed instructions,
+// zero external `otool` calls), decodes the strictly bounded heap-free AArch64 leaf ISA subset
+// (fail-closed on ANY branch, call, memory op, callee-saved write, relocation, or unknown opcode),
+// encodes exact ARMv8-A NZCV/bitvector semantics under the explicit AAPCS64 entry/exit ABI into
+// standalone `QF_BV` SMT-LIB2, invokes Z3, and returns a structured `LeafMcWitness` recording
+// `(object_sha256, symbol, text_words_hex, text_sha256, abi = "aapcs64", endpoint = "object", verdict)`.
+
+import std.crypto
+import std.os.fs
+import std.os.process
+import std.text
+
+const LMV_MH_MAGIC_64    Int = 0xfeedfacf
+const LMV_CPU_TYPE_ARM64 Int = 0x0100000c
+const LMV_MH_OBJECT      Int = 1
+const LMV_LC_SEGMENT_64  Int = 0x19
+const LMV_LC_SYMTAB      Int = 0x02
+const LMV_A64_RET        Int = 0xd65f03c0
+const LMV_A64_NOP        Int = 0xd503201f
+
+@derive(Eq, Name)
+pub enum LeafVerifyVerdict {
+    Verified
+    Mismatch
+    Unsupported
+    SolverError
+}
+
+pub record LeafContract {
+    pub name          Text
+    pub arg_count     Int
+    pub entry_decls   Text       // SMT-LIB2 declarations + `r0_0`, `r1_0`, ... AAPCS64 entry bindings
+    pub postcond_expr Text       // SMT-LIB2 Bool formula over `result`, `r0_0`, `r1_0`, ...
+    pub model_vars    List[Text] // variables printed in `(get-value (...))` on SAT counterexample
+}
+
+impl LeafContract {
+    /// `max_u8(x: UInt8, y: UInt8) -> UInt8`:
+    /// Entry AAPCS64 `x0 = zero_extend_56(x)`, `x1 = zero_extend_56(y)`.
+    /// Postcondition: `result >=_u x0 && result >=_u x1 && (result == x0 || result == x1)`.
+    pub pure fn max_u8() LeafContract {
+        LeafContract {
+            name = "max_u8",
+            arg_count = 2,
+            entry_decls = "(declare-const x (_ BitVec 8))\n(declare-const y (_ BitVec 8))\n(define-fun r0_0 () (_ BitVec 64) ((_ zero_extend 56) x))\n(define-fun r1_0 () (_ BitVec 64) ((_ zero_extend 56) y))",
+            postcond_expr = "(and (bvuge result r0_0) (bvuge result r1_0) (or (= result r0_0) (= result r1_0)))",
+            model_vars = ["x", "y", "result"],
+        }
+    }
+
+    /// `min_u8(x: UInt8, y: UInt8) -> UInt8`:
+    /// Entry AAPCS64 `x0 = zero_extend_56(x)`, `x1 = zero_extend_56(y)`.
+    /// Postcondition: `result <=_u x0 && result <=_u x1 && (result == x0 || result == x1)`.
+    pub pure fn min_u8() LeafContract {
+        LeafContract {
+            name = "min_u8",
+            arg_count = 2,
+            entry_decls = "(declare-const x (_ BitVec 8))\n(declare-const y (_ BitVec 8))\n(define-fun r0_0 () (_ BitVec 64) ((_ zero_extend 56) x))\n(define-fun r1_0 () (_ BitVec 64) ((_ zero_extend 56) y))",
+            postcond_expr = "(and (bvule result r0_0) (bvule result r1_0) (or (= result r0_0) (= result r1_0)))",
+            model_vars = ["x", "y", "result"],
+        }
+    }
+
+    /// `add_u64_wrap(x: UInt64, y: UInt64) -> UInt64`: `result == x +_64 y`.
+    pub pure fn add_u64_wrap() LeafContract {
+        LeafContract {
+            name = "add_u64_wrap",
+            arg_count = 2,
+            entry_decls = "(declare-const x (_ BitVec 64))\n(declare-const y (_ BitVec 64))\n(define-fun r0_0 () (_ BitVec 64) x)\n(define-fun r1_0 () (_ BitVec 64) y)",
+            postcond_expr = "(= result (bvadd r0_0 r1_0))",
+            model_vars = ["x", "y", "result"],
+        }
+    }
+
+    /// `add_u8_wrap(x: UInt8, y: UInt8) -> UInt8`: `result == zero_extend_56(x +_8 y)`.
+    pub pure fn add_u8_wrap() LeafContract {
+        LeafContract {
+            name = "add_u8_wrap",
+            arg_count = 2,
+            entry_decls = "(declare-const x (_ BitVec 8))\n(declare-const y (_ BitVec 8))\n(define-fun r0_0 () (_ BitVec 64) ((_ zero_extend 56) x))\n(define-fun r1_0 () (_ BitVec 64) ((_ zero_extend 56) y))",
+            postcond_expr = "(= result ((_ zero_extend 56) (bvadd x y)))",
+            model_vars = ["x", "y", "result"],
+        }
+    }
+
+    pub pure fn from_name(name Text) Result[LeafContract, Text] {
+        match name {
+            "max_u8" => Ok(LeafContract.max_u8())
+            "min_u8" => Ok(LeafContract.min_u8())
+            "add_u64_wrap" => Ok(LeafContract.add_u64_wrap())
+            "add_u8_wrap" => Ok(LeafContract.add_u8_wrap())
+            _ => Err(f"unknown leaf contract `{name}` (supported: max_u8, min_u8, add_u64_wrap, add_u8_wrap)")
+        }
+    }
+}
+
+pub record MachoLeafSymbol {
+    pub object_sha256  Text
+    pub symbol         Text
+    pub text_file_off  Int
+    pub sym_rel_off    Int
+    pub words          List[Int]
+    pub text_words_hex List[Text]
+    pub text_sha256    Text
+}
+
+pub record LeafMcWitness {
+    pub object_sha256  Text
+    pub symbol         Text
+    pub text_words_hex List[Text]
+    pub text_sha256    Text
+    pub abi            Text // "aapcs64"
+    pub endpoint       Text // "object"
+    pub contract_name  Text
+    pub verdict        LeafVerifyVerdict
+    pub detail         Text
+    pub smt2_query     Text
+}
+
+impl LeafMcWitness {
+    pub pure fn verdict_label(self) Text {
+        match self.verdict {
+            LeafVerifyVerdict.Verified => "VERIFIED"
+            LeafVerifyVerdict.Mismatch => "MISMATCH"
+            LeafVerifyVerdict.Unsupported => "UNSUPPORTED"
+            LeafVerifyVerdict.SolverError => "SOLVER_ERROR"
+        }
+    }
+
+    pub pure fn to_json(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{\n")
+        tb.push("  \"schema_version\": 1,\n")
+        tb.push(f"  \"object_sha256\": {cost_json_str(self.object_sha256)},\n")
+        tb.push(f"  \"symbol\": {cost_json_str(self.symbol)},\n")
+        tb.push("  \"text_words_hex\": [")
+        var i = 0
+        while i < len(self.text_words_hex) {
+            if i > 0 { tb.push(", ") }
+            tb.push(cost_json_str(self.text_words_hex[i]))
+            i += 1
+        }
+        tb.push("],\n")
+        tb.push(f"  \"text_sha256\": {cost_json_str(self.text_sha256)},\n")
+        tb.push(f"  \"abi\": {cost_json_str(self.abi)},\n")
+        tb.push(f"  \"endpoint\": {cost_json_str(self.endpoint)},\n")
+        tb.push(f"  \"contract\": {cost_json_str(self.contract_name)},\n")
+        tb.push(f"  \"verdict\": {cost_json_str(self.verdict_label())},\n")
+        tb.push(f"  \"detail\": {cost_json_str(self.detail)}\n")
+        tb.push("}")
+        tb.finish()
+    }
+}
+
+// =========================================================================
+// 1. Hex & Mach-O 64 (`MH_OBJECT`, ARM64) Symbol `__TEXT,__text` Extractor
+// =========================================================================
+
+pub pure fn lmv_hex_u32(w Int) Text {
+    let digits = "0123456789abcdef"
+    var out = Bytes.with_capacity(8)
+    var sh = 28
+    while sh >= 0 {
+        let nib = (w >> sh) & 15
+        out.push(digits.byte_at(nib).as!(UInt8))
+        sh -= 4
+    }
+    out.to_text()
+}
+
+pure fn lmv_read_fixed_cstr(bs Bytes, off Int, max_len Int) Text {
+    var end = off
+    let lim = if off + max_len < bs.len() { off + max_len } else { bs.len() }
+    while end < lim && (bs[end].as(Int)) != 0 {
+        end += 1
+    }
+    if end > off { bs[off..end].to_text() } else { "" }
+}
+
+pure fn lmv_read_cstr(bs Bytes, off Int) Text {
+    if off < 0 || off >= bs.len() { return "" }
+    var end = off
+    while end < bs.len() && (bs[end].as(Int)) != 0 {
+        end += 1
+    }
+    if end > off { bs[off..end].to_text() } else { "" }
+}
+
+pure fn lmv_sym_matches(raw_sym Text, want Text) Bool {
+    if raw_sym == want { return true }
+    let rn = raw_sym.len()
+    if rn > 1 && raw_sym.byte_at(0) == 95 {
+        let stripped = raw_sym.slice(1, rn)
+        if stripped == want { return true }
+    }
+    let wn = want.len()
+    if wn > 1 && want.byte_at(0) == 95 {
+        let stripped_w = want.slice(1, wn)
+        if raw_sym == stripped_w { return true }
+    }
+    false
+}
+
+/// Extract actual emitted 32-bit little-endian AArch64 instruction words for `sym_name`
+/// directly from Mach-O 64 `MH_OBJECT` bytes (`__TEXT,__text`). Fails closed on malformed
+/// Mach-O, non-ARM64 cputype, relocations inside the symbol span, missing `ret`, or
+/// non-NOP words trailing `ret`.
+pub pure fn extract_macho_arm64_symbol_words(
+    raw Bytes,
+    sym_name Text
+) Result[MachoLeafSymbol, Text] {
+    let n = raw.len()
+    if n < 32 {
+        return Err("leaf-mc: truncated Mach-O 64 header")
+    }
+    let magic = raw.read_u32_le(0).as(Int)
+    if magic != LMV_MH_MAGIC_64 {
+        return Err(f"leaf-mc: invalid Mach-O magic 0x{lmv_hex_u32(magic)} (expected feedfacf)")
+    }
+    let cputype = raw.read_u32_le(4).as(Int)
+    if cputype != LMV_CPU_TYPE_ARM64 {
+        return Err(f"leaf-mc: unsupported cputype 0x{lmv_hex_u32(cputype)} (expected ARM64 0100000c)")
+    }
+    let filetype = raw.read_u32_le(12).as(Int)
+    if filetype != LMV_MH_OBJECT {
+        return Err(f"leaf-mc: expected MH_OBJECT (1), got filetype={filetype}")
+    }
+    let ncmds = raw.read_u32_le(16).as(Int)
+    let sizeofcmds = raw.read_u32_le(20).as(Int)
+    if ncmds <= 0 || sizeofcmds < 0 || 32 + sizeofcmds > n {
+        return Err("leaf-mc: load commands exceed object file bounds")
+    }
+
+    var text_sect_idx = 0
+    var text_addr = 0
+    var text_size = 0
+    var text_off = 0
+    var text_reloff = 0
+    var text_nreloc = 0
+    var total_sects = 0
+
+    var has_symtab = false
+    var symoff = 0
+    var nsyms = 0
+    var stroff = 0
+    var strsize = 0
+
+    var pos = 32
+    let lc_end = 32 + sizeofcmds
+    var ci = 0
+    while ci < ncmds {
+        if pos + 8 > lc_end {
+            return Err("leaf-mc: truncated load command header")
+        }
+        let cmd = raw.read_u32_le(pos).as(Int)
+        let cmdsize = raw.read_u32_le(pos + 4).as(Int)
+        if cmdsize < 8 || pos + cmdsize > lc_end {
+            return Err(f"leaf-mc: invalid load command size={cmdsize}")
+        }
+        if cmd == LMV_LC_SEGMENT_64 {
+            if cmdsize < 72 {
+                return Err("leaf-mc: truncated LC_SEGMENT_64")
+            }
+            let nsects = raw.read_u32_le(pos + 64).as(Int)
+            if nsects < 0 || 72 + nsects * 80 > cmdsize {
+                return Err("leaf-mc: LC_SEGMENT_64 section table out of bounds")
+            }
+            var si = 0
+            while si < nsects {
+                let sb = pos + 72 + si * 80
+                let sname = lmv_read_fixed_cstr(raw, sb, 16)
+                let segname = lmv_read_fixed_cstr(raw, sb + 16, 16)
+                total_sects += 1
+                if sname == "__text" && segname == "__TEXT" && text_sect_idx == 0 {
+                    text_sect_idx = total_sects
+                    text_addr = raw.read_u64_le(sb + 32).as(Int)
+                    text_size = raw.read_u64_le(sb + 40).as(Int)
+                    text_off = raw.read_u32_le(sb + 48).as(Int)
+                    text_reloff = raw.read_u32_le(sb + 56).as(Int)
+                    text_nreloc = raw.read_u32_le(sb + 60).as(Int)
+                }
+                si += 1
+            }
+        } else if cmd == LMV_LC_SYMTAB {
+            if cmdsize < 24 {
+                return Err("leaf-mc: truncated LC_SYMTAB")
+            }
+            has_symtab = true
+            symoff = raw.read_u32_le(pos + 8).as(Int)
+            nsyms = raw.read_u32_le(pos + 12).as(Int)
+            stroff = raw.read_u32_le(pos + 16).as(Int)
+            strsize = raw.read_u32_le(pos + 20).as(Int)
+        }
+        pos += cmdsize
+        ci += 1
+    }
+
+    if text_sect_idx == 0 {
+        return Err("leaf-mc: missing __TEXT,__text section")
+    }
+    if text_size <= 0 || text_off < lc_end || text_off + text_size > n {
+        return Err("leaf-mc: __TEXT,__text payload out of bounds")
+    }
+    if !has_symtab || nsyms <= 0 || symoff < lc_end || symoff + nsyms * 16 > n
+        || stroff < lc_end || stroff + strsize > n
+    {
+        return Err("leaf-mc: missing or out-of-bounds LC_SYMTAB / string table")
+    }
+    if text_nreloc > 0 && (text_reloff < lc_end || text_reloff + text_nreloc * 8 > n) {
+        return Err("leaf-mc: __TEXT,__text relocation table out of bounds")
+    }
+
+    let strtab = raw[stroff..(stroff + strsize)]
+    var found_sym = false
+    var sym_val = 0
+    var text_sym_vals List[Int] = []
+    var si = 0
+    while si < nsyms {
+        let nb = symoff + si * 16
+        let n_strx = raw.read_u32_le(nb).as(Int)
+        let n_type = raw[nb + 4].as(Int)
+        let n_sect = raw[nb + 5].as(Int)
+        let n_val = raw.read_u64_le(nb + 8).as(Int)
+        let is_stab = (n_type & 0xe0) != 0
+        let is_sect = (n_type & 0x0e) == 0x0e
+        if !is_stab && is_sect && n_sect == text_sect_idx && n_strx >= 0 && n_strx < strtab.len() {
+            text_sym_vals.push(n_val)
+            let sname = lmv_read_cstr(strtab, n_strx)
+            if !found_sym && lmv_sym_matches(sname, sym_name) {
+                found_sym = true
+                sym_val = n_val
+            }
+        }
+        si += 1
+    }
+    if !found_sym {
+        return Err(f"leaf-mc: symbol `{sym_name}` not found in __TEXT,__text")
+    }
+    let sym_rel = sym_val - text_addr
+    if sym_rel < 0 || sym_rel >= text_size || (sym_rel & 3) != 0 {
+        return Err(f"leaf-mc: symbol `{sym_name}` offset {sym_rel} invalid in __TEXT,__text (size={text_size})")
+    }
+
+    // Symbol ends at the next defined __TEXT,__text symbol address (or end of __TEXT,__text)
+    var sym_end_rel = text_size
+    var vi = 0
+    while vi < len(text_sym_vals) {
+        let rel = text_sym_vals[vi] - text_addr
+        if rel > sym_rel && rel < sym_end_rel {
+            sym_end_rel = rel
+        }
+        vi += 1
+    }
+    let span = sym_end_rel - sym_rel
+    if span <= 0 || (span & 3) != 0 {
+        return Err(f"leaf-mc: symbol `{sym_name}` byte span {span} not a positive multiple of 4")
+    }
+
+    // Fail-closed: heap-free leaf symbol MUST have zero relocations in its instruction span!
+    var ri = 0
+    while ri < text_nreloc {
+        let rb = text_reloff + ri * 8
+        let r_addr = raw.read_u32_le(rb).as(Int)
+        if r_addr >= sym_rel && r_addr < sym_end_rel {
+            return Err(
+                f"leaf-mc: unsupported relocation at __text+0x{lmv_hex_u32(r_addr)} inside leaf symbol `{sym_name}`"
+            )
+        }
+        ri += 1
+    }
+
+    // Extract actual 32-bit little-endian instruction words up to `RET`, allowing only trailing `NOP` padding.
+    var words List[Int] = []
+    var words_hex List[Text] = []
+    var saw_ret = false
+    var off = sym_rel
+    while off < sym_end_rel {
+        let w = raw.read_u32_le(text_off + off).as(Int)
+        if saw_ret {
+            if w != LMV_A64_NOP {
+                return Err(
+                    f"leaf-mc: non-NOP word 0x{lmv_hex_u32(w)} after RET at +0x{lmv_hex_u32(off - sym_rel)} in `{sym_name}`"
+                )
+            }
+        } else {
+            words.push(w)
+            words_hex.push(lmv_hex_u32(w))
+            if w == LMV_A64_RET {
+                saw_ret = true
+            }
+        }
+        off += 4
+    }
+    if !saw_ret {
+        return Err(f"leaf-mc: symbol `{sym_name}` does not terminate with AArch64 RET (d65f03c0)")
+    }
+
+    let active_bytes_end = text_off + sym_rel + len(words) * 4
+    let text_slice = raw[(text_off + sym_rel)..active_bytes_end]
+    let obj_sha = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(raw))
+    let txt_sha = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(text_slice))
+    Ok(MachoLeafSymbol {
+            object_sha256 = obj_sha,
+            symbol = sym_name,
+            text_file_off = text_off + sym_rel,
+            sym_rel_off = sym_rel,
+            words = words,
+            text_words_hex = words_hex,
+            text_sha256 = txt_sha,
+    })
+}
+
+// =========================================================================
+// 2. Fail-Closed Heap-Free AArch64 Leaf Instruction Decoder
+// =========================================================================
+
+@derive(Eq)
+enum A64LeafOp {
+    Ret
+    Nop
+    SubsReg    // cmp / subs Rd, Rn, Rm (shift=0)
+    SubsImm    // cmp / subs Rd, Rn, #imm12 (sh in 0..1)
+    Csel       // csel Rd, Rn, Rm, cond
+    Csinc      // csinc Rd, Rn, Rm, cond
+    OrrReg     // orr / mov Rd, Rn, Rm (shift=0; rn=31 => mov)
+    MovzImm    // movz Rd, #imm16, lsl #(hw*16)
+    AddReg     // add Rd, Rn, Rm (shift=0)
+    AddImm     // add Rd, Rn, #imm12 (rd!=31, rn!=31)
+    SubReg     // sub Rd, Rn, Rm (shift=0)
+    SubImm     // sub Rd, Rn, #imm12 (rd!=31, rn!=31)
+    AndReg     // and Rd, Rn, Rm (shift=0)
+    AndMaskImm // and Rd, Rn, #0xff / #0xffff
+    Uxtb       // uxtb Wd, Wn
+    Uxth       // uxth Wd, Wn
+}
+
+record A64LeafInst {
+    op    A64LeafOp
+    is_64 Bool
+    rd    Int
+    rn    Int
+    rm    Int
+    cond  Int
+    imm   Int
+}
+
+pure fn lmv_is_callee_saved_write(rd Int) Bool {
+    rd >= 19 && rd <= 30
+}
+
+pure fn lmv_mk_inst(op A64LeafOp, is_64 Bool, rd Int, rn Int, rm Int, cond Int, imm Int) Result[A64LeafInst, Text] {
+    if op != A64LeafOp.Ret && op != A64LeafOp.Nop && lmv_is_callee_saved_write(rd) {
+        return Err(f"leaf-mc: instruction writes callee-saved register x{rd} without stack frame")
+    }
+    Ok(A64LeafInst { op = op, is_64 = is_64, rd = rd, rn = rn, rm = rm, cond = cond, imm = imm })
+}
+
+/// Strictly fail-closed decoder for the verified heap-free AArch64 leaf instruction subset.
+/// Rejects EVERY branch (`b`/`bl`/`b.cond`/`cbz`/`tbz`), memory op (`ldr`/`str`/`ldp`/`stp`),
+/// system/atomic op, SP arithmetic, callee-saved write, or unrecognized opcode!
+pure fn decode_a64_leaf_inst(w Int) Result[A64LeafInst, Text] {
+    if w == LMV_A64_RET {
+        return lmv_mk_inst(A64LeafOp.Ret, true, 31, 30, 31, 0, 0)
+    }
+    if w == LMV_A64_NOP {
+        return lmv_mk_inst(A64LeafOp.Nop, true, 31, 31, 31, 0, 0)
+    }
+    let is_64 = ((w >> 31) & 1) == 1
+    let rd = w & 31
+    let rn = (w >> 5) & 31
+    let rm = (w >> 16) & 31
+    let cond = (w >> 12) & 15
+
+    // SUBS / CMP (shifted register, shift == 0): 64-bit `0xeb000000`, 32-bit `0x6b000000`
+    if (w & 0x7fe0fc00) == 0x6b000000 {
+        return lmv_mk_inst(A64LeafOp.SubsReg, is_64, rd, rn, rm, 0, 0)
+    }
+    // SUBS / CMP (immediate, sh in 0..1): 64-bit `0xf1000000`, 32-bit `0x71000000`
+    if (w & 0x7f800000) == 0x71000000 {
+        if rn == 31 {
+            return Err(f"leaf-mc: unsupported SP source in SUBS/CMP imm 0x{lmv_hex_u32(w)}")
+        }
+        let sh = (w >> 22) & 1
+        let imm12 = (w >> 10) & 4095
+        return lmv_mk_inst(A64LeafOp.SubsImm, is_64, rd, rn, 31, 0, if sh == 1 { imm12 << 12 } else { imm12 })
+    }
+    // CSEL: `(w & 0x7fe00c00) == 0x1a800000`
+    if (w & 0x7fe00c00) == 0x1a800000 {
+        return lmv_mk_inst(A64LeafOp.Csel, is_64, rd, rn, rm, cond, 0)
+    }
+    // CSINC: `(w & 0x7fe00c00) == 0x1a800400`
+    if (w & 0x7fe00c00) == 0x1a800400 {
+        return lmv_mk_inst(A64LeafOp.Csinc, is_64, rd, rn, rm, cond, 0)
+    }
+    // ORR / MOV (shifted register, shift == 0): 64-bit `0xaa000000`, 32-bit `0x2a000000`
+    if (w & 0x7fe0fc00) == 0x2a000000 {
+        return lmv_mk_inst(A64LeafOp.OrrReg, is_64, rd, rn, rm, 0, 0)
+    }
+    // MOVZ immediate: 64-bit `0xd2800000`, 32-bit `0x52800000`
+    if (w & 0x7f800000) == 0x52800000 {
+        let hw = (w >> 21) & 3
+        if !is_64 && hw >= 2 {
+            return Err(f"leaf-mc: invalid 32-bit MOVZ hw={hw} in 0x{lmv_hex_u32(w)}")
+        }
+        let imm16 = (w >> 5) & 65535
+        return lmv_mk_inst(A64LeafOp.MovzImm, is_64, rd, 31, 31, 0, imm16 << (hw * 16))
+    }
+    // ADD (shifted register, shift == 0): 64-bit `0x8b000000`, 32-bit `0x0b000000`
+    if (w & 0x7fe0fc00) == 0x0b000000 {
+        return lmv_mk_inst(A64LeafOp.AddReg, is_64, rd, rn, rm, 0, 0)
+    }
+    // ADD immediate (disallow SP `rd==31 || rn==31` in frameless leaf)
+    if (w & 0x7f800000) == 0x11000000 {
+        if rd == 31 || rn == 31 {
+            return Err(f"leaf-mc: unsupported SP operand in ADD imm 0x{lmv_hex_u32(w)}")
+        }
+        let sh = (w >> 22) & 1
+        let imm12 = (w >> 10) & 4095
+        return lmv_mk_inst(A64LeafOp.AddImm, is_64, rd, rn, 31, 0, if sh == 1 { imm12 << 12 } else { imm12 })
+    }
+    // SUB (shifted register, shift == 0): 64-bit `0xcb000000`, 32-bit `0x4b000000`
+    if (w & 0x7fe0fc00) == 0x4b000000 {
+        return lmv_mk_inst(A64LeafOp.SubReg, is_64, rd, rn, rm, 0, 0)
+    }
+    // SUB immediate (disallow SP `rd==31 || rn==31` in frameless leaf)
+    if (w & 0x7f800000) == 0x51000000 {
+        if rd == 31 || rn == 31 {
+            return Err(f"leaf-mc: unsupported SP operand in SUB imm 0x{lmv_hex_u32(w)}")
+        }
+        let sh = (w >> 22) & 1
+        let imm12 = (w >> 10) & 4095
+        return lmv_mk_inst(A64LeafOp.SubImm, is_64, rd, rn, 31, 0, if sh == 1 { imm12 << 12 } else { imm12 })
+    }
+    // AND (shifted register, shift == 0): 64-bit `0x8a000000`, 32-bit `0x0a000000`
+    if (w & 0x7fe0fc00) == 0x0a000000 {
+        return lmv_mk_inst(A64LeafOp.AndReg, is_64, rd, rn, rm, 0, 0)
+    }
+    // AND immediate byte/halfword masks (`& 0xff` / `& 0xffff`)
+    let top22 = w & 0xfffffc00
+    if top22 == 0x12001c00 || top22 == 0x92401c00 {
+        return lmv_mk_inst(A64LeafOp.AndMaskImm, is_64, rd, rn, 31, 0, 255)
+    }
+    if top22 == 0x12003c00 || top22 == 0x92403c00 {
+        return lmv_mk_inst(A64LeafOp.AndMaskImm, is_64, rd, rn, 31, 0, 65535)
+    }
+    // UXTB Wd, Wn (`UBFM Wd, Wn, #0, #7` = `0x53001c00`)
+    if top22 == 0x53001c00 {
+        return lmv_mk_inst(A64LeafOp.Uxtb, false, rd, rn, 31, 0, 0)
+    }
+    // UXTH Wd, Wn (`UBFM Wd, Wn, #0, #15` = `0x53003c00`)
+    if top22 == 0x53003c00 {
+        return lmv_mk_inst(A64LeafOp.Uxth, false, rd, rn, 31, 0, 0)
+    }
+    Err(f"leaf-mc: unsupported AArch64 instruction word 0x{lmv_hex_u32(w)}")
+}
+
+// =========================================================================
+// 3. AAPCS64 Symbolic SSA -> Standalone QF_BV SMT-LIB2 Encoder
+// =========================================================================
+
+pure fn lmv_bv_const(val Int, width Int) Text {
+    let hex_chars = if width == 64 { 16 } else { 8 }
+    let digits = "0123456789abcdef"
+    var out = Bytes.with_capacity(hex_chars + 2)
+    out.push(35u8)  // '#'
+    out.push(120u8) // 'x'
+    var sh = (hex_chars - 1) * 4
+    while sh >= 0 {
+        let nib = (val >> sh) & 15
+        out.push(digits.byte_at(nib).as!(UInt8))
+        sh -= 4
+    }
+    out.to_text()
+}
+
+pure fn lmv_read_reg(r Int, is_64 Bool, reg_def List[Bool], reg_ver List[Int]) Result[Text, Text] {
+    if r == 31 {
+        return Ok(if is_64 { "(_ bv0 64)" } else { "(_ bv0 32)" })
+    }
+    if r < 0 || r >= 31 || !reg_def[r] {
+        return Err(f"leaf-mc: read of uninitialized AAPCS64 register x{r}")
+    }
+    let name = f"r{r}_{reg_ver[r]}"
+    if is_64 {
+        Ok(name)
+    } else {
+        Ok(f"((_ extract 31 0) {name})")
+    }
+}
+
+pure fn lmv_cond_expr(cond Int, fv Int) Text {
+    let n = f"fN_{fv}"
+    let z = f"fZ_{fv}"
+    let c = f"fC_{fv}"
+    let v = f"fV_{fv}"
+    match cond {
+        0 => z                            // EQ
+        1 => f"(not {z})"                 // NE
+        2 => c                            // CS / HS
+        3 => f"(not {c})"                 // CC / LO
+        4 => n                            // MI
+        5 => f"(not {n})"                 // PL
+        6 => v                            // VS
+        7 => f"(not {v})"                 // VC
+        8 => f"(and {c} (not {z}))"       // HI
+        9 => f"(or (not {c}) {z})"        // LS
+        10 => f"(= {n} {v})"              // GE
+        11 => f"(distinct {n} {v})"       // LT
+        12 => f"(and (not {z}) (= {n} {v}))" // GT
+        13 => f"(or {z} (distinct {n} {v}))" // LE
+        _ => "true"                       // AL / NV
+    }
+}
+
+/// Decode `words` and encode exact ARMv8-A bitvector semantics under the AAPCS64 entry/exit ABI
+/// into a standalone `QF_BV` SMT-LIB2 refutation query against `contract`.
+pub pure fn build_leaf_a64_smt2(words List[Int], contract LeafContract) Result[Text, Text] {
+    if len(words) == 0 {
+        return Err("leaf-mc: empty instruction sequence")
+    }
+    if contract.arg_count < 0 || contract.arg_count > 8 {
+        return Err(f"leaf-mc: unsupported AAPCS64 argument count {contract.arg_count}")
+    }
+    var reg_def = List.filled(31, false)
+    var reg_ver = List.filled(31, 0)
+    var ai = 0
+    while ai < contract.arg_count {
+        reg_def[ai] = true
+        ai += 1
+    }
+    var flags_def = false
+    var flags_ver = 0
+
+    let tb = text.TextBuilder.new()
+    tb.push("(set-logic QF_BV)\n")
+    tb.push(contract.entry_decls)
+    tb.push("\n")
+
+    var saw_ret = false
+    var wi = 0
+    while wi < len(words) {
+        let inst = decode_a64_leaf_inst(words[wi])?
+        if saw_ret {
+            if inst.op != A64LeafOp.Nop {
+                return Err(f"leaf-mc: instruction 0x{lmv_hex_u32(words[wi])} follows RET")
+            }
+            wi += 1
+            continue
+        }
+        let w_bits = if inst.is_64 { 64 } else { 32 }
+        let msb = w_bits - 1
+        match inst.op {
+            A64LeafOp.Ret => {
+                saw_ret = true
+            }
+            A64LeafOp.Nop => {}
+            A64LeafOp.SubsReg | A64LeafOp.SubsImm => {
+                let lhs = lmv_read_reg(inst.rn, inst.is_64, reg_def, reg_ver)?
+                let rhs = if inst.op == A64LeafOp.SubsReg {
+                    lmv_read_reg(inst.rm, inst.is_64, reg_def, reg_ver)?
+                } else {
+                    lmv_bv_const(inst.imm, w_bits)
+                }
+                flags_ver += 1
+                flags_def = true
+                let fv = flags_ver
+                tb.push(f"(define-fun sub_res_{fv} () (_ BitVec {w_bits}) (bvsub {lhs} {rhs}))\n")
+                tb.push(f"(define-fun fN_{fv} () Bool (= ((_ extract {msb} {msb}) sub_res_{fv}) #b1))\n")
+                tb.push(f"(define-fun fZ_{fv} () Bool (= sub_res_{fv} (_ bv0 {w_bits})))\n")
+                tb.push(f"(define-fun fC_{fv} () Bool (bvuge {lhs} {rhs}))\n")
+                tb.push(
+                    f"(define-fun fV_{fv} () Bool (and (distinct ((_ extract {msb} {msb}) {lhs}) ((_ extract {msb} {msb}) {rhs})) (distinct ((_ extract {msb} {msb}) {lhs}) ((_ extract {msb} {msb}) sub_res_{fv}))))\n"
+                )
+                if inst.rd < 31 {
+                    reg_ver[inst.rd] = reg_ver[inst.rd] + 1
+                    reg_def[inst.rd] = true
+                    let dst_expr = if inst.is_64 {
+                        f"sub_res_{fv}"
+                    } else {
+                        f"((_ zero_extend 32) sub_res_{fv})"
+                    }
+                    tb.push(f"(define-fun r{inst.rd}_{reg_ver[inst.rd]} () (_ BitVec 64) {dst_expr})\n")
+                }
+            }
+            A64LeafOp.Csel | A64LeafOp.Csinc => {
+                if !flags_def {
+                    return Err(f"leaf-mc: conditional select at word {wi} reads undefined NZCV flags")
+                }
+                let lhs = lmv_read_reg(inst.rn, inst.is_64, reg_def, reg_ver)?
+                let rhs = lmv_read_reg(inst.rm, inst.is_64, reg_def, reg_ver)?
+                let c_expr = lmv_cond_expr(inst.cond, flags_ver)
+                let false_arm = if inst.op == A64LeafOp.Csinc {
+                    f"(bvadd {rhs} (_ bv1 {w_bits}))"
+                } else {
+                    rhs
+                }
+                let raw_val = f"(ite {c_expr} {lhs} {false_arm})"
+                if inst.rd < 31 {
+                    reg_ver[inst.rd] = reg_ver[inst.rd] + 1
+                    reg_def[inst.rd] = true
+                    let dst_expr = if inst.is_64 { raw_val } else { f"((_ zero_extend 32) {raw_val})" }
+                    tb.push(f"(define-fun r{inst.rd}_{reg_ver[inst.rd]} () (_ BitVec 64) {dst_expr})\n")
+                }
+            }
+            A64LeafOp.OrrReg
+                | A64LeafOp.AddReg
+                | A64LeafOp.SubReg
+                | A64LeafOp.AndReg => {
+                let lhs = lmv_read_reg(inst.rn, inst.is_64, reg_def, reg_ver)?
+                let rhs = lmv_read_reg(inst.rm, inst.is_64, reg_def, reg_ver)?
+                let bvop = match inst.op {
+                    A64LeafOp.OrrReg => "bvor"
+                    A64LeafOp.AddReg => "bvadd"
+                    A64LeafOp.SubReg => "bvsub"
+                    _ => "bvand"
+                }
+                let raw_val = f"({bvop} {lhs} {rhs})"
+                if inst.rd < 31 {
+                    reg_ver[inst.rd] = reg_ver[inst.rd] + 1
+                    reg_def[inst.rd] = true
+                    let dst_expr = if inst.is_64 { raw_val } else { f"((_ zero_extend 32) {raw_val})" }
+                    tb.push(f"(define-fun r{inst.rd}_{reg_ver[inst.rd]} () (_ BitVec 64) {dst_expr})\n")
+                }
+            }
+            A64LeafOp.AddImm | A64LeafOp.SubImm | A64LeafOp.AndMaskImm => {
+                let lhs = lmv_read_reg(inst.rn, inst.is_64, reg_def, reg_ver)?
+                let imm_s = lmv_bv_const(inst.imm, w_bits)
+                let bvop = match inst.op {
+                    A64LeafOp.AddImm => "bvadd"
+                    A64LeafOp.SubImm => "bvsub"
+                    _ => "bvand"
+                }
+                let raw_val = f"({bvop} {lhs} {imm_s})"
+                if inst.rd < 31 {
+                    reg_ver[inst.rd] = reg_ver[inst.rd] + 1
+                    reg_def[inst.rd] = true
+                    let dst_expr = if inst.is_64 { raw_val } else { f"((_ zero_extend 32) {raw_val})" }
+                    tb.push(f"(define-fun r{inst.rd}_{reg_ver[inst.rd]} () (_ BitVec 64) {dst_expr})\n")
+                }
+            }
+            A64LeafOp.MovzImm => {
+                let imm_s = lmv_bv_const(inst.imm, w_bits)
+                if inst.rd < 31 {
+                    reg_ver[inst.rd] = reg_ver[inst.rd] + 1
+                    reg_def[inst.rd] = true
+                    let dst_expr = if inst.is_64 { imm_s } else { f"((_ zero_extend 32) {imm_s})" }
+                    tb.push(f"(define-fun r{inst.rd}_{reg_ver[inst.rd]} () (_ BitVec 64) {dst_expr})\n")
+                }
+            }
+            A64LeafOp.Uxtb | A64LeafOp.Uxth => {
+                let src = lmv_read_reg(inst.rn, true, reg_def, reg_ver)?
+                let hi = if inst.op == A64LeafOp.Uxtb { 7 } else { 15 }
+                let ext = if inst.op == A64LeafOp.Uxtb { 56 } else { 48 }
+                if inst.rd < 31 {
+                    reg_ver[inst.rd] = reg_ver[inst.rd] + 1
+                    reg_def[inst.rd] = true
+                    tb.push(
+                        f"(define-fun r{inst.rd}_{reg_ver[inst.rd]} () (_ BitVec 64) ((_ zero_extend {ext}) ((_ extract {hi} 0) {src})))\n"
+                    )
+                }
+            }
+        }
+        wi += 1
+    }
+
+    if !saw_ret {
+        return Err("leaf-mc: decoded sequence missing RET")
+    }
+    if !reg_def[0] {
+        return Err("leaf-mc: AAPCS64 return register x0 is undefined at RET")
+    }
+    tb.push(f"(define-fun result () (_ BitVec 64) r0_{reg_ver[0]})\n")
+    tb.push(f"(assert (not {contract.postcond_expr}))\n")
+    tb.push("(check-sat)\n")
+    Ok(tb.finish())
+}
+
+// =========================================================================
+// 4. Z3 Invocation & Structured Witness Construction
+// =========================================================================
+
+pure fn lmv_first_line(s Text) Text {
+    let b = s.to_bytes()
+    var i = 0
+    while i < b.len() && (b[i].as(Int) == 32 || b[i].as(Int) == 9 || b[i].as(Int) == 10 || b[i].as(Int) == 13) {
+        i += 1
+    }
+    var j = i
+    while j < b.len() && b[j].as(Int) != 10 && b[j].as(Int) != 13 {
+        j += 1
+    }
+    if j > i { b[i..j].to_text() } else { "" }
+}
+
+pure fn lmv_build_get_value(vars List[Text]) Text {
+    if len(vars) == 0 { return "" }
+    let tb = text.TextBuilder.new()
+    tb.push("(get-value (")
+    var i = 0
+    while i < len(vars) {
+        if i > 0 { tb.push(" ") }
+        tb.push(vars[i])
+        i += 1
+    }
+    tb.push("))\n")
+    tb.finish()
+}
+
+/// Verify an AArch64 Mach-O `.o` byte buffer for `sym_name` against `contract` via Z3 `QF_BV`.
+/// Strictly fail-closed: returns `Verified` ONLY on Z3 `unsat` over decoded real object words.
+pub fn verify_leaf_macho_symbol(
+    obj_bytes Bytes,
+    sym_name Text,
+    contract LeafContract
+) LeafMcWitness {
+    let obj_sha = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(obj_bytes))
+    let sym = match extract_macho_arm64_symbol_words(obj_bytes, sym_name) {
+        Ok(s) => s
+        Err(msg) => {
+            return LeafMcWitness {
+                object_sha256 = obj_sha,
+                symbol = sym_name,
+                text_words_hex = [],
+                text_sha256 = "",
+                abi = "aapcs64",
+                endpoint = "object",
+                contract_name = contract.name,
+                verdict = LeafVerifyVerdict.Unsupported,
+                detail = msg,
+                smt2_query = "",
+            }
+        }
+    }
+    let smt = match build_leaf_a64_smt2(sym.words, contract) {
+        Ok(q) => q
+        Err(msg) => {
+            return LeafMcWitness {
+                object_sha256 = sym.object_sha256,
+                symbol = sym.symbol,
+                text_words_hex = sym.text_words_hex,
+                text_sha256 = sym.text_sha256,
+                abi = "aapcs64",
+                endpoint = "object",
+                contract_name = contract.name,
+                verdict = LeafVerifyVerdict.Unsupported,
+                detail = msg,
+                smt2_query = "",
+            }
+        }
+    }
+
+    let q_hash = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(smt.to_bytes()))
+    let short_h = if q_hash.len() >= 16 { q_hash.slice(0, 16) } else { q_hash }
+    let smt_path = f"/tmp/kova_leaf_mc_{short_h}.smt2"
+    match fs.write_bytes(smt_path, smt.to_bytes()) {
+        Ok(_) => {}
+        Err(e) => {
+            return LeafMcWitness {
+                object_sha256 = sym.object_sha256,
+                symbol = sym.symbol,
+                text_words_hex = sym.text_words_hex,
+                text_sha256 = sym.text_sha256,
+                abi = "aapcs64",
+                endpoint = "object",
+                contract_name = contract.name,
+                verdict = LeafVerifyVerdict.SolverError,
+                detail = f"failed to write temp SMT-LIB2 file `{smt_path}`: {e.message()}",
+                smt2_query = smt,
+            }
+        }
+    }
+
+    let z3_out = process.Process.spawn_capture("z3", [smt_path])
+    discard fs.remove_file(smt_path)
+    let first = lmv_first_line(z3_out.stdout)
+
+    if z3_out.exit_code == 0 && first == "unsat" {
+        return LeafMcWitness {
+            object_sha256 = sym.object_sha256,
+            symbol = sym.symbol,
+            text_words_hex = sym.text_words_hex,
+            text_sha256 = sym.text_sha256,
+            abi = "aapcs64",
+            endpoint = "object",
+            contract_name = contract.name,
+            verdict = LeafVerifyVerdict.Verified,
+            detail = "z3 QF_BV unsat (all AAPCS64 inputs satisfy contract)",
+            smt2_query = smt,
+        }
+    }
+    if z3_out.exit_code == 0 && first == "sat" {
+        // Re-run with `(get-value (...))` to attach concrete counterexample model!
+        let model_q = f"{smt}{lmv_build_get_value(contract.model_vars)}"
+        let model_path = f"/tmp/kova_leaf_mc_{short_h}_cex.smt2"
+        var cex = "sat"
+        match fs.write_bytes(model_path, model_q.to_bytes()) {
+            Ok(_) => {
+                let m_out = process.Process.spawn_capture("z3", [model_path])
+                discard fs.remove_file(model_path)
+                if m_out.stdout.len() > 0 {
+                    cex = m_out.stdout
+                }
+            }
+            Err(_) => {}
+        }
+        return LeafMcWitness {
+            object_sha256 = sym.object_sha256,
+            symbol = sym.symbol,
+            text_words_hex = sym.text_words_hex,
+            text_sha256 = sym.text_sha256,
+            abi = "aapcs64",
+            endpoint = "object",
+            contract_name = contract.name,
+            verdict = LeafVerifyVerdict.Mismatch,
+            detail = cex,
+            smt2_query = model_q,
+        }
+    }
+
+    LeafMcWitness {
+        object_sha256 = sym.object_sha256,
+        symbol = sym.symbol,
+        text_words_hex = sym.text_words_hex,
+        text_sha256 = sym.text_sha256,
+        abi = "aapcs64",
+        endpoint = "object",
+        contract_name = contract.name,
+        verdict = LeafVerifyVerdict.SolverError,
+        detail = f"z3 failed (exit={z3_out.exit_code}, stdout=`{z3_out.stdout}`, stderr=`{z3_out.stderr}`)",
+        smt2_query = smt,
+    }
+}
+
+pub fn verify_leaf_macho_file(
+    obj_path Text,
+    sym_name Text,
+    contract LeafContract
+) Result[LeafMcWitness, Text] {
+    let raw = match fs.read_bytes(obj_path) {
+        Ok(b) => b
+        Err(e) => { return Err(f"leaf-mc: failed to read `{obj_path}`: {e.message()}") }
+    }
+    Ok(verify_leaf_macho_symbol(raw, sym_name, contract))
+}
