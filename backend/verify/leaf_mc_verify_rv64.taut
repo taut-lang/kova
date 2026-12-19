@@ -1,0 +1,1342 @@
+// backend/verify/leaf_mc_verify_rv64.taut — Phase 4.3 Fail-Closed RV64 ELF64 Leaf Machine-Code Verifier
+//
+// Reads the ACTUAL emitted little-endian RISC-V 64-bit instruction stream (32-bit RV64I/M + 16-bit RVC)
+// for a named symbol directly from an ELF64 `EM_RISCV` relocatable object (`ET_REL`) OR linked
+// executable (`ET_EXEC`, such as Keel's real `micro` kernel ELF), verifies 0 relocations inside the
+// symbol span, decodes the strictly bounded acyclic pure-leaf RV64 subset (supporting either frameless
+// leaves or Kova's exact 16-byte balanced `sp/s0/ra` leaf frame, fail-closed on ANY body load/store,
+// call, backward branch, callee-saved write, CSR/atomic/ecall, or unknown opcode), encodes exact RV64
+// LP64 (`a0..a7` = `x10..x17` -> `a0` = `x10`) bitvector DAG semantics into standalone `QF_BV` SMT-LIB2,
+// invokes Z3, and returns a structured `LeafMcWitness` (`abi = "rv64-lp64"`, `endpoint = "object"`).
+
+import std.crypto
+import std.os.fs
+import std.os.process
+import std.text
+
+const LMV_ELF_MAGIC_LE       Int = 0x464c457f
+const LMV_ELFCLASS64         Int = 2
+const LMV_ELFDATA2LSB        Int = 1
+const LMV_ET_REL             Int = 1
+const LMV_ET_EXEC            Int = 2
+const LMV_EM_RISCV           Int = 243
+const LMV_SHT_PROGBITS       Int = 1
+const LMV_SHT_SYMTAB         Int = 2
+const LMV_SHT_RELA           Int = 4
+const LMV_SHT_REL            Int = 9
+const LMV_SHF_EXECINSTR      Int = 4
+const LMV_SHN_UNDEF          Int = 0
+const LMV_SHN_LORESERVE      Int = 0xff00
+
+const LMV_RV_RET32           Int = 0x00008067 // jalr x0, x1, 0
+const LMV_RV_NOP32           Int = 0x00000013 // addi x0, x0, 0
+const LMV_RV_RET16           Int = 0x8082     // c.jr x1
+const LMV_RV_NOP16           Int = 0x0001     // c.nop
+
+// Exact Kova RV64 standard 16-byte balanced leaf frame save/restore words:
+const LMV_RV_PROLOGUE_0      Int = 0xff010113 // addi sp, sp, -16
+const LMV_RV_PROLOGUE_1      Int = 0x00813023 // sd   s0, 0(sp)
+const LMV_RV_PROLOGUE_2      Int = 0x00113423 // sd   ra, 8(sp)
+const LMV_RV_PROLOGUE_3      Int = 0x00010413 // addi s0, sp, 0
+const LMV_RV_EPILOGUE_0      Int = 0x00013403 // ld   s0, 0(sp)
+const LMV_RV_EPILOGUE_1      Int = 0x00813083 // ld   ra, 8(sp)
+const LMV_RV_EPILOGUE_2      Int = 0x01010113 // addi sp, sp, 16
+
+// =========================================================================
+// 1. Additional Keel SharedRing & RV64 Leaf Contracts
+// =========================================================================
+
+pub pure fn leaf_contract_ring_slot_raw() LeafContract {
+    LeafContract {
+        name = "ring_slot_raw",
+        arg_count = 1,
+        entry_decls = "(declare-const pos (_ BitVec 64))\n(define-fun r0_0 () (_ BitVec 64) pos)",
+        postcond_expr = "(and (= result (bvand r0_0 (_ bv15 64))) (bvult result (_ bv16 64)))",
+        model_vars = ["pos", "result"],
+    }
+}
+
+pub pure fn leaf_contract_ring_next_pos() LeafContract {
+    LeafContract {
+        name = "ring_next_pos",
+        arg_count = 1,
+        entry_decls = "(declare-const pos (_ BitVec 64))\n(define-fun r0_0 () (_ BitVec 64) pos)",
+        postcond_expr = "(= result (ite (= r0_0 #x00000000ffffffff) (_ bv0 64) (bvadd r0_0 (_ bv1 64))))",
+        model_vars = ["pos", "result"],
+    }
+}
+
+pub pure fn leaf_contract_ring_count_raw() LeafContract {
+    let decls = "(declare-const head (_ BitVec 64))\n(declare-const tail (_ BitVec 64))\n(define-fun r0_0 () (_ BitVec 64) head)\n(define-fun r1_0 () (_ BitVec 64) tail)"
+    let spec = "(ite (or (bvugt r0_0 #x00000000ffffffff) (bvugt r1_0 #x00000000ffffffff)) (_ bv17 64) (let ((d (ite (bvuge r1_0 r0_0) (bvsub r1_0 r0_0) (bvadd (bvsub #x0000000100000000 r0_0) r1_0)))) (ite (bvule d (_ bv16 64)) d (_ bv17 64))))"
+    LeafContract {
+        name = "ring_count_raw",
+        arg_count = 2,
+        entry_decls = decls,
+        postcond_expr = f"(= result {spec})",
+        model_vars = ["head", "tail", "result"],
+    }
+}
+
+pub pure fn leaf_contract_from_name_all(name Text) Result[LeafContract, Text] {
+    match name {
+        "ring_slot_raw" => Ok(leaf_contract_ring_slot_raw())
+        "ring_next_pos" => Ok(leaf_contract_ring_next_pos())
+        "ring_count_raw" => Ok(leaf_contract_ring_count_raw())
+        _ => match LeafContract.from_name(name) {
+            Ok(c) => Ok(c)
+            Err(_) => Err(
+                f"unknown leaf contract `{name}` (supported: max_u8, min_u8, add_u64_wrap, add_u8_wrap, ring_slot_raw, ring_next_pos, ring_count_raw)"
+            )
+        }
+    }
+}
+
+// =========================================================================
+// 2. ELF64 Little-Endian (`EM_RISCV`, `ET_REL` | `ET_EXEC`) Symbol Extractor
+// =========================================================================
+
+pub record Rv64RawInst {
+    pub rel_off Int // byte offset from symbol start
+    pub width   Int // 2 (RVC) or 4 (RV64I/M)
+    pub bits    Int // raw 16-bit or 32-bit LE word
+}
+
+pub record Elf64Rv64LeafSymbol {
+    pub object_sha256  Text
+    pub symbol         Text
+    pub e_type         Int // 1 = ET_REL, 2 = ET_EXEC
+    pub text_file_off  Int
+    pub sym_rel_off    Int
+    pub sym_vaddr      Int
+    pub raw_insts      List[Rv64RawInst]
+    pub text_words_hex List[Text]
+    pub text_sha256    Text
+}
+
+pure fn lmv_hex_u16(w Int) Text {
+    let digits = "0123456789abcdef"
+    var out = Bytes.with_capacity(4)
+    var sh = 12
+    while sh >= 0 {
+        let nib = (w >> sh) & 15
+        out.push(digits.byte_at(nib).as!(UInt8))
+        sh -= 4
+    }
+    out.to_text()
+}
+
+pure fn lmv_rv_is_nop(inst Rv64RawInst) Bool {
+    (inst.width == 4 && inst.bits == LMV_RV_NOP32) || (inst.width == 2 && inst.bits == LMV_RV_NOP16)
+}
+
+pure fn lmv_rv_is_ret(inst Rv64RawInst) Bool {
+    (inst.width == 4 && inst.bits == LMV_RV_RET32) || (inst.width == 2 && inst.bits == LMV_RV_RET16)
+}
+
+record Elf64ShdrMini {
+    sh_type    Int
+    sh_flags   Int
+    sh_addr    Int
+    sh_offset  Int
+    sh_size    Int
+    sh_link    Int
+    sh_info    Int
+    sh_entsize Int
+}
+
+/// Extract the ACTUAL emitted little-endian RISC-V 64-bit instructions (32-bit + 16-bit RVC)
+/// for `sym_name` directly from an ELF64 `EM_RISCV` object (`ET_REL`) or linked executable (`ET_EXEC`).
+/// Fails closed on malformed ELF64, non-`EM_RISCV`, missing/undefined symbol, relocations inside
+/// the symbol span, or missing `ret`.
+pub pure fn extract_elf64_rv64_symbol_words(
+    raw Bytes,
+    sym_name Text
+) Result[Elf64Rv64LeafSymbol, Text] {
+    let n = raw.len()
+    if n < 64 {
+        return Err("leaf-mc-rv64: truncated ELF64 header")
+    }
+    let magic = raw.read_u32_le(0).as(Int)
+    if magic != LMV_ELF_MAGIC_LE {
+        return Err(f"leaf-mc-rv64: invalid ELF magic 0x{lmv_hex_u32(magic)} (expected 464c457f)")
+    }
+    let ei_class = raw[4].as(Int)
+    let ei_data = raw[5].as(Int)
+    if ei_class != LMV_ELFCLASS64 || ei_data != LMV_ELFDATA2LSB {
+        return Err(f"leaf-mc-rv64: expected ELF64 little-endian (class=2, data=1), got ({ei_class}, {ei_data})")
+    }
+    let e_type = raw.read_u16_le(16).as(Int)
+    if e_type != LMV_ET_REL && e_type != LMV_ET_EXEC {
+        return Err(f"leaf-mc-rv64: expected ET_REL (1) or ET_EXEC (2), got e_type={e_type}")
+    }
+    let e_machine = raw.read_u16_le(18).as(Int)
+    if e_machine != LMV_EM_RISCV {
+        return Err(f"leaf-mc-rv64: expected EM_RISCV (243), got e_machine={e_machine}")
+    }
+    let e_shoff = raw.read_u64_le(40).as(Int)
+    let e_shentsize = raw.read_u16_le(58).as(Int)
+    let e_shnum = raw.read_u16_le(60).as(Int)
+    if e_shnum <= 0 || e_shentsize < 64 || e_shoff < 64 || e_shoff + e_shnum * e_shentsize > n {
+        return Err("leaf-mc-rv64: ELF64 section header table missing or out of bounds")
+    }
+
+    var shdrs List[Elf64ShdrMini] = []
+    var si = 0
+    while si < e_shnum {
+        let sb = e_shoff + si * e_shentsize
+        shdrs.push(Elf64ShdrMini {
+                sh_type = raw.read_u32_le(sb + 4).as(Int),
+                sh_flags = raw.read_u64_le(sb + 8).as(Int),
+                sh_addr = raw.read_u64_le(sb + 16).as(Int),
+                sh_offset = raw.read_u64_le(sb + 24).as(Int),
+                sh_size = raw.read_u64_le(sb + 32).as(Int),
+                sh_link = raw.read_u32_le(sb + 40).as(Int),
+                sh_info = raw.read_u32_le(sb + 44).as(Int),
+                sh_entsize = raw.read_u64_le(sb + 56).as(Int),
+        })
+        si += 1
+    }
+
+    var found_sym = false
+    var sym_shndx = 0
+    var sym_val = 0
+    var sym_size = 0
+    var sec_sym_vals List[Int] = []
+
+    si = 0
+    while si < len(shdrs) {
+        let sec = shdrs[si]
+        if sec.sh_type == LMV_SHT_SYMTAB {
+            if sec.sh_entsize < 24 || sec.sh_offset < 0 || sec.sh_offset + sec.sh_size > n {
+                return Err("leaf-mc-rv64: malformed SHT_SYMTAB bounds")
+            }
+            if sec.sh_link <= 0 || sec.sh_link >= len(shdrs) {
+                return Err("leaf-mc-rv64: SHT_SYMTAB has invalid string table sh_link")
+            }
+            let str_sec = shdrs[sec.sh_link]
+            if str_sec.sh_offset < 0 || str_sec.sh_offset + str_sec.sh_size > n {
+                return Err("leaf-mc-rv64: SHT_STRTAB out of bounds")
+            }
+            let strtab = raw[str_sec.sh_offset..(str_sec.sh_offset + str_sec.sh_size)]
+            let count = sec.sh_size / sec.sh_entsize
+            var idx = 1
+            while idx < count {
+                let off = sec.sh_offset + idx * sec.sh_entsize
+                let st_name = raw.read_u32_le(off).as(Int)
+                let st_shndx = raw.read_u16_le(off + 6).as(Int)
+                let st_value = raw.read_u64_le(off + 8).as(Int)
+                let st_size = raw.read_u64_le(off + 16).as(Int)
+                if st_shndx != LMV_SHN_UNDEF && st_shndx < LMV_SHN_LORESERVE && st_shndx < len(shdrs)
+                    && st_name >= 0 && st_name < strtab.len()
+                {
+                    let sname = lmv_read_cstr(strtab, st_name)
+                    if !found_sym && lmv_sym_matches(sname, sym_name) {
+                        found_sym = true
+                        sym_shndx = st_shndx
+                        sym_val = st_value
+                        sym_size = st_size
+                    }
+                }
+                idx += 1
+            }
+        }
+        si += 1
+    }
+
+    if !found_sym {
+        return Err(f"leaf-mc-rv64: defined symbol `{sym_name}` not found in ELF64 SHT_SYMTAB")
+    }
+    let tsec = shdrs[sym_shndx]
+    if tsec.sh_type != LMV_SHT_PROGBITS || (tsec.sh_flags & LMV_SHF_EXECINSTR) == 0 {
+        return Err(f"leaf-mc-rv64: symbol `{sym_name}` section {sym_shndx} is not executable PROGBITS")
+    }
+    if tsec.sh_size <= 0 || tsec.sh_offset < 64 || tsec.sh_offset + tsec.sh_size > n {
+        return Err(f"leaf-mc-rv64: symbol `{sym_name}` section payload out of bounds")
+    }
+
+    let sym_rel = if e_type == LMV_ET_REL { sym_val } else { sym_val - tsec.sh_addr }
+    if sym_rel < 0 || sym_rel >= tsec.sh_size || (sym_rel & 1) != 0 {
+        return Err(f"leaf-mc-rv64: symbol `{sym_name}` offset {sym_rel} invalid in section (size={tsec.sh_size})")
+    }
+
+    // Determine end of symbol span: prefer exact ELF `st_size`, fallback to next symbol in same section.
+    var sym_end_rel = tsec.sh_size
+    if sym_size > 0 {
+        if sym_rel + sym_size > tsec.sh_size || (sym_size & 1) != 0 {
+            return Err(f"leaf-mc-rv64: symbol `{sym_name}` st_size={sym_size} out of section bounds")
+        }
+        sym_end_rel = sym_rel + sym_size
+    } else {
+        si = 0
+        while si < len(shdrs) {
+            let sec = shdrs[si]
+            if sec.sh_type == LMV_SHT_SYMTAB && sec.sh_entsize >= 24 {
+                let count = sec.sh_size / sec.sh_entsize
+                var idx = 1
+                while idx < count {
+                    let off = sec.sh_offset + idx * sec.sh_entsize
+                    let st_shndx = raw.read_u16_le(off + 6).as(Int)
+                    let st_value = raw.read_u64_le(off + 8).as(Int)
+                    if st_shndx == sym_shndx {
+                        let rel = if e_type == LMV_ET_REL { st_value } else { st_value - tsec.sh_addr }
+                        sec_sym_vals.push(rel)
+                    }
+                    idx += 1
+                }
+            }
+            si += 1
+        }
+        var vi = 0
+        while vi < len(sec_sym_vals) {
+            let rel = sec_sym_vals[vi]
+            if rel > sym_rel && rel < sym_end_rel {
+                sym_end_rel = rel
+            }
+            vi += 1
+        }
+    }
+
+    let span = sym_end_rel - sym_rel
+    if span <= 0 || (span & 1) != 0 {
+        return Err(f"leaf-mc-rv64: symbol `{sym_name}` byte span {span} not a positive even number")
+    }
+
+    // Fail-closed: pure leaf symbol MUST have zero relocations targeting its byte span!
+    si = 0
+    while si < len(shdrs) {
+        let rsec = shdrs[si]
+        if (rsec.sh_type == LMV_SHT_RELA || rsec.sh_type == LMV_SHT_REL) && rsec.sh_info == sym_shndx {
+            let min_es = if rsec.sh_type == LMV_SHT_RELA { 24 } else { 16 }
+            if rsec.sh_entsize < min_es || rsec.sh_offset < 0 || rsec.sh_offset + rsec.sh_size > n {
+                return Err("leaf-mc-rv64: malformed relocation section bounds")
+            }
+            let rcount = rsec.sh_size / rsec.sh_entsize
+            var ri = 0
+            while ri < rcount {
+                let roff = rsec.sh_offset + ri * rsec.sh_entsize
+                let r_offset = raw.read_u64_le(roff).as(Int)
+                let hit_rel = r_offset >= sym_rel && r_offset < sym_end_rel
+                let hit_vma = e_type == LMV_ET_EXEC && r_offset >= sym_val && r_offset < sym_val + span
+                if hit_rel || hit_vma {
+                    return Err(
+                        f"leaf-mc-rv64: unsupported relocation at offset 0x{lmv_hex_u32(r_offset)} inside leaf symbol `{sym_name}`"
+                    )
+                }
+                ri += 1
+            }
+        }
+        si += 1
+    }
+
+    // Decode raw 16-bit RVC / 32-bit RV64 instruction stream across `[sym_rel, sym_end_rel)`.
+    var all_insts List[Rv64RawInst] = []
+    var off = sym_rel
+    while off < sym_end_rel {
+        let h0 = raw.read_u16_le(tsec.sh_offset + off).as(Int)
+        if (h0 & 3) == 3 {
+            if off + 4 > sym_end_rel {
+                return Err(f"leaf-mc-rv64: truncated 32-bit instruction at +0x{lmv_hex_u32(off - sym_rel)} in `{sym_name}`")
+            }
+            let w = raw.read_u32_le(tsec.sh_offset + off).as(Int)
+            all_insts.push(Rv64RawInst { rel_off = off - sym_rel, width = 4, bits = w })
+            off += 4
+        } else {
+            all_insts.push(Rv64RawInst { rel_off = off - sym_rel, width = 2, bits = h0 })
+            off += 2
+        }
+    }
+
+    // Strip ONLY trailing NOP alignment padding after the final `ret`; reject any non-NOP trailing word!
+    var last_ret_idx = -1
+    var ii = 0
+    while ii < len(all_insts) {
+        if lmv_rv_is_ret(all_insts[ii]) {
+            last_ret_idx = ii
+        }
+        ii += 1
+    }
+    if last_ret_idx < 0 {
+        return Err(f"leaf-mc-rv64: symbol `{sym_name}` does not contain RV64 ret (`jalr x0, x1, 0` or `c.jr ra`)")
+    }
+    var ti = last_ret_idx + 1
+    while ti < len(all_insts) {
+        if !lmv_rv_is_nop(all_insts[ti]) {
+            let bad = all_insts[ti]
+            let hx = if bad.width == 4 { lmv_hex_u32(bad.bits) } else { lmv_hex_u16(bad.bits) }
+            return Err(
+                f"leaf-mc-rv64: non-NOP word 0x{hx} after final ret at +0x{lmv_hex_u32(bad.rel_off)} in `{sym_name}`"
+            )
+        }
+        ti += 1
+    }
+
+    var active List[Rv64RawInst] = []
+    var words_hex List[Text] = []
+    ii = 0
+    while ii <= last_ret_idx {
+        let cur = all_insts[ii]
+        active.push(cur)
+        words_hex.push(if cur.width == 4 { lmv_hex_u32(cur.bits) } else { lmv_hex_u16(cur.bits) })
+        ii += 1
+    }
+    let last_i = active[last_ret_idx]
+    let active_bytes = last_i.rel_off + last_i.width
+    let text_file_off = tsec.sh_offset + sym_rel
+    let text_slice = raw[text_file_off..(text_file_off + active_bytes)]
+    let obj_sha = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(raw))
+    let txt_sha = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(text_slice))
+
+    Ok(Elf64Rv64LeafSymbol {
+            object_sha256 = obj_sha,
+            symbol = sym_name,
+            e_type = e_type,
+            text_file_off = text_file_off,
+            sym_rel_off = sym_rel,
+            sym_vaddr = if e_type == LMV_ET_EXEC { sym_val } else { sym_rel },
+            raw_insts = active,
+            text_words_hex = words_hex,
+            text_sha256 = txt_sha,
+    })
+}
+
+// =========================================================================
+// 3. Fail-Closed RV64I/M + RVC Leaf Instruction Decoder
+// =========================================================================
+
+@derive(Eq)
+pub enum Rv64LeafOp {
+    Ret
+    Nop
+    Addi
+    Addiw
+    Slti
+    Sltiu
+    Xori
+    Ori
+    Andi
+    Slli
+    Srli
+    Srai
+    Slliw
+    Srliw
+    Sraiw
+    Add
+    Sub
+    Sll
+    Slt
+    Sltu
+    Xor
+    Srl
+    Sra
+    Or
+    And
+    Mul
+    Addw
+    Subw
+    Sllw
+    Srlw
+    Sraw
+    Mulw
+    Lui
+    Beq
+    Bne
+    Blt
+    Bge
+    Bltu
+    Bgeu
+    Jump
+}
+
+pub record Rv64LeafInst {
+    pub op  Rv64LeafOp
+    pub rd  Int
+    pub rs1 Int
+    pub rs2 Int
+    pub imm Int
+}
+
+pure fn lmv_rv_sext(val Int, bits Int) Int {
+    let sign = 1 << (bits - 1)
+    let mask = (1 << bits) - 1
+    let v = val & mask
+    if (v & sign) != 0 { v - (1 << bits) } else { v }
+}
+
+pure fn lmv_rv_is_writable_body_reg(rd Int) Bool {
+    // Allow x0 (zero sink), t0..t2 (x5..x7), a0..a7 (x10..x17), t3..t6 (x28..x31).
+    // Strictly reject ra(x1), sp(x2), gp(x3), tp(x4), s0..s1(x8..x9), s2..s11(x18..x27)!
+    rd == 0 || (rd >= 5 && rd <= 7) || (rd >= 10 && rd <= 17) || (rd >= 28 && rd <= 31)
+}
+
+pure fn lmv_rv_mk(op Rv64LeafOp, rd Int, rs1 Int, rs2 Int, imm Int) Result[Rv64LeafInst, Text] {
+    let writes_rd = op != Rv64LeafOp.Ret && op != Rv64LeafOp.Nop
+        && op != Rv64LeafOp.Beq && op != Rv64LeafOp.Bne
+        && op != Rv64LeafOp.Blt && op != Rv64LeafOp.Bge
+        && op != Rv64LeafOp.Bltu && op != Rv64LeafOp.Bgeu
+        && op != Rv64LeafOp.Jump
+    if writes_rd && !lmv_rv_is_writable_body_reg(rd) {
+        return Err(f"leaf-mc-rv64: instruction writes forbidden/callee-saved register x{rd}")
+    }
+    Ok(Rv64LeafInst { op = op, rd = rd, rs1 = rs1, rs2 = rs2, imm = imm })
+}
+
+/// Strictly fail-closed decoder for 32-bit RV64I/M and 16-bit RVC pure leaf instructions.
+/// Rejects EVERY load/store, call (`jal rd!=0`, `jalr` except `ret`), atomic/CSR/system op,
+/// callee-saved/SP write, backward branch/jump, or unrecognized encoding!
+pub pure fn decode_rv64_leaf_inst(raw Rv64RawInst) Result[Rv64LeafInst, Text] {
+    if raw.width == 2 {
+        return decode_rvc_leaf_inst(raw.bits)
+    }
+    let w = raw.bits
+    if w == LMV_RV_RET32 {
+        return lmv_rv_mk(Rv64LeafOp.Ret, 0, 1, 0, 0)
+    }
+    if w == LMV_RV_NOP32 {
+        return lmv_rv_mk(Rv64LeafOp.Nop, 0, 0, 0, 0)
+    }
+    let opcode = w & 0x7f
+    let rd = (w >> 7) & 0x1f
+    let funct3 = (w >> 12) & 0x7
+    let rs1 = (w >> 15) & 0x1f
+    let rs2 = (w >> 20) & 0x1f
+    let funct7 = (w >> 25) & 0x7f
+    let imm_i = lmv_rv_sext((w >> 20) & 0xfff, 12)
+
+    // OP-IMM (`0x13`): addi, slti, sltiu, xori, ori, andi, slli, srli, srai
+    if opcode == 0x13 {
+        if funct3 == 0 { return lmv_rv_mk(Rv64LeafOp.Addi, rd, rs1, 0, imm_i) }
+        if funct3 == 2 { return lmv_rv_mk(Rv64LeafOp.Slti, rd, rs1, 0, imm_i) }
+        if funct3 == 3 { return lmv_rv_mk(Rv64LeafOp.Sltiu, rd, rs1, 0, imm_i) }
+        if funct3 == 4 { return lmv_rv_mk(Rv64LeafOp.Xori, rd, rs1, 0, imm_i) }
+        if funct3 == 6 { return lmv_rv_mk(Rv64LeafOp.Ori, rd, rs1, 0, imm_i) }
+        if funct3 == 7 { return lmv_rv_mk(Rv64LeafOp.Andi, rd, rs1, 0, imm_i) }
+        let sh6 = (w >> 20) & 0x3f
+        let top6 = (w >> 26) & 0x3f
+        if funct3 == 1 && top6 == 0 {
+            return lmv_rv_mk(Rv64LeafOp.Slli, rd, rs1, 0, sh6)
+        }
+        if funct3 == 5 && top6 == 0 {
+            return lmv_rv_mk(Rv64LeafOp.Srli, rd, rs1, 0, sh6)
+        }
+        if funct3 == 5 && top6 == 0x10 {
+            return lmv_rv_mk(Rv64LeafOp.Srai, rd, rs1, 0, sh6)
+        }
+        return Err(f"leaf-mc-rv64: unsupported OP-IMM word 0x{lmv_hex_u32(w)}")
+    }
+
+    // OP-IMM-32 (`0x1b`): addiw, slliw, srliw, sraiw
+    if opcode == 0x1b {
+        if funct3 == 0 { return lmv_rv_mk(Rv64LeafOp.Addiw, rd, rs1, 0, imm_i) }
+        let sh5 = (w >> 20) & 0x1f
+        if funct3 == 1 && funct7 == 0 {
+            return lmv_rv_mk(Rv64LeafOp.Slliw, rd, rs1, 0, sh5)
+        }
+        if funct3 == 5 && funct7 == 0 {
+            return lmv_rv_mk(Rv64LeafOp.Srliw, rd, rs1, 0, sh5)
+        }
+        if funct3 == 5 && funct7 == 0x20 {
+            return lmv_rv_mk(Rv64LeafOp.Sraiw, rd, rs1, 0, sh5)
+        }
+        return Err(f"leaf-mc-rv64: unsupported OP-IMM-32 word 0x{lmv_hex_u32(w)}")
+    }
+
+    // OP (`0x33`): RV64I ALU + RV64M `mul`
+    if opcode == 0x33 {
+        if funct7 == 0x00 {
+            if funct3 == 0 { return lmv_rv_mk(Rv64LeafOp.Add, rd, rs1, rs2, 0) }
+            if funct3 == 1 { return lmv_rv_mk(Rv64LeafOp.Sll, rd, rs1, rs2, 0) }
+            if funct3 == 2 { return lmv_rv_mk(Rv64LeafOp.Slt, rd, rs1, rs2, 0) }
+            if funct3 == 3 { return lmv_rv_mk(Rv64LeafOp.Sltu, rd, rs1, rs2, 0) }
+            if funct3 == 4 { return lmv_rv_mk(Rv64LeafOp.Xor, rd, rs1, rs2, 0) }
+            if funct3 == 5 { return lmv_rv_mk(Rv64LeafOp.Srl, rd, rs1, rs2, 0) }
+            if funct3 == 6 { return lmv_rv_mk(Rv64LeafOp.Or, rd, rs1, rs2, 0) }
+            if funct3 == 7 { return lmv_rv_mk(Rv64LeafOp.And, rd, rs1, rs2, 0) }
+        }
+        if funct7 == 0x20 {
+            if funct3 == 0 { return lmv_rv_mk(Rv64LeafOp.Sub, rd, rs1, rs2, 0) }
+            if funct3 == 5 { return lmv_rv_mk(Rv64LeafOp.Sra, rd, rs1, rs2, 0) }
+        }
+        if funct7 == 0x01 && funct3 == 0 {
+            return lmv_rv_mk(Rv64LeafOp.Mul, rd, rs1, rs2, 0)
+        }
+        return Err(f"leaf-mc-rv64: unsupported OP word 0x{lmv_hex_u32(w)}")
+    }
+
+    // OP-32 (`0x3b`): addw, subw, sllw, srlw, sraw, mulw
+    if opcode == 0x3b {
+        if funct7 == 0x00 {
+            if funct3 == 0 { return lmv_rv_mk(Rv64LeafOp.Addw, rd, rs1, rs2, 0) }
+            if funct3 == 1 { return lmv_rv_mk(Rv64LeafOp.Sllw, rd, rs1, rs2, 0) }
+            if funct3 == 5 { return lmv_rv_mk(Rv64LeafOp.Srlw, rd, rs1, rs2, 0) }
+        }
+        if funct7 == 0x20 {
+            if funct3 == 0 { return lmv_rv_mk(Rv64LeafOp.Subw, rd, rs1, rs2, 0) }
+            if funct3 == 5 { return lmv_rv_mk(Rv64LeafOp.Sraw, rd, rs1, rs2, 0) }
+        }
+        if funct7 == 0x01 && funct3 == 0 {
+            return lmv_rv_mk(Rv64LeafOp.Mulw, rd, rs1, rs2, 0)
+        }
+        return Err(f"leaf-mc-rv64: unsupported OP-32 word 0x{lmv_hex_u32(w)}")
+    }
+
+    // LUI (`0x37`): `rd = sext(imm20) << 12`
+    if opcode == 0x37 {
+        let imm_u = lmv_rv_sext((w >> 12) & 0xfffff, 20) << 12
+        return lmv_rv_mk(Rv64LeafOp.Lui, rd, 0, 0, imm_u)
+    }
+
+    // BRANCH (`0x63`): strictly forward local intra-function branches
+    if opcode == 0x63 {
+        let b12 = (w >> 31) & 1
+        let b10_5 = (w >> 25) & 0x3f
+        let b4_1 = (w >> 8) & 0xf
+        let b11 = (w >> 7) & 1
+        let imm_b = lmv_rv_sext((b12 << 12) | (b11 << 11) | (b10_5 << 5) | (b4_1 << 1), 13)
+        if imm_b <= 0 {
+            return Err(f"leaf-mc-rv64: non-forward branch offset {imm_b} in word 0x{lmv_hex_u32(w)}")
+        }
+        if funct3 == 0 { return lmv_rv_mk(Rv64LeafOp.Beq, 0, rs1, rs2, imm_b) }
+        if funct3 == 1 { return lmv_rv_mk(Rv64LeafOp.Bne, 0, rs1, rs2, imm_b) }
+        if funct3 == 4 { return lmv_rv_mk(Rv64LeafOp.Blt, 0, rs1, rs2, imm_b) }
+        if funct3 == 5 { return lmv_rv_mk(Rv64LeafOp.Bge, 0, rs1, rs2, imm_b) }
+        if funct3 == 6 { return lmv_rv_mk(Rv64LeafOp.Bltu, 0, rs1, rs2, imm_b) }
+        if funct3 == 7 { return lmv_rv_mk(Rv64LeafOp.Bgeu, 0, rs1, rs2, imm_b) }
+        return Err(f"leaf-mc-rv64: unsupported BRANCH funct3={funct3} in 0x{lmv_hex_u32(w)}")
+    }
+
+    // JAL (`0x6f`): ONLY unconditional forward local jump (`rd == 0`, `imm_j > 0`); reject all calls (`rd != 0`)!
+    if opcode == 0x6f {
+        if rd != 0 {
+            return Err(f"leaf-mc-rv64: forbidden call/link JAL rd=x{rd} in word 0x{lmv_hex_u32(w)}")
+        }
+        let j20 = (w >> 31) & 1
+        let j10_1 = (w >> 21) & 0x3ff
+        let j11 = (w >> 20) & 1
+        let j19_12 = (w >> 12) & 0xff
+        let imm_j = lmv_rv_sext((j20 << 20) | (j19_12 << 12) | (j11 << 11) | (j10_1 << 1), 21)
+        if imm_j <= 0 {
+            return Err(f"leaf-mc-rv64: non-forward jump offset {imm_j} in word 0x{lmv_hex_u32(w)}")
+        }
+        return lmv_rv_mk(Rv64LeafOp.Jump, 0, 0, 0, imm_j)
+    }
+
+    Err(f"leaf-mc-rv64: unsupported RV64 instruction word 0x{lmv_hex_u32(w)}")
+}
+
+pure fn decode_rvc_leaf_inst(h Int) Result[Rv64LeafInst, Text] {
+    if h == LMV_RV_RET16 {
+        return lmv_rv_mk(Rv64LeafOp.Ret, 0, 1, 0, 0)
+    }
+    if h == LMV_RV_NOP16 {
+        return lmv_rv_mk(Rv64LeafOp.Nop, 0, 0, 0, 0)
+    }
+    let quad = h & 3
+    let funct3 = (h >> 13) & 7
+
+    // Quadrant 01: c.addi, c.addiw, c.li, c.lui, c.srli/srai/andi/sub/xor/or/and/subw/addw, c.j, c.beqz, c.bnez
+    if quad == 1 {
+        let rd = (h >> 7) & 0x1f
+        let ci_imm = lmv_rv_sext((((h >> 12) & 1) << 5) | ((h >> 2) & 0x1f), 6)
+        if funct3 == 0 && rd != 0 {
+            return lmv_rv_mk(Rv64LeafOp.Addi, rd, rd, 0, ci_imm)
+        }
+        if funct3 == 1 && rd != 0 {
+            return lmv_rv_mk(Rv64LeafOp.Addiw, rd, rd, 0, ci_imm)
+        }
+        if funct3 == 2 && rd != 0 {
+            return lmv_rv_mk(Rv64LeafOp.Addi, rd, 0, 0, ci_imm)
+        }
+        if funct3 == 3 && rd != 0 && rd != 2 && ci_imm != 0 {
+            return lmv_rv_mk(Rv64LeafOp.Lui, rd, 0, 0, ci_imm << 12)
+        }
+        if funct3 == 4 {
+            let subop = (h >> 10) & 3
+            let rdp = 8 + ((h >> 7) & 7)
+            let sh6 = (((h >> 12) & 1) << 5) | ((h >> 2) & 0x1f)
+            if subop == 0 { return lmv_rv_mk(Rv64LeafOp.Srli, rdp, rdp, 0, sh6) }
+            if subop == 1 { return lmv_rv_mk(Rv64LeafOp.Srai, rdp, rdp, 0, sh6) }
+            if subop == 2 { return lmv_rv_mk(Rv64LeafOp.Andi, rdp, rdp, 0, ci_imm) }
+            let bit12 = (h >> 12) & 1
+            let sub2 = (h >> 5) & 3
+            let rs2p = 8 + ((h >> 2) & 7)
+            if bit12 == 0 {
+                if sub2 == 0 { return lmv_rv_mk(Rv64LeafOp.Sub, rdp, rdp, rs2p, 0) }
+                if sub2 == 1 { return lmv_rv_mk(Rv64LeafOp.Xor, rdp, rdp, rs2p, 0) }
+                if sub2 == 2 { return lmv_rv_mk(Rv64LeafOp.Or, rdp, rdp, rs2p, 0) }
+                return lmv_rv_mk(Rv64LeafOp.And, rdp, rdp, rs2p, 0)
+            }
+            if sub2 == 0 { return lmv_rv_mk(Rv64LeafOp.Subw, rdp, rdp, rs2p, 0) }
+            if sub2 == 1 { return lmv_rv_mk(Rv64LeafOp.Addw, rdp, rdp, rs2p, 0) }
+            return Err(f"leaf-mc-rv64: unsupported RVC ALU word 0x{lmv_hex_u16(h)}")
+        }
+        if funct3 == 5 {
+            let j11 = (h >> 12) & 1
+            let j4 = (h >> 11) & 1
+            let j9_8 = (h >> 9) & 3
+            let j10 = (h >> 8) & 1
+            let j6 = (h >> 7) & 1
+            let j7 = (h >> 6) & 1
+            let j3_1 = (h >> 3) & 7
+            let j5 = (h >> 2) & 1
+            let imm_cj = lmv_rv_sext(
+                (j11 << 11) | (j10 << 10) | (j9_8 << 8) | (j7 << 7) | (j6 << 6) | (j5 << 5) | (j4 << 4) | (j3_1 << 1),
+                12
+            )
+            if imm_cj <= 0 {
+                return Err(f"leaf-mc-rv64: non-forward c.j offset {imm_cj} in 0x{lmv_hex_u16(h)}")
+            }
+            return lmv_rv_mk(Rv64LeafOp.Jump, 0, 0, 0, imm_cj)
+        }
+        if funct3 == 6 || funct3 == 7 {
+            let rs1p = 8 + ((h >> 7) & 7)
+            let b8 = (h >> 12) & 1
+            let b4_3 = (h >> 10) & 3
+            let b7_6 = (h >> 5) & 3
+            let b2_1 = (h >> 3) & 3
+            let b5 = (h >> 2) & 1
+            let imm_cb = lmv_rv_sext((b8 << 8) | (b7_6 << 6) | (b5 << 5) | (b4_3 << 3) | (b2_1 << 1), 9)
+            if imm_cb <= 0 {
+                return Err(f"leaf-mc-rv64: non-forward c.beqz/c.bnez offset {imm_cb} in 0x{lmv_hex_u16(h)}")
+            }
+            let bop = if funct3 == 6 { Rv64LeafOp.Beq } else { Rv64LeafOp.Bne }
+            return lmv_rv_mk(bop, 0, rs1p, 0, imm_cb)
+        }
+        return Err(f"leaf-mc-rv64: unsupported RVC Q1 word 0x{lmv_hex_u16(h)}")
+    }
+
+    // Quadrant 10: c.slli, c.mv, c.add (c.jr ra handled above; c.ebreak/c.jalr/c.ldsp/c.sdsp rejected!)
+    if quad == 2 {
+        let rd = (h >> 7) & 0x1f
+        let rs2 = (h >> 2) & 0x1f
+        let bit12 = (h >> 12) & 1
+        if funct3 == 0 && rd != 0 {
+            let sh6 = (bit12 << 5) | rs2
+            return lmv_rv_mk(Rv64LeafOp.Slli, rd, rd, 0, sh6)
+        }
+        if funct3 == 4 {
+            if bit12 == 0 && rd != 0 && rs2 != 0 {
+                return lmv_rv_mk(Rv64LeafOp.Addi, rd, rs2, 0, 0)
+            }
+            if bit12 == 1 && rd != 0 && rs2 != 0 {
+                return lmv_rv_mk(Rv64LeafOp.Add, rd, rd, rs2, 0)
+            }
+        }
+        return Err(f"leaf-mc-rv64: unsupported RVC Q2 word 0x{lmv_hex_u16(h)}")
+    }
+
+    Err(f"leaf-mc-rv64: unsupported RVC Q0/illegal word 0x{lmv_hex_u16(h)}")
+}
+
+// =========================================================================
+// 4. LP64 Forward-DAG Symbolic SSA/ITE -> Standalone QF_BV SMT-LIB2 Encoder
+// =========================================================================
+
+record Rv64EdgeState {
+    cond    Text
+    reg_def List[Bool]
+    reg_sym List[Text]
+}
+
+record Rv64DecodedStep {
+    rel_off    Int
+    inst       Rv64LeafInst
+    target_idx Int // >= 0 for branches/jumps, -1 otherwise
+}
+
+pure fn lmv_rv_matches_prologue(raws List[Rv64RawInst]) Bool {
+    len(raws) >= 8
+        && raws[0].width == 4 && raws[0].bits == LMV_RV_PROLOGUE_0
+        && raws[1].width == 4 && raws[1].bits == LMV_RV_PROLOGUE_1
+        && raws[2].width == 4 && raws[2].bits == LMV_RV_PROLOGUE_2
+        && raws[3].width == 4 && raws[3].bits == LMV_RV_PROLOGUE_3
+}
+
+pure fn lmv_rv_matches_epilogue_at(raws List[Rv64RawInst], idx Int) Bool {
+    idx + 3 < len(raws)
+        && raws[idx].width == 4 && raws[idx].bits == LMV_RV_EPILOGUE_0
+        && raws[idx + 1].width == 4 && raws[idx + 1].bits == LMV_RV_EPILOGUE_1
+        && raws[idx + 2].width == 4 && raws[idx + 2].bits == LMV_RV_EPILOGUE_2
+        && lmv_rv_is_ret(raws[idx + 3])
+}
+
+pure fn lmv_rv_find_step_by_off(steps List[Rv64DecodedStep], off Int) Int {
+    var i = 0
+    while i < len(steps) {
+        if steps[i].rel_off == off {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+pure fn lmv_rv_is_branch(op Rv64LeafOp) Bool {
+    op == Rv64LeafOp.Beq || op == Rv64LeafOp.Bne
+        || op == Rv64LeafOp.Blt || op == Rv64LeafOp.Bge
+        || op == Rv64LeafOp.Bltu || op == Rv64LeafOp.Bgeu
+}
+
+pure fn lmv_rv_read_reg(r Int, reg_def List[Bool], reg_sym List[Text]) Result[Text, Text] {
+    if r == 0 {
+        return Ok("(_ bv0 64)")
+    }
+    if r < 0 || r >= 32 || !reg_def[r] {
+        return Err(f"leaf-mc-rv64: read of uninitialized LP64 register x{r}")
+    }
+    Ok(reg_sym[r])
+}
+
+pure fn lmv_rv_clone_bools(src List[Bool]) List[Bool] {
+    var out List[Bool] = []
+    var i = 0
+    while i < len(src) {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+pure fn lmv_rv_clone_texts(src List[Text]) List[Text] {
+    var out List[Text] = []
+    var i = 0
+    while i < len(src) {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+/// Decode `raw_insts` (validating either frameless leaf OR exact 16-byte balanced RV64 leaf frame
+/// + strictly forward acyclic branches) and encode exact RV64 LP64 bitvector semantics into a
+/// standalone `QF_BV` SMT-LIB2 refutation query against `contract`.
+pub pure fn build_leaf_rv64_smt2(
+    raw_insts List[Rv64RawInst],
+    contract LeafContract
+) Result[Text, Text] {
+    if len(raw_insts) == 0 {
+        return Err("leaf-mc-rv64: empty instruction sequence")
+    }
+    if contract.arg_count < 0 || contract.arg_count > 8 {
+        return Err(f"leaf-mc-rv64: unsupported LP64 argument count {contract.arg_count}")
+    }
+
+    let has_std_frame = lmv_rv_matches_prologue(raw_insts)
+    var steps List[Rv64DecodedStep] = []
+    var ri = if has_std_frame { 4 } else { 0 }
+    while ri < len(raw_insts) {
+        if has_std_frame && lmv_rv_matches_epilogue_at(raw_insts, ri) {
+            steps.push(Rv64DecodedStep {
+                    rel_off = raw_insts[ri].rel_off,
+                    inst = Rv64LeafInst { op = Rv64LeafOp.Ret, rd = 0, rs1 = 1, rs2 = 0, imm = 0 },
+                    target_idx = -1,
+            })
+            ri += 4
+            continue
+        }
+        let dec = decode_rv64_leaf_inst(raw_insts[ri])?
+        if has_std_frame && dec.op == Rv64LeafOp.Ret {
+            return Err(
+                f"leaf-mc-rv64: unbalanced return without matching 16B epilogue at +0x{lmv_hex_u32(raw_insts[ri].rel_off)}"
+            )
+        }
+        steps.push(Rv64DecodedStep { rel_off = raw_insts[ri].rel_off, inst = dec, target_idx = -1 })
+        ri += 1
+    }
+
+    if len(steps) == 0 {
+        return Err("leaf-mc-rv64: empty decoded body")
+    }
+
+    // Resolve and strictly validate all branch/jump targets (must be strictly forward exact step boundaries!)
+    var si = 0
+    while si < len(steps) {
+        let st = steps[si]
+        if lmv_rv_is_branch(st.inst.op) || st.inst.op == Rv64LeafOp.Jump {
+            let tgt_off = st.rel_off + st.inst.imm
+            let tgt_idx = lmv_rv_find_step_by_off(steps, tgt_off)
+            if tgt_idx <= si {
+                return Err(
+                    f"leaf-mc-rv64: branch/jump at +0x{lmv_hex_u32(st.rel_off)} targets invalid/non-forward offset +0x{lmv_hex_u32(tgt_off)}"
+                )
+            }
+            steps[si] = Rv64DecodedStep { rel_off = st.rel_off, inst = st.inst, target_idx = tgt_idx }
+        }
+        si += 1
+    }
+
+    let nsteps = len(steps)
+    var in_edges List[List[Rv64EdgeState]] = []
+    si = 0
+    while si < nsteps {
+        in_edges.push([])
+        si += 1
+    }
+
+    // LP64 entry register bindings: `a0..a7` (`x10..x17`) <- `r0_0 .. r{arg_count-1}_0`; `x0` = 0.
+    var init_def = List.filled(32, false)
+    var init_sym = List.filled(32, "(_ bv0 64)")
+    init_def[0] = true
+    var ai = 0
+    while ai < contract.arg_count {
+        init_def[10 + ai] = true
+        init_sym[10 + ai] = f"r{ai}_0"
+        ai += 1
+    }
+    var entry_list = in_edges[0]
+    entry_list.push(Rv64EdgeState { cond = "true", reg_def = init_def, reg_sym = init_sym })
+    in_edges[0] = entry_list
+
+    let tb = text.TextBuilder.new()
+    tb.push("(set-logic QF_BV)\n")
+    tb.push(contract.entry_decls)
+    tb.push("\n")
+
+    var ret_conds List[Text] = []
+    var ret_vals List[Text] = []
+    var ssa_id = 0
+
+    si = 0
+    while si < nsteps {
+        let edges = in_edges[si]
+        if len(edges) == 0 {
+            si += 1
+            continue
+        }
+
+        // Merge incoming DAG edges into a single symbolic state `(reach_cond, cur_def, cur_sym)`.
+        var reach_cond = edges[0].cond
+        var cur_def = lmv_rv_clone_bools(edges[0].reg_def)
+        var cur_sym = lmv_rv_clone_texts(edges[0].reg_sym)
+        if len(edges) > 1 {
+            let rtb = text.TextBuilder.new()
+            rtb.push("(or")
+            var ei = 0
+            while ei < len(edges) {
+                rtb.push(" ")
+                rtb.push(edges[ei].cond)
+                ei += 1
+            }
+            rtb.push(")")
+            let rname = f"reach_{si}"
+            tb.push(f"(define-fun {rname} () Bool {rtb.finish()})\n")
+            reach_cond = rname
+
+            var reg = 1
+            while reg < 32 {
+                var all_def = true
+                var all_same = true
+                let first_s = edges[0].reg_sym[reg]
+                ei = 0
+                while ei < len(edges) {
+                    if !edges[ei].reg_def[reg] {
+                        all_def = false
+                    }
+                    if edges[ei].reg_sym[reg] != first_s {
+                        all_same = false
+                    }
+                    ei += 1
+                }
+                cur_def[reg] = all_def
+                if all_def && !all_same {
+                    // Right-fold `ite` over mutually exclusive incoming edge conditions
+                    var acc = edges[len(edges) - 1].reg_sym[reg]
+                    var ki = len(edges) - 2
+                    while ki >= 0 {
+                        acc = f"(ite {edges[ki].cond} {edges[ki].reg_sym[reg]} {acc})"
+                        ki -= 1
+                    }
+                    let mname = f"m_{si}_x{reg}"
+                    tb.push(f"(define-fun {mname} () (_ BitVec 64) {acc})\n")
+                    cur_sym[reg] = mname
+                }
+                reg += 1
+            }
+        }
+
+        let st = steps[si]
+        let inst = st.inst
+        match inst.op {
+            Rv64LeafOp.Ret => {
+                if !cur_def[10] {
+                    return Err("leaf-mc-rv64: LP64 return register a0 (x10) is undefined at ret")
+                }
+                ret_conds.push(reach_cond)
+                ret_vals.push(cur_sym[10])
+            }
+            Rv64LeafOp.Nop => {
+                if si + 1 >= nsteps {
+                    return Err("leaf-mc-rv64: control flow falls off end of symbol after nop")
+                }
+                var nxt = in_edges[si + 1]
+                nxt.push(Rv64EdgeState { cond = reach_cond, reg_def = cur_def, reg_sym = cur_sym })
+                in_edges[si + 1] = nxt
+            }
+            Rv64LeafOp.Jump => {
+                var tgt = in_edges[st.target_idx]
+                tgt.push(Rv64EdgeState { cond = reach_cond, reg_def = cur_def, reg_sym = cur_sym })
+                in_edges[st.target_idx] = tgt
+            }
+            Rv64LeafOp.Beq
+                | Rv64LeafOp.Bne
+                | Rv64LeafOp.Blt
+                | Rv64LeafOp.Bge
+                | Rv64LeafOp.Bltu
+                | Rv64LeafOp.Bgeu => {
+                if si + 1 >= nsteps {
+                    return Err("leaf-mc-rv64: branch fall-through exceeds symbol bounds")
+                }
+                let lhs = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                let rhs = lmv_rv_read_reg(inst.rs2, cur_def, cur_sym)?
+                let bpred = match inst.op {
+                    Rv64LeafOp.Beq => f"(= {lhs} {rhs})"
+                    Rv64LeafOp.Bne => f"(distinct {lhs} {rhs})"
+                    Rv64LeafOp.Blt => f"(bvslt {lhs} {rhs})"
+                    Rv64LeafOp.Bge => f"(bvsge {lhs} {rhs})"
+                    Rv64LeafOp.Bltu => f"(bvult {lhs} {rhs})"
+                    _ => f"(bvuge {lhs} {rhs})"
+                }
+                let bc = f"br_{si}"
+                let tk = f"br_t_{si}"
+                let nt = f"br_f_{si}"
+                tb.push(f"(define-fun {bc} () Bool {bpred})\n")
+                tb.push(f"(define-fun {tk} () Bool (and {reach_cond} {bc}))\n")
+                tb.push(f"(define-fun {nt} () Bool (and {reach_cond} (not {bc})))\n")
+
+                var tgt = in_edges[st.target_idx]
+                tgt.push(Rv64EdgeState {
+                        cond = tk,
+                        reg_def = lmv_rv_clone_bools(cur_def),
+                        reg_sym = lmv_rv_clone_texts(cur_sym),
+                })
+                in_edges[st.target_idx] = tgt
+
+                var nxt = in_edges[si + 1]
+                nxt.push(Rv64EdgeState { cond = nt, reg_def = cur_def, reg_sym = cur_sym })
+                in_edges[si + 1] = nxt
+            }
+            _ => {
+                if si + 1 >= nsteps {
+                    return Err("leaf-mc-rv64: control flow falls off end of symbol without ret")
+                }
+                let val_expr = match inst.op {
+                    Rv64LeafOp.Lui => lmv_bv_const(inst.imm, 64)
+                    Rv64LeafOp.Addi => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        if inst.imm == 0 {
+                            a
+                        } else if inst.rs1 == 0 {
+                            lmv_bv_const(inst.imm, 64)
+                        } else {
+                            f"(bvadd {a} {lmv_bv_const(inst.imm, 64)})"
+                        }
+                    }
+                    Rv64LeafOp.Addiw => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        let a32 = f"((_ extract 31 0) {a})"
+                        f"((_ sign_extend 32) (bvadd {a32} {lmv_bv_const(inst.imm, 32)}))"
+                    }
+                    Rv64LeafOp.Slti => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        f"(ite (bvslt {a} {lmv_bv_const(inst.imm, 64)}) (_ bv1 64) (_ bv0 64))"
+                    }
+                    Rv64LeafOp.Sltiu => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        f"(ite (bvult {a} {lmv_bv_const(inst.imm, 64)}) (_ bv1 64) (_ bv0 64))"
+                    }
+                    Rv64LeafOp.Xori => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        f"(bvxor {a} {lmv_bv_const(inst.imm, 64)})"
+                    }
+                    Rv64LeafOp.Ori => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        f"(bvor {a} {lmv_bv_const(inst.imm, 64)})"
+                    }
+                    Rv64LeafOp.Andi => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        f"(bvand {a} {lmv_bv_const(inst.imm, 64)})"
+                    }
+                    Rv64LeafOp.Slli => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        f"(bvshl {a} (_ bv{inst.imm} 64))"
+                    }
+                    Rv64LeafOp.Srli => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        f"(bvlshr {a} (_ bv{inst.imm} 64))"
+                    }
+                    Rv64LeafOp.Srai => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        f"(bvashr {a} (_ bv{inst.imm} 64))"
+                    }
+                    Rv64LeafOp.Slliw => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        f"((_ sign_extend 32) (bvshl ((_ extract 31 0) {a}) (_ bv{inst.imm} 32)))"
+                    }
+                    Rv64LeafOp.Srliw => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        f"((_ sign_extend 32) (bvlshr ((_ extract 31 0) {a}) (_ bv{inst.imm} 32)))"
+                    }
+                    Rv64LeafOp.Sraiw => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        f"((_ sign_extend 32) (bvashr ((_ extract 31 0) {a}) (_ bv{inst.imm} 32)))"
+                    }
+                    Rv64LeafOp.Add | Rv64LeafOp.Sub | Rv64LeafOp.Xor | Rv64LeafOp.Or | Rv64LeafOp.And | Rv64LeafOp.Mul => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        let b = lmv_rv_read_reg(inst.rs2, cur_def, cur_sym)?
+                        let bvop = match inst.op {
+                            Rv64LeafOp.Add => "bvadd"
+                            Rv64LeafOp.Sub => "bvsub"
+                            Rv64LeafOp.Xor => "bvxor"
+                            Rv64LeafOp.Or => "bvor"
+                            Rv64LeafOp.And => "bvand"
+                            _ => "bvmul"
+                        }
+                        f"({bvop} {a} {b})"
+                    }
+                    Rv64LeafOp.Sll | Rv64LeafOp.Srl | Rv64LeafOp.Sra => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        let b = lmv_rv_read_reg(inst.rs2, cur_def, cur_sym)?
+                        let sh = f"(bvand {b} (_ bv63 64))"
+                        let bvop = match inst.op {
+                            Rv64LeafOp.Sll => "bvshl"
+                            Rv64LeafOp.Srl => "bvlshr"
+                            _ => "bvashr"
+                        }
+                        f"({bvop} {a} {sh})"
+                    }
+                    Rv64LeafOp.Slt => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        let b = lmv_rv_read_reg(inst.rs2, cur_def, cur_sym)?
+                        f"(ite (bvslt {a} {b}) (_ bv1 64) (_ bv0 64))"
+                    }
+                    Rv64LeafOp.Sltu => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        let b = lmv_rv_read_reg(inst.rs2, cur_def, cur_sym)?
+                        f"(ite (bvult {a} {b}) (_ bv1 64) (_ bv0 64))"
+                    }
+                    Rv64LeafOp.Addw | Rv64LeafOp.Subw | Rv64LeafOp.Mulw => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        let b = lmv_rv_read_reg(inst.rs2, cur_def, cur_sym)?
+                        let bvop = match inst.op {
+                            Rv64LeafOp.Addw => "bvadd"
+                            Rv64LeafOp.Subw => "bvsub"
+                            _ => "bvmul"
+                        }
+                        f"((_ sign_extend 32) ({bvop} ((_ extract 31 0) {a}) ((_ extract 31 0) {b})))"
+                    }
+                    Rv64LeafOp.Sllw | Rv64LeafOp.Srlw | Rv64LeafOp.Sraw => {
+                        let a = lmv_rv_read_reg(inst.rs1, cur_def, cur_sym)?
+                        let b = lmv_rv_read_reg(inst.rs2, cur_def, cur_sym)?
+                        let sh = f"(bvand ((_ extract 31 0) {b}) (_ bv31 32))"
+                        let bvop = match inst.op {
+                            Rv64LeafOp.Sllw => "bvshl"
+                            Rv64LeafOp.Srlw => "bvlshr"
+                            _ => "bvashr"
+                        }
+                        f"((_ sign_extend 32) ({bvop} ((_ extract 31 0) {a}) {sh}))"
+                    }
+                    _ => {
+                        return Err("leaf-mc-rv64: internal unhandled decoded op")
+                    }
+                }
+                if inst.rd != 0 {
+                    ssa_id += 1
+                    let vname = f"v{ssa_id}_x{inst.rd}"
+                    tb.push(f"(define-fun {vname} () (_ BitVec 64) {val_expr})\n")
+                    cur_def[inst.rd] = true
+                    cur_sym[inst.rd] = vname
+                }
+                var nxt = in_edges[si + 1]
+                nxt.push(Rv64EdgeState { cond = reach_cond, reg_def = cur_def, reg_sym = cur_sym })
+                in_edges[si + 1] = nxt
+            }
+        }
+        si += 1
+    }
+
+    if len(ret_vals) == 0 {
+        return Err("leaf-mc-rv64: no reachable ret instruction in decoded symbol")
+    }
+    var res_expr = ret_vals[len(ret_vals) - 1]
+    var rki = len(ret_vals) - 2
+    while rki >= 0 {
+        res_expr = f"(ite {ret_conds[rki]} {ret_vals[rki]} {res_expr})"
+        rki -= 1
+    }
+    tb.push(f"(define-fun result () (_ BitVec 64) {res_expr})\n")
+    tb.push(f"(assert (not {contract.postcond_expr}))\n")
+    tb.push("(check-sat)\n")
+    Ok(tb.finish())
+}
+
+// =========================================================================
+// 5. Z3 Invocation, Witness Construction & Format Auto-Detect Dispatch
+// =========================================================================
+
+/// Verify an ELF64 `EM_RISCV` `.o` (`ET_REL`) or linked `.elf` (`ET_EXEC`) byte buffer for
+/// `sym_name` against `contract` via Z3 `QF_BV`. Strictly fail-closed: returns `Verified`
+/// ONLY on Z3 `unsat` over the decoded actual ELF instruction stream.
+pub fn verify_leaf_elf64_rv64_symbol(
+    obj_bytes Bytes,
+    sym_name Text,
+    contract LeafContract
+) LeafMcWitness {
+    let obj_sha = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(obj_bytes))
+    let sym = match extract_elf64_rv64_symbol_words(obj_bytes, sym_name) {
+        Ok(s) => s
+        Err(msg) => {
+            return LeafMcWitness {
+                object_sha256 = obj_sha,
+                symbol = sym_name,
+                text_words_hex = [],
+                text_sha256 = "",
+                abi = "rv64-lp64",
+                endpoint = "object",
+                contract_name = contract.name,
+                verdict = LeafVerifyVerdict.Unsupported,
+                detail = msg,
+                smt2_query = "",
+            }
+        }
+    }
+    let smt = match build_leaf_rv64_smt2(sym.raw_insts, contract) {
+        Ok(q) => q
+        Err(msg) => {
+            return LeafMcWitness {
+                object_sha256 = sym.object_sha256,
+                symbol = sym.symbol,
+                text_words_hex = sym.text_words_hex,
+                text_sha256 = sym.text_sha256,
+                abi = "rv64-lp64",
+                endpoint = "object",
+                contract_name = contract.name,
+                verdict = LeafVerifyVerdict.Unsupported,
+                detail = msg,
+                smt2_query = "",
+            }
+        }
+    }
+
+    let q_hash = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(smt.to_bytes()))
+    let short_h = if q_hash.len() >= 16 { q_hash.slice(0, 16) } else { q_hash }
+    let smt_path = f"/tmp/kova_leaf_mc_rv64_{short_h}.smt2"
+    match fs.write_bytes(smt_path, smt.to_bytes()) {
+        Ok(_) => {}
+        Err(e) => {
+            return LeafMcWitness {
+                object_sha256 = sym.object_sha256,
+                symbol = sym.symbol,
+                text_words_hex = sym.text_words_hex,
+                text_sha256 = sym.text_sha256,
+                abi = "rv64-lp64",
+                endpoint = "object",
+                contract_name = contract.name,
+                verdict = LeafVerifyVerdict.SolverError,
+                detail = f"failed to write temp SMT-LIB2 file `{smt_path}`: {e.message()}",
+                smt2_query = smt,
+            }
+        }
+    }
+
+    let z3_out = process.Process.spawn_capture("z3", [smt_path])
+    discard fs.remove_file(smt_path)
+    let first = lmv_first_line(z3_out.stdout)
+
+    if z3_out.exit_code == 0 && first == "unsat" {
+        return LeafMcWitness {
+            object_sha256 = sym.object_sha256,
+            symbol = sym.symbol,
+            text_words_hex = sym.text_words_hex,
+            text_sha256 = sym.text_sha256,
+            abi = "rv64-lp64",
+            endpoint = "object",
+            contract_name = contract.name,
+            verdict = LeafVerifyVerdict.Verified,
+            detail = "z3 QF_BV unsat (all RV64 LP64 inputs satisfy contract)",
+            smt2_query = smt,
+        }
+    }
+    if z3_out.exit_code == 0 && first == "sat" {
+        let model_q = f"{smt}{lmv_build_get_value(contract.model_vars)}"
+        let model_path = f"/tmp/kova_leaf_mc_rv64_{short_h}_cex.smt2"
+        var cex = "sat"
+        match fs.write_bytes(model_path, model_q.to_bytes()) {
+            Ok(_) => {
+                let m_out = process.Process.spawn_capture("z3", [model_path])
+                discard fs.remove_file(model_path)
+                if m_out.stdout.len() > 0 {
+                    cex = m_out.stdout
+                }
+            }
+            Err(_) => {}
+        }
+        return LeafMcWitness {
+            object_sha256 = sym.object_sha256,
+            symbol = sym.symbol,
+            text_words_hex = sym.text_words_hex,
+            text_sha256 = sym.text_sha256,
+            abi = "rv64-lp64",
+            endpoint = "object",
+            contract_name = contract.name,
+            verdict = LeafVerifyVerdict.Mismatch,
+            detail = cex,
+            smt2_query = model_q,
+        }
+    }
+
+    LeafMcWitness {
+        object_sha256 = sym.object_sha256,
+        symbol = sym.symbol,
+        text_words_hex = sym.text_words_hex,
+        text_sha256 = sym.text_sha256,
+        abi = "rv64-lp64",
+        endpoint = "object",
+        contract_name = contract.name,
+        verdict = LeafVerifyVerdict.SolverError,
+        detail = f"z3 failed (exit={z3_out.exit_code}, stdout=`{z3_out.stdout}`, stderr=`{z3_out.stderr}`)",
+        smt2_query = smt,
+    }
+}
+
+/// Auto-detect Mach-O 64 ARM64 (`0xfeedfacf`) vs ELF64 RISC-V (`0x7f 'E' 'L' 'F'`, `EM_RISCV = 243`)
+/// and run the corresponding fail-closed leaf machine-code verifier.
+pub fn verify_leaf_object_auto(
+    obj_bytes Bytes,
+    sym_name Text,
+    contract LeafContract
+) LeafMcWitness {
+    if obj_bytes.len() >= 4 {
+        let magic = obj_bytes.read_u32_le(0).as(Int)
+        if magic == LMV_MH_MAGIC_64 {
+            return verify_leaf_macho_symbol(obj_bytes, sym_name, contract)
+        }
+        if magic == LMV_ELF_MAGIC_LE {
+            return verify_leaf_elf64_rv64_symbol(obj_bytes, sym_name, contract)
+        }
+    }
+    let obj_sha = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(obj_bytes))
+    LeafMcWitness {
+        object_sha256 = obj_sha,
+        symbol = sym_name,
+        text_words_hex = [],
+        text_sha256 = "",
+        abi = "unknown",
+        endpoint = "object",
+        contract_name = contract.name,
+        verdict = LeafVerifyVerdict.Unsupported,
+        detail = "leaf-mc: unrecognized binary format (expected Mach-O 64 ARM64 or ELF64 EM_RISCV)",
+        smt2_query = "",
+    }
+}
+
+pub fn verify_leaf_file_auto(
+    obj_path Text,
+    sym_name Text,
+    contract LeafContract
+) Result[LeafMcWitness, Text] {
+    let raw = match fs.read_bytes(obj_path) {
+        Ok(b) => b
+        Err(e) => { return Err(f"leaf-mc: failed to read `{obj_path}`: {e.message()}") }
+    }
+    Ok(verify_leaf_object_auto(raw, sym_name, contract))
+}
