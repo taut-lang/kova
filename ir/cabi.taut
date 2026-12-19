@@ -1,0 +1,740 @@
+// ir/cabi.taut — Authoritative Formally Verified Multi-Architecture C-ABI Layout & Classifier
+//
+// Single source of truth for Kova's declarative C-ABI engine:
+//   - Frontends (Gantry, Carve, Taut, Pivot) declare target-agnostic C aggregates ONCE per module:
+//       `cabi_struct @Name = { f32, f32 }`
+//       `cabi_sig @Sig = (cabi_ret(@Name) ptr<as0>, cabi(@Name) ptr<as0>) -> () cc(c)`
+//   - Kova deterministically computes exact C struct layouts (natural alignment, padding, nested structs)
+//     and classifies every parameter/return across ALL 5 ABI families:
+//       1. AAPCS64 (`aarch64-macos`, `aarch64-linux`, `aarch64-windows`): HFA 1..4 f32/f64, <=16B GPR, >16B indirect/x8 sret
+//       2. System V AMD64 (`x86_64-linux`, `x86_64-macos`): 8-byte INTEGER/SSE/MEMORY classification, <=16B coerce, >16B byval/sret
+//       3. Win64 (`x86_64-windows`): exact {1,2,4,8}B single GPR, all other sizes indirect/sret (returning ptr in rax)
+//       4. Win32 stdcall (`windows/386`): stack byval params, hidden sret return
+//       5. Wasm32 (`wasm32`): single-scalar unwrap, multi-field indirect/sret
+//   - Also provides ISO C11 6.5.2.2p6 variadic default argument promotion (`i1/i8/i16 -> i32`, `f32 -> f64`).
+
+import std.ffi
+import std.verify
+
+@ffi.repr(UInt8)
+pub enum CabiFieldKind {
+    I1 = 0
+    I8 = 1
+    I16 = 2
+    I32 = 3
+    I64 = 4
+    F32 = 5
+    F64 = 6
+    Ptr = 7
+    StructRef = 8
+}
+
+pub record CabiField {
+    pub kind      CabiFieldKind
+    pub struct_id Int32 // -1 for scalars; >= 0 index into `KirModule.cabi_structs` for `StructRef`
+}
+
+pub record CabiStruct {
+    pub name   Text
+    pub fields List[CabiField]
+}
+
+pub record CabiSig {
+    pub name              Text
+    pub cc                Int
+    pub param_tys         List[Int32]
+    pub param_attrs       List[Int32]
+    pub ret_tys           List[Int32]
+    pub ret_attrs         List[Int32]
+    pub fixed_param_count Int // -1 = non-variadic; >= 0 = variadic with N fixed params
+}
+
+pub record CabiFlatField {
+    pub offset   Int
+    pub size     Int
+    pub align    Int
+    pub kir_ty   Int
+    pub is_float Bool
+}
+
+pub record CabiLayout {
+    pub total_size  Int
+    pub total_align Int
+    pub fields      List[CabiFlatField]
+    where self.total_size >= 0
+    where self.total_align >= 1
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum CabiAbiFamily {
+    Aapcs64 = 0
+    SysVAmd64 = 1
+    Win64 = 2
+    Win32Stdcall = 3
+    Wasm32 = 4
+    Generic64 = 5
+    Generic32 = 6
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum CabiPassKind {
+    Ignore = 0
+    Direct = 1
+    Coerce = 2
+    Indirect = 3
+    ByVal = 4
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum CabiRetKind {
+    Void = 0
+    Direct = 1
+    Coerce = 2
+    SRet = 3
+}
+
+pub record CabiChunk {
+    pub offset   Int
+    pub byte_len Int
+    pub kir_ty   Int
+    where self.offset >= 0
+    where self.byte_len >= 1 && self.byte_len <= 8
+    where self.kir_ty >= 0 && self.kir_ty <= 65535
+}
+
+pub record CabiParamPlan {
+    pub kind   CabiPassKind
+    pub chunks List[CabiChunk]
+    pub size   Int
+    pub align  Int
+    where self.size >= 0
+    where self.align >= 1
+}
+
+pub record CabiRetPlan {
+    pub kind             CabiRetKind
+    pub chunks           List[CabiChunk]
+    pub size             Int
+    pub align            Int
+    pub sret_returns_ptr Bool // true on SysV AMD64 & Win64 (`rax = sret_ptr`), false on AAPCS64 (`x8`) & Wasm32
+    where self.size >= 0
+    where self.align >= 1
+}
+
+impl CabiField {
+    pub pure fn scalar(kind CabiFieldKind) CabiField {
+        CabiField { kind = kind, struct_id = -1i32 }
+    }
+
+    pub pure fn nested(struct_id Int) CabiField {
+        CabiField { kind = CabiFieldKind.StructRef, struct_id = struct_id.as!(Int32) }
+    }
+}
+
+impl CabiFieldKind {
+    pub pure fn from_int(v Int) Option[CabiFieldKind] {
+        match v {
+            0 => Some(.I1)
+            1 => Some(.I8)
+            2 => Some(.I16)
+            3 => Some(.I32)
+            4 => Some(.I64)
+            5 => Some(.F32)
+            6 => Some(.F64)
+            7 => Some(.Ptr)
+            8 => Some(.StructRef)
+            _ => None
+        }
+    }
+
+    pub pure fn from_kir_ty(ty Int) Option[CabiFieldKind] {
+        match ty {
+            TY_I1 => Some(.I1)
+            TY_I8 => Some(.I8)
+            TY_I16 => Some(.I16)
+            TY_I32 => Some(.I32)
+            TY_I64 => Some(.I64)
+            TY_F32 => Some(.F32)
+            TY_F64 => Some(.F64)
+            TY_PTR_AS0..=TY_PTR_LOCAL => Some(.Ptr)
+            _ => None
+        }
+    }
+
+    pub pure fn to_kir_ty(self) Int {
+        self.match {
+            .I1 => TY_I1
+            .I8 => TY_I8
+            .I16 => TY_I16
+            .I32 => TY_I32
+            .I64 => TY_I64
+            .F32 => TY_F32
+            .F64 => TY_F64
+            .Ptr => TY_PTR_AS0
+            .StructRef => TY_VOID
+        }
+    }
+
+    pub pure fn byte_size(self, ptr_bytes Int where self == 4 || self == 8) Int {
+        self.match {
+            .I1 | .I8 => 1
+            .I16 => 2
+            .I32 | .F32 => 4
+            .I64 | .F64 => 8
+            .Ptr => ptr_bytes
+            .StructRef => 0
+        }
+    }
+
+    pub pure fn byte_align(self, ptr_bytes Int where self == 4 || self == 8) Int {
+        self.match {
+            .I1 | .I8 | .StructRef => 1
+            .I16 => 2
+            .I32 | .F32 => 4
+            .I64 | .F64 => 8
+            .Ptr => ptr_bytes
+        }
+    }
+
+    pub pure fn size_align(self, ptr_bytes Int where self == 4 || self == 8) (Int, Int) {
+        (self.byte_size(ptr_bytes), self.byte_align(ptr_bytes))
+    }
+
+    pub pure fn is_float(self) Bool {
+        self.match(.F32 | .F64)
+    }
+
+    pub pure fn kir_name(self) Text {
+        self.match {
+            .I1 => "i1"
+            .I8 => "i8"
+            .I16 => "i16"
+            .I32 => "i32"
+            .I64 => "i64"
+            .F32 => "f32"
+            .F64 => "f64"
+            .Ptr => "ptr<as0>"
+            .StructRef => "struct"
+        }
+    }
+}
+
+pub pure fn cabi_align_up(
+    off Int where self >= 0,
+    align Int where self == 1 || self == 2 || self == 4 || self == 8
+) Int
+    ensures result >= off
+    ensures result < off + align
+    ensures align != 2 || (result % 2) == 0
+    ensures align != 4 || (result % 4) == 0
+    ensures align != 8 || (result % 8) == 0
+{
+    match align {
+        1 => off
+        2 => ((off + 1) / 2) * 2
+        4 => ((off + 3) / 4) * 4
+        _ => ((off + 7) / 8) * 8
+    }
+}
+
+// ISO C11 6.5.2.2p6 default argument promotion for C variadic (`...`) arguments.
+// Idempotent: `promote_c_vararg_ty(promote_c_vararg_ty(ty)) == promote_c_vararg_ty(ty)`.
+pub pure fn promote_c_vararg_ty(ty Int) Int
+    ensures result != TY_I1 && result != TY_I8 && result != TY_I16 && result != TY_F32
+{
+    match ty {
+        TY_I1 | TY_I8 | TY_I16 => TY_I32
+        TY_F32 => TY_F64
+        _ => ty
+    }
+}
+
+// Win64 direct-in-GPR aggregate byte size predicate (exact power-of-2 in `{1, 2, 4, 8}`).
+pub pure fn is_win64_direct_agg_size(sz Int) Bool
+    ensures result == (sz == 1 || sz == 2 || sz == 4 || sz == 8)
+{
+    sz.match(1 | 2 | 4 | 8)
+}
+
+// Canonical integer chunk register type for a chunk of `1..=8` bytes (zero OOB reads/writes!).
+pub pure fn cabi_int_chunk_ty(chunk_bytes Int where 1 <= self && self <= 8) Int
+    ensures result == TY_I8 || result == TY_I16 || result == TY_I32 || result == TY_I64
+{
+    if chunk_bytes <= 1 {
+        TY_I8
+    } else if chunk_bytes <= 2 {
+        TY_I16
+    } else if chunk_bytes <= 4 {
+        TY_I32
+    } else {
+        TY_I64
+    }
+}
+
+// Recursive cycle-safe C struct layout computation (handles arbitrary nested `StructRef` up to depth 16).
+pure fn compute_cabi_layout_depth(
+    structs List[CabiStruct],
+    struct_id Int,
+    ptr_bytes Int where self == 4 || self == 8,
+    depth Int
+) Result[CabiLayout, Text] {
+    if depth > 16 {
+        return Err("cabi_struct nesting depth exceeds 16 (possible cycle)")
+    }
+    if struct_id < 0 || struct_id >= len(structs) {
+        return Err(f"invalid cabi_struct index {struct_id}")
+    }
+    let sd = structs[struct_id]
+    if len(sd.fields) == 0 {
+        let sn = sd.name
+        return Err(f"cabi_struct @{sn} must have at least 1 field")
+    }
+    var cur_off = 0
+    var max_align = 1
+    var flat List[CabiFlatField] = []
+    var i = 0
+    while i < len(sd.fields) {
+        let fl = sd.fields[i]
+        if cur_off < 0 || max_align < 1 {
+            return Err("invalid layout accumulator")
+        }
+        if fl.kind == CabiFieldKind.StructRef {
+            let sub_id = fl.struct_id.as(Int)
+            let sub = compute_cabi_layout_depth(structs, sub_id, ptr_bytes, depth + 1)?
+            let sub_al = if sub.total_align.match(1 | 2 | 4 | 8) { sub.total_align } else { 1 }
+            if sub_al > max_align {
+                max_align = sub_al
+            }
+            cur_off = cabi_align_up(cur_off, sub_al)
+            var si = 0
+            while si < len(sub.fields) {
+                let sf = sub.fields[si]
+                flat.push(CabiFlatField {
+                        offset = cur_off + sf.offset,
+                        size = sf.size,
+                        align = sf.align,
+                        kir_ty = sf.kir_ty,
+                        is_float = sf.is_float,
+                })
+                si += 1
+            }
+            if sub.total_size < 0 {
+                return Err("negative nested struct size")
+            }
+            cur_off += sub.total_size
+        } else {
+            let (fsz, fal) = fl.kind.size_align(ptr_bytes)
+            let eff_al = if fal.match(1 | 2 | 4 | 8) { fal } else { 1 }
+            if eff_al > max_align {
+                max_align = eff_al
+            }
+            cur_off = cabi_align_up(cur_off, eff_al)
+            flat.push(CabiFlatField {
+                    offset = cur_off,
+                    size = fsz,
+                    align = eff_al,
+                    kir_ty = fl.kind.to_kir_ty(),
+                    is_float = fl.kind.is_float(),
+            })
+            cur_off += fsz
+        }
+        i += 1
+    }
+    let final_al = if max_align.match(1 | 2 | 4 | 8) { max_align } else { 1 }
+    if cur_off < 0 {
+        return Err("invalid final layout accumulator")
+    }
+    let total_size = cabi_align_up(cur_off, final_al)
+    if total_size <= 0 || total_size > 65535 {
+        let sn = sd.name
+        return Err(f"cabi_struct @{sn} size {total_size} out of valid range (1..=65535)")
+    }
+    Ok(CabiLayout {
+            total_size = total_size,
+            total_align = final_al,
+            fields = flat,
+    })
+}
+
+pub pure fn compute_cabi_layout(
+    structs List[CabiStruct],
+    struct_id Int,
+    ptr_bytes Int where self == 4 || self == 8
+) Result[CabiLayout, Text] {
+    compute_cabi_layout_depth(structs, struct_id, ptr_bytes, 0)
+}
+
+// Check if `lay` is an AAPCS64 Homogeneous Floating-Point Aggregate (1..4 contiguous f32 or f64 fields, zero padding).
+pure fn detect_aapcs64_hfa(lay CabiLayout) Option[(Int, Int)] {
+    let nf = len(lay.fields)
+    if nf < 1 || nf > 4 {
+        return None
+    }
+    let f0 = lay.fields[0]
+    if !f0.is_float || (f0.kir_ty != TY_F32 && f0.kir_ty != TY_F64) {
+        return None
+    }
+    let lane_ty = f0.kir_ty
+    let lane_sz = if lane_ty == TY_F32 { 4 } else { 8 }
+    if lay.total_size != nf * lane_sz {
+        return None
+    }
+    var i = 0
+    while i < nf {
+        let fl = lay.fields[i]
+        if fl.kir_ty != lane_ty || fl.offset != i * lane_sz || fl.size != lane_sz {
+            return None
+        }
+        i += 1
+    }
+    Some((lane_ty, nf))
+}
+
+pure fn make_gpr_chunks_64(total_size Int where 1 <= self && self <= 16) List[CabiChunk] {
+    if total_size <= 8 {
+        let ty0 = cabi_int_chunk_ty(total_size)
+        [CabiChunk { offset = 0, byte_len = total_size, kir_ty = ty0 }]
+    } else {
+        let rem = total_size - 8
+        let ty1 = cabi_int_chunk_ty(rem)
+        [
+            CabiChunk { offset = 0, byte_len = 8, kir_ty = TY_I64 },
+            CabiChunk { offset = 8, byte_len = rem, kir_ty = ty1 },
+        ]
+    }
+}
+
+pure fn make_gpr_chunks_32(total_size Int where 1 <= self && self <= 8) List[CabiChunk] {
+    if total_size <= 4 {
+        let ty0 = cabi_int_chunk_ty(total_size)
+        [CabiChunk { offset = 0, byte_len = total_size, kir_ty = ty0 }]
+    } else {
+        let rem = total_size - 4
+        let ty1 = cabi_int_chunk_ty(rem)
+        [
+            CabiChunk { offset = 0, byte_len = 4, kir_ty = TY_I32 },
+            CabiChunk { offset = 4, byte_len = rem, kir_ty = ty1 },
+        ]
+    }
+}
+
+// System V AMD64 eightbyte classification for `<= 16B` aggregates (INTEGER dominates SSE per eightbyte!).
+pure fn classify_sysv_amd64_chunks(lay CabiLayout) Option[List[CabiChunk]] {
+    let sz = lay.total_size
+    if sz <= 0 || sz > 16 {
+        return None
+    }
+    var eb_int = [false, false]
+    var eb_sse = [false, false]
+    var eb_only_f32 = [true, true]
+    var eb_f32_cnt = [0, 0]
+
+    var i = 0
+    while i < len(lay.fields) {
+        let fl = lay.fields[i]
+        if fl.size <= 0 {
+            i += 1
+            continue
+        }
+        let s_eb = fl.offset / 8
+        let e_eb = (fl.offset + fl.size - 1) / 8
+        if s_eb < 0 || e_eb > 1 {
+            return None
+        }
+        // Unaligned field spanning an eightbyte boundary forces MEMORY on SysV AMD64
+        if s_eb != e_eb {
+            return None
+        }
+        if fl.is_float {
+            eb_sse[s_eb] = true
+            if fl.kir_ty == TY_F32 {
+                eb_f32_cnt[s_eb] = eb_f32_cnt[s_eb] + 1
+            } else {
+                eb_only_f32[s_eb] = false
+            }
+        } else {
+            eb_int[s_eb] = true
+            eb_only_f32[s_eb] = false
+        }
+        i += 1
+    }
+
+    let n_eb = if sz <= 8 { 1 } else { 2 }
+    var chunks List[CabiChunk] = []
+    var ebi = 0
+    while ebi < n_eb {
+        let off = ebi * 8
+        let rem = sz - off
+        let c_len = if rem > 8 { 8 } else { rem }
+        if c_len < 1 || c_len > 8 {
+            return None
+        }
+        let c_ty = if eb_int[ebi] {
+            cabi_int_chunk_ty(c_len)
+        } else if eb_sse[ebi] {
+            if eb_only_f32[ebi] && eb_f32_cnt[ebi] == 1 && c_len <= 4 {
+                TY_F32
+            } else {
+                TY_F64
+            }
+        } else {
+            cabi_int_chunk_ty(c_len)
+        }
+        chunks.push(CabiChunk { offset = off, byte_len = c_len, kir_ty = c_ty })
+        ebi += 1
+    }
+    Some(chunks)
+}
+
+// Authoritative parameter classification for a `cabi_struct` under `family`.
+pub pure fn classify_cabi_param_layout(family CabiAbiFamily, lay CabiLayout) CabiParamPlan
+    ensures lay.total_size <= 0 || result.size == lay.total_size
+{
+    let sz = lay.total_size
+    let al = if lay.total_align >= 1 { lay.total_align } else { 1 }
+    if sz <= 0 {
+        return CabiParamPlan { kind = CabiPassKind.Ignore, chunks = [], size = 0, align = 1 }
+    }
+    match family {
+        CabiAbiFamily.Aapcs64 => {
+            match detect_aapcs64_hfa(lay) {
+                Some((lane_ty, cnt)) => {
+                    let eff_ty = if lane_ty == TY_F32 { TY_F32 } else { TY_F64 }
+                    let lane_sz = if eff_ty == TY_F32 { 4 } else { 8 }
+                    var chunks List[CabiChunk] = []
+                    var k = 0
+                    while k < cnt {
+                        chunks.push(CabiChunk { offset = k * lane_sz, byte_len = lane_sz, kir_ty = eff_ty })
+                        k += 1
+                    }
+                    CabiParamPlan { kind = CabiPassKind.Coerce, chunks = chunks, size = sz, align = al }
+                }
+                None => {
+                    if sz <= 16 {
+                        CabiParamPlan {
+                            kind = CabiPassKind.Coerce,
+                            chunks = make_gpr_chunks_64(sz),
+                            size = sz,
+                            align = al,
+                        }
+                    } else {
+                        CabiParamPlan { kind = CabiPassKind.Indirect, chunks = [], size = sz, align = al }
+                    }
+                }
+            }
+        }
+        CabiAbiFamily.SysVAmd64 => {
+            match classify_sysv_amd64_chunks(lay) {
+                Some(chunks) => CabiParamPlan { kind = CabiPassKind.Coerce, chunks = chunks, size = sz, align = al }
+                None => CabiParamPlan { kind = CabiPassKind.ByVal, chunks = [], size = sz, align = al }
+            }
+        }
+        CabiAbiFamily.Win64 => {
+            if is_win64_direct_agg_size(sz) {
+                let cty = cabi_int_chunk_ty(sz)
+                CabiParamPlan {
+                    kind = CabiPassKind.Coerce,
+                    chunks = [CabiChunk { offset = 0, byte_len = sz, kir_ty = cty }],
+                    size = sz,
+                    align = al,
+                }
+            } else {
+                CabiParamPlan { kind = CabiPassKind.Indirect, chunks = [], size = sz, align = al }
+            }
+        }
+        CabiAbiFamily.Win32Stdcall => {
+            CabiParamPlan { kind = CabiPassKind.ByVal, chunks = [], size = sz, align = al }
+        }
+        CabiAbiFamily.Wasm32 => {
+            if len(lay.fields) == 1 && lay.fields[0].offset == 0 && lay.fields[0].size == sz && sz <= 8 {
+                let fl = lay.fields[0]
+                let raw_cty = if fl.kir_ty == TY_PTR_AS0 { TY_I32 } else { fl.kir_ty }
+                let cty = if raw_cty >= 0 && raw_cty <= 65535 { raw_cty } else { TY_I32 }
+                CabiParamPlan {
+                    kind = CabiPassKind.Coerce,
+                    chunks = [CabiChunk { offset = 0, byte_len = sz, kir_ty = cty }],
+                    size = sz,
+                    align = al,
+                }
+            } else {
+                CabiParamPlan { kind = CabiPassKind.Indirect, chunks = [], size = sz, align = al }
+            }
+        }
+        CabiAbiFamily.Generic64 => {
+            if sz <= 16 {
+                CabiParamPlan {
+                    kind = CabiPassKind.Coerce,
+                    chunks = make_gpr_chunks_64(sz),
+                    size = sz,
+                    align = al,
+                }
+            } else {
+                CabiParamPlan { kind = CabiPassKind.Indirect, chunks = [], size = sz, align = al }
+            }
+        }
+        CabiAbiFamily.Generic32 => {
+            if sz <= 8 {
+                CabiParamPlan {
+                    kind = CabiPassKind.Coerce,
+                    chunks = make_gpr_chunks_32(sz),
+                    size = sz,
+                    align = al,
+                }
+            } else {
+                CabiParamPlan { kind = CabiPassKind.Indirect, chunks = [], size = sz, align = al }
+            }
+        }
+    }
+}
+
+// Authoritative return classification for a `cabi_struct` under `family`.
+pub pure fn classify_cabi_ret_layout(family CabiAbiFamily, lay CabiLayout) CabiRetPlan
+    ensures lay.total_size <= 0 || result.size == lay.total_size
+{
+    let sz = lay.total_size
+    let al = if lay.total_align >= 1 { lay.total_align } else { 1 }
+    if sz <= 0 {
+        return CabiRetPlan {
+            kind = CabiRetKind.Void, chunks = [], size = 0, align = 1, sret_returns_ptr = false,
+        }
+    }
+    match family {
+        CabiAbiFamily.Aapcs64 => {
+            match detect_aapcs64_hfa(lay) {
+                Some((lane_ty, cnt)) => {
+                    let eff_ty = if lane_ty == TY_F32 { TY_F32 } else { TY_F64 }
+                    let lane_sz = if eff_ty == TY_F32 { 4 } else { 8 }
+                    var chunks List[CabiChunk] = []
+                    var k = 0
+                    while k < cnt {
+                        chunks.push(CabiChunk { offset = k * lane_sz, byte_len = lane_sz, kir_ty = eff_ty })
+                        k += 1
+                    }
+                    CabiRetPlan {
+                        kind = CabiRetKind.Coerce, chunks = chunks, size = sz, align = al, sret_returns_ptr = false,
+                    }
+                }
+                None => {
+                    if sz <= 16 {
+                        CabiRetPlan {
+                            kind = CabiRetKind.Coerce,
+                            chunks = make_gpr_chunks_64(sz),
+                            size = sz,
+                            align = al,
+                            sret_returns_ptr = false,
+                        }
+                    } else {
+                        // AAPCS64: hidden `x8` indirect result pointer, void return (`sret_returns_ptr = false`)
+                        CabiRetPlan {
+                            kind = CabiRetKind.SRet, chunks = [], size = sz, align = al, sret_returns_ptr = false,
+                        }
+                    }
+                }
+            }
+        }
+        CabiAbiFamily.SysVAmd64 => {
+            match classify_sysv_amd64_chunks(lay) {
+                Some(chunks) => CabiRetPlan {
+                    kind = CabiRetKind.Coerce, chunks = chunks, size = sz, align = al, sret_returns_ptr = false,
+                }
+                // SysV AMD64: hidden first ptr (`rdi`) AND callee returns that ptr in `rax`!
+                None => CabiRetPlan {
+                    kind = CabiRetKind.SRet, chunks = [], size = sz, align = al, sret_returns_ptr = true,
+                }
+            }
+        }
+        CabiAbiFamily.Win64 => {
+            if is_win64_direct_agg_size(sz) {
+                let cty = cabi_int_chunk_ty(sz)
+                CabiRetPlan {
+                    kind = CabiRetKind.Coerce,
+                    chunks = [CabiChunk { offset = 0, byte_len = sz, kir_ty = cty }],
+                    size = sz,
+                    align = al,
+                    sret_returns_ptr = false,
+                }
+            } else {
+                // Win64: hidden first ptr (`rcx`) AND callee returns that ptr in `rax`!
+                CabiRetPlan {
+                    kind = CabiRetKind.SRet, chunks = [], size = sz, align = al, sret_returns_ptr = true,
+                }
+            }
+        }
+        CabiAbiFamily.Win32Stdcall => {
+            CabiRetPlan {
+                kind = CabiRetKind.SRet, chunks = [], size = sz, align = al, sret_returns_ptr = true,
+            }
+        }
+        CabiAbiFamily.Wasm32 => {
+            if len(lay.fields) == 1 && lay.fields[0].offset == 0 && lay.fields[0].size == sz && sz <= 8 {
+                let fl = lay.fields[0]
+                let raw_cty = if fl.kir_ty == TY_PTR_AS0 { TY_I32 } else { fl.kir_ty }
+                let cty = if raw_cty >= 0 && raw_cty <= 65535 { raw_cty } else { TY_I32 }
+                CabiRetPlan {
+                    kind = CabiRetKind.Coerce,
+                    chunks = [CabiChunk { offset = 0, byte_len = sz, kir_ty = cty }],
+                    size = sz,
+                    align = al,
+                    sret_returns_ptr = false,
+                }
+            } else {
+                CabiRetPlan {
+                    kind = CabiRetKind.SRet, chunks = [], size = sz, align = al, sret_returns_ptr = false,
+                }
+            }
+        }
+        CabiAbiFamily.Generic64 => {
+            if sz <= 16 {
+                CabiRetPlan {
+                    kind = CabiRetKind.Coerce,
+                    chunks = make_gpr_chunks_64(sz),
+                    size = sz,
+                    align = al,
+                    sret_returns_ptr = false,
+                }
+            } else {
+                CabiRetPlan {
+                    kind = CabiRetKind.SRet, chunks = [], size = sz, align = al, sret_returns_ptr = false,
+                }
+            }
+        }
+        CabiAbiFamily.Generic32 => {
+            if sz <= 8 {
+                CabiRetPlan {
+                    kind = CabiRetKind.Coerce,
+                    chunks = make_gpr_chunks_32(sz),
+                    size = sz,
+                    align = al,
+                    sret_returns_ptr = false,
+                }
+            } else {
+                CabiRetPlan {
+                    kind = CabiRetKind.SRet, chunks = [], size = sz, align = al, sret_returns_ptr = false,
+                }
+            }
+        }
+    }
+}
+
+pub pure fn classify_cabi_param(
+    family CabiAbiFamily,
+    structs List[CabiStruct],
+    struct_id Int,
+    ptr_bytes Int where self == 4 || self == 8
+) Result[CabiParamPlan, Text] {
+    let lay = compute_cabi_layout(structs, struct_id, ptr_bytes)?
+    Ok(classify_cabi_param_layout(family, lay))
+}
+
+pub pure fn classify_cabi_return(
+    family CabiAbiFamily,
+    structs List[CabiStruct],
+    struct_id Int,
+    ptr_bytes Int where self == 4 || self == 8
+) Result[CabiRetPlan, Text] {
+    let lay = compute_cabi_layout(structs, struct_id, ptr_bytes)?
+    Ok(classify_cabi_ret_layout(family, lay))
+}
