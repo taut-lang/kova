@@ -1,0 +1,594 @@
+// phase4_3_oom_cpu_scale_test.taut — Verification Suite for Large-Function OOM Bombs #1/#2/#3 & -O0 CPU Fixes
+//
+// Covers:
+//   1. Bomb #1: Compact cross-block vreg bijection (`build_compact_cross_vregs`), upward-exposed
+//      single-block self-loop carriers, and single-block call-crossing vreg preservation.
+//   2. Bomb #2A: Unbounded O(nsp log nsp) min-heap interval-sweep spill-slot coloring
+//      (`color_spill_intervals_sweep`) + >4096-block function compaction beyond the old bailout.
+//   3. Bomb #2B: Sparse/dominator 3-class `verify_post_ra_symbolic` soundness + negative controls
+//      (non-dominating Class-1 reload, colliding Class-2 multi-write, never-spilled Class-0 reload).
+//   4. Bomb #3: `opt.promote_func` O(ni) `slot_single_dom` + sparse `slot_local_diamond` promotion
+//      excluded from dense `nb * n_prom` SSA renaming matrices.
+//   5. -O0 CPU Trap: `mir.mir_dominates_euler` exhaustive parity with `mir.mir_dominates` (including
+//      unreachable blocks & loops) + O(T) `isel` edge trampoline deduplication.
+
+import ir
+import opt
+import target
+import backend.mir
+import backend.codegen
+import backend.pipeline
+
+fn oom_a64_pack() target.TargetPack {
+    let Ok(p) = pipeline.build_named_target_pack("aarch64") else { panic("build aarch64 pack") }
+    p
+}
+
+fn oom_eval1(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 200000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => panic(f"interp @{fn_name} trapped: {msg}")
+    }
+}
+
+@test
+fn test_compact_cross_vregs_bijection_and_local_call_crossing() {
+    // Build a 3-block MIR function containing:
+    //   - v0: unused gap (never touched)
+    //   - v1: cross-block value (def in bb0, used in bb2)
+    //   - v2: strictly block-local temp in bb0 (def then used in bb0)
+    //   - v3: single-block upward-exposed self-loop carrier in bb1 (used BEFORE def in bb1!)
+    //   - v4: strictly block-local temp in bb2
+    var mf = mir.MirFunc.new("compact_test", ir.CC_C, 0, 1)
+    mf.vreg_count = 6
+    mf.vreg_class = List.filled(6, target.REG_CLASS_GPR.as(Int32))
+    mf.vreg_bytes = List.filled(6, 8i32)
+
+    // bb0: def v1, def v2, use v2 -> def v5 (dead local), jmp bb1
+    discard mf.add_block()
+    let imm10 = mf.add_imm(10)
+    let imm20 = mf.add_imm(20)
+    mf.emit6(target.M_MOV_IMM, 1, -1, -1, imm10, 64)
+    mf.emit6(target.M_MOV_IMM, 2, -1, -1, imm20, 64)
+    mf.emit6(target.M_ADD, 5, 2, 2, 0, 64)
+    mf.emit6(target.M_JMP, -1, -1, -1, 1, 0)
+
+    // bb1 (self-loop): reads v3 BEFORE redefining v3 -> upward-exposed in single block!
+    discard mf.add_block()
+    mf.emit6(target.M_ADD_IMM, 3, 3, -1, 1, 64)
+    mf.emit6(target.M_BR_NZ, -1, 3, -1, 1, 2)
+
+    // bb2: uses cross-block v1, defines & returns local v4
+    discard mf.add_block()
+    mf.emit6(target.M_ADD_IMM, 4, 1, -1, 7, 64)
+    let rp = mf.push_args([4i32])
+    mf.emit6(target.M_RET, -1, -1, -1, rp, 1)
+
+    let cm = codegen.build_compact_cross_vregs(mf)
+    assert len(cm.vreg_to_cross) == 6
+    assert len(cm.vreg_local_blk) == 6
+    assert len(cm.cross_to_vreg) == cm.nv_cross
+    // Only v1 (cross-block) and v3 (upward-exposed in bb1) enter compact bitsets!
+    assert cm.nv_cross == 2
+    assert (cm.vreg_to_cross[0].as(Int)) == -1 && (cm.vreg_local_blk[0].as(Int)) == -1
+    assert (cm.vreg_to_cross[1].as(Int)) >= 0 && (cm.vreg_local_blk[1].as(Int)) == -1
+    assert (cm.vreg_to_cross[2].as(Int)) == -1 && (cm.vreg_local_blk[2].as(Int)) == 0
+    assert (cm.vreg_to_cross[3].as(Int)) >= 0 && (cm.vreg_local_blk[3].as(Int)) == -1
+    assert (cm.vreg_to_cross[4].as(Int)) == -1 && (cm.vreg_local_blk[4].as(Int)) == 2
+    assert (cm.vreg_to_cross[5].as(Int)) == -1 && (cm.vreg_local_blk[5].as(Int)) == 0
+    // Verify exact bijection: cross_to_vreg[vreg_to_cross[v]] == v
+    var c = 0
+    while c < cm.nv_cross {
+        let orig = cm.cross_to_vreg[c].as(Int)
+        assert orig >= 0 && orig < 6
+        assert (cm.vreg_to_cross[orig].as(Int)) == c
+        c += 1
+    }
+
+    // End-to-end check: strictly block-local vregs live across a call in bb0 MUST survive calls!
+    let src = """
+        module "local_call_live"
+        fn @clobber(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            %c = const.i64 3
+            %r = mul.wrap.i64 %x, %c
+            ret %r
+        }
+        fn @test_local_across_call(i64) -> (i64) cc(c) {
+        entry(i64 %a):
+            %c1 = const.i64 11
+            %c2 = const.i64 29
+            %loc1 = add.wrap.i64 %a, %c1
+            %loc2 = xor.i64 %a, %c2
+            %r = call.i64 @clobber(%a)
+            %s1 = add.wrap.i64 %r, %loc1
+            %s2 = add.wrap.i64 %s1, %loc2
+            ret %s2
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse local_call_live") }
+    let Ok(_) = m.verify() else { panic("verify local_call_live") }
+    let p = oom_a64_pack()
+    let Ok(mm) = codegen.select_module(m, p) else { panic("isel local_call_live") }
+    let Ok(alloc_mm) = codegen.allocate_module(mm, p) else { panic("ra local_call_live") }
+    assert len(alloc_mm.funcs) == 2
+    let Ok(jit_v) = pipeline.jit_exec_aarch64(m, "test_local_across_call", [7]) else {
+        panic("jit local_call_live failed")
+    }
+    // 7*3 + (7+11) + (7^29) = 21 + 18 + 26 = 65
+    assert len(jit_v) == 1 && jit_v[0] == 65
+}
+
+@test
+fn test_spill_interval_sweep_coloring_and_large_cfg() {
+    // 1. Direct unit test of `color_spill_intervals_sweep` on 1200 intervals across 4B/8B/16B widths:
+    //    waves of 3 simultaneous intervals per width, repeated 100x -> chromatic number = 9 total slots!
+    var starts List[Int32] = []
+    var ends List[Int32] = []
+    var widths List[Int32] = []
+    var wave = 0
+    while wave < 100 {
+        let base = wave * 20
+        // 3 overlapping 8B intervals in [base..base+10]
+        starts.push(base.as!(Int32)); ends.push((base + 10).as!(Int32)); widths.push(8i32)
+        starts.push((base + 1).as!(Int32)); ends.push((base + 9).as!(Int32)); widths.push(8i32)
+        starts.push((base + 2).as!(Int32)); ends.push((base + 8).as!(Int32)); widths.push(8i32)
+        // 2 overlapping 16B intervals in [base..base+12]
+        starts.push(base.as!(Int32)); ends.push((base + 12).as!(Int32)); widths.push(16i32)
+        starts.push((base + 3).as!(Int32)); ends.push((base + 11).as!(Int32)); widths.push(16i32)
+        // 2 overlapping 4B intervals in [base..base+6]
+        starts.push(base.as!(Int32)); ends.push((base + 6).as!(Int32)); widths.push(4i32)
+        starts.push((base + 2).as!(Int32)); ends.push((base + 5).as!(Int32)); widths.push(4i32)
+        // Endpoint-touching pair in same wave: [base+13, base+15] and [base+15, base+18] (MUST NOT collide!)
+        starts.push((base + 13).as!(Int32)); ends.push((base + 15).as!(Int32)); widths.push(8i32)
+        starts.push((base + 15).as!(Int32)); ends.push((base + 18).as!(Int32)); widths.push(8i32)
+        wave += 1
+    }
+    assert len(starts) == len(ends) && len(starts) == len(widths)
+    let sc = codegen.color_spill_intervals_sweep(starts, ends, widths)
+    assert len(sc.colors) == len(starts)
+    // Optimal chromatic bound: max 3 (8B) + 2 (16B) + 2 (4B) = 7 slots (for 900 intervals!)
+    assert sc.slot_count == 7
+
+    // Exhaustive non-overlap & width-preservation check across all 900 intervals per slot
+    var slot_w = List.filled(sc.slot_count, -1i32)
+    var i = 0
+    while i < len(starts) {
+        let c = sc.colors[i].as(Int)
+        assert c >= 0 && c < sc.slot_count
+        if (slot_w[c].as(Int)) < 0 {
+            slot_w[c] = widths[i]
+        } else {
+            assert slot_w[c] == widths[i]
+        }
+        i += 1
+    }
+    // Check adjacent waves & endpoint-touching pair `[base+13, base+15]` vs `[base+15, base+18]`
+    var wchk = 0
+    while wchk < 100 {
+        let idx_a = wchk * 9 + 7
+        let idx_b = wchk * 9 + 8
+        assert sc.colors[idx_a] != sc.colors[idx_b]
+        wchk += 1
+    }
+
+    // 2. Large-CFG (> 4096 blocks!) MIR test verifying spill-slot compaction works past the old bailout!
+    let nb = 4200
+    var mm = mir.MirModule.new("large_spill_color")
+    var ext_sink = mir.MirFunc.new_extern("sink", ir.CC_C, 1, 1)
+    discard mm.add_func(ext_sink)
+    var mf = mir.MirFunc.new("big_chain", ir.CC_C, 1, 1)
+    // v0 = running acc; each block b defines 12 short-lived call-crossing temps to force spills
+    let stride = 13
+    let total_v = 1 + nb * stride
+    mf.vreg_count = total_v
+    mf.vreg_class = List.filled(total_v, target.REG_CLASS_GPR.as(Int32))
+    mf.vreg_bytes = List.filled(total_v, 8i32)
+
+    var b = 0
+    while b < nb {
+        discard mf.add_block()
+        if b == 0 {
+            mf.emit6(mir.M_ARG_IN, 0, -1, -1, 0, target.REG_CLASS_GPR)
+        }
+        let vbase = 1 + b * stride
+        // Only force spills on every 20th block (210 spill waves across 4200 blocks!)
+        if (b % 20) == 0 {
+            var t = 0
+            while t < 12 {
+                mf.emit6(target.M_ADD_IMM, vbase + t, 0, -1, t + 1, 64)
+                t += 1
+            }
+            let ap = mf.push_args([0i32])
+            mf.emit6(target.M_CALL, vbase + 12, 1, 1, 0, ap)
+            t = 0
+            while t < 12 {
+                mf.emit6(target.M_ADD, 0, 0, vbase + t, 0, 64)
+                t += 1
+            }
+            mf.emit6(target.M_ADD, 0, 0, vbase + 12, 0, 64)
+        } else {
+            mf.emit6(target.M_ADD_IMM, 0, 0, -1, 1, 64)
+        }
+        if b + 1 < nb {
+            mf.emit6(target.M_JMP, -1, -1, -1, b + 1, 0)
+        } else {
+            let rp = mf.push_args([0i32])
+            mf.emit6(target.M_RET, -1, -1, -1, rp, 1)
+        }
+        b += 1
+    }
+    discard mm.add_func(mf)
+    let p = oom_a64_pack()
+    let Ok(alloc_mm) = codegen.allocate_module(mm, p) else { panic("ra large_spill_color failed") }
+    let af = alloc_mm.funcs[1]
+    // Without interval-sweep coloring past nb>4096, 210 waves * >=2 spills = 420+ slots;
+    // with interval-sweep coloring, all 210 disjoint waves reuse <= 12 slots!
+    assert af.spill_slot_count <= 16
+}
+
+@test
+fn test_mir_dominates_euler_exact_parity() {
+    // Build a MIR CFG with diamond, nested loop, backedges, AND unreachable dead blocks (bb6, bb7):
+    //   bb0 -> bb1
+    //   bb1 (outer hdr) -> br(bb2, bb5)
+    //   bb2 (inner hdr) -> br(bb3, bb4)
+    //   bb3 -> jmp bb2 (inner backedge)
+    //   bb4 -> br(bb1, bb5) (outer backedge + exit)
+    //   bb5 -> ret
+    //   bb6 (unreachable) -> jmp bb7
+    //   bb7 (unreachable) -> jmp bb6
+    var mf = mir.MirFunc.new("dom_parity", ir.CC_C, 1, 1)
+    mf.vreg_count = 2
+    mf.vreg_class = [target.REG_CLASS_GPR.as(Int32), target.REG_CLASS_GPR.as(Int32)]
+    mf.vreg_bytes = [8i32, 8i32]
+
+    discard mf.add_block() // bb0
+    mf.emit6(mir.M_ARG_IN, 0, -1, -1, 0, target.REG_CLASS_GPR)
+    mf.emit6(target.M_JMP, -1, -1, -1, 1, 0)
+
+    discard mf.add_block() // bb1
+    mf.emit6(target.M_BR_NZ, -1, 0, -1, 2, 5)
+
+    discard mf.add_block() // bb2
+    mf.emit6(target.M_BR_NZ, -1, 0, -1, 3, 4)
+
+    discard mf.add_block() // bb3
+    mf.emit6(target.M_JMP, -1, -1, -1, 2, 0)
+
+    discard mf.add_block() // bb4
+    mf.emit6(target.M_BR_NZ, -1, 0, -1, 1, 5)
+
+    discard mf.add_block() // bb5
+    let rp = mf.push_args([0i32])
+    mf.emit6(target.M_RET, -1, -1, -1, rp, 1)
+
+    discard mf.add_block() // bb6 (unreachable)
+    mf.emit6(target.M_JMP, -1, -1, -1, 7, 0)
+
+    discard mf.add_block() // bb7 (unreachable)
+    mf.emit6(target.M_JMP, -1, -1, -1, 6, 0)
+
+    let idom = mf.compute_idom()
+    let dom_tt = mir.mir_compute_dom_euler(idom)
+    assert len(dom_tt) == len(idom) * 2
+
+    // Exhaustive parity check over ALL (a, b) including out-of-bounds and unreachable self-pairs!
+    let nb = len(idom)
+    var a = -1
+    while a <= nb {
+        var b = -1
+        while b <= nb {
+            let ref_d = mir.mir_dominates(idom, a, b)
+            let fast_d = mir.mir_dominates_euler(dom_tt, a, b)
+            assert ref_d == fast_d
+            b += 1
+        }
+        a += 1
+    }
+    assert mir.mir_dominates_euler(dom_tt, 1, 3)
+    assert mir.mir_dominates_euler(dom_tt, 2, 3)
+    assert !mir.mir_dominates_euler(dom_tt, 2, 5)
+    assert !mir.mir_dominates_euler(dom_tt, 6, 6)
+    assert !mir.mir_dominates_euler(dom_tt, 6, 7)
+
+    let hdrs = mf.find_loop_headers()
+    assert !hdrs[0] && hdrs[1] && hdrs[2] && !hdrs[3] && !hdrs[4] && !hdrs[5] && !hdrs[6]
+}
+
+@test
+fn test_mem2reg_single_dom_and_diamond_matrix_exclusion() {
+    // 1. Pure single-dominating-store function (0 multi-block mutable slots, 0 diamonds):
+    //    exercises the zero-matrix O(ni) forward-substitution fast path!
+    let src_sd = """
+        module "m2r_single_dom"
+        fn @single_dom_only(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            %s0 = stack_slot.ptr<as0> 8, align 8
+            %s1 = stack_slot.ptr<as0> 8, align 8
+            %s2 = stack_slot.ptr<as0> 8, align 8
+            %c1 = const.i64 10
+            %v0 = add.wrap.i64 %x, %c1
+            store %s0, %v0, align 8
+            %cond = icmp.sgt.i1 %x, %c1
+            br %cond, left(), right()
+        left():
+            %c2 = const.i64 20
+            %v1 = add.wrap.i64 %x, %c2
+            store %s1, %v1, align 8
+            %l0 = load.i64 %s0, align 8
+            %l1 = load.i64 %s1, align 8
+            %sum = add.wrap.i64 %l0, %l1
+            ret %sum
+        right():
+            %c3 = const.i64 30
+            %v2 = add.wrap.i64 %x, %c3
+            store %s2, %v2, align 8
+            %r0 = load.i64 %s0, align 8
+            %r2 = load.i64 %s2, align 8
+            %sum2 = add.wrap.i64 %r0, %r2
+            ret %sum2
+        }
+    """
+    let Ok(m1) = ir.KirModule.parse(src_sd) else { panic("parse m2r_single_dom") }
+    let Ok(_) = m1.verify() else { panic("verify m2r_single_dom") }
+    let Ok((m1_opt, st1)) = opt.promote_module(m1) else { panic("promote m2r_single_dom") }
+    assert st1.slots_promoted == 3
+    assert st1.params_inserted == 0
+    let Ok(_) = m1_opt.verify() else { panic("verify m1_opt") }
+    // Parity check for both branches
+    let r_l0 = oom_eval1(m1, "single_dom_only", [15])
+    let r_l1 = oom_eval1(m1_opt, "single_dom_only", [15])
+    assert r_l0 == r_l1 && r_l1 == 60
+    let r_r0 = oom_eval1(m1, "single_dom_only", [5])
+    let r_r1 = oom_eval1(m1_opt, "single_dom_only", [5])
+    assert r_r0 == r_r1 && r_r1 == 50
+
+    // 2. Mixed function with ALL 3 classes simultaneously:
+    //    `%sd` (single_dom), `%dm` (local_diamond), AND `%acc` (multi-block loop mutable)!
+    let src_mix = """
+        module "m2r_mixed_3class"
+        fn @mixed_3class(i64) -> (i64) cc(c) {
+        entry(i64 %n):
+            %sd = stack_slot.ptr<as0> 8, align 8
+            %dm = stack_slot.ptr<as0> 8, align 8
+            %acc = stack_slot.ptr<as0> 8, align 8
+            %i_slot = stack_slot.ptr<as0> 8, align 8
+            %c0 = const.i64 0
+            %c5 = const.i64 5
+            %sd_v = add.wrap.i64 %n, %c5
+            store %sd, %sd_v, align 8
+            store %acc, %c0, align 8
+            store %i_slot, %c0, align 8
+            %gt = icmp.sgt.i1 %n, %c5
+            br %gt, d_then(), d_else()
+        d_then():
+            %c100 = const.i64 100
+            store %dm, %c100, align 8
+            jmp d_merge()
+        d_else():
+            %c200 = const.i64 200
+            store %dm, %c200, align 8
+            jmp d_merge()
+        d_merge():
+            %dm_v = load.i64 %dm, align 8
+            store %acc, %dm_v, align 8
+            jmp loop_hdr()
+        loop_hdr():
+            %iv = load.i64 %i_slot, align 8
+            %c = icmp.slt.i1 %iv, %n
+            br %c, loop_body(), done()
+        loop_body():
+            %av = load.i64 %acc, align 8
+            %sv = load.i64 %sd, align 8
+            %na = add.wrap.i64 %av, %sv
+            store %acc, %na, align 8
+            %one = const.i64 1
+            %ni = add.wrap.i64 %iv, %one
+            store %i_slot, %ni, align 8
+            jmp loop_hdr()
+        done():
+            %res = load.i64 %acc, align 8
+            ret %res
+        }
+    """
+    let Ok(m2) = ir.KirModule.parse(src_mix) else { panic("parse m2r_mixed_3class") }
+    let Ok(_) = m2.verify() else { panic("verify m2r_mixed_3class") }
+    let Ok((m2_opt, st2)) = opt.promote_module(m2) else { panic("promote m2r_mixed_3class") }
+    assert st2.slots_promoted == 4
+    let Ok(_) = m2_opt.verify() else { panic("verify m2_opt") }
+    let m2_a = oom_eval1(m2, "mixed_3class", [7])
+    let m2_b = oom_eval1(m2_opt, "mixed_3class", [7])
+    // n=7 > 5 -> dm=100, sd=12, 7 iterations -> 100 + 7*12 = 184
+    assert m2_a == 184 && m2_b == 184
+    let Ok(jit_m2) = pipeline.jit_exec_aarch64(m2_opt, "mixed_3class", [3]) else { panic("jit m2") }
+    // n=3 <= 5 -> dm=200, sd=8, 3 iterations -> 200 + 3*8 = 224
+    assert len(jit_m2) == 1 && jit_m2[0] == 224
+}
+
+@test
+fn test_post_ra_verify_sparse_slots_negative_controls() {
+    let p = oom_a64_pack()
+
+    // Control A: Non-dominating Class-1 spill!
+    // pre: bb0 defines v0 (arg0), branches to bb1/bb2 -> bb3 returns v0.
+    // post (CORRUPTED): spills v0 to slot 0 ONLY in bb1 (not bb2!), clobbers x0 in bb1/bb2,
+    // then reloads slot 0 in bb3! Because bb1 does NOT dominate bb3, verifier MUST reject!
+    var pre_a = mir.MirFunc.new("neg_non_dom_spill", ir.CC_C, 1, 1)
+    pre_a.vreg_count = 2
+    pre_a.vreg_class = [target.REG_CLASS_GPR.as(Int32), target.REG_CLASS_GPR.as(Int32)]
+    pre_a.vreg_bytes = [8i32, 8i32]
+    discard pre_a.add_block() // bb0
+    pre_a.emit6(mir.M_ARG_IN, 0, -1, -1, 0, target.REG_CLASS_GPR)
+    pre_a.emit6(target.M_BR_NZ, -1, 0, -1, 1, 2)
+    discard pre_a.add_block() // bb1
+    pre_a.emit6(target.M_ADD_IMM, 1, 0, -1, 1, 64)
+    pre_a.emit6(target.M_JMP, -1, -1, -1, 3, 0)
+    discard pre_a.add_block() // bb2
+    pre_a.emit6(target.M_ADD_IMM, 1, 0, -1, 2, 64)
+    pre_a.emit6(target.M_JMP, -1, -1, -1, 3, 0)
+    discard pre_a.add_block() // bb3
+    let rpa = pre_a.push_args([0i32])
+    pre_a.emit6(target.M_RET, -1, -1, -1, rpa, 1)
+
+    var post_a = mir.MirFunc.new_like(pre_a)
+    post_a.vreg_count = p.abi.phys_reg_count.as(Int)
+    post_a.is_allocated = true
+    post_a.spill_slot_count = 1
+    post_a.spill_slot_off = [0i32]
+    post_a.spill_slot_bytes = [8i32]
+    post_a.spill_bytes = 16
+    post_a.frame_size = 32
+    discard post_a.add_block() // bb0: x0 holds v0
+    post_a.emit6(target.M_COPY, 0, 0, -1, 0, 0)
+    post_a.emit6(target.M_BR_NZ, -1, 0, -1, 1, 2)
+    discard post_a.add_block() // bb1: spills v0 to slot 0, then overwrites x0 with v1
+    post_a.emit6(target.M_ADD_IMM, 1, 0, -1, 1, 64)
+    post_a.emit6(target.M_SPILL, -1, 0, -1, 0, 0)
+    post_a.emit6(target.M_JMP, -1, -1, -1, 3, 0)
+    discard post_a.add_block() // bb2: does NOT spill to slot 0!
+    post_a.emit6(target.M_ADD_IMM, 0, 0, -1, 2, 64)
+    post_a.emit6(target.M_JMP, -1, -1, -1, 3, 0)
+    discard post_a.add_block() // bb3: reloads slot 0 (stale/uninitialized along bb2 path!)
+    post_a.emit6(target.M_RELOAD, 0, -1, -1, 0, 0)
+    post_a.emit6(target.M_RET, -1, -1, -1, 0, 1)
+
+    match codegen.verify_post_ra_symbolic(pre_a, post_a, p) {
+        Ok(_) => panic("NEGATIVE CONTROL A FAILED: non-dominating Class-1 spill reload was accepted!")
+        Err(_) => {}
+    }
+
+    // Control B: Colliding Class-2 multi-write spill slot!
+    // post_b spills v0 to slot 0 in bb1, spills DIFFERENT v1 to slot 0 in bb2, then reloads slot 0
+    // in bb3 expecting v0 -> join(v0, v1) = SYM_UNKNOWN -> MUST reject!
+    var post_b = mir.MirFunc.new_like(pre_a)
+    post_b.vreg_count = p.abi.phys_reg_count.as(Int)
+    post_b.is_allocated = true
+    post_b.spill_slot_count = 1
+    post_b.spill_slot_off = [0i32]
+    post_b.spill_slot_bytes = [8i32]
+    post_b.spill_bytes = 16
+    post_b.frame_size = 32
+    discard post_b.add_block() // bb0
+    post_b.emit6(target.M_COPY, 0, 0, -1, 0, 0)
+    post_b.emit6(target.M_BR_NZ, -1, 0, -1, 1, 2)
+    discard post_b.add_block() // bb1: spills v0
+    post_b.emit6(target.M_ADD_IMM, 1, 0, -1, 1, 64)
+    post_b.emit6(target.M_SPILL, -1, 0, -1, 0, 0)
+    post_b.emit6(target.M_JMP, -1, -1, -1, 3, 0)
+    discard post_b.add_block() // bb2: spills v1 into SAME slot 0!
+    post_b.emit6(target.M_ADD_IMM, 1, 0, -1, 2, 64)
+    post_b.emit6(target.M_SPILL, -1, 1, -1, 0, 0)
+    post_b.emit6(target.M_JMP, -1, -1, -1, 3, 0)
+    discard post_b.add_block() // bb3: reloads slot 0 expecting v0!
+    post_b.emit6(target.M_RELOAD, 0, -1, -1, 0, 0)
+    post_b.emit6(target.M_RET, -1, -1, -1, 0, 1)
+
+    match codegen.verify_post_ra_symbolic(pre_a, post_b, p) {
+        Ok(_) => panic("NEGATIVE CONTROL B FAILED: colliding Class-2 multi-write spill slot was accepted!")
+        Err(_) => {}
+    }
+
+    // Control C: Never-spilled Class-0 upward reload MUST reject!
+    var post_c = mir.MirFunc.new_like(pre_a)
+    post_c.vreg_count = p.abi.phys_reg_count.as(Int)
+    post_c.is_allocated = true
+    post_c.spill_slot_count = 1
+    post_c.spill_slot_off = [0i32]
+    post_c.spill_slot_bytes = [8i32]
+    post_c.spill_bytes = 16
+    post_c.frame_size = 32
+    discard post_c.add_block()
+    post_c.emit6(target.M_COPY, 0, 0, -1, 0, 0)
+    post_c.emit6(target.M_BR_NZ, -1, 0, -1, 1, 2)
+    discard post_c.add_block()
+    post_c.emit6(target.M_ADD_IMM, 1, 0, -1, 1, 64)
+    post_c.emit6(target.M_JMP, -1, -1, -1, 3, 0)
+    discard post_c.add_block()
+    post_c.emit6(target.M_ADD_IMM, 1, 0, -1, 2, 64)
+    post_c.emit6(target.M_JMP, -1, -1, -1, 3, 0)
+    discard post_c.add_block()
+    post_c.emit6(target.M_RELOAD, 0, -1, -1, 0, 0)
+    post_c.emit6(target.M_RET, -1, -1, -1, 0, 1)
+
+    match codegen.verify_post_ra_symbolic(pre_a, post_c, p) {
+        Ok(_) => panic("NEGATIVE CONTROL C FAILED: never-spilled slot reload was accepted!")
+        Err(_) => {}
+    }
+
+    // Control D: Valid dominating Class-1 spill in bb0 -> reloaded in bb3 MUST pass!
+    var post_d = mir.MirFunc.new_like(pre_a)
+    post_d.vreg_count = p.abi.phys_reg_count.as(Int)
+    post_d.is_allocated = true
+    post_d.spill_slot_count = 1
+    post_d.spill_slot_off = [0i32]
+    post_d.spill_slot_bytes = [8i32]
+    post_d.spill_bytes = 16
+    post_d.frame_size = 32
+    discard post_d.add_block()
+    post_d.emit6(target.M_SPILL, -1, 0, -1, 0, 0)
+    post_d.emit6(target.M_BR_NZ, -1, 0, -1, 1, 2)
+    discard post_d.add_block()
+    post_d.emit6(target.M_ADD_IMM, 0, 0, -1, 1, 64)
+    post_d.emit6(target.M_JMP, -1, -1, -1, 3, 0)
+    discard post_d.add_block()
+    post_d.emit6(target.M_ADD_IMM, 0, 0, -1, 2, 64)
+    post_d.emit6(target.M_JMP, -1, -1, -1, 3, 0)
+    discard post_d.add_block()
+    post_d.emit6(target.M_RELOAD, 0, -1, -1, 0, 0)
+    post_d.emit6(target.M_RET, -1, -1, -1, 0, 1)
+
+    let Ok(_) = codegen.verify_post_ra_symbolic(pre_a, post_d, p) else {
+        panic("POSITIVE CONTROL D FAILED: valid dominating Class-1 spill rejected!")
+    }
+}
+
+@test
+fn test_isel_trampoline_hash_dedup_correctness() {
+    // Multiple conditional branches sharing identical AND distinct block-param tuples -> merge!
+    let src = """
+        module "tramp_dedup"
+        fn @tramp_dispatch(i64) -> (i64) cc(c) {
+        entry(i64 %x):
+            %c1 = const.i64 1
+            %c2 = const.i64 2
+            %c3 = const.i64 3
+            %c10 = const.i64 10
+            %c20 = const.i64 20
+            %e1 = icmp.eq.i1 %x, %c1
+            br %e1, merge(%c10, %c20), chk2()
+        chk2():
+            %e2 = icmp.eq.i1 %x, %c2
+            br %e2, merge(%c10, %c20), chk3()
+        chk3():
+            %e3 = icmp.eq.i1 %x, %c3
+            br %e3, merge(%c20, %c10), chk4()
+        chk4():
+            %e4 = icmp.sgt.i1 %x, %c3
+            br %e4, merge(%c10, %c20), merge(%x, %c1)
+        merge(i64 %a, i64 %b):
+            %a2 = mul.wrap.i64 %a, %c2
+            %r = add.wrap.i64 %a2, %b
+            ret %r
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse tramp_dedup") }
+    let Ok(_) = m.verify() else { panic("verify tramp_dedup") }
+    let p = oom_a64_pack()
+    let Ok(mm) = codegen.select_module(m, p) else { panic("isel tramp_dedup") }
+    // 5 original blocks + ONLY 3 unique trampolines (3 identical `(c10, c20)` collapsed into 1!):
+    // total <= 8 blocks (without dedup would be 5 + 5 = 10 blocks!)
+    assert len(mm.funcs[0].blocks) <= 8
+
+    let inputs = [0, 1, 2, 3, 4]
+    var i = 0
+    while i < len(inputs) {
+        let v = inputs[i]
+        let ref_v = oom_eval1(m, "tramp_dispatch", [v])
+        let Ok(jit_v) = pipeline.jit_exec_aarch64(m, "tramp_dispatch", [v]) else {
+            panic("jit tramp_dedup")
+        }
+        assert len(jit_v) == 1 && jit_v[0] == ref_v
+        i += 1
+    }
+}
