@@ -3791,6 +3791,138 @@ def build_phase4_3_k8_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_phase4_3_k9_obligations() -> List[Tuple[str, str, bool]]:
+    """Track K9 formal 64/32-bit QF_BV & QF_ABV soundness proofs + negative controls:
+      - K9-2B: AArch64 mod-width shift-count mask & >=8-bit ext/trunc folding (bv64 & bv32 + rotl)
+      - K9-3A: Adjacent 64-bit store pairing (`stp`, both forward & reversed offsets, xzr, + post-idx)
+    """
+    obs: List[Tuple[str, str, bool]] = []
+
+    # K9-2B.1: 64-bit shift & rotate count mask folding (`(mask & 63) == 63`).
+    obs.append(("k9_a64_shift_mask_redundant_bv64_equiv", """(set-logic QF_BV)
+(declare-const v    (_ BitVec 64))
+(declare-const cnt  (_ BitVec 64))
+(declare-const mask (_ BitVec 64))
+(assert (= (bvand mask (_ bv63 64)) (_ bv63 64)))
+(define-fun c_raw () (_ BitVec 64) (bvand cnt (_ bv63 64)))
+(define-fun c_msk () (_ BitVec 64) (bvand (bvand cnt mask) (_ bv63 64)))
+(define-fun rotl_raw () (_ BitVec 64) (bvand (bvneg cnt) (_ bv63 64)))
+(define-fun rotl_msk () (_ BitVec 64) (bvand (bvneg (bvand cnt mask)) (_ bv63 64)))
+(assert (or
+  (distinct (bvshl v c_raw) (bvshl v c_msk))
+  (distinct (bvlshr v c_raw) (bvlshr v c_msk))
+  (distinct (bvashr v c_raw) (bvashr v c_msk))
+  (distinct rotl_raw rotl_msk)))
+(check-sat)
+""", False))
+
+    # K9-2B.2: 32-bit shift & rotate count mask folding (`(mask & 31) == 31`).
+    obs.append(("k9_a64_shift_mask_redundant_bv32_equiv", """(set-logic QF_BV)
+(declare-const v    (_ BitVec 32))
+(declare-const cnt  (_ BitVec 32))
+(declare-const mask (_ BitVec 32))
+(assert (= (bvand mask (_ bv31 32)) (_ bv31 32)))
+(define-fun c_raw () (_ BitVec 32) (bvand cnt (_ bv31 32)))
+(define-fun c_msk () (_ BitVec 32) (bvand (bvand cnt mask) (_ bv31 32)))
+(define-fun rotl_raw () (_ BitVec 32) (bvand (bvneg cnt) (_ bv31 32)))
+(define-fun rotl_msk () (_ BitVec 32) (bvand (bvneg (bvand cnt mask)) (_ bv31 32)))
+(assert (or
+  (distinct (bvshl v c_raw) (bvshl v c_msk))
+  (distinct (bvlshr v c_raw) (bvlshr v c_msk))
+  (distinct (bvashr v c_raw) (bvashr v c_msk))
+  (distinct rotl_raw rotl_msk)))
+(check-sat)
+""", False))
+
+    # K9-2B.3: `zext`/`sext` from `i8` (and hence `i16`/`i32`) preserves low 6 bits (64b) and low 5 bits (32b).
+    obs.append(("k9_a64_shift_ext_redundant_bv64_equiv", """(set-logic QF_BV)
+(declare-const x8 (_ BitVec 8))
+(declare-const hi56 (_ BitVec 56))
+(define-fun raw64  () (_ BitVec 64) (concat hi56 x8))
+(define-fun zext64 () (_ BitVec 64) ((_ zero_extend 56) x8))
+(define-fun sext64 () (_ BitVec 64) ((_ sign_extend 56) x8))
+(assert (or
+  (distinct (bvand raw64 (_ bv63 64)) (bvand zext64 (_ bv63 64)))
+  (distinct (bvand raw64 (_ bv63 64)) (bvand sext64 (_ bv63 64)))
+  (distinct (bvand ((_ extract 31 0) raw64) (_ bv31 32)) (bvand ((_ extract 31 0) zext64) (_ bv31 32)))
+  (distinct (bvand ((_ extract 31 0) raw64) (_ bv31 32)) (bvand ((_ extract 31 0) sext64) (_ bv31 32)))))
+(check-sat)
+""", False))
+
+    # K9-2B Neg-Ctrl 1: `mask = 62` drops bit 0 -> NOT redundant on 64-bit shift (sat!).
+    obs.append(("k9_a64_shift_mask_bad_62_neg_ctrl", """(set-logic QF_BV)
+(declare-const cnt (_ BitVec 64))
+(assert (distinct (bvand cnt (_ bv63 64)) (bvand (bvand cnt (_ bv62 64)) (_ bv63 64))))
+(check-sat)
+""", True))
+
+    # K9-2B Neg-Ctrl 2: `mask = 31` drops bit 5 -> NOT redundant on 64-bit shift (sat!).
+    obs.append(("k9_a64_shift_mask_31_on_64b_neg_ctrl", """(set-logic QF_BV)
+(declare-const cnt (_ BitVec 64))
+(assert (distinct (bvand cnt (_ bv63 64)) (bvand (bvand cnt (_ bv31 64)) (_ bv63 64))))
+(check-sat)
+""", True))
+
+    # K9-2B Neg-Ctrl 3: `sext(i1)` maps `1 -> -1` (`63 != 1`) -> NOT redundant (sat!).
+    obs.append(("k9_a64_shift_ext_i1_sext_neg_ctrl", """(set-logic QF_BV)
+(declare-const b1 (_ BitVec 1))
+(define-fun z1 () (_ BitVec 64) ((_ zero_extend 63) b1))
+(define-fun s1 () (_ BitVec 64) ((_ sign_extend 63) b1))
+(assert (distinct (bvand z1 (_ bv63 64)) (bvand s1 (_ bv63 64))))
+(check-sat)
+""", True))
+
+    # K9-3A.1: Adjacent 64-bit stores `[rn, #off]` & `[rn, #off+8]` commute and equal `stp` (incl. v1==v2 & xzr).
+    obs.append(("k9_a64_stp_store_pair_mem_equiv", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const rn  (_ BitVec 64))
+(declare-const v1  (_ BitVec 64))
+(declare-const v2  (_ BitVec 64))
+(declare-const off (_ BitVec 64))
+(declare-const probe_addr (_ BitVec 64))
+(define-fun a0 () (_ BitVec 64) (bvadd rn off))
+(define-fun a1 () (_ BitVec 64) (bvadd a0 {bv(8)}))
+; Forward order: str v1, [a0]; str v2, [a1]
+{bind("mf1", MEM8, store_le("mem", "a0", "v1", 8))}
+{bind("m_fwd", MEM8, store_le("mf1", "a1", "v2", 8))}
+; Reversed order: str v2, [a1]; str v1, [a0]
+{bind("mr1", MEM8, store_le("mem", "a1", "v2", 8))}
+{bind("m_rev", MEM8, store_le("mr1", "a0", "v1", 8))}
+(assert {mem_diff("m_fwd", "m_rev")})
+(check-sat)
+""", False))
+
+    # K9-2A Neg-Ctrl (FTDD regression from compress/flate): diamond if/else intervening store
+    # between `idom[header]` and `header` invalidates hoisting a load into `idom[header]` (`sat`)!
+    obs.append(("k9_licm_diamond_intervening_store_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const cond Bool)
+(declare-const slot (_ BitVec 64))
+(declare-const v_then (_ BitVec 64))
+(declare-const v_else (_ BitVec 64))
+(assert (distinct v_then v_else))
+{bind("m_init", MEM8, store_le("mem", "slot", bv(0), 8))}
+{bind("m_hdr",  MEM8, f"(ite cond {store_le('m_init', 'slot', 'v_then', 8)} {store_le('m_init', 'slot', 'v_else', 8)})")}
+{bind("ld_orig", "(_ BitVec 64)", load_le("m_hdr", "slot", 8, False))}
+{bind("ld_bad_hoist", "(_ BitVec 64)", load_le("m_init", "slot", 8, False))}
+(assert (distinct ld_orig ld_bad_hoist))
+(check-sat)
+""", True))
+
+    # K9-3A Neg-Ctrl: Post-index `stp rn, v2, [rn], #16` with `rt1 == rn` if writeback alters stored value (sat!).
+    obs.append(("k9_a64_stp_post_base_eq_src_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const rn  (_ BitVec 64))
+(declare-const probe_addr (_ BitVec 64))
+{bind("m_orig", MEM8, store_le("mem", "rn", "rn", 8))}
+{bind("m_bug",  MEM8, store_le("mem", "rn", f"(bvadd rn {bv(16)})", 8))}
+(assert {mem_diff("m_orig", "m_bug")})
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -3807,6 +3939,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("P43-K6  ", build_phase4_3_k6_obligations()),
         ("P43-K7  ", build_phase4_3_k7_obligations()),
         ("P43-K8  ", build_phase4_3_k8_obligations()),
+        ("P43-K9  ", build_phase4_3_k9_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

@@ -626,3 +626,345 @@ pure fn build_copy_hints(mf mir.MirFunc, nv Int, li LiveInfo) List[Int32] {
     }
     copy_hint
 }
+
+// Cross-architecture 2-address dying-operand coalescing (`op dst, src` reuses dying `s0` or
+// commutative `s1` when ABI-hint & back-edge copy-partner compatible).
+// Removes `eor x5, x27, x1; mov x27, x5` -> `eor x27, x27, x1` and x86_64 ALU shuffles!
+pure fn ra_try_2addr_dying_coalesce(
+    mf mir.MirFunc,
+    p target.TargetPack,
+    is_x64 Bool,
+    is_a64 Bool,
+    cv Int,
+    cs Int,
+    ce Int,
+    cm Int,
+    vcls Int,
+    nv Int,
+    partner Int,
+    abi_hint List[Int32],
+    vreg_reg List[Int32],
+    vreg_borrowed_hole List[Bool],
+    iv_end List[Int32],
+    fixed_idx FixedOccIndex,
+    inout active_vregs List[Int32]
+) Int {
+    if cs < 0 || cs >= len(mf.insts) {
+        return -1
+    }
+    let def_ins = mf.insts[cs]
+    if (def_ins.dst.as(Int)) != cv {
+        return -1
+    }
+    let dop = def_ins.op.as(Int)
+    let is_2addr_comm = dop.match(
+        target.M_ADD | target.M_ADD_OVF | target.M_AND | target.M_OR | target.M_XOR | target.M_MUL | target.M_MUL_OVF
+    )
+    let is_2addr_s0 = is_2addr_comm
+        || dop.match(
+        target.M_SUB
+        | target.M_SUB_OVF
+        | target.M_ADD_IMM
+        | target.M_SUB_IMM
+        | target.M_ADD_OVF_IMM
+        | target.M_SUB_OVF_IMM
+        | target.M_SHL_IMM
+        | target.M_LSHR_IMM
+        | target.M_ASHR_IMM
+        | target.M_AND_IMM
+        | target.M_NEG
+        | target.M_NEG_OVF
+    )
+        || (is_a64 && dop == target.M_SELECT)
+    if !is_2addr_s0 {
+        return -1
+    }
+    let partner_reg = if partner >= 0 && partner < nv { vreg_reg[partner].as(Int) } else { -1 }
+    let want_h = if partner_reg >= 0 { partner_reg } else { abi_hint[cv].as(Int) }
+    let op_s0 = def_ins.src0.as(Int)
+    let op_s1 = if is_2addr_comm || (is_a64 && dop == target.M_SELECT) { def_ins.src1.as(Int) } else { -1 }
+    var best_op = -1
+    var best_r = -1
+    var best_match_hint = false
+    var cpass = 0
+    while cpass < 2 {
+        let cand_v = if cpass == 0 { op_s0 } else { op_s1 }
+        if cand_v >= 0 && cand_v < nv && cand_v != cv && !vreg_borrowed_hole[cand_v]
+            && (iv_end[cand_v].as(Int)) == cs
+        {
+            let preg = vreg_reg[cand_v].as(Int)
+            let preg_pr = mir.PhysReg.from_int(preg)
+            let matches_h = want_h >= 0 && preg == want_h
+            // On 3-address RISC (AArch64/RV64), never steal a callee-saved reg for a short-lived
+            // non-call-crossing value unless explicitly requested by `want_h`!
+            let risc_ok = is_x64
+                || matches_h
+                || (want_h < 0
+                && (((cm & CALL_CROSS_NORMAL) != 0) || !is_callee_saved(p.abi, preg_pr)))
+            if preg >= 0 && preg < target.FPR_REG_BASE
+                && (want_h < 0 || matches_h)
+                && risc_ok
+                && !is_active_pinned_reg(p.abi, preg)
+                && !reg_has_multiple_active(active_vregs, vreg_reg, preg_pr)
+                && is_reg_safe_for_call_mask(p.abi, preg_pr, vcls, cm)
+                && !fixed_idx.conflicts_for(preg, cs, ce, cv)
+            {
+                if best_op < 0 || (matches_h && !best_match_hint) {
+                    best_op = cand_v
+                    best_r = preg
+                    best_match_hint = matches_h
+                }
+            }
+        }
+        cpass += 1
+    }
+    if best_op < 0 {
+        return -1
+    }
+    var found_idx = -1
+    var pi = 0
+    while pi < len(active_vregs) {
+        if (active_vregs[pi].as(Int)) == best_op {
+            found_idx = pi
+            pi = len(active_vregs)
+        } else {
+            pi += 1
+        }
+    }
+    if found_idx < 0 {
+        return -1
+    }
+    var sh = found_idx
+    while sh + 1 < len(active_vregs) {
+        active_vregs[sh] = active_vregs[sh + 1]
+        sh += 1
+    }
+    discard active_vregs.pop()
+    best_r
+}
+
+// Post-Coalescing Caller-Saved ABI-Hint Group Recoloring.
+// After `coalesce_copies_exact_cfg` frees entry arg regs (e.g. `v0` coalesced `x0 -> x20`),
+// a copy-coalesced accumulator chain `{acc_phi, call_ret, exit_phi}` sitting in `x9` can move
+// cleanly into its preferred caller-saved ABI register `x0` with zero interference and zero
+// extra callee-saved pressure (`mov x0, x9; bl; mov x9, x0` -> 0 moves!).
+pure fn ra_recolor_hot_abi_hints(
+    mf mir.MirFunc,
+    p target.TargetPack,
+    has_fp Bool,
+    nv Int,
+    abi_hint List[Int32],
+    call_mask List[Int32],
+    vreg_cold_split List[Bool],
+    vreg_remat_imm List[Int32],
+    li LiveInfo,
+    fixed_idx FixedOccIndex,
+    tidx VregTouchIndex,
+    inout vreg_reg List[Int32],
+    inout holders RegHolders
+) Int {
+    if nv <= 0 || len(mf.blocks) <= 0 || nv > 32768 || len(mf.blocks) > 4096 {
+        return 0
+    }
+    let iv_start = li.iv_start
+    let iv_end = li.iv_end
+    let inst_blk = li.inst_blk
+    let nb = len(mf.blocks)
+    let ninst = len(inst_blk)
+    let is_a64 = (p.arch_id.as(Int)) == target.ARCH_AARCH64
+
+    // Build compact CSR adjacency of `M_COPY` edges so copy-coalesced groups move atomically.
+    var deg = List.filled(nv, 0i32)
+    var mi = 0
+    while mi < len(mf.insts) {
+        let ins = mf.insts[mi]
+        if (ins.op.as(Int)) == target.M_COPY {
+            let d = ins.dst.as(Int)
+            let s = ins.src0.as(Int)
+            if d >= 0 && d < nv && s >= 0 && s < nv && d != s {
+                deg[d] = ((deg[d].as(Int)) + 1).as!(Int32)
+                deg[s] = ((deg[s].as(Int)) + 1).as!(Int32)
+            }
+        }
+        mi += 1
+    }
+    var off = List.filled(nv + 1, 0i32)
+    var v = 0
+    while v < nv {
+        off[v + 1] = ((off[v].as(Int)) + (deg[v].as(Int))).as!(Int32)
+        v += 1
+    }
+    var adj = List.filled(off[nv].as(Int), 0i32)
+    var cur = List.filled(nv, 0i32)
+    v = 0
+    while v < nv {
+        cur[v] = off[v]
+        v += 1
+    }
+    mi = 0
+    while mi < len(mf.insts) {
+        let ins = mf.insts[mi]
+        if (ins.op.as(Int)) == target.M_COPY {
+            let d = ins.dst.as(Int)
+            let s = ins.src0.as(Int)
+            if d >= 0 && d < nv && s >= 0 && s < nv && d != s {
+                let pd = cur[d].as(Int)
+                adj[pd] = s.as!(Int32)
+                cur[d] = (pd + 1).as!(Int32)
+                let ps = cur[s].as(Int)
+                adj[ps] = d.as!(Int32)
+                cur[s] = (ps + 1).as!(Int32)
+            }
+        }
+        mi += 1
+    }
+
+    var visited = List.filled(nv, false)
+    var v_blks List[Int32] = []
+    var v_los List[Int32] = []
+    var v_his List[Int32] = []
+    var moved_groups = 0
+
+    v = 0
+    while v < nv {
+        if visited[v] {
+            v += 1
+            continue
+        }
+        let old_r = vreg_reg[v].as(Int)
+        if old_r < 0 || old_r >= PHYS_REG_BUCKETS || vreg_cold_split[v] || (vreg_remat_imm[v].as(Int)) >= 0 {
+            v += 1
+            continue
+        }
+        let old_pr = mir.PhysReg.from_int(old_r)
+        if is_callee_saved(p.abi, old_pr)
+            || fn_must_preserve_reg(mf, p.abi, old_pr)
+            || is_active_pinned_reg(p.abi, old_r)
+        {
+            v += 1
+            continue
+        }
+        // BFS copy-connected component of vregs currently holding `old_r`
+        var grp List[Int32] = [v.as!(Int32)]
+        visited[v] = true
+        var qi = 0
+        while qi < len(grp) && len(grp) <= 32 {
+            let x = grp[qi].as(Int)
+            qi += 1
+            var ei = off[x].as(Int)
+            let ee = off[x + 1].as(Int)
+            while ei < ee {
+                let nb_v = adj[ei].as(Int)
+                if !visited[nb_v] && (vreg_reg[nb_v].as(Int)) == old_r {
+                    visited[nb_v] = true
+                    grp.push(nb_v.as!(Int32))
+                }
+                ei += 1
+            }
+        }
+        if len(grp) > 32 {
+            v += 1
+            continue
+        }
+        // Pick the highest loop-weighted preferred caller-saved ABI register across the ENTIRE copy group!
+        var best_tgt = -1
+        var best_w = 0
+        var old_w = 0
+        var gi = 0
+        while gi < len(grp) {
+            let g = grp[gi].as(Int)
+            let gh = abi_hint[g].as(Int)
+            let gw = if g < len(li.use_weight) {
+                let uw = li.use_weight[g].as(Int)
+                if uw > 0 { uw } else { 1 }
+            } else {
+                1
+            }
+            if gh == old_r {
+                old_w += gw
+            } else if gh >= 0 && gh < PHYS_REG_BUCKETS {
+                let gpr = mir.PhysReg.from_int(gh)
+                if !is_callee_saved(p.abi, gpr)
+                    && !fn_must_preserve_reg(mf, p.abi, gpr)
+                    && !is_active_pinned_reg(p.abi, gh)
+                {
+                    var tw = 0
+                    var gj = 0
+                    while gj < len(grp) {
+                        let g2 = grp[gj].as(Int)
+                        if (abi_hint[g2].as(Int)) == gh {
+                            let uw2 = if g2 < len(li.use_weight) { li.use_weight[g2].as(Int) } else { 1 }
+                            tw += if uw2 > 0 { uw2 } else { 1 }
+                        }
+                        gj += 1
+                    }
+                    if tw > best_w {
+                        best_w = tw
+                        best_tgt = gh
+                    }
+                }
+            }
+            gi += 1
+        }
+        if best_tgt < 0 || best_w <= old_w {
+            v += 1
+            continue
+        }
+        let target_r = best_tgt
+        let target_pr = mir.PhysReg.from_int(target_r)
+        // Check strict non-interference for every member `g` in `grp`!
+        var grp_ok = true
+        gi = 0
+        while gi < len(grp) && grp_ok {
+            let g = grp[gi].as(Int)
+            let cs = iv_start[g].as(Int)
+            let ce = iv_end[g].as(Int)
+            let gcls = mf.get_vreg_class(g)
+            let g_fp = has_fp && is_fp_or_vec_class(gcls)
+            let cm = call_mask[g].as(Int)
+            if vreg_cold_split[g] || (vreg_remat_imm[g].as(Int)) >= 0
+                || cs < 0 || ce < cs
+                || (target_r >= target.FPR_REG_BASE) != g_fp
+                || !is_reg_safe_for_call_mask(p.abi, target_pr, gcls, cm)
+                || fixed_idx.conflicts_for(target_r, cs, ce, g)
+            {
+                grp_ok = false
+            } else {
+                collect_vreg_live_blocks(mf, tidx, g, cs, ce, li, v_blks, v_los, v_his)
+                var u = holders.head[target_r].as(Int)
+                while u >= 0 && grp_ok {
+                    if vreg_cold_split[u] && cm != 0 {
+                        grp_ok = false
+                    } else {
+                        let us = iv_start[u].as(Int)
+                        let ue = iv_end[u].as(Int)
+                        if us >= 0 && !(ue < cs || us > ce) {
+                            let ub_min = if us < ninst { inst_blk[us].as(Int) } else { 0 }
+                            let ub_max = if ue < ninst { inst_blk[ue].as(Int) } else { nb - 1 }
+                            if vregs_interfere_copy_aware_fast(
+                                mf, tidx, g, u, li, v_blks, v_los, v_his, ub_min, ub_max, is_a64
+                            ) {
+                                grp_ok = false
+                            }
+                        }
+                    }
+                    u = holders.next[u].as(Int)
+                }
+            }
+            gi += 1
+        }
+        if grp_ok {
+            gi = 0
+            while gi < len(grp) {
+                let g = grp[gi].as(Int)
+                holders.remove(old_r, g)
+                vreg_reg[g] = target_r.as!(Int32)
+                holders.insert(target_r, g)
+                gi += 1
+            }
+            moved_groups += 1
+        }
+        v += 1
+    }
+    moved_groups
+}

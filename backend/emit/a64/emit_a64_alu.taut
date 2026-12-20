@@ -1,0 +1,681 @@
+// backend/emit/a64/emit_a64_alu.taut — AArch64 ALU, Immediate, Overflow, FP & Atomic Emitters
+// Consolidates shifted `imm12` add/sub emission, overflow checks, div/ext/bitcast, FP ops,
+// and ARMv8.0 LL/SC + LSE atomic RMW/CAS sequences.
+
+import ir
+import target
+import target.aarch64
+import backend.mir
+
+// Unified AArch64 immediate `ADD`/`SUB`/`ADDS`/`SUBS` emitter handling BOTH `0..=4095` AND
+// shifted `(1..=4095) << 12` (`0x1000..=0xFFF000`, e.g. `#0x1000`, `#0x2000`) in 1 instruction!
+pub pure fn emit_a64_addsub_imm(
+    inout code Bytes,
+    is_sub Bool,
+    set_flags Bool,
+    is32 Bool,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    eff_imm Int
+) {
+    if eff_imm > 4095 && (eff_imm & 4095) == 0 && (eff_imm >> 12) >= 1 && (eff_imm >> 12) <= 4095 {
+        let hi = clamp_imm12(eff_imm >> 12)
+        let w = if set_flags {
+            if is_sub {
+                if is32 { aarch64.enc_subs_imm_lsl12_w(rd, rn, hi) } else { aarch64.enc_subs_imm_lsl12_x(rd, rn, hi) }
+            } else if is32 {
+                aarch64.enc_adds_imm_lsl12_w(rd, rn, hi)
+            } else {
+                aarch64.enc_adds_imm_lsl12_x(rd, rn, hi)
+            }
+        } else if is_sub {
+            if is32 { aarch64.enc_sub_imm_lsl12_w(rd, rn, hi) } else { aarch64.enc_sub_imm_lsl12_x(rd, rn, hi) }
+        } else if is32 {
+            aarch64.enc_add_imm_lsl12_w(rd, rn, hi)
+        } else {
+            aarch64.enc_add_imm_lsl12_x(rd, rn, hi)
+        }
+        emit_u32(code, w)
+        return
+    }
+    let imm = clamp_imm12(eff_imm)
+    let w = if set_flags {
+        if is_sub {
+            if is32 { aarch64.enc_subs_imm_w(rd, rn, imm) } else { aarch64.enc_subs_imm_x(rd, rn, imm) }
+        } else if is32 {
+            aarch64.enc_adds_imm_w(rd, rn, imm)
+        } else {
+            aarch64.enc_adds_imm_x(rd, rn, imm)
+        }
+    } else if is_sub {
+        if is32 { aarch64.enc_sub_imm_w(rd, rn, imm) } else { aarch64.enc_sub_imm_x(rd, rn, imm) }
+    } else if is32 {
+        aarch64.enc_add_imm_w(rd, rn, imm)
+    } else {
+        aarch64.enc_add_imm_x(rd, rn, imm)
+    }
+    emit_u32(code, w)
+}
+
+pure fn emit_a64_sub_imm_op(
+    inout code Bytes,
+    inout intra_fixups List[PatchSite],
+    f mir.MirFunc,
+    b Int,
+    st Int,
+    eff_ic Int,
+    k Int,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    raw_rd Int,
+    rd_fp Bool,
+    rn_fp Bool,
+    a0 Int,
+    a1 Int,
+    long_cond_br Bool,
+    inout extra_skip Int,
+    inout nzcv_cset_reg Int,
+    inout nzcv_cmp0_reg Int
+) {
+    // Countdown loop fusion: `M_SUB_IMM rd, rn, #imm` (+ coalesced self-copies)
+    // followed by `M_CMP_IMM_BR rd, #0, NE|EQ` -> single `SUBS rd, rn, #imm; B.NE/EQ`!
+    var fused_subs = false
+    if extra_skip == 0 && !rd_fp && !rn_fp {
+        var nk = k + 1
+        while nk < eff_ic
+            && (f.insts[st + nk].op.as(Int)) == target.M_COPY
+            && (f.insts[st + nk].dst.as(Int)) == (f.insts[st + nk].src0.as(Int))
+        {
+            nk += 1
+        }
+        if nk < eff_ic && (f.insts[st + nk].op.as(Int)) == target.M_CMP_IMM_BR {
+            let br_ins = f.insts[st + nk]
+            let br_is32 = mir.cmp_imm_is32(br_ins.aux0.as(Int))
+            let br_neg = mir.cmp_imm_is_neg(br_ins.aux0.as(Int))
+            let br_lsl12 = mir.cmp_imm_is_lsl12(br_ins.aux0.as(Int))
+            let br_pred = mir.cmp_imm_pred(br_ins.aux0.as(Int))
+            let br_imm = mir.cmp_imm_val12(br_ins.aux0.as(Int), br_ins.aux1.as(Int))
+            if (br_ins.src0.as(Int)) == raw_rd
+                && !br_neg
+                && !br_lsl12
+                && br_is32 == (a1 == 32)
+                && br_imm == 0
+                && (br_pred == ir.ICMP_NE || br_pred == ir.ICMP_EQ)
+            {
+                let t_bb = mir.cmp_br_bb(br_ins.aux0.as(Int))
+                let f_bb = mir.cmp_br_bb(br_ins.aux1.as(Int))
+                emit_a64_addsub_imm(code, true, true, br_is32, rd, rn, a0)
+                if t_bb == b + 1 && f_bb != b + 1 {
+                    let inv_cond = aarch64.icmp_to_arm_cond(mir.invert_icmp_pred(br_pred))
+                    emit_a64_cond_br(code, intra_fixups, FIX_B_COND, f_bb, inv_cond, long_cond_br)
+                } else {
+                    let cond = aarch64.icmp_to_arm_cond(br_pred)
+                    emit_a64_cond_br(code, intra_fixups, FIX_B_COND, t_bb, cond, long_cond_br)
+                    if f_bb != b + 1 {
+                        intra_fixups.push(PatchSite {
+                                byte_off = code.len(), kind = FIX_B, target = f_bb, reg = 0,
+                        })
+                        emit_u32(code, aarch64.enc_nop())
+                    }
+                }
+                extra_skip = nk - k
+                fused_subs = true
+                nzcv_cset_reg = -1
+                nzcv_cmp0_reg = -1
+            }
+        }
+    }
+    if !fused_subs {
+        emit_a64_addsub_imm(code, true, false, a1 == 32, rd, rn, a0)
+    }
+}
+
+pure fn emit_a64_add_ovf_op(
+    inout code Bytes,
+    inout intra_fixups List[PatchSite],
+    inout has_ovf_trap Bool,
+    ovf_trap_bb Int,
+    use_cold_traps Bool,
+    long_cond_br Bool,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rm aarch64.Reg5,
+    a0 Int
+) {
+    match a0 {
+        32 => {
+            emit_u32(code, aarch64.enc_adds_w(rd, rn, rm))
+            emit_a64_ovf_check(code, intra_fixups, has_ovf_trap, ovf_trap_bb, 6, 7, use_cold_traps, long_cond_br)
+        }
+        8 => {
+            if rn == 17 && rm == 16 {
+                emit_u32(code, aarch64.enc_sxtb_x(16, 16))
+                emit_u32(code, aarch64.enc_sxtb_x(17, 17))
+            } else if rm == 16 {
+                emit_u32(code, aarch64.enc_sxtb_x(17, 16))
+                emit_u32(code, aarch64.enc_sxtb_x(16, rn))
+            } else {
+                emit_u32(code, aarch64.enc_sxtb_x(16, rn))
+                emit_u32(code, aarch64.enc_sxtb_x(17, rm))
+            }
+            emit_u32(code, aarch64.enc_add_x(16, 16, 17))
+            emit_u32(code, aarch64.enc_sxtb_x(17, 16))
+            emit_u32(code, aarch64.enc_cmp_x(16, 17))
+            emit_a64_ovf_check(code, intra_fixups, has_ovf_trap, ovf_trap_bb, 1, 0, use_cold_traps, long_cond_br)
+            emit_u32(code, aarch64.enc_uxtb_x(rd, 16))
+        }
+        16 => {
+            if rn == 17 && rm == 16 {
+                emit_u32(code, aarch64.enc_sxth_x(16, 16))
+                emit_u32(code, aarch64.enc_sxth_x(17, 17))
+            } else if rm == 16 {
+                emit_u32(code, aarch64.enc_sxth_x(17, 16))
+                emit_u32(code, aarch64.enc_sxth_x(16, rn))
+            } else {
+                emit_u32(code, aarch64.enc_sxth_x(16, rn))
+                emit_u32(code, aarch64.enc_sxth_x(17, rm))
+            }
+            emit_u32(code, aarch64.enc_add_x(16, 16, 17))
+            emit_u32(code, aarch64.enc_sxth_x(17, 16))
+            emit_u32(code, aarch64.enc_cmp_x(16, 17))
+            emit_a64_ovf_check(code, intra_fixups, has_ovf_trap, ovf_trap_bb, 1, 0, use_cold_traps, long_cond_br)
+            emit_u32(code, aarch64.enc_uxth_x(rd, 16))
+        }
+        _ => {
+            emit_u32(code, aarch64.enc_adds_x(rd, rn, rm))
+            emit_a64_ovf_check(code, intra_fixups, has_ovf_trap, ovf_trap_bb, 6, 7, use_cold_traps, long_cond_br)
+        }
+    }
+}
+
+pure fn emit_a64_mul_ovf_op(
+    inout code Bytes,
+    inout intra_fixups List[PatchSite],
+    inout has_ovf_trap Bool,
+    ovf_trap_bb Int,
+    use_cold_traps Bool,
+    long_cond_br Bool,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rm aarch64.Reg5,
+    a0 Int
+) {
+    if a0 == 32 {
+        if rn == 17 && rm == 16 {
+            emit_u32(code, aarch64.enc_sxtw_x(16, 16))
+            emit_u32(code, aarch64.enc_sxtw_x(17, 17))
+        } else if rm == 16 {
+            emit_u32(code, aarch64.enc_sxtw_x(17, 16))
+            emit_u32(code, aarch64.enc_sxtw_x(16, rn))
+        } else {
+            emit_u32(code, aarch64.enc_sxtw_x(16, rn))
+            emit_u32(code, aarch64.enc_sxtw_x(17, rm))
+        }
+        emit_u32(code, aarch64.enc_mul_x(16, 16, 17))
+        emit_u32(code, aarch64.enc_sxtw_x(17, 16))
+        emit_u32(code, aarch64.enc_cmp_x(16, 17))
+        emit_a64_ovf_check(code, intra_fixups, has_ovf_trap, ovf_trap_bb, 1, 0, use_cold_traps, long_cond_br)
+        emit_u32(code, aarch64.enc_uxtw_x(rd, 16))
+    } else if rd != rn && rd != rm && rd != 17 && rn != 17 && rm != 17 {
+        emit_u32(code, aarch64.enc_mul_x(rd, rn, rm))
+        emit_u32(code, aarch64.enc_smulh_x(17, rn, rm))
+        emit_u32(code, aarch64.enc_cmp_x_asr63(17, rd))
+        emit_a64_ovf_check(code, intra_fixups, has_ovf_trap, ovf_trap_bb, 1, 0, use_cold_traps, long_cond_br)
+    } else if rn != 16 && rm != 16 && rn != 17 && rm != 17 {
+        emit_u32(code, aarch64.enc_mul_x(16, rn, rm))
+        emit_u32(code, aarch64.enc_smulh_x(17, rn, rm))
+        emit_u32(code, aarch64.enc_cmp_x_asr63(17, 16))
+        emit_a64_ovf_check(code, intra_fixups, has_ovf_trap, ovf_trap_bb, 1, 0, use_cold_traps, long_cond_br)
+        if rd != 16 {
+            emit_u32(code, aarch64.enc_mov_x(rd, 16))
+        }
+    } else {
+        let t = if rd != 9 && rn != 9 && rm != 9 { 9 }
+        else if rd != 10 && rn != 10 && rm != 10 { 10 }
+        else if rd != 11 && rn != 11 && rm != 11 { 11 }
+        else { 12 }
+        emit_u32(code, aarch64.enc_sub_imm_x(31, 31, 16))
+        emit_u32(code, aarch64.enc_str_x(t, 31, 0))
+        emit_u32(code, aarch64.enc_mul_x(t, rn, rm))
+        emit_u32(code, aarch64.enc_smulh_x(17, rn, rm))
+        emit_u32(code, aarch64.enc_cmp_x_asr63(17, t))
+        emit_a64_ovf_check(code, intra_fixups, has_ovf_trap, ovf_trap_bb, 1, 0, use_cold_traps, long_cond_br)
+        emit_u32(code, aarch64.enc_mov_x(16, t))
+        emit_u32(code, aarch64.enc_ldr_x(t, 31, 0))
+        emit_u32(code, aarch64.enc_add_imm_x(31, 31, 16))
+        if rd != 16 {
+            emit_u32(code, aarch64.enc_mov_x(rd, 16))
+        }
+    }
+}
+
+pure fn emit_a64_div_op(
+    inout code Bytes,
+    inout intra_fixups List[PatchSite],
+    inout has_div0_trap Bool,
+    div0_trap_bb Int,
+    use_cold_traps Bool,
+    long_cond_br Bool,
+    op Int,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rm aarch64.Reg5,
+    a0 Int
+) {
+    let is_w = a0 == 32
+    if use_cold_traps {
+        emit_a64_cond_br(
+            code, intra_fixups, if is_w { FIX_CBZ_W } else { FIX_CBZ }, div0_trap_bb, rm, long_cond_br
+        )
+        has_div0_trap = true
+    } else {
+        emit_u32(code, if is_w { aarch64.enc_cbnz_w(rm, 2) } else { aarch64.enc_cbnz_x(rm, 2) })
+        emit_u32(code, aarch64.enc_brk(2))
+    }
+    let dw = if op == target.M_SDIV {
+        if is_w { aarch64.enc_sdiv_w(rd, rn, rm) } else { aarch64.enc_sdiv_x(rd, rn, rm) }
+    } else if is_w {
+        aarch64.enc_udiv_w(rd, rn, rm)
+    } else {
+        aarch64.enc_udiv_x(rd, rn, rm)
+    }
+    emit_u32(code, dw)
+}
+
+pure fn emit_a64_zext_sext_op(
+    inout code Bytes,
+    op Int,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    a0 Int,
+    a1 Int
+) {
+    if op == target.M_SEXT {
+        let sh = (a1 >> 8) & 63
+        if sh > 0 && a0.match(8 | 16 | 32) && sh + a0 <= 64 {
+            emit_u32(code, aarch64.enc_sbfm_x(rd, rn, sh, sh + a0 - 1))
+        } else {
+            match a0 {
+                8 => emit_u32(code, aarch64.enc_sxtb_x(rd, rn))
+                16 => emit_u32(code, aarch64.enc_sxth_x(rd, rn))
+                32 => emit_u32(code, aarch64.enc_sxtw_x(rd, rn))
+                _ => if rd != rn { emit_u32(code, aarch64.enc_mov_x(rd, rn)) }
+            }
+        }
+        return
+    }
+    let bw = if op == target.M_ZEXT { a0 } else { a1 }
+    let sh = if op == target.M_ZEXT { (a1 >> 8) & 63 } else { 0 }
+    if sh > 0 && bw.match(8 | 16 | 32) && sh + bw <= 64 {
+        emit_u32(code, aarch64.enc_ubfm_x(rd, rn, sh, sh + bw - 1))
+    } else {
+        match bw {
+            8 => emit_u32(code, aarch64.enc_uxtb_x(rd, rn))
+            16 => emit_u32(code, aarch64.enc_uxth_x(rd, rn))
+            32 => emit_u32(code, aarch64.enc_uxtw_x(rd, rn))
+            _ => if rd != rn { emit_u32(code, aarch64.enc_mov_x(rd, rn)) }
+        }
+    }
+}
+
+pure fn emit_a64_atomic_ls_op(
+    inout code Bytes,
+    op Int,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rm aarch64.Reg5,
+    a0 Int,
+    a1 Int
+) {
+    if op == target.M_ATOMIC_LOAD {
+        if a1 == ir.ORD_RELAXED && a0.match(1 | 2 | 4 | 8) {
+            emit_a64_mem_load(code, rd, rn, a0, 0, false, false)
+        } else {
+            let w = if a0 == 1 {
+                aarch64.enc_ldar_b(rd, rn)
+            } else if a0 == 2 {
+                aarch64.enc_ldar_h(rd, rn)
+            } else if a0 == 4 {
+                aarch64.enc_ldar_w(rd, rn)
+            } else {
+                aarch64.enc_ldar_x(rd, rn)
+            }
+            emit_u32(code, w)
+        }
+    } else if a1 == ir.ORD_RELAXED && a0.match(1 | 2 | 4 | 8) {
+        emit_a64_mem_store(code, rm, rn, a0, 0, false)
+    } else {
+        let w = if a0 == 1 {
+            aarch64.enc_stlr_b(rm, rn)
+        } else if a0 == 2 {
+            aarch64.enc_stlr_h(rm, rn)
+        } else if a0 == 4 {
+            aarch64.enc_stlr_w(rm, rn)
+        } else {
+            aarch64.enc_stlr_x(rm, rn)
+        }
+        emit_u32(code, w)
+    }
+}
+
+pure fn emit_a64_bitcast_op(
+    inout code Bytes,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rd_fp Bool,
+    rn_fp Bool,
+    a0 Int
+) {
+    if rd_fp && !rn_fp {
+        emit_u32(code, if a0 == 32 { aarch64.enc_fmov_s_w(rd, rn) } else { aarch64.enc_fmov_d_x(rd, rn) })
+    } else if !rd_fp && rn_fp {
+        emit_u32(code, if a0 == 32 { aarch64.enc_fmov_w_s(rd, rn) } else { aarch64.enc_fmov_x_d(rd, rn) })
+    } else if rd_fp && rn_fp {
+        if rd != rn { emit_u32(code, aarch64.enc_orr_16b(rd, rn, rn)) }
+    } else if rd != rn {
+        emit_u32(code, aarch64.enc_mov_x(rd, rn))
+    }
+}
+
+// Native AArch64 Direct FP Register Emitter — ZERO GPR FMOV shuttles!
+pure fn emit_a64_fp_op(
+    inout code Bytes,
+    op Int,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rm aarch64.Reg5,
+    a0 Int,
+    a1 Int
+) {
+    match op {
+        target.M_FADD | target.M_FSUB | target.M_FMUL | target.M_FDIV => {
+            let is64 = a0 == 64
+            let fop = match op {
+                target.M_FADD => aarch64.enc_fadd_fp(rd, rn, rm, is64)
+                target.M_FSUB => aarch64.enc_fsub_fp(rd, rn, rm, is64)
+                target.M_FMUL => if a1 != 0 {
+                    aarch64.enc_fnmul_fp(rd, rn, rm, is64)
+                } else {
+                    aarch64.enc_fmul_fp(rd, rn, rm, is64)
+                }
+                _ => aarch64.enc_fdiv_fp(rd, rn, rm, is64)
+            }
+            emit_u32(code, fop)
+        }
+        target.M_FNEG => {
+            emit_u32(code, aarch64.enc_fneg_fp(rd, rn, a0 == 64))
+        }
+        target.M_FCMP_SET => {
+            emit_u32(code, aarch64.enc_fcmp_fp(rn, rm, a1 == 64))
+            if a0 == ir.FCMP_ONE {
+                // Ordered Not-Equal: NE (Z==0) && VC (V==0, exclude NaN where NZCV=0011)
+                emit_u32(code, aarch64.enc_cset_x(rd, 1))
+                emit_u32(code, aarch64.enc_csel_x(rd, rd, 31, 7))
+            } else {
+                emit_u32(code, aarch64.enc_cset_x(rd, aarch64.fcmp_to_arm_cond(a0)))
+            }
+        }
+        target.M_SITOFP => {
+            let is64 = a1 == 64
+            if a0 == 8 {
+                emit_u32(code, aarch64.enc_sxtb_x(16, rn))
+                emit_u32(code, aarch64.enc_scvtf_x_fp(rd, 16, is64))
+            } else if a0 == 16 {
+                emit_u32(code, aarch64.enc_sxth_x(16, rn))
+                emit_u32(code, aarch64.enc_scvtf_x_fp(rd, 16, is64))
+            } else if a0 == 32 {
+                emit_u32(code, aarch64.enc_scvtf_w_fp(rd, rn, is64))
+            } else {
+                emit_u32(code, aarch64.enc_scvtf_x_fp(rd, rn, is64))
+            }
+        }
+        target.M_UITOFP => {
+            let is64 = a1 == 64
+            if a0 == 8 {
+                emit_u32(code, aarch64.enc_uxtb_x(16, rn))
+                emit_u32(code, aarch64.enc_ucvtf_x_fp(rd, 16, is64))
+            } else if a0 == 16 {
+                emit_u32(code, aarch64.enc_uxth_x(16, rn))
+                emit_u32(code, aarch64.enc_ucvtf_x_fp(rd, 16, is64))
+            } else if a0 == 32 {
+                emit_u32(code, aarch64.enc_ucvtf_w_fp(rd, rn, is64))
+            } else {
+                emit_u32(code, aarch64.enc_ucvtf_x_fp(rd, rn, is64))
+            }
+        }
+        target.M_FPTOSI => {
+            let src64 = a0 == 64
+            if a1 <= 32 {
+                emit_u32(code, aarch64.enc_fcvtzs_w_fp(rd, rn, src64))
+            } else {
+                emit_u32(code, aarch64.enc_fcvtzs_x_fp(rd, rn, src64))
+            }
+        }
+        target.M_FPTOUI => {
+            let src64 = a0 == 64
+            if a1 <= 32 {
+                emit_u32(code, aarch64.enc_fcvtzu_w_fp(rd, rn, src64))
+            } else {
+                emit_u32(code, aarch64.enc_fcvtzu_x_fp(rd, rn, src64))
+            }
+        }
+        target.M_FEXT => {
+            emit_u32(code, aarch64.enc_fcvt_s_to_d(rd, rn))
+        }
+        target.M_FTRUNC => {
+            emit_u32(code, aarch64.enc_fcvt_d_to_s(rd, rn))
+        }
+        _ => {}
+    }
+}
+
+pure fn emit_a64_fcmp_set_op(
+    inout code Bytes,
+    f mir.MirFunc,
+    phys_live_in List[Int],
+    st Int,
+    ic Int,
+    k Int,
+    extra_skip Int,
+    op Int,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rm aarch64.Reg5,
+    raw_rd Int,
+    a0 Int,
+    a1 Int,
+    inout nzcv_cset_reg Int,
+    inout nzcv_cset_cond Int,
+    inout nzcv_cset_elided Bool,
+    inout nzcv_cmp0_reg Int
+) {
+    if a0 == ir.FCMP_ONE {
+        emit_a64_fp_op(code, op, rd, rn, rm, a0, a1)
+        nzcv_cset_reg = -1
+        nzcv_cset_elided = false
+        nzcv_cmp0_reg = -1
+        return
+    }
+    let fcond = aarch64.fcmp_to_arm_cond(a0)
+    let fcset_elided = extra_skip == 0
+        && a64_cset_reg_dead_after_uses(f, phys_live_in, st, ic, k + 1, raw_rd)
+    emit_u32(code, aarch64.enc_fcmp_fp(rn, rm, a1 == 64))
+    if !fcset_elided {
+        emit_u32(code, aarch64.enc_cset_x(rd, fcond))
+    }
+    if raw_rd >= 0 && raw_rd < 31 && raw_rd != 16 && raw_rd != 17 {
+        nzcv_cset_reg = raw_rd
+        nzcv_cset_cond = fcond
+        nzcv_cset_elided = fcset_elided
+    } else {
+        nzcv_cset_reg = -1
+        nzcv_cset_elided = false
+    }
+    nzcv_cmp0_reg = -1
+}
+
+// Unified AArch64 atomic RMW emitter (`ADD`/`XCHG`/`AND`/`OR`, widths 1/2/4/8B), LSE or alias-proof ARMv8.0 LL/SC.
+pure fn a64_sz2_from_bytes(nb Int) aarch64.Hw2 {
+    if nb == 1 { 0 } else if nb == 2 { 1 } else if nb == 4 { 2 } else { 3 }
+}
+
+pure fn a64_enc_ldaxr_nb(rt aarch64.Reg5, rn aarch64.Reg5, nb Int) UInt32 {
+    if nb == 1 {
+        aarch64.enc_ldaxr_b(rt, rn)
+    } else if nb == 2 {
+        aarch64.enc_ldaxr_h(rt, rn)
+    } else if nb == 4 {
+        aarch64.enc_ldaxr_w(rt, rn)
+    } else {
+        aarch64.enc_ldaxr_x(rt, rn)
+    }
+}
+
+pure fn a64_enc_stlxr_nb(rt aarch64.Reg5, rn aarch64.Reg5, rs aarch64.Reg5, nb Int) UInt32 {
+    if nb == 1 {
+        aarch64.enc_stlxr_b(rt, rn, rs)
+    } else if nb == 2 {
+        aarch64.enc_stlxr_h(rt, rn, rs)
+    } else if nb == 4 {
+        aarch64.enc_stlxr_w(rt, rn, rs)
+    } else {
+        aarch64.enc_stlxr_x(rt, rn, rs)
+    }
+}
+
+pure fn emit_a64_atomic_rmw(
+    inout code Bytes,
+    p target.TargetPack,
+    op Int,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rm aarch64.Reg5,
+    nb Int
+) {
+    let sz2 = a64_sz2_from_bytes(nb)
+    if p.has_feat(target.FEAT_LSE) {
+        if op == target.M_ATOMIC_XCHG {
+            emit_u32(code, aarch64.enc_lse_rmw_sz(sz2, 0x20, rm, rd, rn))
+        } else if op == target.M_ATOMIC_OR {
+            emit_u32(code, aarch64.enc_lse_rmw_sz(sz2, 0x0c, rm, rd, rn))
+        } else if op == target.M_ATOMIC_AND {
+            let inv_r = if rn == 16 { 17 } else { 16 }
+            emit_u32(code, aarch64.enc_mvn_x(inv_r, rm))
+            emit_u32(code, aarch64.enc_lse_rmw_sz(sz2, 0x04, inv_r, rd, rn))
+        } else {
+            emit_u32(code, aarch64.enc_lse_rmw_sz(sz2, 0x00, rm, rd, rn))
+        }
+        return
+    }
+    emit_u32(code, aarch64.enc_stp_pre_x(12, 13, 31, -2))
+    emit_u32(code, aarch64.enc_stp_pre_x(14, 15, 31, -2))
+    // Alias-proof parallel staging into (x12=ptr, x13=val): original x12 is saved at [sp, #16] (slot 2)!
+    if rn != 12 {
+        emit_u32(code, aarch64.enc_mov_x(12, rn))
+    }
+    if rm == 12 {
+        emit_u32(code, aarch64.enc_ldr_x(13, 31, 2))
+    } else if rm != 13 {
+        emit_u32(code, aarch64.enc_mov_x(13, rm))
+    }
+    emit_u32(code, a64_enc_ldaxr_nb(14, 12, nb))
+    if op == target.M_ATOMIC_XCHG {
+        emit_u32(code, a64_enc_stlxr_nb(13, 12, 16, nb))
+        emit_u32(code, aarch64.enc_cbnz_w(16, -2))
+    } else {
+        if op == target.M_ATOMIC_AND {
+            emit_u32(code, aarch64.enc_and_x(15, 14, 13))
+        } else if op == target.M_ATOMIC_OR {
+            emit_u32(code, aarch64.enc_orr_x(15, 14, 13))
+        } else {
+            emit_u32(code, if nb <= 4 { aarch64.enc_add_w(15, 14, 13) } else { aarch64.enc_add_x(15, 14, 13) })
+        }
+        emit_u32(code, a64_enc_stlxr_nb(15, 12, 16, nb))
+        emit_u32(code, aarch64.enc_cbnz_w(16, -3))
+    }
+    emit_u32(code, aarch64.enc_mov_x(17, 14))
+    emit_u32(code, aarch64.enc_ldp_post_x(14, 15, 31, 2))
+    emit_u32(code, aarch64.enc_ldp_post_x(12, 13, 31, 2))
+    emit_u32(code, aarch64.enc_mov_x(rd, 17))
+}
+
+pure fn emit_a64_atomic_cas(
+    inout code Bytes,
+    p target.TargetPack,
+    rd aarch64.Reg5,
+    rn aarch64.Reg5,
+    rm aarch64.Reg5,
+    rdes aarch64.Reg5,
+    nb Int
+) {
+    let sz2 = a64_sz2_from_bytes(nb)
+    if p.has_feat(target.FEAT_LSE) {
+        // Alias-proof ARMv8.1 LSE CASAL: 1-insn when `rd == rm` & disjoint from `(rn, rdes)`,
+        // 2-insn when `rd` is disjoint from `(rn, rdes)`, 3-insn via scratch when `rd` aliases `(rn, rdes)`,
+        // and zero-x16/x17-clobber stack-spill fallback when `{rn, rdes} == {16, 17}`!
+        if rd != rn && rd != rdes && rd < 31 {
+            if rd != rm {
+                emit_u32(code, aarch64.enc_mov_x(rd, rm))
+            }
+            emit_u32(code, aarch64.enc_casal_sz(sz2, rd, rdes, rn))
+        } else if rn != 16 && rdes != 16 {
+            emit_u32(code, aarch64.enc_mov_x(16, rm))
+            emit_u32(code, aarch64.enc_casal_sz(sz2, 16, rdes, rn))
+            emit_u32(code, aarch64.enc_mov_x(rd, 16))
+        } else if rn != 17 && rdes != 17 {
+            emit_u32(code, aarch64.enc_mov_x(17, rm))
+            emit_u32(code, aarch64.enc_casal_sz(sz2, 17, rdes, rn))
+            emit_u32(code, aarch64.enc_mov_x(rd, 17))
+        } else {
+            emit_u32(code, aarch64.enc_stp_pre_x(14, 15, 31, -2))
+            if rm != 15 {
+                emit_u32(code, aarch64.enc_mov_x(15, rm))
+            }
+            emit_u32(code, aarch64.enc_casal_sz(sz2, 15, rdes, rn))
+            if rd == 14 {
+                emit_u32(code, aarch64.enc_str_x(15, 31, 0))
+            } else if rd == 15 {
+                emit_u32(code, aarch64.enc_str_x(15, 31, 1))
+            } else {
+                emit_u32(code, aarch64.enc_mov_x(rd, 15))
+            }
+            emit_u32(code, aarch64.enc_ldp_post_x(14, 15, 31, 2))
+        }
+        return
+    }
+    emit_u32(code, aarch64.enc_stp_pre_x(11, 12, 31, -2))
+    emit_u32(code, aarch64.enc_stp_pre_x(13, 14, 31, -2))
+    // Alias-proof parallel staging into (x11=ptr, x12=expected, x13=desired):
+    // original x11 is saved at [sp, #16] (slot 2) and original x12 at [sp, #24] (slot 3)!
+    if rn != 11 {
+        emit_u32(code, aarch64.enc_mov_x(11, rn))
+    }
+    if rm == 11 {
+        emit_u32(code, aarch64.enc_ldr_x(12, 31, 2))
+    } else if rm != 12 {
+        emit_u32(code, aarch64.enc_mov_x(12, rm))
+    }
+    if nb == 1 {
+        emit_u32(code, aarch64.enc_uxtb_x(12, 12))
+    } else if nb == 2 {
+        emit_u32(code, aarch64.enc_uxth_x(12, 12))
+    }
+    if rdes == 11 {
+        emit_u32(code, aarch64.enc_ldr_x(13, 31, 2))
+    } else if rdes == 12 {
+        emit_u32(code, aarch64.enc_ldr_x(13, 31, 3))
+    } else if rdes != 13 {
+        emit_u32(code, aarch64.enc_mov_x(13, rdes))
+    }
+    emit_u32(code, a64_enc_ldaxr_nb(14, 11, nb))
+    emit_u32(code, if nb <= 4 { aarch64.enc_cmp_w(14, 12) } else { aarch64.enc_cmp_x(14, 12) })
+    emit_u32(code, aarch64.enc_b_cond(1, 4)) // B.NE -> clrex
+    emit_u32(code, a64_enc_stlxr_nb(13, 11, 16, nb))
+    emit_u32(code, aarch64.enc_cbnz_w(16, -4))
+    emit_u32(code, aarch64.enc_b(2)) // B -> done
+    emit_u32(code, aarch64.enc_clrex())
+    emit_u32(code, aarch64.enc_mov_x(17, 14))
+    emit_u32(code, aarch64.enc_ldp_post_x(13, 14, 31, 2))
+    emit_u32(code, aarch64.enc_ldp_post_x(11, 12, 31, 2))
+    emit_u32(code, aarch64.enc_mov_x(rd, 17))
+}

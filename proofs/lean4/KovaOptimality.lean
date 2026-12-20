@@ -1157,21 +1157,21 @@ theorem win64_affine5_leaf_exact_bytes_and_savings :
     (win64Affine5Baseline.flatMap win64OpBytes).length - (win64Affine5Leaf.flatMap win64OpBytes).length = 19 := by
   decide
 
-/-- Track K6 `D-81` Move-Count Optimality Status (mirrors `backend/verify/k6_witness.taut::MoveOptStatus`). -/
+/-- Track K6 `D-81` Move-Count Optimality Status (mirrors `backend/verify/loop_witness.taut::MoveOptStatus`). -/
 inductive K6MoveOptStatus where
   | optimalWithin
   | boundedGap
   | contradiction
   deriving DecidableEq
 
-/-- Pure model of `backend/verify/k6_witness.taut::certify_loop_mov_bracket`.
+/-- Pure model of `backend/verify/loop_witness.taut::certify_loop_mov_bracket`.
     Fails closed with `.contradiction` whenever `lRaw > uEmitted` OR `lRaw > c0`! -/
 def k6ClassifyMoveBracket (c0 lRaw uEmitted : Nat) : K6MoveOptStatus :=
   if lRaw > uEmitted || lRaw > c0 then .contradiction
   else if lRaw = uEmitted then .optimalWithin
   else .boundedGap
 
-/-- Track K6 `D-81` Optimality Bracket Theorem (`backend/verify/k6_witness.taut::certify_loop_mov_bracket`):
+/-- Track K6 `D-81` Optimality Bracket Theorem (`backend/verify/loop_witness.taut::certify_loop_mov_bracket`):
     Whenever `lRaw ≤ opt ≤ uEmitted ≤ c0`, the move-count receipt is NEVER `contradiction`,
     certifies `optimalWithin` iff `uEmitted = lRaw` (forcing `opt = lRaw` and `gap = 0`),
     bounds `opt - lRaw ≤ uEmitted - lRaw`, and guarantees non-negative savings `uEmitted ≤ c0`.
