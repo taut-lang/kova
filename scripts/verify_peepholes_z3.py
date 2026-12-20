@@ -3282,6 +3282,58 @@ def build_phase4_3_k6_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, False))
 
+    # 8a. R4 Negative control (P0 `rotation.kir` / `narrow2.kir`): equating `ptr_add(p, const.i8 248)`
+    #     (`p - 8`) with `ptr_add(p, const.i64 248)` (`p + 248`) aliases distinct memory slots (`sat`)!
+    obs.append(("k6_r4_ptr_add_narrow_i8_alias_neg_ctrl", """(set-logic QF_BV)
+(declare-const p (_ BitVec 64))
+(define-fun off_i8  () (_ BitVec 8)  (_ bv248 8))
+(define-fun off_i64 () (_ BitVec 64) (_ bv248 64))
+(define-fun lo_addr () (_ BitVec 64) (bvadd p ((_ sign_extend 56) off_i8)))
+(define-fun hi_addr () (_ BitVec 64) (bvadd p off_i64))
+(assert (distinct lo_addr hi_addr))
+(check-sat)
+""", True))
+
+    # 8b. R4 Proof: `signed_ptr_const_val` + AArch64 `ADD_IMM`/`SUB_IMM` matches exact KIR
+    #     `ptr_add(base, sext_from_width(c, w))` for ALL `i8`, `i16`, and `i32` constants (`unsat`)!
+    obs.append(("k6_r4_a64_ptr_add_narrow_sext_imm_equiv", """(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const c8   (_ BitVec 8))
+(declare-const c16  (_ BitVec 16))
+(declare-const c32  (_ BitVec 32))
+(define-fun s8  () (_ BitVec 64) ((_ sign_extend 56) c8))
+(define-fun s16 () (_ BitVec 64) ((_ sign_extend 48) c16))
+(define-fun s32 () (_ BitVec 64) ((_ sign_extend 32) c32))
+; Lowering rule: if s < 0 => SUB base, (-s); else => ADD base, s
+(define-fun lo8  () (_ BitVec 64) (ite (bvslt s8  (_ bv0 64)) (bvsub base (bvneg s8))  (bvadd base s8)))
+(define-fun lo16 () (_ BitVec 64) (ite (bvslt s16 (_ bv0 64)) (bvsub base (bvneg s16)) (bvadd base s16)))
+(define-fun lo32 () (_ BitVec 64) (ite (bvslt s32 (_ bv0 64)) (bvsub base (bvneg s32)) (bvadd base s32)))
+(assert (or (distinct (bvadd base s8)  lo8)
+            (distinct (bvadd base s16) lo16)
+            (distinct (bvadd base s32) lo32)))
+(check-sat)
+""", False))
+
+    # 8c. R4 Negative control (`stride-trap.kir`): in KIR's exact `FLAG_OVF` semantics
+    #     (`add.ovf(poison, y)` propagates `poison` without trapping), dropping `add.nuw`
+    #     poison turns non-trapping `add.ovf(poison, INT64_MAX)` into a spurious trap (`sat`)!
+    obs.append(("k6_r4_stride_trap_drop_poison_ovf_neg_ctrl", """(set-logic QF_BV)
+(define-fun a   () (_ BitVec 64) (_ bv100 64))
+(define-fun x   () (_ BitVec 64) #xffffffffffffffff)
+(define-fun mx  () (_ BitVec 64) #x7fffffffffffffff)
+(define-fun s_p () Bool (= x #xffffffffffffffff))
+(define-fun sum_w  () (_ BitVec 65) (bvadd ((_ sign_extend 1) a) ((_ sign_extend 1) mx)))
+(define-fun min64  () (_ BitVec 65) ((_ sign_extend 1) #x8000000000000000))
+(define-fun max64  () (_ BitVec 65) ((_ sign_extend 1) #x7fffffffffffffff))
+(define-fun ovf_a  () Bool (or (bvslt sum_w min64) (bvsgt sum_w max64)))
+; Original: `%p` is poison (`s_p`), so `add.ovf(%p, INT64_MAX)` does NOT trap (`b_trap = false`)
+(define-fun b_trap () Bool (and (not s_p) ovf_a))
+; Broken LSR drops `s_p` -> `%v8 = a = 100` (non-poison), so `add.ovf(100, INT64_MAX)` TRAPS!
+(define-fun a_trap () Bool ovf_a)
+(assert (distinct b_trap a_trap))
+(check-sat)
+""", True))
+
     return obs
 
 
