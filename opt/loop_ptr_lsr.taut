@@ -1,0 +1,387 @@
+// opt/loop_ptr_lsr.taut — Track K6 General Multi-Block & Struct-Stride Pointer-IV LSR
+// Extends `opt/loop_lsr.taut` cleanly in target-independent `opt/` (`0` `opt -> target` leaks) to:
+//   1. Strength-reduce affine pointer IVs with non-power-of-2 constant struct strides `mul(iv, S)`
+//      (`S in 4..=256`, `S % 4 == 0`, e.g. 12B/24B/40B/48B slice structs).
+//   2. Strength-reduce affine pointer IVs inside multi-block natural loops (e.g. rotated loops with
+//      an internal cold safepoint / grow / panic guard `hdr -> cold -> latch -> hdr`) where the
+//      pointer-use block dominates the unique latch, placing `ptr_add(p_ptr, S)` right after the
+//      last pointer use to unlock AArch64 post-indexed `ldr Xt, [Xp], #8` & `ldp X2, X3, [Xp], #16`!
+
+import ir
+import guard
+
+// Formally pinned constant struct-stride validity guard (`4..=256`, 4-byte aligned).
+pub pure fn lsr_ptr_stride_valid(stride Int) Bool
+    ensures !result || (stride >= 4 && stride <= 256 && (stride & 3) == 0)
+{
+    stride >= 4 && stride <= 256 && (stride & 3) == 0
+}
+
+// Find sole direct edge from block `src_bb` to `dst_bb` with exact arg count `want_pc`.
+// Returns `(ok, args_start)`. Rejects ambiguous `OP_BR` where BOTH arms target `dst_bb`.
+pure fn lsr_k6_find_edge_args(f ir.KirFunc, src_bb Int, dst_bb Int, want_pc Int) (Bool, Int) {
+    let blk = f.blocks[src_bb]
+    let ic = blk.inst_count.as(Int)
+    if ic <= 0 {
+        return (false, -1)
+    }
+    let term = f.insts[(blk.inst_start.as(Int)) + ic - 1]
+    let top = (term.op_flags.as(Int)) & 65535
+    if top == ir.OP_JMP {
+        let d = ((term.ty_extra.as(Int)) >> 16) & 65535
+        if d == dst_bb && (term.arg1.as(Int)) == want_pc {
+            return (true, term.arg0.as(Int))
+        }
+        return (false, -1)
+    }
+    if top == ir.OP_BR {
+        let bp = term.arg1.as(Int)
+        let tb = f.arg_pool[bp].as(Int)
+        let t_st = f.arg_pool[bp + 1].as(Int)
+        let t_cn = f.arg_pool[bp + 2].as(Int)
+        let fb = f.arg_pool[bp + 3].as(Int)
+        let f_st = f.arg_pool[bp + 4].as(Int)
+        let f_cn = f.arg_pool[bp + 5].as(Int)
+        if tb == dst_bb && fb != dst_bb && t_cn == want_pc {
+            return (true, t_st)
+        }
+        if fb == dst_bb && tb != dst_bb && f_cn == want_pc {
+            return (true, f_st)
+        }
+    }
+    (false, -1)
+}
+
+// Match `shl(pvid, k)` (`k in 3..=8`, `n_loop_blks >= 2`) OR non-ovf `mul(pvid, S)` (`lsr_ptr_stride_valid(S)`).
+// Returns `(ok, stride_bytes, is_mul)`.
+pure fn lsr_k6_match_affine_off(f ir.KirFunc, off_v Int, pvid Int, n_loop_blks Int) (Bool, Int, Bool) {
+    let ins = f.insts[off_v]
+    let op = (ins.op_flags.as(Int)) & 65535
+    let fl = ((ins.op_flags.as(Int)) >> 16) & 65535
+    let ty = (ins.ty_extra.as(Int)) & 65535
+    if ty != ir.TY_I64 || (fl & ir.FLAG_OVF) != 0 {
+        return (false, 0, false)
+    }
+    let a0 = ins.arg0.as(Int)
+    let a1 = ins.arg1.as(Int)
+    if op == ir.OP_SHL && a0 == pvid {
+        let (ok_k, kval) = ir_const_i64(f, a1)
+        if ok_k && ((n_loop_blks >= 2 && kval >= 3 && kval <= 8) || (kval >= 4 && kval <= 8)) {
+            return (true, 1 << kval, false)
+        }
+    } else if op == ir.OP_MUL {
+        if a0 == pvid {
+            let (ok_s, s) = ir_const_i64(f, a1)
+            if ok_s && lsr_ptr_stride_valid(s) {
+                return (true, s, true)
+            }
+        } else if a1 == pvid {
+            let (ok_s, s) = ir_const_i64(f, a0)
+            if ok_s && lsr_ptr_stride_valid(s) {
+                return (true, s, true)
+            }
+        }
+    }
+    (false, 0, false)
+}
+
+// Attempt ONE multi-block or constant-struct-stride pointer-IV strength reduction.
+// Strictly fail-closed via `out.verify_ssa_cfg()`.
+pure fn lsr_one_multiblock_or_struct_ptr(f ir.KirFunc, max_loop_params Int) (Bool, ir.KirFunc) {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb < 2 || ni <= 0 {
+        return (false, f)
+    }
+    let li = analyze_loops(f)
+    if len(li.loops) == 0 {
+        return (false, f)
+    }
+    let pred_cnt = ir_count_preds(f)
+    let inst_blk = ir_compute_def_blk(f)
+
+    var pick_hdr = -1
+    var pick_pre = -1
+    var pick_latch = -1
+    var pick_use_bb = -1
+    var pick_off = -1
+    var pick_base = -1
+    var pick_init_v = -1
+    var pick_stride = 0
+
+    var lpi = 0
+    while lpi < len(li.loops) && pick_off < 0 {
+        let lp = li.loops[lpi]
+        let hdr = lp.header.as_int()
+        let pre = lp.preheader.as_int()
+        if len(lp.latches) == 1 && hdr > 0 && pre >= 0 && pre < hdr && (pred_cnt[hdr].as(Int)) == 2 {
+            let latch = lp.latches[0].as_int()
+            let hblk = f.blocks[hdr]
+            let hst = hblk.inst_start.as(Int)
+            let hpc = hblk.param_count.as(Int)
+            if latch >= hdr && hpc > 0 && hpc <= max_loop_params {
+                let (ok_pre, pre_ast) = lsr_k6_find_edge_args(f, pre, hdr, hpc)
+                let (ok_lat, lat_ast) = lsr_k6_find_edge_args(f, latch, hdr, hpc)
+                if ok_pre && ok_lat {
+                    var n_lblks = 0
+                    var lb = 0
+                    while lb < nb {
+                        if lp.blocks[lb] { n_lblks += 1 }
+                        lb += 1
+                    }
+                    // Candidate use blocks that execute strictly once per loop iteration:
+                    // `latch` (preferred — puts ptr increment right next to loads/stores) and `hdr`.
+                    var pi = 0
+                    while pi < hpc && pick_off < 0 {
+                        let pvid = hst + pi
+                        if ((f.insts[pvid].ty_extra.as(Int)) & 65535) == ir.TY_I64 {
+                            let init_v = f.arg_pool[pre_ast + pi].as(Int)
+                            let step_v = f.arg_pool[lat_ast + pi].as(Int)
+                            let init_ok = init_v >= 0 && init_v < ni
+                                && ((f.insts[init_v].ty_extra.as(Int)) & 65535) == ir.TY_I64
+                                && ir.dominates(
+                                li.idom,
+                                ir.BlockId.from_i32(inst_blk[init_v]),
+                                ir.BlockId.from_int(pre)
+                            )
+                            var is_inc1 = false
+                            if init_ok && step_v >= 0 && step_v < ni {
+                                let sins = f.insts[step_v]
+                                let sop = (sins.op_flags.as(Int)) & 65535
+                                let sfl = ((sins.op_flags.as(Int)) >> 16) & 65535
+                                if sop == ir.OP_ADD && ((sins.ty_extra.as(Int)) & 65535) == ir.TY_I64
+                                    && (sfl & ir.FLAG_OVF) == 0
+                                    && lp.contains(inst_blk[step_v].as(Int))
+                                {
+                                    let sa0 = sins.arg0.as(Int)
+                                    let sa1 = sins.arg1.as(Int)
+                                    let (ok1a, v1a) = ir_const_i64(f, sa1)
+                                    let (ok1b, v1b) = ir_const_i64(f, sa0)
+                                    is_inc1 = (sa0 == pvid && ok1a && v1a == 1)
+                                        || (sa1 == pvid && ok1b && v1b == 1)
+                                }
+                            }
+                            if is_inc1 {
+                                var pass_u = 0
+                                while pass_u < 2 && pick_off < 0 {
+                                    let ubb = if pass_u == 0 { latch } else { hdr }
+                                    if (pass_u == 0 || ubb != latch)
+                                        && (li.inner_loop[ubb].as(Int)) == lpi
+                                        && ir.dominates(li.idom, ir.BlockId.from_int(ubb), ir.BlockId.from_int(latch))
+                                    {
+                                        let ublk = f.blocks[ubb]
+                                        let ust = ublk.inst_start.as(Int)
+                                        let uic = ublk.inst_count.as(Int)
+                                        let upc = ublk.param_count.as(Int)
+                                        var k = upc
+                                        while k < uic - 1 && pick_off < 0 {
+                                            let ov = ust + k
+                                            let (ok_m, stride, _) = lsr_k6_match_affine_off(f, ov, pvid, n_lblks)
+                                            if ok_m {
+                                                // Verify EVERY use of `ov` in the function is `ptr_add(base_j, ov)`
+                                                // inside `ubb` with equivalent invariant base dominating `pre`.
+                                                var base0 = -1
+                                                var ok_all = true
+                                                var ob = 0
+                                                while ob < nb && ok_all {
+                                                    let oblk = f.blocks[ob]
+                                                    let ost = oblk.inst_start.as(Int)
+                                                    let oic = oblk.inst_count.as(Int)
+                                                    var oj = oblk.param_count.as(Int)
+                                                    while oj < oic && ok_all {
+                                                        let uid = ost + oj
+                                                        if ir_inst_uses_range(f, uid, ov, ov + 1) {
+                                                            if ob != ubb {
+                                                                ok_all = false
+                                                            } else {
+                                                                let uins = f.insts[uid]
+                                                                if ((uins.op_flags.as(Int)) & 65535) == ir.OP_PTR_ADD
+                                                                    && (uins.arg1.as(Int)) == ov
+                                                                    && ((uins.ty_extra.as(Int)) & 65535) == ir.TY_PTR_AS0
+                                                                {
+                                                                    let bv = uins.arg0.as(Int)
+                                                                    if bv >= 0 && bv < ni
+                                                                        && ir.dominates(
+                                                                        li.idom,
+                                                                        ir.BlockId.from_i32(inst_blk[bv]),
+                                                                        ir.BlockId.from_int(pre)
+                                                                    )
+                                                                    {
+                                                                        if base0 < 0 {
+                                                                            base0 = bv
+                                                                        } else if !lopt_same_ptr_base(f, base0, bv) {
+                                                                            ok_all = false
+                                                                        }
+                                                                    } else {
+                                                                        ok_all = false
+                                                                    }
+                                                                } else {
+                                                                    ok_all = false
+                                                                }
+                                                            }
+                                                        }
+                                                        oj += 1
+                                                    }
+                                                    ob += 1
+                                                }
+                                                if ok_all && base0 >= 0 {
+                                                    pick_hdr = hdr
+                                                    pick_pre = pre
+                                                    pick_latch = latch
+                                                    pick_use_bb = ubb
+                                                    pick_off = ov
+                                                    pick_base = base0
+                                                    pick_init_v = init_v
+                                                    pick_stride = stride
+                                                }
+                                            }
+                                            k += 1
+                                        }
+                                    }
+                                    pass_u += 1
+                                }
+                            }
+                        }
+                        pi += 1
+                    }
+                }
+            }
+        }
+        lpi += 1
+    }
+
+    if pick_off < 0 {
+        return (false, f)
+    }
+
+    // Collect all `ptr_add(base_j, pick_off)` and derived `ptr_add(alias, const)` inside `pick_use_bb`,
+    // plus find the last instruction index inside `pick_use_bb` reading any of them so we emit
+    // `p_next = ptr_add(p_ptr, pick_stride)` immediately after the last use (ideal for post-index `ldr`/`ldp`!).
+    let ublk = f.blocks[pick_use_bb]
+    let ust = ublk.inst_start.as(Int)
+    let uic = ublk.inst_count.as(Int)
+    let upc = ublk.param_count.as(Int)
+    var is_ptr_alias = List.filled(ni, false)
+    var is_derived = List.filled(ni, false)
+    var last_use_idx = ust + upc - 1
+    var k = upc
+    while k < uic - 1 {
+        let idx = ust + k
+        let ins = f.insts[idx]
+        if ((ins.op_flags.as(Int)) & 65535) == ir.OP_PTR_ADD {
+            let a0 = ins.arg0.as(Int)
+            let a1 = ins.arg1.as(Int)
+            if a1 == pick_off && lopt_same_ptr_base(f, pick_base, a0) {
+                is_ptr_alias[idx] = true
+                last_use_idx = idx
+            } else if a0 >= ust && a0 < ust + uic && is_ptr_alias[a0] {
+                is_derived[idx] = true
+                last_use_idx = idx
+            }
+        }
+        // Check if `idx` uses any `is_ptr_alias` or `is_derived`
+        var ck = upc
+        while ck < k {
+            let cand = ust + ck
+            if (is_ptr_alias[cand] || is_derived[cand]) && ir_inst_uses_range(f, idx, cand, cand + 1) {
+                last_use_idx = idx
+            }
+            ck += 1
+        }
+        k += 1
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+    var v_p_ptr = -1
+    var v_p_next = -1
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        let extra_p = ir_copy_block_params_with_extra(
+            f,
+            b,
+            if b == pick_hdr { ir.TY_PTR_AS0 } else { -1 },
+            out,
+            remap,
+            false
+        )
+        if b == pick_hdr {
+            v_p_ptr = extra_p
+        }
+
+        if b == pick_pre {
+            ir_clone_inst_range(f, st, pc, ic - 1, [], false, out, remap)
+            let r_base = ir_remap_val(remap, pick_base)
+            let (ok_c0, c0) = ir_const_i64(f, pick_init_v)
+            let v_init = if ok_c0 && c0 == 0 {
+                r_base
+            } else if ok_c0 && c0 >= -1000000 && c0 <= 1000000 {
+                let v_boff = out.emit_const_int(ir.TY_I64, c0 * pick_stride)
+                out.emit6(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, r_base, v_boff)
+            } else {
+                let r_init = ir_remap_val(remap, pick_init_v)
+                let v_st = out.emit_const_int(ir.TY_I64, pick_stride)
+                let v_boff = out.emit6(ir.OP_MUL, ir.FLAG_NONE, ir.TY_I64, 0, r_init, v_st)
+                out.emit6(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, r_base, v_boff)
+            }
+            let tidx = st + ic - 1
+            remap[tidx] = ir_emit_term_append_edge_arg(out, f, tidx, remap, [], pick_hdr, v_init, false).as!(Int32)
+        } else if b == pick_use_bb {
+            var emitted_step = false
+            var uk = pc
+            while uk < ic - 1 {
+                let idx = st + uk
+                if idx == pick_off {
+                    remap[idx] = -1i32
+                } else if is_ptr_alias[idx] {
+                    remap[idx] = v_p_ptr.as!(Int32)
+                } else {
+                    remap[idx] = ir_emit_remapped_inst(out, f, idx, remap, []).as!(Int32)
+                }
+                if !emitted_step && idx == last_use_idx {
+                    let v_s = out.emit_const_int(ir.TY_I64, pick_stride)
+                    v_p_next = out.emit6(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, v_p_ptr, v_s)
+                    emitted_step = true
+                }
+                uk += 1
+            }
+            if !emitted_step {
+                let v_s = out.emit_const_int(ir.TY_I64, pick_stride)
+                v_p_next = out.emit6(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, v_p_ptr, v_s)
+            }
+            let tidx = st + ic - 1
+            if b == pick_latch {
+                remap[tidx] = ir_emit_term_append_edge_arg(
+                    out,
+                    f,
+                    tidx,
+                    remap,
+                    [],
+                    pick_hdr,
+                    v_p_next,
+                    false
+                ).as!(Int32)
+            } else {
+                remap[tidx] = ir_emit_remapped_inst(out, f, tidx, remap, []).as!(Int32)
+            }
+        } else if b == pick_latch {
+            ir_clone_inst_range(f, st, pc, ic - 1, [], false, out, remap)
+            let tidx = st + ic - 1
+            remap[tidx] = ir_emit_term_append_edge_arg(out, f, tidx, remap, [], pick_hdr, v_p_next, false).as!(Int32)
+        } else {
+            ir_clone_inst_range(f, st, pc, ic, [], false, out, remap)
+        }
+        b += 1
+    }
+
+    match out.verify_ssa_cfg() {
+        Ok(_) => (true, out)
+        Err(_) => (false, f)
+    }
+}

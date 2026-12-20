@@ -1850,14 +1850,16 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
     "sys_mrs": ("enc_mrs_cntvct", "enc_mrs_tpidr_el0"),
     "pc_rel": ("enc_adr", "enc_adrp"),
     "alu_imm_or_reg": (
-        "enc_add_imm_lsl12_x", "enc_add_imm_w", "enc_add_imm_x", "enc_add_shl_w", "enc_add_shl_x",
-        "enc_add_sp_uxtx", "enc_add_uxtw_x", "enc_add_w", "enc_add_x", "enc_adds_imm_w",
+        "enc_add_imm_lsl12_w", "enc_add_imm_lsl12_x", "enc_add_imm_w", "enc_add_imm_x",
+        "enc_add_shl_w", "enc_add_shl_x", "enc_add_sp_uxtx", "enc_add_uxtw_x", "enc_add_w",
+        "enc_add_x", "enc_adds_imm_lsl12_w", "enc_adds_imm_lsl12_x", "enc_adds_imm_w",
         "enc_adds_imm_x", "enc_adds_w", "enc_adds_x", "enc_alu_shifted_w", "enc_alu_shifted_x",
         "enc_and_imm_w", "enc_and_imm_x", "enc_and_x", "enc_cmp_imm_x", "enc_cmp_w", "enc_cmp_x",
         "enc_cmp_x_asr63", "enc_log_ror_w", "enc_log_ror_x", "enc_mov_x", "enc_mvn_x",
-        "enc_orr_lsl_x", "enc_orr_w", "enc_orr_x", "enc_sub_imm_lsl12_x", "enc_sub_imm_w",
-        "enc_sub_imm_x", "enc_sub_shl_w", "enc_sub_shl_x", "enc_sub_w", "enc_sub_x",
-        "enc_subs_imm_w", "enc_subs_imm_x", "enc_subs_w", "enc_subs_x",
+        "enc_orr_lsl_x", "enc_orr_w", "enc_orr_x", "enc_sub_imm_lsl12_w", "enc_sub_imm_lsl12_x",
+        "enc_sub_imm_w", "enc_sub_imm_x", "enc_sub_shl_w", "enc_sub_shl_x", "enc_sub_w",
+        "enc_sub_x", "enc_subs_imm_lsl12_w", "enc_subs_imm_lsl12_x", "enc_subs_imm_w",
+        "enc_subs_imm_x", "enc_subs_w", "enc_subs_x",
     ),
     "mov_wide": ("enc_movk_x", "enc_movn_x", "enc_movz_x"),
     "bitfield_extr": (
@@ -1884,25 +1886,31 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
     ),
     "pair_ldp_stp": (
         "enc_ldp_off_d", "enc_ldp_off_q", "enc_ldp_off_s", "enc_ldp_off_w", "enc_ldp_off_x",
-        "enc_ldp_post_d", "enc_ldp_post_x",
+        "enc_ldp_post_d", "enc_ldp_post_q", "enc_ldp_post_s", "enc_ldp_post_w", "enc_ldp_post_x",
         "enc_stp_off_d", "enc_stp_off_q", "enc_stp_off_s", "enc_stp_off_w", "enc_stp_off_x",
-        "enc_stp_post_x", "enc_stp_pre_d", "enc_stp_pre_x",
+        "enc_stp_post_d", "enc_stp_post_q", "enc_stp_post_s", "enc_stp_post_w", "enc_stp_post_x",
+        "enc_stp_pre_d", "enc_stp_pre_x",
     ),
     "single_ldr_gpr": (
+        "enc_ldr_post_w", "enc_ldr_post_x",
         "enc_ldr_reg_b", "enc_ldr_reg_h", "enc_ldr_reg_uxtw_b", "enc_ldr_reg_uxtw_h",
         "enc_ldr_reg_uxtw_w", "enc_ldr_reg_uxtw_x", "enc_ldr_reg_w", "enc_ldr_reg_x",
-        "enc_ldr_w", "enc_ldr_x", "enc_ldrb_reg", "enc_ldrb_w", "enc_ldrh_w",
+        "enc_ldr_w", "enc_ldr_x", "enc_ldrb_post_w", "enc_ldrb_reg", "enc_ldrb_w",
+        "enc_ldrh_post_w", "enc_ldrh_w",
         "enc_ldrsb_reg_x", "enc_ldrsb_uxtw_x", "enc_ldrsh_reg_x", "enc_ldrsh_uxtw_x",
         "enc_ldrsw_reg", "enc_ldrsw_reg_x", "enc_ldrsw_uxtw_x",
     ),
     "single_str_or_fp_mem": (
-        "enc_ldr_d", "enc_ldr_q", "enc_ldr_reg_d", "enc_ldr_reg_q", "enc_ldr_reg_s",
+        "enc_ldr_d", "enc_ldr_post_d", "enc_ldr_post_q", "enc_ldr_post_s", "enc_ldr_q",
+        "enc_ldr_reg_d", "enc_ldr_reg_q", "enc_ldr_reg_s",
         "enc_ldr_reg_uxtw_d", "enc_ldr_reg_uxtw_q", "enc_ldr_reg_uxtw_s", "enc_ldr_s",
-        "enc_prfm_pldl1", "enc_str_d", "enc_str_q", "enc_str_reg_b", "enc_str_reg_d",
+        "enc_prfm_pldl1", "enc_str_d", "enc_str_post_d", "enc_str_post_q", "enc_str_post_s",
+        "enc_str_post_w", "enc_str_post_x", "enc_str_q", "enc_str_reg_b", "enc_str_reg_d",
         "enc_str_reg_h", "enc_str_reg_q", "enc_str_reg_s", "enc_str_reg_uxtw_b",
         "enc_str_reg_uxtw_d", "enc_str_reg_uxtw_h", "enc_str_reg_uxtw_q", "enc_str_reg_uxtw_s",
         "enc_str_reg_uxtw_w", "enc_str_reg_uxtw_x", "enc_str_reg_w", "enc_str_reg_x",
-        "enc_str_s", "enc_str_w", "enc_str_x", "enc_strb_reg", "enc_strb_w", "enc_strh_w",
+        "enc_str_s", "enc_str_w", "enc_str_x", "enc_strb_post_w", "enc_strb_reg", "enc_strb_w",
+        "enc_strh_post_w", "enc_strh_w",
     ),
     "fp_to_gpr": (
         "enc_fcvtzs_w_fp", "enc_fcvtzs_x_fp", "enc_fcvtzu_w_fp", "enc_fcvtzu_x_fp",
@@ -2840,6 +2848,228 @@ def build_phase4_3_kp0_kp1_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_phase4_3_k6_obligations() -> List[Tuple[str, str, bool]]:
+    """Track K6 formal QF_ABV / QF_BV obligations & negative controls:
+      1. AArch64 shifted-imm12 (`imm12 << 12`) `cmp`/`cmn`/`add`/`sub` (64-bit & 32-bit) + non-aligned neg-ctrl
+      2. AArch64 post-indexed `ldr` & `ldp` writeback folding (64-bit & 32-bit) + alias & 32b-add neg-ctrls
+      3. Multi-value (6-slot) branchless `csel`/`csinc xzr` diamond if-conversion + side-effect neg-ctrl
+      4. Post-RA copy-to-consumer forwarding + 3-addr retargeting + live-tmp neg-ctrl
+    """
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1a. AArch64 shifted-imm12 `CMP` (`SUBS XZR, Xn, #imm12, lsl #12`) & `CMN` (`ADDS XZR, Xn, #imm12, lsl #12`)
+    for is32 in (False, True):
+        tag = "32" if is32 else "64"
+        for pred in ("eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"):
+            w = 32 if is32 else 64
+            x_e = "((_ extract 31 0) x)" if is32 else "x"
+            sh_e = f"(bvshl ((_ zero_extend {w - 12}) imm12) {bv(12, w)})"
+            rhs_e = f"(bvmul ((_ zero_extend {w - 12}) imm12) {bv(4096, w)})"
+            obs.append((f"k6_a64_cmp_lsl12_{tag}_{pred}_equiv", f"""(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const imm12 (_ BitVec 12))
+(assert (bvuge imm12 (_ bv1 12)))
+(assert (distinct {icmp_pred_expr(pred, x_e, rhs_e, False)} {icmp_pred_expr(pred, x_e, sh_e, False)}))
+(check-sat)
+""", False))
+
+    # 1b. AArch64 shifted-imm12 `ADD`/`SUB` (64-bit & 32-bit) + signed-negated `ADD(-imm<<12) == SUB(imm<<12)`
+    obs.append(("k6_a64_addsub_lsl12_64_32_equiv", f"""(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const imm12 (_ BitVec 12))
+(assert (bvuge imm12 (_ bv1 12)))
+{bind("val64", "(_ BitVec 64)", "(bvmul ((_ zero_extend 52) imm12) (_ bv4096 64))")}
+{bind("sh64",  "(_ BitVec 64)", "(bvshl ((_ zero_extend 52) imm12) (_ bv12 64))")}
+{bind("neg64", "(_ BitVec 64)", "(bvneg val64)")}
+{bind("x32",   "(_ BitVec 32)", "((_ extract 31 0) x)")}
+{bind("val32", "(_ BitVec 32)", "(bvmul ((_ zero_extend 20) imm12) (_ bv4096 32))")}
+{bind("sh32",  "(_ BitVec 32)", "(bvshl ((_ zero_extend 20) imm12) (_ bv12 32))")}
+(assert (or
+    (distinct (bvadd x val64) (bvadd x sh64))
+    (distinct (bvsub x val64) (bvsub x sh64))
+    (distinct (bvadd x neg64) (bvsub x sh64))
+    (distinct ((_ zero_extend 32) (bvadd x32 val32)) ((_ zero_extend 32) (bvadd x32 sh32)))
+    (distinct ((_ zero_extend 32) (bvsub x32 val32)) ((_ zero_extend 32) (bvsub x32 sh32)))
+))
+(check-sat)
+""", False))
+
+    # 1c. Negative control: non-4096-aligned immediate (e.g. 0x1001) MUST NOT silently truncate to `imm12 << 12` (`sat`)!
+    obs.append(("k6_a64_shifted_imm12_unaligned_neg_ctrl", f"""(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const val (_ BitVec 64))
+(assert (bvugt val {bv(4095)}))
+(assert (bvule val {bv(4095 * 4096 + 4095)}))
+(assert (distinct (bvand val {bv(4095)}) {bv(0)}))
+{bind("trunc_sh", "(_ BitVec 64)", f"(bvshl (bvlshr val {bv(12)}) {bv(12)})")}
+(assert (distinct (bvadd x val) (bvadd x trunc_sh)))
+(check-sat)
+""", True))
+
+    # 2a. AArch64 post-indexed `LDR Xt, [Xp], #S` (64-bit & 32-bit, all `S in -256..=255`, `Xt != Xp`)
+    for nbytes in (4, 8):
+        obs.append((f"k6_a64_ldr_post_inc_{nbytes}b_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_t (_ BitVec 5))
+(declare-const r_p (_ BitVec 5))
+(declare-const r_q (_ BitVec 5))
+(declare-const simm9 (_ BitVec 9))
+(assert (distinct r_t r_p))
+{bind("stride", "(_ BitVec 64)", "((_ sign_extend 55) simm9)")}
+{bind("base", "(_ BitVec 64)", r_get("regs", "r_p"))}
+{bind("ld_v", "(_ BitVec 64)", load_le("mem", "base", nbytes, False))}
+{bind("orig1", REG5, r_set("regs", "r_t", "ld_v"))}
+{bind("orig2", REG5, r_set("orig1", "r_p", f"(bvadd {r_get('orig1', 'r_p')} stride)"))}
+{bind("opt1",  REG5, r_set("regs", "r_p", "(bvadd base stride)"))}
+{bind("opt2",  REG5, r_set("opt1", "r_t", "ld_v"))}
+(assert (distinct {r_get("orig2", "r_q")} {r_get("opt2", "r_q")}))
+(check-sat)
+""", False))
+
+    # 2b. Negative control: `LDR Xt, [Xp]; ADD Xp, Xp, #8` with `Xt == Xp` MUST NOT fold (`sat`)!
+    obs.append(("k6_a64_ldr_post_inc_alias_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_p (_ BitVec 5))
+{bind("base", "(_ BitVec 64)", r_get("regs", "r_p"))}
+{bind("ld_v", "(_ BitVec 64)", load_le("mem", "base", 8, False))}
+{bind("orig_p", "(_ BitVec 64)", f"(bvadd ld_v {bv(8)})")}
+{bind("bad_p",  "(_ BitVec 64)", f"(bvadd base {bv(8)})")}
+(assert (distinct orig_p bad_p))
+(check-sat)
+""", True))
+
+    # 2c. Negative control: 32-bit `ADD Wp, Wp, #8` (zero-extends upper 32 bits) MUST NOT fold to 64-bit post-inc (`sat`)!
+    obs.append(("k6_a64_ldr_post_inc_32b_step_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const base (_ BitVec 64))
+{bind("step32", "(_ BitVec 64)", zext32(f"(bvadd base {bv(8)})"))}
+{bind("step64", "(_ BitVec 64)", f"(bvadd base {bv(8)})")}
+(assert (distinct step32 step64))
+(check-sat)
+""", True))
+
+    # 2d. AArch64 post-indexed `LDP Xt1, Xt2, [Xp], #S` (64-bit & 32-bit, pairwise distinct `Xt1, Xt2, Xp`)
+    for nbytes in (4, 8):
+        obs.append((f"k6_a64_ldp_post_inc_{nbytes}b_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_t1 (_ BitVec 5))
+(declare-const r_t2 (_ BitVec 5))
+(declare-const r_p (_ BitVec 5))
+(declare-const r_q (_ BitVec 5))
+(declare-const simm7 (_ BitVec 7))
+(assert (distinct r_t1 r_t2))
+(assert (distinct r_t1 r_p))
+(assert (distinct r_t2 r_p))
+{bind("stride", "(_ BitVec 64)", f"(bvmul ((_ sign_extend 57) simm7) {bv(nbytes)})")}
+{bind("base", "(_ BitVec 64)", r_get("regs", "r_p"))}
+{bind("v1", "(_ BitVec 64)", load_le("mem", "base", nbytes, False))}
+{bind("v2", "(_ BitVec 64)", load_le("mem", f"(bvadd base {bv(nbytes)})", nbytes, False))}
+{bind("o1", REG5, r_set("regs", "r_t1", "v1"))}
+{bind("o2", REG5, r_set("o1",   "r_t2", "v2"))}
+{bind("o3", REG5, r_set("o2",   "r_p",  f"(bvadd {r_get('o2', 'r_p')} stride)"))}
+{bind("p1", REG5, r_set("regs", "r_p",  "(bvadd base stride)"))}
+{bind("p2", REG5, r_set("p1",   "r_t1", "v1"))}
+{bind("p3", REG5, r_set("p2",   "r_t2", "v2"))}
+(assert (distinct {r_get("o3", "r_q")} {r_get("p3", "r_q")}))
+(check-sat)
+""", False))
+
+    # 2e. Negative control: `LDP Xt1, Xt2, [Xp], #16` with `Xt1 == Xp` MUST NOT fold (`sat`)!
+    obs.append(("k6_a64_ldp_post_inc_alias_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_t2 (_ BitVec 5))
+(declare-const r_p (_ BitVec 5))
+(assert (distinct r_t2 r_p))
+{bind("base", "(_ BitVec 64)", r_get("regs", "r_p"))}
+{bind("v1", "(_ BitVec 64)", load_le("mem", "base", 8, False))}
+{bind("orig_v2", "(_ BitVec 64)", load_le("mem", f"(bvadd v1 {bv(8)})", 8, False))}
+{bind("bad_v2",  "(_ BitVec 64)", load_le("mem", f"(bvadd base {bv(8)})", 8, False))}
+(assert (distinct orig_v2 bad_v2))
+(check-sat)
+""", True))
+
+    # 3a. Multi-value (6-slot) branchless `CSEL`/`CSINC XZR` diamond equivalence (incl. `nil=0` & `const=1`)
+    obs.append(("k6_multi_value_csel_csinc_diamond_equiv", f"""(set-logic QF_BV)
+(declare-const cond Bool)
+(declare-const t0 (_ BitVec 64)) (declare-const f0 (_ BitVec 64))
+(declare-const t1 (_ BitVec 64))
+(declare-const f2 (_ BitVec 64))
+(declare-const t3 (_ BitVec 64))
+(declare-const f4 (_ BitVec 64))
+(declare-const t5 (_ BitVec 64)) (declare-const f5 (_ BitVec 64))
+{bind("br0", "(_ BitVec 64)", "(ite cond t0 f0)")}
+{bind("br1", "(_ BitVec 64)", f"(ite cond t1 {bv(0)})")}
+{bind("br2", "(_ BitVec 64)", f"(ite cond {bv(0)} f2)")}
+{bind("br3", "(_ BitVec 64)", f"(ite cond t3 {bv(1)})")}
+{bind("br4", "(_ BitVec 64)", f"(ite cond {bv(1)} f4)")}
+{bind("br5", "(_ BitVec 64)", "(ite cond t5 f5)")}
+{bind("cs0", "(_ BitVec 64)", "(ite cond t0 f0)")}
+{bind("cs1", "(_ BitVec 64)", f"(ite cond t1 {bv(0)})")}
+{bind("cs2", "(_ BitVec 64)", f"(ite cond {bv(0)} f2)")}
+{bind("cs3", "(_ BitVec 64)", f"(ite cond t3 (bvadd {bv(0)} {bv(1)}))")}
+{bind("cs4", "(_ BitVec 64)", f"(ite (not cond) f4 (bvadd {bv(0)} {bv(1)}))")}
+{bind("cs5", "(_ BitVec 64)", "(ite cond t5 f5)")}
+(assert (or (distinct br0 cs0) (distinct br1 cs1) (distinct br2 cs2)
+            (distinct br3 cs3) (distinct br4 cs4) (distinct br5 cs5)))
+(check-sat)
+""", False))
+
+    # 3b. Negative control: speculating a store inside a diamond arm violates memory semantics (`sat`)!
+    obs.append(("k6_csel_diamond_side_effect_store_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const cond Bool)
+(declare-const addr (_ BitVec 64))
+(declare-const val (_ BitVec 64))
+(declare-const probe_addr (_ BitVec 64))
+{bind("m_branch", MEM8, f"(ite cond {store_le('mem', 'addr', 'val', 8)} mem)")}
+{bind("m_spec",   MEM8, store_le("mem", "addr", "val", 8))}
+(assert {mem_diff("m_branch", "m_spec")})
+(check-sat)
+""", True))
+
+    # 4a. Post-RA copy-to-consumer forwarding + 3-addr retarget (`eor tmp, acc, x; mov acc, tmp; cmp tmp, lim`
+    #     -> `eor acc, acc, x; cmp acc, lim`) for all live-out `r_q != r_tmp`!
+    obs.append(("k6_post_ra_copy_forward_retarget_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_acc (_ BitVec 5))
+(declare-const r_tmp (_ BitVec 5))
+(declare-const r_x   (_ BitVec 5))
+(declare-const r_lim (_ BitVec 5))
+(declare-const r_q   (_ BitVec 5))
+(assert (distinct r_acc r_tmp))
+(assert (distinct r_tmp r_x))
+(assert (distinct r_tmp r_lim))
+(assert (distinct r_acc r_lim))
+(assert (distinct r_q r_tmp))
+{bind("o1", REG5, r_set("regs", "r_tmp", f"(bvxor {r_get('regs', 'r_acc')} {r_get('regs', 'r_x')})"))}
+{bind("o2", REG5, r_set("o1",   "r_acc", r_get("o1", "r_tmp")))}
+{bind("br_orig", "Bool", f"(bvslt {r_get('o2', 'r_tmp')} {r_get('o2', 'r_lim')})")}
+{bind("p1", REG5, r_set("regs", "r_acc", f"(bvxor {r_get('regs', 'r_acc')} {r_get('regs', 'r_x')})"))}
+{bind("br_opt",  "Bool", f"(bvslt {r_get('p1', 'r_acc')} {r_get('p1', 'r_lim')})")}
+(assert (or (distinct br_orig br_opt) (distinct {r_get("o2", "r_q")} {r_get("p1", "r_q")})))
+(check-sat)
+""", False))
+
+    # 4b. Negative control: if `r_tmp` IS live-out (`r_q == r_tmp`), eliminating `r_tmp` breaks semantics (`sat`)!
+    obs.append(("k6_post_ra_copy_forward_live_tmp_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_acc (_ BitVec 5))
+(declare-const r_tmp (_ BitVec 5))
+(declare-const r_x   (_ BitVec 5))
+(assert (distinct r_acc r_tmp))
+{bind("o1", REG5, r_set("regs", "r_tmp", f"(bvxor {r_get('regs', 'r_acc')} {r_get('regs', 'r_x')})"))}
+{bind("o2", REG5, r_set("o1",   "r_acc", r_get("o1", "r_tmp")))}
+{bind("p1", REG5, r_set("regs", "r_acc", f"(bvxor {r_get('regs', 'r_acc')} {r_get('regs', 'r_x')})"))}
+(assert (distinct {r_get("o2", "r_tmp")} {r_get("p1", "r_tmp")}))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None) -> int:
     z3_bin = z3 or find_z3()
     groups = [
@@ -2852,6 +3082,7 @@ def run_all_peephole_checks(z3: str | None = None) -> int:
         ("W21-ROT ", build_wave21_rotate_obligations()),
         ("P41G-OPT", build_phase4_1g_obligations()),
         ("P43-K01 ", build_phase4_3_kp0_kp1_obligations()),
+        ("P43-K6  ", build_phase4_3_k6_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     total = 0

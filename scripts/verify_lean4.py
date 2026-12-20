@@ -122,6 +122,12 @@ STANDALONE_LEAN_MODULES = [
             "sroa_split_i64_to_2xi32_le_sound",
             "branch_dead_slot_store_sink_sound",
             "unsigned_extreme_icmp_tautology",
+            "multi_value_diamond_csel_equiv",
+            "a64_csinc_xzr_const1_sound",
+            "a64_shifted_imm12_sound",
+            "multi_block_loop_rotation_equiv",
+            "cold_block_sink_preserves_hot_fallthrough",
+            "cabi_gc_preserves_decls",
         ],
     ),
     (
@@ -139,6 +145,7 @@ STANDALONE_LEAN_MODULES = [
             "a64_subs_cmp_sub_bv64_equiv",
             "a64_subs_cmp_sub_bv32_equiv",
             "post_ra_copy_reorder_equiv",
+            "k6_loop_mov_optimality_bracket",
         ],
     ),
 ]

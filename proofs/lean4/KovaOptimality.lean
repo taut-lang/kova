@@ -1157,4 +1157,50 @@ theorem win64_affine5_leaf_exact_bytes_and_savings :
     (win64Affine5Baseline.flatMap win64OpBytes).length - (win64Affine5Leaf.flatMap win64OpBytes).length = 19 := by
   decide
 
+/-- Track K6 `D-81` Move-Count Optimality Status (mirrors `backend/verify/k6_witness.taut::MoveOptStatus`). -/
+inductive K6MoveOptStatus where
+  | optimalWithin
+  | boundedGap
+  | contradiction
+  deriving DecidableEq
+
+/-- Pure model of `backend/verify/k6_witness.taut::certify_loop_mov_bracket`. -/
+def k6ClassifyMoveBracket (lRaw uEmitted : Nat) : K6MoveOptStatus :=
+  if lRaw > uEmitted then .contradiction
+  else if lRaw = uEmitted then .optimalWithin
+  else .boundedGap
+
+/-- Track K6 `D-81` Optimality Bracket Theorem (`backend/verify/k6_witness.taut::certify_loop_mov_bracket`):
+    Whenever `lRaw ≤ opt ≤ uEmitted ≤ c0`, the move-count receipt is NEVER `contradiction`,
+    certifies `optimalWithin` iff `uEmitted = lRaw` (forcing `opt = lRaw` and `gap = 0`),
+    bounds `opt - lRaw ≤ uEmitted - lRaw`, and guarantees non-negative savings `uEmitted ≤ c0`.
+    Conversely, any `lRaw > uEmitted` fails closed with `contradiction`. -/
+theorem k6_loop_mov_optimality_bracket
+    (c0 lRaw opt uEmitted : Nat)
+    (hLower : lRaw ≤ opt) (hUpper : opt ≤ uEmitted) (hBase : uEmitted ≤ c0) :
+    k6ClassifyMoveBracket lRaw uEmitted ≠ .contradiction ∧
+    (k6ClassifyMoveBracket lRaw uEmitted = .optimalWithin ↔ uEmitted = lRaw) ∧
+    (uEmitted = lRaw → opt = lRaw ∧ uEmitted - lRaw = 0) ∧
+    opt - lRaw ≤ uEmitted - lRaw ∧
+    uEmitted ≤ c0 ∧
+    (∀ lBad uBad : Nat, lBad > uBad → k6ClassifyMoveBracket lBad uBad = .contradiction) := by
+  have hLU : lRaw ≤ uEmitted := Nat.le_trans hLower hUpper
+  have hNotGt : ¬ lRaw > uEmitted := Nat.not_lt.mpr hLU
+  refine ⟨?_, ?_, ?_, ?_, hBase, ?_⟩
+  · simp [k6ClassifyMoveBracket, hNotGt]
+    split <;> decide
+  · simp [k6ClassifyMoveBracket, hNotGt]
+    constructor
+    · intro h
+      by_cases heq : lRaw = uEmitted
+      · exact heq.symm
+      · simp [heq] at h
+    · intro h
+      simp [h]
+  · intro heq
+    omega
+  · omega
+  · intro lBad uBad hGt
+    simp [k6ClassifyMoveBracket, hGt]
+
 end KovaOptimality
