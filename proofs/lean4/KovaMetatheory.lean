@@ -1532,4 +1532,25 @@ theorem k8_r2_single_bit_and_icmp_zero_bv64 (x : BitVec 64) (k : Nat) (hk : k < 
         simp [BitVec.getElem_and, BitVec.getElem_shiftLeft, hsub]
       · simp [BitVec.getElem_and, BitVec.getElem_shiftLeft, hle]
 
+/-- Track K8-R3 P1 (`opt/ret_non_poison.taut::compute_module_ret_non_poison_masks`):
+    Intersecting direct `OP_TAILCALL` callee non-poison bits (and clearing indirect/unknown exits
+    to `false`) guarantees that whenever summary bit `r` holds, BOTH normal `OP_RET` paths AND
+    tailcall paths produce a non-poison value in slot `r`. -/
+theorem k8_r3_tailcall_non_poison_sound (retOk tcCalleeOk takeTc : Bool) :
+    (retOk && tcCalleeOk) = true →
+    (if takeTc then tcCalleeOk else retOk) = true := by
+  cases retOk <;> cases tcCalleeOk <;> cases takeTc <;> simp
+
+/-- Track K8-R3 P1 (`backend/codegen/regalloc_split.taut::rescue_spilled_vregs_exact_cfg`):
+    Excluding `cold_split` vregs from Pass-3 spill-rescue eviction preserves the invariant that
+    every `cold_split` vreg retains a valid physical register `≥ 0` (eliminating `-1` save/reload). -/
+theorem k8_r3_cold_split_eviction_preserves_valid_reg
+    (isColdSplit : Bool) (oldReg : Int) (hValid : isColdSplit = true → 0 ≤ oldReg) :
+    let newReg : Int := if isColdSplit then oldReg else -1
+    isColdSplit = true → 0 ≤ newReg := by
+  dsimp only
+  intro hCs
+  simp [hCs]
+  exact hValid hCs
+
 end KovaMetatheory

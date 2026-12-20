@@ -145,6 +145,8 @@ STANDALONE_LEAN_MODULES = [
             "k8_shared_epilog_strict_byte_savings",
             "k8_r2_xor_not_eon_bv64",
             "k8_r2_single_bit_and_icmp_zero_bv64",
+            "k8_r3_tailcall_non_poison_sound",
+            "k8_r3_cold_split_eviction_preserves_valid_reg",
         ],
     ),
     (

@@ -12,6 +12,7 @@ Verifies two layers live with Z3:
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1272,11 +1273,18 @@ LIVE_TV_IR_CHECKS = {
     "tv_48_k7_5ret_diamond_csel": (["select.i64"], ["br %"]),
     "tv_52_k7_r1_range_b2_trapping_ovf_preserve": (["add.ovf.i64"], []),
     "tv_53_k8_correlated_branch_thread_map_iter": (["icmp.ne.i1"], ["icmp.eq.i1"]),
-    "tv_54_k8_correlated_branch_thread_map_ok": (["add.wrap.i64"], ["join("]),
-    "tv_55_k8_dom_cvp_nested_branch_elim": (["add.wrap.i64"], ["bb_use("]),
+    "tv_54_k8_correlated_branch_thread_map_ok": (["add.wrap.i64"], []),
+    "tv_55_k8_dom_cvp_nested_branch_elim": (["add.wrap.i64"], []),
     "tv_56_k8_single_bit_and_icmp_zero": (["icmp.ne.i1", "const.i8 0"], ["icmp.eq.i1"]),
     "tv_57_k8_atomic_load_5ret_non_poison_csel": (["select.i64"], ["br %"]),
     "tv_58_k8_poison_param_5ret_not_csel": (["br %"], ["select.i64"]),
+}
+
+# Exact conditional-branch (`br %`) count reduction checks `(before_br, after_br)` proving CFG
+# threading / Dom-CVP actually eliminated branches (non-vacuous under `kova fmt` block renaming!).
+LIVE_TV_BR_COUNTS = {
+    "tv_54_k8_correlated_branch_thread_map_ok": (2, 1),
+    "tv_55_k8_dom_cvp_nested_branch_elim": (3, 2),
 }
 
 PAIR_TV_CASES = [
@@ -1639,6 +1647,17 @@ def main() -> int:
                     if "store " in bb0_part:
                         print(f"FAIL pass-specific IR check {name}: bb0 still has dead zero stores:\n{opt_p.stdout}", file=sys.stderr)
                         return 2
+            if name in LIVE_TV_BR_COUNTS:
+                exp_before, exp_after = LIVE_TV_BR_COUNTS[name]
+                got_before = len(re.findall(r"\bbr\s+%", kir_src))
+                got_after = len(re.findall(r"\bbr\s+%", opt_p.stdout))
+                if got_before != exp_before or got_after != exp_after:
+                    print(
+                        f"FAIL pass-specific branch count {name}: expected br % {exp_before}->{exp_after}, "
+                        f"got {got_before}->{got_after} in:\n{opt_p.stdout}",
+                        file=sys.stderr,
+                    )
+                    return 2
             eq_p = subprocess.run(
                 [kova, "verify-equiv", b_path, a_path, "--fn", fn_name, "--out", smt_path],
                 capture_output=True,

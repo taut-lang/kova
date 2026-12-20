@@ -3760,6 +3760,34 @@ def build_phase4_3_k8_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, False))
 
+    # K8-R3 P1 Neg-Ctrl 1: Hoisting a potentially-faulting header load ahead of a preceding
+    # volatile/observable header instruction changes the observable trace (must be refuted = sat!)
+    obs.append(("k8_r3_licm_header_volatile_fault_order_neg_ctrl", """(set-logic QF_BV)
+(declare-const ld_faults Bool)
+(declare-const vol_runs Bool)
+(assert vol_runs)
+; Original order: volatile executes FIRST (event 1), load faults SECOND (event 2).
+; Unsound hoisted order: load faults FIRST before volatile runs -> observable trace mismatch!
+(define-fun orig_vol_observed () Bool true)
+(define-fun hoisted_vol_observed () Bool (not ld_faults))
+(assert (distinct orig_vol_observed hoisted_vol_observed))
+(check-sat)
+""", True))
+
+    # K8-R3 P1 Neg-Ctrl 2: Ignoring an `OP_TAILCALL @bad()` exit (where `@bad` returns poison)
+    # falsely marks the caller's return non-poison when the tailcall branch is taken (sat!)
+    obs.append(("k8_r3_ret_non_poison_tailcall_poison_neg_ctrl", """(set-logic QF_BV)
+(declare-const take_tailcall Bool)
+(declare-const ret_arm_non_poison Bool)
+(declare-const tailcall_callee_non_poison Bool)
+(assert ret_arm_non_poison)
+(assert (not tailcall_callee_non_poison))
+(define-fun actual_non_poison () Bool (ite take_tailcall tailcall_callee_non_poison ret_arm_non_poison))
+(define-fun buggy_ret_only_summary () Bool ret_arm_non_poison)
+(assert (distinct actual_non_poison buggy_ret_only_summary))
+(check-sat)
+""", True))
+
     return obs
 
 
