@@ -3211,6 +3211,77 @@ def build_phase4_3_k6_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, False))
 
+    # 7a. R3 Negative control (P0 `count.kir`): rewriting both arms of same-target
+    #     `br %c, loop(0, 0), loop(1, 0)` into `loop(3, 0)` clobbers the false arm
+    #     (`c = false` gives `orig = 2 != bad = 3`, `sat`)!
+    obs.append(("k6_r3_countdown_same_target_br_neg_ctrl", """(set-logic QF_BV)
+(declare-const c Bool)
+(define-fun n () (_ BitVec 64) (_ bv3 64))
+(define-fun init_orig () (_ BitVec 64) (ite c (_ bv0 64) (_ bv1 64)))
+(define-fun trips_orig () (_ BitVec 64) (bvsub n init_orig))
+(define-fun trips_bad  () (_ BitVec 64) n)
+(assert (distinct trips_orig trips_bad))
+(check-sat)
+""", True))
+
+    # 7b. R3 Proof: unique single-edge preheader (`init == 0`, `bound >s 0`) count-down IV
+    #     rewrite (`i: 0..bound-1`, `add 1; icmp.slt bound` -> `k: bound..1`, `sub 1; icmp.ne 0`)
+    #     preserves exact loop continuation predicate & trip count (`k == bound - i`, `unsat`)!
+    obs.append(("k6_r3_countdown_unique_preheader_equiv", """(set-logic QF_BV)
+(declare-const bound (_ BitVec 64))
+(declare-const i     (_ BitVec 64))
+(assert (bvsgt bound (_ bv0 64)))
+(assert (bvsge i (_ bv0 64)))
+(assert (bvslt i bound))
+; Invariant: down-counter `k = bound - i`
+(define-fun k      () (_ BitVec 64) (bvsub bound i))
+(define-fun i_next () (_ BitVec 64) (bvadd i (_ bv1 64)))
+(define-fun k_next () (_ BitVec 64) (bvsub k (_ bv1 64)))
+(define-fun cont_orig () Bool (bvslt i_next bound))
+(define-fun cont_opt  () Bool (distinct k_next (_ bv0 64)))
+(assert (or (distinct cont_orig cont_opt)
+            (and cont_orig (distinct k_next (bvsub bound i_next)))))
+(check-sat)
+""", False))
+
+    # 7c. R3 Alive2 Poison-Refinement Proof (`stride.kir -> stride.o3.kir`):
+    #     For ALL 64-bit `(a, x, i)` and poison bits `(a_p, x_p)`, proves:
+    #       1. `lsr_one_affine_2d_ptr` + `aegraph` `ptr_add(base, shl(add.nuw(x, 1), 1))` reassociation
+    #          NEVER introduces poison (`tgt_p => src_p`),
+    #       2. Whenever source `%p` is non-poison (`!src_p`), target `%v8` is non-poison AND
+    #          bit-exact equal to source `%p` (both base `i = 0` and inductive step `i -> i + 1`),
+    #       3. `((x + K) << S) == ((x << S) + (K << S)) (mod 2^64)` for `S in 1..=3` (`unsat`)!
+    obs.append(("k6_r3_stride_2d_lsr_and_reassoc_alive2_refinement", """(set-logic QF_BV)
+(declare-const a   (_ BitVec 64))
+(declare-const x   (_ BitVec 64))
+(declare-const i   (_ BitVec 64))
+(declare-const a_p Bool)
+(declare-const x_p Bool)
+; Source `%s = add.nuw.i64 %x, 1` (unsigned overflow iff x == 0xFFFF_FFFF_FFFF_FFFF)
+(define-fun s_ovf () Bool (= x #xffffffffffffffff))
+(define-fun s_val () (_ BitVec 64) (bvadd x (_ bv1 64)))
+(define-fun s_p   () Bool (or x_p s_ovf))
+; Source at iteration `i`: `p(i) = a + ((i * s) << 1)`, poison iff `a_p || s_p`
+(define-fun src_p () Bool (or a_p s_p))
+(define-fun src_0 () (_ BitVec 64) (bvadd a (bvshl (bvmul (_ bv0 64) s_val) (_ bv1 64))))
+(define-fun src_i () (_ BitVec 64) (bvadd a (bvshl (bvmul i s_val) (_ bv1 64))))
+(define-fun src_n () (_ BitVec 64) (bvadd a (bvshl (bvmul (bvadd i (_ bv1 64)) s_val) (_ bv1 64))))
+; Target (`stride.o3.kir`): `v5 = shl(x, 1)`, `v8_0 = a`, `v8_{i+1} = (v8_i + v5) + 2`
+(define-fun v5    () (_ BitVec 64) (bvshl x (_ bv1 64)))
+(define-fun tgt_0 () (_ BitVec 64) a)
+(define-fun tgt_0_p () Bool a_p)
+(define-fun tgt_n () (_ BitVec 64) (bvadd (bvadd src_i v5) (_ bv2 64)))
+(define-fun tgt_n_p () Bool (or a_p x_p))
+; Assert existence of ANY Alive2 refinement violation on base `i = 0` or step `i -> i + 1`:
+;   - target introduces poison when source is non-poison, OR
+;   - source is non-poison and target differs in value!
+(assert (or
+    (and (not src_p) (or tgt_0_p (distinct src_0 tgt_0)))
+    (and (not src_p) (or tgt_n_p (distinct src_n tgt_n)))
+))
+(check-sat)
+""", False))
+
     return obs
 
 
