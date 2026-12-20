@@ -1595,24 +1595,63 @@ theorem k9_all_preds_cold_never_sinks_loop
     sink = true → (inLoop = false ∧ domHasLoop = false) := by
   cases inLoop <;> cases domHasLoop <;> cases allPredsCold <;> simp
 
+/-- Explicit AArch64 register-file transition semantics for Track K9-1B deferred CSR copy soundness:
+    A register file maps physical register indices (`Nat`) to 64-bit values (`BitVec 64`),
+    and a trace is a sequence of single-register writes `⟨dst, val⟩`. -/
+abbrev CswRegFile := Nat → BitVec 64
+
+structure CswRegWrite where
+  dst : Nat
+  val : BitVec 64
+
+def execCswTrace (init : CswRegFile) : List CswRegWrite → CswRegFile
+  | [] => init
+  | w :: rest =>
+    let next : CswRegFile := fun r => if r = w.dst then w.val else init r
+    execCswTrace next rest
+
+/-- Structural induction on `trace`: if no instruction along `trace` writes register `src`,
+    then `(execCswTrace init trace) src = init src` for every initial register state `init`. -/
+theorem execCswTrace_preserves_unwritten (src : Nat) :
+    ∀ (trace : List CswRegWrite) (init : CswRegFile),
+      (∀ w ∈ trace, w.dst ≠ src) →
+      execCswTrace init trace src = init src
+  | [], _, _ => rfl
+  | w :: rest, init, hNoWrite => by
+    have hHead : w.dst ≠ src := hNoWrite w (by simp)
+    have hTail : ∀ w' ∈ rest, w'.dst ≠ src := fun w' hw' => hNoWrite w' (by simp [hw'])
+    simp only [execCswTrace]
+    rw [execCswTrace_preserves_unwritten src rest _ hTail]
+    have hNe : src ≠ w.dst := Ne.symm hHead
+    simp [hNe]
+
 /-- Track K9-1B (`backend/emit/a64/emit_a64_epilogue.taut::a64_csw_defer_copy_safe` + `a64_csw_verify_defer`):
     Given converged backward `reaches_cold` (`rChg = false`) and forward `clob_in` (`fChg = false`)
-    fixpoints, deferring `M_COPY d, s` (`d ∈ [19,28], s ∈ [0,7]`) from `bb0` into `<= 2` cold-entry
-    blocks preserves exact observable bitvector values (`init s`) on BOTH hot fast-path reads
-    (remapped `d ↦ s` while `s` is unclobbered) and cold-entry materialization (`d := coldRegs s = init s`). -/
+    fixpoints ensuring no write to `s` along any hot-read prefix `hotTrace` or cold-reaching prefix
+    `coldTrace`, structural induction on `execCswTrace` proves NON-CIRCULARLY that BOTH:
+      1. Hot fast-path reads remapped `d ↦ s` observe the exact entry value `init s`, AND
+      2. Deferred cold-entry materialization `M_COPY d, s` writes exact `init s` into `d`! -/
 theorem k9_a64_csw_defer_copy_sound
     (hasBb0Pred rChg fChg srcClobOnCold hotReadBad : Bool)
-    (coldEntries deferCnt s : Nat)
-    (init hotRegs coldRegs : Nat → BitVec 64)
-    (hHotPres : fChg = false → hotReadBad = false → hotRegs s = init s)
-    (hColdPres : rChg = false → fChg = false → srcClobOnCold = false → coldRegs s = init s) :
+    (coldEntries deferCnt d s : Nat)
+    (init : CswRegFile)
+    (hotTrace coldTrace : List CswRegWrite)
+    (hHotNoWrite : fChg = false → hotReadBad = false → ∀ w ∈ hotTrace, w.dst ≠ s)
+    (hColdNoWrite : rChg = false → fChg = false → srcClobOnCold = false → ∀ w ∈ coldTrace, w.dst ≠ s) :
     let safe := !hasBb0Pred && !rChg && !fChg && decide (1 ≤ coldEntries ∧ coldEntries ≤ 2)
       && decide (deferCnt ≤ 8) && !srcClobOnCold && !hotReadBad
     safe = true →
-      hotRegs s = init s ∧ coldRegs s = init s ∧ 1 ≤ coldEntries ∧ coldEntries ≤ 2 ∧ deferCnt ≤ 8 := by
+      let hotRegs := execCswTrace init hotTrace
+      let coldAfter := execCswTrace (execCswTrace init coldTrace) [⟨d, execCswTrace init coldTrace s⟩]
+      hotRegs s = init s ∧ coldAfter d = init s ∧ 1 ≤ coldEntries ∧ coldEntries ≤ 2 ∧ deferCnt ≤ 8 := by
   cases hasBb0Pred <;> cases rChg <;> cases fChg <;> cases srcClobOnCold <;> cases hotReadBad <;> simp
   intro hLo hHi hDef
-  exact ⟨hHotPres rfl rfl, hColdPres rfl rfl rfl, hLo, hHi, hDef⟩
+  have hHot := execCswTrace_preserves_unwritten s hotTrace init (hHotNoWrite rfl rfl)
+  have hColdSrc := execCswTrace_preserves_unwritten s coldTrace init (hColdNoWrite rfl rfl rfl)
+  have hColdDst :
+      execCswTrace (execCswTrace init coldTrace) [⟨d, execCswTrace init coldTrace s⟩] d = init s := by
+    simp [execCswTrace, hColdSrc]
+  exact ⟨hHot, hColdDst, hLo, hHi, hDef⟩
 
 /-- Track K9-2A (`opt/licm.taut::licm_direct_preheader_safe`):
     Hoisting a non-rodata load from loop header `hdr` into `pre = idom[hdr]` requires `pre` to be

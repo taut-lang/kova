@@ -3872,9 +3872,11 @@ def build_phase4_3_k9_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, True))
 
-    # K9-3A.1: Actual AArch64 signed-offset `STP Xt1, Xt2, [Xn, #simm7*8]` (all 32 regs incl.
-    # `rt=31 -> xzr=0`, `rn=31 -> sp`, `rt1==rt2` allowed, 8-byte aligned signed scaled `imm7`)
-    # equals two sequential `STR`s in either order for every memory byte and every register `r_q`!
+    # K9-3A.1: Actual 32-bit AArch64 signed-offset `STP Xt1, Xt2, [Xn, #simm7*8]` instruction
+    # encoding (`0xA9000000 | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1`) independently decoded
+    # into `(opc, imm7, rt2, rn, rt1)` bitfields and compared against two separate 64-bit `STR`s
+    # (both forward and reversed order, all 32 regs incl. `rt=31 -> xzr=0`, `rn=31 -> sp`, and
+    # `(base + off) % 8 == 0` alignment preservation when `base % 8 == 0`)!
     obs.append(("k9_a64_stp_signed_off_full_reg_equiv", f"""(set-logic QF_ABV)
 (declare-const regs {REG5})
 (declare-const mem {MEM8})
@@ -3885,18 +3887,39 @@ def build_phase4_3_k9_obligations() -> List[Tuple[str, str, bool]]:
 (declare-const probe_addr (_ BitVec 64))
 (define-fun gpr_or_xzr ((r (_ BitVec 5))) (_ BitVec 64)
   (ite (= r (_ bv31 5)) {bv(0)} (select regs r)))
-(define-fun off () (_ BitVec 64) (bvmul ((_ sign_extend 57) simm7) {bv(8)}))
-(define-fun a0 () (_ BitVec 64) (bvadd (select regs r_n) off))
-(define-fun a1 () (_ BitVec 64) (bvadd a0 {bv(8)}))
-(define-fun v1 () (_ BitVec 64) (gpr_or_xzr r_t1))
-(define-fun v2 () (_ BitVec 64) (gpr_or_xzr r_t2))
-; Sequential forward: str v1, [a0]; str v2, [a1]
-{bind("mf1", MEM8, store_le("mem", "a0", "v1", 8))}
-{bind("m_fwd", MEM8, store_le("mf1", "a1", "v2", 8))}
-; Sequential reversed: str v2, [a1]; str v1, [a0] (proves STP ordering independence & alignment!)
-{bind("mr1", MEM8, store_le("mem", "a1", "v2", 8))}
-{bind("m_rev", MEM8, store_le("mr1", "a0", "v1", 8))}
-(assert (or (distinct (bvand off {bv(7)}) {bv(0)}) {mem_diff("m_fwd", "m_rev")}))
+; Actual 32-bit `enc_stp_off_x(r_t1, r_t2, r_n, simm7)` machine word:
+(define-fun stp_word () (_ BitVec 32)
+  (bvor #xa9000000
+    (concat #b0000000000 simm7 r_t2 r_n r_t1)))
+; Independent ARMv8-A decoder on the 32-bit `stp_word`:
+(define-fun dec_opc  () (_ BitVec 10) ((_ extract 31 22) stp_word))
+(define-fun dec_imm7 () (_ BitVec 7)  ((_ extract 21 15) stp_word))
+(define-fun dec_rt2  () (_ BitVec 5)  ((_ extract 14 10) stp_word))
+(define-fun dec_rn   () (_ BitVec 5)  ((_ extract 9 5)   stp_word))
+(define-fun dec_rt1  () (_ BitVec 5)  ((_ extract 4 0)   stp_word))
+(define-fun dec_off  () (_ BitVec 64) (bvmul ((_ sign_extend 57) dec_imm7) {bv(8)}))
+(define-fun stp_a0   () (_ BitVec 64) (bvadd (select regs dec_rn) dec_off))
+(define-fun stp_a1   () (_ BitVec 64) (bvadd stp_a0 {bv(8)}))
+{bind("ms1", MEM8, store_le("mem", "stp_a0", "(gpr_or_xzr dec_rt1)", 8))}
+{bind("m_stp", MEM8, store_le("ms1", "stp_a1", "(gpr_or_xzr dec_rt2)", 8))}
+; Two separate architectural 64-bit STR instructions (forward and reversed order):
+(define-fun str_off () (_ BitVec 64) (bvmul ((_ sign_extend 57) simm7) {bv(8)}))
+(define-fun str_a0  () (_ BitVec 64) (bvadd (select regs r_n) str_off))
+(define-fun str_a1  () (_ BitVec 64) (bvadd str_a0 {bv(8)}))
+{bind("mf1", MEM8, store_le("mem", "str_a0", "(gpr_or_xzr r_t1)", 8))}
+{bind("m_str_fwd", MEM8, store_le("mf1", "str_a1", "(gpr_or_xzr r_t2)", 8))}
+{bind("mr1", MEM8, store_le("mem", "str_a1", "(gpr_or_xzr r_t2)", 8))}
+{bind("m_str_rev", MEM8, store_le("mr1", "str_a0", "(gpr_or_xzr r_t1)", 8))}
+; Alignment preservation check: aligned base => 8-byte aligned STP effective address!
+(define-fun align_bad () Bool
+  (and (= (bvand (select regs r_n) {bv(7)}) {bv(0)})
+       (or (distinct (bvand stp_a0 {bv(7)}) {bv(0)})
+           (distinct (bvand stp_a1 {bv(7)}) {bv(0)}))))
+(assert (or
+  (distinct dec_opc #b1010100100)
+  align_bad
+  {mem_diff("m_stp", "m_str_fwd")}
+  {mem_diff("m_stp", "m_str_rev")}))
 (check-sat)
 """, False))
 
