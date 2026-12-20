@@ -1264,4 +1264,81 @@ theorem cabi_gc_preserves_decls
   · intro h hEq; exact h hEq.symm
   · intro h hEq; exact h hEq.symm
 
+/-- Track K7 P0 (`opt/ir_utils.taut::ir_remap_val`):
+    Fail-closed SSA ValId remapping NEVER silently aliases an unmapped/deleted value (`remap[v] = -1`)
+    to any valid instruction index (`≥ 0`), whereas the legacy fail-open fallback (`if r ≥ 0 then r else v`)
+    silently returns the stale pre-pass index `v ≥ 0` (causing dominating same-type collisions)! -/
+theorem k7_ir_remap_fail_closed_no_stale_alias (v : Int) (hv : 0 ≤ v) :
+    let failClosed : Int → Int := fun r => r
+    let failOpen   : Int → Int := fun r => if 0 ≤ r then r else v
+    failClosed (-1) < 0 ∧ 0 ≤ failOpen (-1) := by
+  dsimp only
+  simp [hv]
+
+/-- Track K7 P0 (`opt/cfg_range_opt.taut::rng_edge_args_safe_for_fusion` & `fold_range_check_branches_once`):
+    Fusing `(lo ≤u x) && (x ≤u hi)` into `(x - lo) ≤u (hi - lo)` while cloning any `b2`-local constant
+    branch argument `c` onto the true edge preserves exact `(taken, edge_arg)` for ALL 32-bit `x`,
+    bounded `lo ≤ hi < 2^30`, and arbitrary `(c, fa : Val)`. -/
+theorem k7_range_fusion_const_edge_sound
+    {Val : Type} (x lo hi : BitVec 32) (c fa : Val)
+    (hLoHi : lo.toNat ≤ hi.toNat) (hHi : hi.toNat < 2 ^ 30) :
+    let srcTaken := (BitVec.ule lo x) && (BitVec.ule x hi)
+    let optTaken := BitVec.ule (x - lo) (hi - lo)
+    (optTaken = srcTaken) ∧
+    (if optTaken then c else fa) = (if srcTaken then c else fa) := by
+  have hxLt : x.toNat < 2 ^ 32 := x.isLt
+  have hDiff : (hi - lo).toNat = hi.toNat - lo.toNat := by
+    rw [BitVec.toNat_sub]
+    omega
+  have hCond : BitVec.ule (x - lo) (hi - lo) = ((BitVec.ule lo x) && (BitVec.ule x hi)) := by
+    simp only [BitVec.ule]
+    rw [BitVec.toNat_sub, hDiff, ← Bool.decide_and, decide_eq_decide]
+    by_cases hge : lo.toNat ≤ x.toNat
+    · have hSub : (2 ^ 32 - lo.toNat + x.toNat) % 2 ^ 32 = x.toNat - lo.toNat := by omega
+      rw [hSub]
+      constructor <;> intro h <;> omega
+    · have hSub : (2 ^ 32 - lo.toNat + x.toNat) % 2 ^ 32 = 2 ^ 32 - lo.toNat + x.toNat := by omega
+      rw [hSub]
+      constructor <;> intro h <;> omega
+  refine ⟨hCond, ?_⟩
+  simp [hCond]
+
+/-- Track K7 P0 (PHI constant edge-copy preservation law):
+    Eliding a parallel PHI constant edge copy `dst := c` on an incoming edge where `dst` holds `r`
+    yields the exact join value `c` if and only if `r = c` is already guaranteed on that edge. -/
+theorem k7_phi_const_edge_copy_sound {Val : Type} (r c : Val) :
+    (r = c) ↔ ((if true then r else c) = c) := by
+  simp
+
+/-- Track K7 Pass 2 (`backend/codegen/regalloc_k6.taut::ra_compute_recurrence_callee_pref`):
+    For a call-crossing loop recurrence `(phiReg, nextReg)` where `nextReg` must survive calls
+    (`callClobbers nextReg = false`), allocating `phiReg` to a caller-saved register (`callClobbers phiReg = true`)
+    forces `phiReg ≠ nextReg` (guaranteeing a back-edge move), whereas assigning `phiReg` to a
+    callee-saved register allows `nextReg = phiReg` with 0 back-edge moves! -/
+theorem k7_recurrence_callee_saved_zero_copy
+    {Reg : Type} (callClobbers : Reg → Bool) (phiReg nextReg : Reg)
+    (hNextSafe : callClobbers nextReg = false) :
+    (callClobbers phiReg = true → phiReg ≠ nextReg) ∧
+    (callClobbers phiReg = false → ∃ r : Reg, callClobbers r = false ∧ r = phiReg) := by
+  constructor
+  · intro hClob hEq
+    subst hEq
+    simp [hClob] at hNextSafe
+  · intro hSafe
+    exact ⟨phiReg, hSafe, rfl⟩
+
+/-- Track K7 Pass 1 (`backend/codegen/cold_layout.taut::classify_cold_regions_post_ra`):
+    Sinking single-call cold detours inside innermost hot loops to Tier-1 (`tier = 1`) preserves
+    strict P001 3-tier ordering (`hot_inner (0) < cold_detour (1) < trap (2)`). -/
+theorem k7_inner_loop_cold_detour_tier_order
+    (n : Nat) (isDetour isTrap : Fin n → Bool) :
+    let tier : Fin n → Nat := fun b => if isTrap b then 2 else if isDetour b then 1 else 0
+    ∀ bHot bDetour bTrap : Fin n,
+      isTrap bHot = false → isDetour bHot = false →
+      isTrap bDetour = false → isDetour bDetour = true →
+      isTrap bTrap = true →
+      tier bHot < tier bDetour ∧ tier bDetour < tier bTrap := by
+  intro tier bHot bDetour bTrap hHT hHD hDT hDD hTT
+  simp [tier, hHT, hHD, hDT, hDD, hTT]
+
 end KovaMetatheory

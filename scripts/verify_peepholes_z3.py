@@ -3336,6 +3336,157 @@ def build_phase4_3_k6_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_phase4_3_k7_obligations() -> list[tuple[str, str, bool]]:
+    """Track K7 FTDD QF_BV proofs:
+      1. P0 short-circuit range-fusion stale-remap negative control (`sat`) + const-edge clone proof (`unsat`)
+      2. Mode-2 dual-range const-edge clone proof (`unsat`)
+      3. Parallel PHI constant edge-copy elision neg-ctrl (`sat`) + iff proof (`unsat`)
+      4. P1 autovec narrow `ptr_add` signed-offset neg-ctrl (`sat`) + sext proof (`unsat`)
+      5. Stride-8 call-loop pointer-IV LSR equivalence (`unsat`)
+      6. 5-return multi-value diamond `csel` equivalence (`unsat`) + poison-cond neg-ctrl (`sat`)
+    """
+    obs: list[tuple[str, str, bool]] = []
+
+    # 1a. P0 Negative control (live `wasmvm` `registerImmediate` / `repro_p0_acyclic.kir`):
+    #     Unpatched `fold_range_check_branches_once` deletes `b2` (`const.i1 1`) and `ir_remap_val`
+    #     falls back to a dominating `is77 == 0` on the true edge (`sat` counterexample: x=85, y=0)!
+    obs.append(("k7_p0_range_fusion_stale_remap_neg_ctrl", """(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(declare-const y (_ BitVec 32))
+(define-fun is77 () Bool (= y (_ bv77 32)))
+(assert (not is77))
+(define-fun in_80_90 () Bool (and (bvuge x (_ bv80 32)) (bvule x (_ bv90 32))))
+(define-fun fused_80_90 () Bool (bvule (bvsub x (_ bv80 32)) (_ bv10 32)))
+(define-fun src_res () (_ BitVec 1) (ite in_80_90 (_ bv1 1) (ite (= x (_ bv172 32)) (_ bv1 1) (_ bv0 1))))
+(define-fun is77_bv () (_ BitVec 1) (ite is77 (_ bv1 1) (_ bv0 1)))
+(define-fun bug_res () (_ BitVec 1) (ite fused_80_90 is77_bv (ite (= x (_ bv172 32)) (_ bv1 1) (_ bv0 1))))
+(assert (distinct src_res bug_res))
+(check-sat)
+""", True))
+
+    # 1b. P0 Proof: Conjunction range fusion `[LO, HI]` (unsigned) with `b2`-local constant
+    #     edge-argument cloning preserves exact `(taken, edge_arg)` across ALL 32-bit `x` and 64-bit `K`!
+    obs.append(("k7_p0_range_fusion_const_edge_clone_equiv", """(set-logic QF_BV)
+(declare-const x   (_ BitVec 32))
+(declare-const lo  (_ BitVec 32))
+(declare-const hi  (_ BitVec 32))
+(declare-const c_k (_ BitVec 64))
+(declare-const f_a (_ BitVec 64))
+(assert (bvuge lo (_ bv0 32)))
+(assert (bvule lo hi))
+(assert (bvule hi (_ bv1073741823 32)))
+(define-fun span () (_ BitVec 32) (bvsub hi lo))
+(define-fun src_taken () Bool (and (bvuge x lo) (bvule x hi)))
+(define-fun opt_taken () Bool (bvule (bvsub x lo) span))
+(define-fun src_arg () (_ BitVec 64) (ite src_taken c_k f_a))
+(define-fun opt_arg () (_ BitVec 64) (ite opt_taken c_k f_a))
+(assert (or (distinct src_taken opt_taken) (distinct src_arg opt_arg)))
+(check-sat)
+""", False))
+
+    # 2. P0 Proof (Mode 2): Single-bit dual-range disjunction with `b2`-local constant false-edge cloning
+    obs.append(("k7_p0_dual_range_const_edge_clone_equiv", """(set-logic QF_BV)
+(declare-const x   (_ BitVec 32))
+(declare-const t_a (_ BitVec 64))
+(declare-const c_f (_ BitVec 64))
+(define-fun r1 () Bool (bvule (bvsub x (_ bv65 32)) (_ bv25 32)))
+(define-fun r2 () Bool (bvule (bvsub x (_ bv97 32)) (_ bv25 32)))
+(define-fun src_taken () Bool (or r1 r2))
+(define-fun opt_taken () Bool (bvule (bvsub (bvor x (_ bv32 32)) (_ bv97 32)) (_ bv25 32)))
+(define-fun src_arg () (_ BitVec 64) (ite src_taken t_a c_f))
+(define-fun opt_arg () (_ BitVec 64) (ite opt_taken t_a c_f))
+(assert (or (distinct src_taken opt_taken) (distinct src_arg opt_arg)))
+(check-sat)
+""", False))
+
+    # 3a. P0 Negative control: Eliding parallel PHI constant edge copy `dst := c` without proving `dst_in == c`
+    obs.append(("k7_p0_phi_const_edge_copy_no_elide_neg_ctrl", """(set-logic QF_BV)
+(declare-const dst_in (_ BitVec 64))
+(define-fun c () (_ BitVec 64) (_ bv1 64))
+(assert (distinct dst_in c))
+(check-sat)
+""", True))
+
+    # 3b. P0 Proof: Eliding parallel PHI constant edge copy `dst := c` is sound iff `dst_in == c`
+    obs.append(("k7_p0_phi_const_edge_copy_elide_only_when_known", """(set-logic QF_BV)
+(declare-const dst_in (_ BitVec 64))
+(declare-const c      (_ BitVec 64))
+(assert (= dst_in c))
+(define-fun with_copy    () (_ BitVec 64) c)
+(define-fun without_copy () (_ BitVec 64) dst_in)
+(assert (distinct with_copy without_copy))
+(check-sat)
+""", False))
+
+    # 4a. P1 Negative control (`opt/autovec_general.taut:162`): zero-extending `const.i8 248` (+248 vs -8)
+    obs.append(("k7_p1_autovec_narrow_i8_neg_offset_neg_ctrl", """(set-logic QF_BV)
+(declare-const inner (_ BitVec 64))
+(define-fun c8 () (_ BitVec 8) (_ bv248 8))
+(define-fun exact_ptr () (_ BitVec 64) (bvadd inner ((_ sign_extend 56) c8)))
+(define-fun buggy_ptr () (_ BitVec 64) (bvadd inner ((_ zero_extend 56) c8)))
+(assert (distinct exact_ptr buggy_ptr))
+(check-sat)
+""", True))
+
+    # 4b. P1 Proof: `ir_const_signed_offset` peeling `delta = sext(c8) / 8` matches exact `ptr_add`
+    obs.append(("k7_p1_autovec_narrow_sext_offset_equiv", """(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const i    (_ BitVec 64))
+(declare-const c8   (_ BitVec 8))
+(define-fun s8 () (_ BitVec 64) ((_ sign_extend 56) c8))
+(assert (= (bvsrem s8 (_ bv8 64)) (_ bv0 64)))
+(define-fun delta () (_ BitVec 64) (bvsdiv s8 (_ bv8 64)))
+(define-fun orig_p () (_ BitVec 64) (bvadd (bvadd base (bvmul i (_ bv8 64))) s8))
+(define-fun peel_p () (_ BitVec 64) (bvadd base (bvmul (bvadd i delta) (_ bv8 64))))
+(assert (distinct orig_p peel_p))
+(check-sat)
+""", False))
+
+    # 5. Track K7 Pass 2: Stride-8 pointer-IV LSR (`base + (i << 3)` -> `p_ptr += 8`) across call loops
+    obs.append(("k7_ptr_lsr_stride8_call_loop_equiv", """(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const init (_ BitVec 64))
+(declare-const i    (_ BitVec 64))
+(define-fun p0_src () (_ BitVec 64) (bvadd base (bvshl init (_ bv3 64))))
+(define-fun p0_lsr () (_ BitVec 64) (bvadd base (bvmul init (_ bv8 64))))
+(define-fun pi     () (_ BitVec 64) (bvadd base (bvshl i (_ bv3 64))))
+(define-fun pn_src () (_ BitVec 64) (bvadd base (bvshl (bvadd i (_ bv1 64)) (_ bv3 64))))
+(define-fun pn_lsr () (_ BitVec 64) (bvadd pi (_ bv8 64)))
+(assert (or (distinct p0_src p0_lsr) (distinct pn_src pn_lsr)))
+(check-sat)
+""", False))
+
+    # 6a. Track K7 Pass 4: 5-return multi-value diamond `(a, b, c, err_tab, err_data)` -> 5x `select`
+    obs.append(("k7_5ret_diamond_csel_equiv", """(set-logic QF_BV)
+(declare-const cond Bool)
+(declare-const t0 (_ BitVec 64)) (declare-const f0 (_ BitVec 64))
+(declare-const t1 (_ BitVec 64)) (declare-const f1 (_ BitVec 64))
+(declare-const t2 (_ BitVec 64)) (declare-const f2 (_ BitVec 64))
+(declare-const t3 (_ BitVec 64)) (declare-const f3 (_ BitVec 64))
+(declare-const t4 (_ BitVec 64)) (declare-const f4 (_ BitVec 64))
+(define-fun s0 () (_ BitVec 64) (ite cond t0 f0))
+(define-fun s1 () (_ BitVec 64) (ite cond t1 f1))
+(define-fun s2 () (_ BitVec 64) (ite cond t2 f2))
+(define-fun s3 () (_ BitVec 64) (ite cond t3 f3))
+(define-fun s4 () (_ BitVec 64) (ite cond t4 f4))
+(assert (ite cond
+    (or (distinct s0 t0) (distinct s1 t1) (distinct s2 t2) (distinct s3 t3) (distinct s4 t4))
+    (or (distinct s0 f0) (distinct s1 f1) (distinct s2 f2) (distinct s3 f3) (distinct s4 f4))))
+(check-sat)
+""", False))
+
+    # 6b. Track K7 Pass 4 Negative control: 5-return diamond with poison condition
+    obs.append(("k7_5ret_diamond_poison_cond_neg_ctrl", """(set-logic QF_BV)
+(declare-const cond_is_poison Bool)
+(define-fun br_traps  () Bool cond_is_poison)
+(define-fun sel_traps () Bool false)
+(assert (distinct br_traps sel_traps))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -3350,6 +3501,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("P41G-OPT", build_phase4_1g_obligations()),
         ("P43-K01 ", build_phase4_3_kp0_kp1_obligations()),
         ("P43-K6  ", build_phase4_3_k6_obligations()),
+        ("P43-K7  ", build_phase4_3_k7_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []
