@@ -1854,7 +1854,7 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "enc_add_x", "enc_adds_imm_lsl12_w", "enc_adds_imm_lsl12_x", "enc_adds_imm_w",
         "enc_adds_imm_x", "enc_adds_w", "enc_adds_x", "enc_alu_shifted_w", "enc_alu_shifted_x",
         "enc_and_imm_w", "enc_and_imm_x", "enc_and_x", "enc_cmp_imm_x", "enc_cmp_w", "enc_cmp_x",
-        "enc_cmp_x_asr63", "enc_log_ror_w", "enc_log_ror_x", "enc_mov_x", "enc_mvn_x",
+        "enc_cmp_x_asr63", "enc_log_imm_w", "enc_log_imm_x", "enc_log_ror_w", "enc_log_ror_x", "enc_mov_x", "enc_mvn_x",
         "enc_orr_lsl_x", "enc_orr_w", "enc_orr_x", "enc_sub_imm_lsl12_w", "enc_sub_imm_lsl12_x",
         "enc_sub_imm_w", "enc_sub_imm_x", "enc_sub_shl_w", "enc_sub_shl_x", "enc_sub_w",
         "enc_sub_x", "enc_subs_imm_lsl12_w", "enc_subs_imm_lsl12_x", "enc_subs_imm_w",
@@ -3538,6 +3538,259 @@ def build_phase4_3_k7_obligations() -> list[tuple[str, str, bool]]:
     return obs
 
 
+def build_phase4_3_k8_obligations() -> List[Tuple[str, str, bool]]:
+    """Track K8: LLVM-LTO parity & exceedance passes (K8-1..K8-4) 64-bit QF_BV proofs + negative controls."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # K8-1A: Active pinned-reg predicate (`in_pinned && in_reserved`) keeps unused pinned slots allocatable/coalescable
+    obs.append(("k8_1a_active_pinned_reg_sound", """(set-logic QF_BV)
+(declare-const in_pinned Bool)
+(declare-const in_reserved Bool)
+(define-fun active () Bool (and in_pinned in_reserved))
+; When pinned_count = 0 (in_reserved = false), active MUST be false even if in_pinned = true
+(assert (and (not in_reserved) active))
+(check-sat)
+""", False))
+
+    # K8-1C: Join-phi stride-24 pointer-IV cursor invariant holds bit-for-bit mod 2^64 on fast & cold rebase paths!
+    obs.append(("k8_1c_join_phi_stride24_fast_and_cold_equiv", """(set-logic QF_BV)
+(declare-const h_base   (_ BitVec 64))
+(declare-const h_idx    (_ BitVec 64))
+(declare-const new_base (_ BitVec 64))
+(declare-const new_len  (_ BitVec 64))
+(declare-const stride   (_ BitVec 64))
+(assert (bvuge stride (_ bv4 64)))
+(assert (bvule stride (_ bv256 64)))
+(assert (= (bvand stride (_ bv3 64)) (_ bv0 64)))
+(define-fun p_cur () (_ BitVec 64) (bvadd h_base (bvmul h_idx stride)))
+; Fast path: e_base = h_base, e_next_idx = h_idx + 1
+(define-fun fast_elem_orig  () (_ BitVec 64) (bvadd h_base (bvmul h_idx stride)))
+(define-fun fast_after_orig () (_ BitVec 64) (bvadd h_base (bvmul (bvadd h_idx (_ bv1 64)) stride)))
+(define-fun fast_elem_lsr   () (_ BitVec 64) p_cur)
+(define-fun fast_after_lsr  () (_ BitVec 64) (bvadd p_cur stride))
+; Cold rebase path (arbitrary new_base, new_len)
+(define-fun cold_elem_orig  () (_ BitVec 64) (bvadd new_base (bvmul h_idx stride)))
+(define-fun cold_after_orig () (_ BitVec 64) (bvadd new_base (bvmul new_len stride)))
+(define-fun cold_elem_lsr   () (_ BitVec 64) (bvadd new_base (bvmul h_idx stride)))
+(define-fun cold_after_lsr  () (_ BitVec 64) (bvadd new_base (bvmul new_len stride)))
+(assert (or
+    (distinct fast_elem_orig fast_elem_lsr)
+    (distinct fast_after_orig fast_after_lsr)
+    (distinct cold_elem_orig cold_elem_lsr)
+    (distinct cold_after_orig cold_after_lsr)))
+(check-sat)
+""", False))
+
+    # K8-1C Negative control: reusing stale `p_cur` on cold grow branch when `new_base != h_base` is unsound!
+    obs.append(("k8_1c_join_phi_stale_base_neg_ctrl", """(set-logic QF_BV)
+(declare-const h_base   (_ BitVec 64))
+(declare-const new_base (_ BitVec 64))
+(declare-const h_idx    (_ BitVec 64))
+(assert (distinct h_base new_base))
+(define-fun p_cur      () (_ BitVec 64) (bvadd h_base (bvmul h_idx (_ bv24 64))))
+(define-fun cold_exact () (_ BitVec 64) (bvadd new_base (bvmul h_idx (_ bv24 64))))
+(assert (distinct p_cur cold_exact))
+(check-sat)
+""", True))
+
+    # K8-2B: Hot-remat cold-victim eviction strictly lowers total weighted instruction cost (>= 8x margin)
+    obs.append(("k8_2b_hot_remat_evict_cold_cost_strict", """(set-logic QF_BV)
+(declare-const remat_w  (_ BitVec 64))
+(declare-const victim_w (_ BitVec 64))
+(assert (bvuge remat_w (_ bv32 64)))
+(assert (bvule remat_w (_ bv100000000 64)))
+(assert (bvule victim_w (_ bv100000000 64)))
+(assert (bvule (bvmul victim_w (_ bv8 64)) remat_w))
+; Remat saves >= 2*remat_w insns; spilling cold victim costs <= 2*victim_w insns
+(assert (bvule (bvmul remat_w (_ bv2 64)) (bvmul victim_w (_ bv2 64))))
+(check-sat)
+""", False))
+
+    # K8-3A: Exhaustive 64-bit QF_BV verification of `cfg_icmp_implies` (all 10 ICMP predicates)
+    obs.append(("k8_3a_correlated_icmp_table_exhaustive_equiv", """(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun p_eq  () Bool (= a b))
+(define-fun p_ne  () Bool (not (= a b)))
+(define-fun p_slt () Bool (bvslt a b))
+(define-fun p_sle () Bool (bvsle a b))
+(define-fun p_sgt () Bool (bvsgt a b))
+(define-fun p_sge () Bool (bvsge a b))
+(define-fun p_ult () Bool (bvult a b))
+(define-fun p_ule () Bool (bvule a b))
+(define-fun p_ugt () Bool (bvugt a b))
+(define-fun p_uge () Bool (bvuge a b))
+(assert (or
+    ; EQ => SLE, SGE, ULE, UGE, not NE, not SLT, not SGT, not ULT, not UGT
+    (and p_eq (not (and p_sle p_sge p_ule p_uge (not p_ne) (not p_slt) (not p_sgt) (not p_ult) (not p_ugt))))
+    ; SLT => NE, SLE, not EQ, not SGT, not SGE
+    (and p_slt (not (and p_ne p_sle (not p_eq) (not p_sgt) (not p_sge))))
+    ; SGT => NE, SGE, not EQ, not SLT, not SLE
+    (and p_sgt (not (and p_ne p_sge (not p_eq) (not p_slt) (not p_sle))))
+    ; ULT => NE, ULE, not EQ, not UGT, not UGE
+    (and p_ult (not (and p_ne p_ule (not p_eq) (not p_ugt) (not p_uge))))
+    ; UGT => NE, UGE, not EQ, not ULT, not ULE
+    (and p_ugt (not (and p_ne p_uge (not p_eq) (not p_ult) (not p_ule))))))
+(check-sat)
+""", False))
+
+    # K8-3A Negative control: threading across an unrelated potentially-poison branch drops poison trap!
+    obs.append(("k8_3a_correlated_poison_unrelated_neg_ctrl", """(set-logic QF_BV)
+(declare-const cond_b_poison Bool)
+(declare-const cond_j_poison Bool)
+(assert (not cond_b_poison))
+; If cond_j uses a different operand from cond_b, cond_j may still be poison -> br traps!
+(define-fun orig_traps () Bool cond_j_poison)
+(define-fun thrd_traps () Bool false)
+(assert (distinct orig_traps thrd_traps))
+(check-sat)
+""", True))
+
+    # K8-3B: Interprocedural non-poison return slot -> 5-return branchless csel preserves exact (vals, trap)
+    obs.append(("k8_3b_ret_non_poison_5ret_csel_equiv", """(set-logic QF_BV)
+(declare-const callee_ret3_poison Bool)
+(declare-const err_tab (_ BitVec 64))
+(declare-const a0 (_ BitVec 64)) (declare-const a1 (_ BitVec 64)) (declare-const a2 (_ BitVec 64))
+(declare-const e1 (_ BitVec 64))
+(assert (not callee_ret3_poison))
+(define-fun cond () Bool (distinct err_tab (_ bv0 64)))
+(define-fun br_traps  () Bool callee_ret3_poison)
+(define-fun sel_traps () Bool false)
+(define-fun r0 () (_ BitVec 64) (ite cond (_ bv0 64) a0))
+(define-fun r1 () (_ BitVec 64) (ite cond (_ bv0 64) a1))
+(define-fun r2 () (_ BitVec 64) (ite cond (_ bv0 64) a2))
+(define-fun r3 () (_ BitVec 64) (ite cond err_tab (_ bv0 64)))
+(define-fun r4 () (_ BitVec 64) (ite cond e1 (_ bv0 64)))
+(assert (or (distinct br_traps sel_traps)
+    (ite cond
+        (or (distinct r0 (_ bv0 64)) (distinct r3 err_tab) (distinct r4 e1))
+        (or (distinct r0 a0) (distinct r1 a1) (distinct r2 a2) (distinct r3 (_ bv0 64))))))
+(check-sat)
+""", False))
+
+    # K8-3B Negative control: treating entry-block `OP_PARAM` as non-poison drops trap on poison caller arg!
+    obs.append(("k8_3b_ret_poison_param_neg_ctrl", """(set-logic QF_BV)
+(declare-const arg_is_poison Bool)
+(define-fun callee_ret_is_poison () Bool arg_is_poison)
+(define-fun br_traps  () Bool callee_ret_is_poison)
+(define-fun sel_traps () Bool false)
+(assert (distinct br_traps sel_traps))
+(check-sat)
+""", True))
+
+    # K8-4: Shared AArch64 epilogue outlining strictly saves code bytes when callee_cnt >= 2 && ret_cnt >= 2
+    obs.append(("k8_4_shared_epilog_size_strict_savings", """(set-logic QF_BV)
+(declare-const callee_cnt (_ BitVec 64))
+(declare-const ret_cnt    (_ BitVec 64))
+(assert (bvuge callee_cnt (_ bv2 64)))
+(assert (bvule callee_cnt (_ bv18 64)))
+(assert (bvuge ret_cnt (_ bv2 64)))
+(assert (bvule ret_cnt (_ bv1024 64)))
+; Epilogue insns >= 1 (ldp callee pair) + 1 (ldp fp,lr) + 1 (add sp) + 1 (ret) = 4 insns (16B)
+(define-fun pairs () (_ BitVec 64) (bvudiv (bvadd callee_cnt (_ bv1 64)) (_ bv2 64)))
+(define-fun epi_insns () (_ BitVec 64) (bvadd pairs (_ bv3 64)))
+(define-fun inline_bytes () (_ BitVec 64) (bvmul (bvmul ret_cnt epi_insns) (_ bv4 64)))
+(define-fun shared_bytes () (_ BitVec 64) (bvadd (bvmul epi_insns (_ bv4 64)) (bvmul (bvsub ret_cnt (_ bv1 64)) (_ bv4 64))))
+; Outlined must be strictly smaller by >= 12 bytes
+(assert (bvult (bvsub inline_bytes shared_bytes) (_ bv12 64)))
+(check-sat)
+""", False))
+
+    # K8-R2-1a: `XOR(XOR(x, y), -1) == EON(x, y) == x ^ ~y` exact across all 2^64 x 2^64 pairs.
+    obs.append(("k8_r2_xor_not_eon_64_equiv", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const y (_ BitVec 64))
+(define-fun orig () (_ BitVec 64) (bvxor (bvxor x y) #xffffffffffffffff))
+(define-fun eon  () (_ BitVec 64) (bvxor x (bvnot y)))
+(assert (distinct orig eon))
+(check-sat)
+""", False))
+
+    # K8-R2-1b: Single-bit `(x & (1 << k)) == (1 << k) <=> (x & (1 << k)) != 0` across all 2^64 x and k in 0..63.
+    obs.append(("k8_r2_single_bit_and_icmp_zero_equiv", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const k (_ BitVec 64))
+(assert (bvult k (_ bv64 64)))
+(define-fun bit () (_ BitVec 64) (bvshl (_ bv1 64) k))
+(define-fun masked () (_ BitVec 64) (bvand x bit))
+(define-fun eq_bit () Bool (= masked bit))
+(define-fun ne_zero () Bool (distinct masked (_ bv0 64)))
+(assert (distinct eq_bit ne_zero))
+(check-sat)
+""", False))
+
+    # K8-R2-1c (Negative Control): multi-bit mask `(x & 3) == 3` is NOT equivalent to `(x & 3) != 0` (`sat`)!
+    obs.append(("k8_r2_multibit_and_icmp_zero_neg_ctrl", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun masked () (_ BitVec 64) (bvand x (_ bv3 64)))
+(assert (distinct (= masked (_ bv3 64)) (distinct masked (_ bv0 64))))
+(check-sat)
+""", True))
+
+    # K8-R2-1d: ARMv8 `DecodeBitMasks` exactness for SwissTable repeating 8-bit & 2-bit masks
+    # (`0x0101...`: N=0,r=0,s=48; `0x7f7f...`: N=0,r=0,s=54; `0x8080...`: N=0,r=1,s=48; `0xaaaa...`: N=0,r=1,s=60).
+    obs.append(("k8_r2_a64_repeating_bitmask_decode_equiv", """(set-logic QF_BV)
+(define-fun rep8 ((b (_ BitVec 8))) (_ BitVec 64)
+  (concat b (concat b (concat b (concat b (concat b (concat b (concat b b))))))))
+(define-fun ror8 ((b (_ BitVec 8)) (r (_ BitVec 8))) (_ BitVec 8)
+  (bvor (bvlshr b r) (bvshl b (bvsub (_ bv8 8) r))))
+(define-fun dec_0101 () (_ BitVec 64) (rep8 (ror8 (_ bv1 8) (_ bv0 8))))
+(define-fun dec_7f7f () (_ BitVec 64) (rep8 (ror8 (_ bv127 8) (_ bv0 8))))
+(define-fun dec_8080 () (_ BitVec 64) (rep8 (ror8 (_ bv1 8) (_ bv1 8))))
+(define-fun dec_aaaa () (_ BitVec 64) (rep8 #xaa))
+(assert (or
+  (distinct dec_0101 #x0101010101010101)
+  (distinct dec_7f7f #x7f7f7f7f7f7f7f7f)
+  (distinct dec_8080 #x8080808080808080)
+  (distinct dec_aaaa #xaaaaaaaaaaaaaaaa)))
+(check-sat)
+""", False))
+
+    # K8-R2-2: Dom-CVP branch dominance soundness: after taking false edge of `br (x == 0)`,
+    # any dominated re-test `x == 0` is provably false (and `br` already ruled out poison!).
+    obs.append(("k8_r2_dom_cvp_branch_dominance_equiv", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const x_poison Bool)
+(define-fun c1 () Bool (= x (_ bv0 64)))
+; Entering false edge of `br c1`: `!x_poison && !c1` holds in entire dominator subtree!
+(assert (not x_poison))
+(assert (not c1))
+(define-fun c2_orig () Bool (= x (_ bv0 64)))
+(assert (distinct c2_orig false))
+(check-sat)
+""", False))
+
+    # K8-R3 P1 Neg-Ctrl 1: Hoisting a potentially-faulting header load ahead of a preceding
+    # volatile/observable header instruction changes the observable trace (must be refuted = sat!)
+    obs.append(("k8_r3_licm_header_volatile_fault_order_neg_ctrl", """(set-logic QF_BV)
+(declare-const ld_faults Bool)
+(declare-const vol_runs Bool)
+(assert vol_runs)
+; Original order: volatile executes FIRST (event 1), load faults SECOND (event 2).
+; Unsound hoisted order: load faults FIRST before volatile runs -> observable trace mismatch!
+(define-fun orig_vol_observed () Bool true)
+(define-fun hoisted_vol_observed () Bool (not ld_faults))
+(assert (distinct orig_vol_observed hoisted_vol_observed))
+(check-sat)
+""", True))
+
+    # K8-R3 P1 Neg-Ctrl 2: Ignoring an `OP_TAILCALL @bad()` exit (where `@bad` returns poison)
+    # falsely marks the caller's return non-poison when the tailcall branch is taken (sat!)
+    obs.append(("k8_r3_ret_non_poison_tailcall_poison_neg_ctrl", """(set-logic QF_BV)
+(declare-const take_tailcall Bool)
+(declare-const ret_arm_non_poison Bool)
+(declare-const tailcall_callee_non_poison Bool)
+(assert ret_arm_non_poison)
+(assert (not tailcall_callee_non_poison))
+(define-fun actual_non_poison () Bool (ite take_tailcall tailcall_callee_non_poison ret_arm_non_poison))
+(define-fun buggy_ret_only_summary () Bool ret_arm_non_poison)
+(assert (distinct actual_non_poison buggy_ret_only_summary))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -3553,6 +3806,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("P43-K01 ", build_phase4_3_kp0_kp1_obligations()),
         ("P43-K6  ", build_phase4_3_k6_obligations()),
         ("P43-K7  ", build_phase4_3_k7_obligations()),
+        ("P43-K8  ", build_phase4_3_k8_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

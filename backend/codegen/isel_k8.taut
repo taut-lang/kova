@@ -1,0 +1,573 @@
+// backend/codegen/isel_k8.taut — Track K8-R2-1 AArch64 Logical Bitmask Immediate & EON Fusion Helpers
+// (Also hosts modularized helpers extracted from `isel_fusion.taut` and `peephole.taut` so every
+// compiler module stays strictly <= 1,450 LOC.)
+
+import ir
+import target
+import backend.mir
+
+// Track K8-R2-1: Pack AArch64 logical bitmask immediate (`AND`/`ORR`/`EOR`) into `M_AND_IMM.aux0`:
+//   bits 0..5:   imms (6 bits)
+//   bits 8..13:  immr (6 bits)
+//   bit  14:     is_n0 (1 iff 64-bit N=0 repeating sub-element mask; 0 preserves N=1 single-run compat!)
+//   bits 15..16: log_opc (0=AND, 1=ORR, 2=EOR)
+// Note: Single-bit `AND` masks (eligible for `TBZ`/`TBNZ`) ALWAYS have `(aux0 >> 14) == 0 && (aux0 & 63) == 0`.
+pub pure fn isel_a64_pack_log_imm(op Int, cv Int, is32 Bool) (Bool, Int) {
+    let log_opc = if op == ir.OP_AND {
+        0
+    } else if op == ir.OP_OR {
+        1
+    } else if op == ir.OP_XOR {
+        2
+    } else {
+        -1
+    }
+    if log_opc < 0 {
+        return (false, 0)
+    }
+    let enc = if is32 {
+        target.a64_encode_logical_imm32(cv)
+    } else {
+        target.a64_encode_logical_imm64(cv)
+    }
+    if enc < 0 {
+        return (false, 0)
+    }
+    let n_bit = (enc >> 12) & 1
+    let immr = (enc >> 6) & 63
+    let imms = enc & 63
+    let is_n0 = if !is32 && n_bit == 0 { 1 } else { 0 }
+    (true, (log_opc << 15) | (is_n0 << 14) | (immr << 8) | imms)
+}
+
+// Track K8-R2-1: Unified Pass 3.6 logical-immediate matcher (`i64`/`i32` AND/OR/XOR + AArch64
+// narrow `i8`/`i16` zero-extending `OP_AND #mask`, guaranteeing bits `bw..63 == 0`!).
+pure fn isel_try_log_imm(f ir.KirFunc, i Int, arch Int, ity Int) (Bool, Int, Int, Int) {
+    let ins = f.insts[i]
+    let op = (ins.op_flags.as(Int)) & 65535
+    let ni = len(f.insts)
+    let a0 = ins.arg0.as(Int)
+    let a1 = ins.arg1.as(Int)
+    if arch == target.ARCH_AARCH64 && (ity == ir.TY_I8 || ity == ir.TY_I16) {
+        if op != ir.OP_AND {
+            return (false, -1, 0, -1)
+        }
+        var v_arg = -1
+        var c_arg = -1
+        if a1 >= 0 && a1 < ni && ((f.insts[a1].op_flags.as(Int)) & 65535) == ir.OP_CONST_INT {
+            v_arg = a0; c_arg = a1
+        } else if a0 >= 0 && a0 < ni && ((f.insts[a0].op_flags.as(Int)) & 65535) == ir.OP_CONST_INT {
+            v_arg = a1; c_arg = a0
+        }
+        if c_arg < 0 {
+            return (false, -1, 0, -1)
+        }
+        let mask = if ity == ir.TY_I8 { 255 } else { 65535 }
+        let m = f.consts[f.insts[c_arg].arg0.as(Int)] & mask
+        let (ok, packed) = isel_a64_pack_log_imm(ir.OP_AND, m, true)
+        return if ok { (true, v_arg, packed, c_arg) } else { (false, -1, 0, -1) }
+    }
+    if ity != ir.TY_I64 && ity != ir.TY_I32 {
+        return (false, -1, 0, -1)
+    }
+    if !(op == ir.OP_AND || (arch == target.ARCH_AARCH64 && (op == ir.OP_OR || op == ir.OP_XOR))) {
+        return (false, -1, 0, -1)
+    }
+    var v_arg = -1
+    var c_arg = -1
+    if a1 >= 0 && a1 < ni && ((f.insts[a1].op_flags.as(Int)) & 65535) == ir.OP_CONST_INT {
+        v_arg = a0; c_arg = a1
+    } else if a0 >= 0 && a0 < ni && ((f.insts[a0].op_flags.as(Int)) & 65535) == ir.OP_CONST_INT {
+        v_arg = a1; c_arg = a0
+    }
+    if c_arg < 0 {
+        return (false, -1, 0, -1)
+    }
+    let is32 = ity == ir.TY_I32
+    let cv = f.consts[f.insts[c_arg].arg0.as(Int)]
+    if arch == target.ARCH_AARCH64 {
+        let (ok_m, packed_k) = isel_a64_pack_log_imm(op, cv, is32)
+        return if ok_m { (true, v_arg, packed_k, c_arg) } else { (false, -1, 0, -1) }
+    }
+    let cv_eff = if is32 {
+        let u32 = cv & 4294967295
+        if u32 >= 2147483648 { u32 - 4294967296 } else { u32 }
+    } else {
+        cv
+    }
+    if cv_eff >= -2147483648 && cv_eff <= 2147483647 {
+        return (true, v_arg, cv_eff, c_arg)
+    }
+    (false, -1, 0, -1)
+}
+
+// Track K8-R2-1: Fuse `i8`/`i16` `icmp.eq/ne(and_imm(x, mask), 0) + br` into 32-bit `M_CMP_IMM_BR #0`
+// (unlocking single-insn `TBZ`/`TBNZ` on `byte`/`uint8`/`uint16` bit-tests!). Sound because the
+// matched `M_AND_IMM` operand was already zero-extended to 32 bits (`0 < mask <= (1<<bw)-1`).
+pure fn isel_a64_try_narrow_and_zero_br(
+    f ir.KirFunc,
+    cond_v Int,
+    op_ty Int,
+    alu_imm_op List[Int32],
+    alu_imm_k List[Int32]
+) (Bool, Int, Int, Int) {
+    if op_ty != ir.TY_I8 && op_ty != ir.TY_I16 {
+        return (false, -1, 0, -1)
+    }
+    let pred = (((f.insts[cond_v].ty_extra.as(Int)) >> 16) & 65535)
+    if pred != ir.ICMP_EQ && pred != ir.ICMP_NE {
+        return (false, -1, 0, -1)
+    }
+    let ni = len(f.insts)
+    let ca0 = f.insts[cond_v].arg0.as(Int)
+    let ca1 = f.insts[cond_v].arg1.as(Int)
+    let mask = if op_ty == ir.TY_I8 { 255 } else { 65535 }
+    var v_arg = -1
+    var c_arg = -1
+    if ca1 >= 0 && ca1 < ni && ((f.insts[ca1].op_flags.as(Int)) & 65535) == ir.OP_CONST_INT
+        && (f.consts[f.insts[ca1].arg0.as(Int)] & mask) == 0
+    {
+        v_arg = ca0; c_arg = ca1
+    } else if ca0 >= 0 && ca0 < ni && ((f.insts[ca0].op_flags.as(Int)) & 65535) == ir.OP_CONST_INT
+        && (f.consts[f.insts[ca0].arg0.as(Int)] & mask) == 0
+    {
+        v_arg = ca1; c_arg = ca0
+    }
+    if v_arg < 0 || v_arg >= ni {
+        return (false, -1, 0, -1)
+    }
+    if ((f.insts[v_arg].op_flags.as(Int)) & 65535) != ir.OP_AND
+        || ((f.insts[v_arg].ty_extra.as(Int)) & 65535) != op_ty
+        || (alu_imm_op[v_arg].as(Int)) != target.M_AND_IMM
+        || ((alu_imm_k[v_arg].as(Int)) >> 15) != 0
+    {
+        return (false, -1, 0, -1)
+    }
+    (true, v_arg, pred, c_arg)
+}
+
+// Track K8-R2-1: Match `OP_XOR(OP_XOR(x, y), -1)` / `OP_XOR(-1, OP_XOR(x, y))` where the inner
+// `OP_XOR(x, y)` is single-use, fusing into a single AArch64 `EON(x, y)` (`~(x ^ y) == x ^ ~y`)!
+// Returns `(matched, inner_xor_vid, neg1_vid, x, y)`.
+pure fn isel_match_a64_xor_not_eon(
+    f ir.KirFunc,
+    a0 Int,
+    a1 Int,
+    req_ty Int,
+    skip_inst List[Bool],
+    total_uses List[Int32],
+    alu_imm_op List[Int32],
+    shl_op List[Int32]
+) (Bool, Int, Int, Int, Int) {
+    let ni = len(f.insts)
+    let is32 = req_ty == ir.TY_I32
+    var cand_xor = -1
+    var cand_c = -1
+    if a1 >= 0 && a1 < ni && ((f.insts[a1].op_flags.as(Int)) & 65535) == ir.OP_CONST_INT {
+        let c = f.consts[f.insts[a1].arg0.as(Int)]
+        if c == -1 || (is32 && (c & 4294967295) == 4294967295) {
+            cand_xor = a0
+            cand_c = a1
+        }
+    }
+    if cand_xor < 0 && a0 >= 0 && a0 < ni && ((f.insts[a0].op_flags.as(Int)) & 65535) == ir.OP_CONST_INT {
+        let c = f.consts[f.insts[a0].arg0.as(Int)]
+        if c == -1 || (is32 && (c & 4294967295) == 4294967295) {
+            cand_xor = a1
+            cand_c = a0
+        }
+    }
+    if cand_xor < 0 || cand_xor >= ni || skip_inst[cand_xor]
+        || (total_uses[cand_xor].as(Int)) != 1
+        || (alu_imm_op[cand_xor].as(Int)) != 0 || (shl_op[cand_xor].as(Int)) != 0
+    {
+        return (false, -1, -1, -1, -1)
+    }
+    let ins = f.insts[cand_xor]
+    if ((ins.op_flags.as(Int)) & 65535) != ir.OP_XOR
+        || ((ins.ty_extra.as(Int)) & 65535) != req_ty
+    {
+        return (false, -1, -1, -1, -1)
+    }
+    let x = ins.arg0.as(Int)
+    let y = ins.arg1.as(Int)
+    if x < 0 || x >= ni || y < 0 || y >= ni || skip_inst[x] || skip_inst[y] {
+        return (false, -1, -1, -1, -1)
+    }
+    (true, cand_xor, cand_c, x, y)
+}
+
+pure fn neg_small_const_val_for_ty(f ir.KirFunc, v Int, ty Int) (Bool, Int) {
+    if v < 0 || v >= len(f.insts) {
+        return (false, 0)
+    }
+    if ((f.insts[v].op_flags.as(Int)) & 65535) != ir.OP_CONST_INT {
+        return (false, 0)
+    }
+    let raw = f.consts[f.insts[v].arg0.as(Int)]
+    let val = if ty == ir.TY_I32 && raw >= 2147483648 && raw <= 4294967295 {
+        raw - 4294967296
+    } else {
+        raw
+    }
+    if val >= -2047 && val <= -1 {
+        (true, 0 - val)
+    } else {
+        (false, 0)
+    }
+}
+
+pure fn match_single_use_add1(
+    f ir.KirFunc,
+    cand Int,
+    base_v Int,
+    skip_inst List[Bool],
+    total_uses List[Int32]
+) (Bool, Int) {
+    if cand < 0 || cand >= len(f.insts) || skip_inst[cand] || (total_uses[cand].as(Int)) != 1 {
+        return (false, -1)
+    }
+    let opf = f.insts[cand].op_flags.as(Int)
+    if (opf & 65535) != ir.OP_ADD || (((opf >> 16) & 65535) & ir.FLAG_OVF) != 0 {
+        return (false, -1)
+    }
+    let a0 = f.insts[cand].arg0.as(Int)
+    let a1 = f.insts[cand].arg1.as(Int)
+    if a0 == base_v {
+        let (ok, k) = small_const_val(f, a1)
+        if ok && k == 1 { return (true, a1) }
+    } else if a1 == base_v {
+        let (ok, k) = small_const_val(f, a0)
+        if ok && k == 1 { return (true, a0) }
+    }
+    (false, -1)
+}
+
+pure fn inc_use(inout uses List[Int32], v Int) {
+    if v >= 0 && v < len(uses) {
+        uses[v] = ((uses[v].as(Int)) + 1).as!(Int32)
+    }
+}
+
+pure fn match_multi_use_shl(
+    f ir.KirFunc,
+    v Int,
+    skip_inst List[Bool],
+    total_uses List[Int32],
+    alu_imm_op List[Int32],
+    shl_op List[Int32],
+    max_sh Int,
+    max_uses Int
+) (Bool, Int) {
+    let ni = len(f.insts)
+    if v < 0 || v >= ni || skip_inst[v]
+        || (total_uses[v].as(Int)) < 1 || (total_uses[v].as(Int)) > max_uses
+        || (alu_imm_op[v].as(Int)) != 0 || (shl_op[v].as(Int)) != 0
+    {
+        return (false, 0)
+    }
+    let opf = f.insts[v].op_flags.as(Int)
+    if (opf & 65535) != ir.OP_SHL || (((opf >> 16) & 65535) & ir.FLAG_OVF) != 0
+        || ((f.insts[v].ty_extra.as(Int)) & 65535) != ir.TY_I64
+    {
+        return (false, 0)
+    }
+    let sh_src = f.insts[v].arg0.as(Int)
+    if sh_src < 0 || sh_src >= ni || skip_inst[sh_src] {
+        return (false, 0)
+    }
+    let (ok_c, sh) = small_const_val(f, f.insts[v].arg1.as(Int))
+    if ok_c && sh >= 1 && sh <= max_sh {
+        (true, sh)
+    } else {
+        (false, 0)
+    }
+}
+
+pure fn match_single_use_shl(
+    f ir.KirFunc,
+    v Int,
+    skip_inst List[Bool],
+    total_uses List[Int32],
+    alu_imm_op List[Int32],
+    shl_op List[Int32],
+    max_sh Int
+) (Bool, Int) {
+    match_multi_use_shl(f, v, skip_inst, total_uses, alu_imm_op, shl_op, max_sh, 1)
+}
+
+// Match single-use bitwise NOT `OP_XOR(y, -1)` / `OP_XOR(-1, y)` for AArch64 `BIC`/`ORN`/`EON`!
+pure fn match_a64_bitwise_not(
+    f ir.KirFunc,
+    v Int,
+    req_ty Int,
+    skip_inst List[Bool],
+    total_uses List[Int32],
+    alu_imm_op List[Int32],
+    shl_op List[Int32]
+) (Bool, Int, Int) {
+    let ni = len(f.insts)
+    if v < 0 || v >= ni || skip_inst[v] || (total_uses[v].as(Int)) != 1
+        || (alu_imm_op[v].as(Int)) != 0 || (shl_op[v].as(Int)) != 0
+    {
+        return (false, -1, -1)
+    }
+    let opf = f.insts[v].op_flags.as(Int)
+    if (opf & 65535) != ir.OP_XOR || ((f.insts[v].ty_extra.as(Int)) & 65535) != req_ty {
+        return (false, -1, -1)
+    }
+    let is32 = req_ty == ir.TY_I32
+    let x0 = f.insts[v].arg0.as(Int)
+    let x1 = f.insts[v].arg1.as(Int)
+    if x1 >= 0 && x1 < ni && ((f.insts[x1].op_flags.as(Int)) & 65535) == ir.OP_CONST_INT {
+        let c = f.consts[f.insts[x1].arg0.as(Int)]
+        if (c == -1 || (is32 && (c & 4294967295) == 4294967295)) && x0 >= 0 && x0 < ni && !skip_inst[x0] {
+            return (true, x0, x1)
+        }
+    }
+    if x0 >= 0 && x0 < ni && ((f.insts[x0].op_flags.as(Int)) & 65535) == ir.OP_CONST_INT {
+        let c = f.consts[f.insts[x0].arg0.as(Int)]
+        if (c == -1 || (is32 && (c & 4294967295) == 4294967295)) && x1 >= 0 && x1 < ni && !skip_inst[x1] {
+            return (true, x1, x0)
+        }
+    }
+    (false, -1, -1)
+}
+
+// Proven `{0, 1}` 64-bit value analysis for machine-level `select.i1 -> and/or/bic` folding.
+pure fn compute_isel_bool01_vals(f ir.KirFunc) List[Bool] {
+    let ni = len(f.insts)
+    var b01 = List.filled(ni, false)
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        let op = (ins.op_flags.as(Int)) & 65535
+        if op == ir.OP_ICMP || op == ir.OP_FCMP {
+            b01[i] = true
+        } else if op == ir.OP_CONST_INT {
+            let ci = ins.arg0.as(Int)
+            if ci >= 0 && ci < len(f.consts) && (f.consts[ci] == 0 || f.consts[ci] == 1) {
+                b01[i] = true
+            }
+        } else if op.match(ir.OP_AND | ir.OP_OR | ir.OP_XOR) {
+            let a0 = ins.arg0.as(Int)
+            let a1 = ins.arg1.as(Int)
+            if a0 >= 0 && a0 < i && a1 >= 0 && a1 < i && b01[a0] && b01[a1] {
+                b01[i] = true
+            }
+        } else if op == ir.OP_SELECT && (ins.arg1.as(Int)) == 3 {
+            let sp = ins.arg0.as(Int)
+            let tv = f.arg_pool[sp + 1].as(Int)
+            let fv = f.arg_pool[sp + 2].as(Int)
+            if tv >= 0 && tv < i && fv >= 0 && fv < i && b01[tv] && b01[fv] {
+                b01[i] = true
+            }
+        }
+        i += 1
+    }
+    b01
+}
+
+// Returns `true` iff single-use `cond_v` (`OP_ICMP`/`OP_FCMP`) can fold NZCV directly into `OP_SELECT` at `sel_i`
+// with no intervening NZCV-clobbering op in the same block (so 2-insn `CMP+CSEL` beats 3-insn `CMP+CSET+AND`).
+pure fn isel_cond_folds_nzcv_into_select(
+    f ir.KirFunc,
+    inst_blk List[Int32],
+    total_uses List[Int32],
+    cond_v Int,
+    sel_i Int,
+    arch Int
+) Bool {
+    if arch != target.ARCH_AARCH64 && arch != target.ARCH_X86_64 {
+        return false
+    }
+    if cond_v < 0 || cond_v >= sel_i || (total_uses[cond_v].as(Int)) != 1 {
+        return false
+    }
+    if (inst_blk[cond_v].as(Int)) != (inst_blk[sel_i].as(Int)) {
+        return false
+    }
+    let cop = (f.insts[cond_v].op_flags.as(Int)) & 65535
+    if cop != ir.OP_ICMP && !(arch == target.ARCH_AARCH64 && cop == ir.OP_FCMP) {
+        return false
+    }
+    if arch == target.ARCH_X86_64 {
+        return cond_v + 1 == sel_i
+    }
+    var j = cond_v + 1
+    while j < sel_i {
+        let jopf = f.insts[j].op_flags.as(Int)
+        let jop = jopf & 65535
+        let jfl = (jopf >> 16) & 65535
+        if (jfl & ir.FLAG_OVF) != 0 {
+            return false
+        }
+        if jop.match(
+            ir.OP_ICMP
+            | ir.OP_FCMP
+            | ir.OP_SELECT
+            | ir.OP_CALL
+            | ir.OP_CALL_INDIRECT
+            | ir.OP_INVOKE
+            | ir.OP_INVOKE_INDIRECT
+            | ir.OP_INTRIN
+            | ir.OP_TARGET_OP
+            | ir.OP_BARRIER
+        )
+            || (jop >= ir.OP_ATOMIC_LOAD && jop <= ir.OP_ATOMIC_OR)
+        {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+// Match strictly `TY_I32 -> TY_I64` `OP_ZEXT` for AArch64 hardware `UXTW` indexed addressing!
+// NEVER matches `TY_I1`/`TY_I8`/`TY_I16` because hardware `UXTW` zero-extends 32 bits, not 8/16.
+pure fn match_zext_i32_to_i64(f ir.KirFunc, v Int, skip_inst List[Bool]) (Bool, Int) {
+    let ni = len(f.insts)
+    if v < 0 || v >= ni || skip_inst[v] {
+        return (false, -1)
+    }
+    if ((f.insts[v].op_flags.as(Int)) & 65535) != ir.OP_ZEXT || ((f.insts[v].ty_extra.as(Int)) & 65535) != ir.TY_I64 {
+        return (false, -1)
+    }
+    let src = f.insts[v].arg0.as(Int)
+    if src < 0 || src >= ni || skip_inst[src] || ((f.insts[src].ty_extra.as(Int)) & 65535) != ir.TY_I32 {
+        return (false, -1)
+    }
+    (true, src)
+}
+
+// Intra-block non-TLS `M_SYM_ADDR` CSE (extracted from `peephole.taut`).
+// Eliminates duplicate `adrp + add` pairs without extending any live range across calls or loops!
+pure fn cse_intra_block_sym_addr(inout mf mir.MirFunc) {
+    let ni = len(mf.insts)
+    if ni < 2 {
+        return
+    }
+    var sym_cnt = 0
+    var i = 0
+    while i < ni {
+        if (mf.insts[i].op.as(Int)) == target.M_SYM_ADDR {
+            let a1 = mf.insts[i].aux1.as(Int)
+            if a1 == 0 || a1 == 1 {
+                sym_cnt += 1
+                if sym_cnt >= 2 { break }
+            }
+        }
+        i += 1
+    }
+    if sym_cnt < 2 {
+        return
+    }
+    let (uses, defs) = count_mir_uses_and_defs(mf)
+    let nv = mf.vreg_count
+    var b = 0
+    while b < len(mf.blocks) {
+        let blk = mf.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        var seg_start = 0
+        while seg_start < ic {
+            var seg_end = seg_start
+            while seg_end < ic {
+                let sop = mf.insts[st + seg_end].op.as(Int)
+                if sop.match(target.M_CALL | target.M_CALL_INDIRECT | target.M_INVOKE) {
+                    break
+                }
+                seg_end += 1
+            }
+            var seen_sym List[Int32] = []
+            var seen_kind List[Int32] = []
+            var seen_v List[Int32] = []
+            var rep_dst List[Int32] = []
+            var rep_src List[Int32] = []
+            var k = seg_start
+            while k < seg_end {
+                let ins = mf.insts[st + k]
+                if (ins.op.as(Int)) == target.M_SYM_ADDR {
+                    let sidx = ins.aux0.as(Int)
+                    let skind = ins.aux1.as(Int)
+                    let d = ins.dst.as(Int)
+                    if (skind == 0 || skind == 1) && d >= 0 && d < nv && (defs[d].as(Int)) == 1 {
+                        var hit = -1
+                        var si = 0
+                        while si < len(seen_sym) {
+                            if (seen_sym[si].as(Int)) == sidx && (seen_kind[si].as(Int)) == skind {
+                                hit = seen_v[si].as(Int)
+                                break
+                            }
+                            si += 1
+                        }
+                        if hit >= 0 && hit != d && len(rep_dst) < 32
+                            && mf.get_vreg_class(hit) == mf.get_vreg_class(d)
+                            && hit < len(mf.vreg_bytes) && d < len(mf.vreg_bytes)
+                            && (mf.vreg_bytes[hit].as(Int)) == (mf.vreg_bytes[d].as(Int))
+                        {
+                            let ulim = if seg_end < ic { seg_end + 1 } else { seg_end }
+                            var seg_u = 0
+                            var u = k + 1
+                            while u < ulim {
+                                let ui = mf.insts[st + u]
+                                let uop = ui.op.as(Int)
+                                if uop.match(
+                                    target.M_CALL
+                                    | target.M_CALL_INDIRECT
+                                    | target.M_TAILCALL
+                                    | target.M_TAILCALL_INDIRECT
+                                    | target.M_INVOKE
+                                ) {
+                                    if (uop == target.M_CALL_INDIRECT || uop == target.M_TAILCALL_INDIRECT)
+                                        && (ui.src1.as(Int)) == d {
+                                        seg_u += 1
+                                    }
+                                    var ci = 0
+                                    while ci < (ui.src0.as(Int)) {
+                                        if (mf.arg_pool[(ui.aux1.as(Int)) + ci].as(Int)) == d { seg_u += 1 }
+                                        ci += 1
+                                    }
+                                } else if uop == target.M_RET {
+                                    var ri = 0
+                                    while ri < (ui.aux1.as(Int)) {
+                                        if (mf.arg_pool[(ui.aux0.as(Int)) + ri].as(Int)) == d { seg_u += 1 }
+                                        ri += 1
+                                    }
+                                } else if mir.mir_has_aux0_vreg(uop) {
+                                    if (ui.src0.as(Int)) == d { seg_u += 1 }
+                                    if (ui.src1.as(Int)) == d { seg_u += 1 }
+                                    if (ui.aux0.as(Int)) == d { seg_u += 1 }
+                                } else if !mir.mir_reads_no_vregs(uop) {
+                                    if (ui.src0.as(Int)) == d { seg_u += 1 }
+                                    if (ui.src1.as(Int)) == d { seg_u += 1 }
+                                }
+                                u += 1
+                            }
+                            if seg_u > 0 && seg_u == (uses[d].as(Int)) {
+                                rep_dst.push(hit.as!(Int32))
+                                rep_src.push(d.as(Int32))
+                            }
+                        } else if hit < 0 && len(seen_sym) < 32 {
+                            seen_sym.push(sidx.as(Int32))
+                            seen_kind.push(skind.as(Int32))
+                            seen_v.push(d.as(Int32))
+                        }
+                    }
+                }
+                k += 1
+            }
+            if len(rep_dst) > 0 {
+                let rmask = (1 << len(rep_dst)) - 1
+                let ulim = if seg_end < ic { seg_end + 1 } else { seg_end }
+                var rk = seg_start
+                while rk < ulim {
+                    rewrite_mir_inst_reads_mask(mf, st + rk, rep_dst, rep_src, rmask)
+                    rk += 1
+                }
+            }
+            seg_start = seg_end + 1
+        }
+        b += 1
+    }
+}

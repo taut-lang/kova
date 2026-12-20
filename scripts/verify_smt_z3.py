@@ -12,6 +12,7 @@ Verifies two layers live with Z3:
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1111,6 +1112,148 @@ merge(i32 %res):
 }
 """,
     ),
+    (
+        "tv_53_k8_correlated_branch_thread_map_iter",
+        "iter_step",
+        "-O3",
+        """module "tv_k8_corr_iter"
+fn @iter_step(ptr<as0>, ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %kp, ptr<as0> %vp, i64 %acc):
+    %z = const.i64 0
+    %nil = bitcast.ptr<as0> %z
+    %ok = icmp.ne.i1 %kp, %nil
+    br %ok, load_kv(), join(%z, %z)
+load_kv():
+    %k = load.i64 %kp, align 8
+    %v = load.i64 %vp, align 8
+    jmp join(%k, %v)
+join(i64 %jk, i64 %jv):
+    %done = icmp.eq.i1 %kp, %nil
+    br %done, exit(), body()
+body():
+    %x = xor.i64 %jk, %jv
+    %s = add.wrap.i64 %acc, %x
+    ret %s
+exit():
+    ret %acc
+}
+""",
+    ),
+    (
+        "tv_54_k8_correlated_branch_thread_map_ok",
+        "lookup_add",
+        "-O3",
+        """module "tv_k8_corr_ok"
+fn @lookup_add(ptr<as0>, i1, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i1 %ok, i64 %acc):
+    %z = const.i64 0
+    br %ok, hit(), join(%z)
+hit():
+    %v = load.i64 %p, align 8
+    jmp join(%v)
+join(i64 %jv):
+    br %ok, add_v(), done(%acc)
+add_v():
+    %s = add.wrap.i64 %acc, %jv
+    jmp done(%s)
+done(i64 %res):
+    ret %res
+}
+""",
+    ),
+    (
+        "tv_55_k8_dom_cvp_nested_branch_elim",
+        "dom_nil_guard",
+        "-O3",
+        """module "tv_k8_dom_cvp"
+fn @dom_nil_guard(ptr<as0>, i64) -> (i64) cc(c) {
+bb0(ptr<as0> %p, i64 %n):
+    %z = const.i64 0
+    %nil = bitcast.ptr<as0> %z
+    %is_nil = icmp.eq.i1 %p, %nil
+    br %is_nil, bb_fail(), bb_mid()
+bb_mid():
+    %c1 = const.i64 1
+    %v = load.i64 %p, align 8
+    %gt = icmp.sgt.i1 %n, %z
+    br %gt, bb_inner(%v), bb_ret(%v)
+bb_inner(i64 %acc):
+    %is_nil2 = icmp.eq.i1 %p, %nil
+    br %is_nil2, bb_fail(), bb_use(%acc)
+bb_use(i64 %a2):
+    %r = add.wrap.i64 %a2, %n
+    jmp bb_ret(%r)
+bb_ret(i64 %out):
+    ret %out
+bb_fail():
+    %m1 = const.i64 -1
+    ret %m1
+}
+""",
+    ),
+    (
+        "tv_56_k8_single_bit_and_icmp_zero",
+        "ctrl_bit7",
+        "-O3",
+        """module "tv_k8_bit7"
+fn @ctrl_bit7(i8, i64, i64) -> (i64) cc(c) {
+bb0(i8 %b, i64 %a, i64 %c):
+    %m = const.i8 128
+    %t = and.i8 %b, %m
+    %eq = icmp.eq.i1 %t, %m
+    br %eq, bb1(), bb2()
+bb1():
+    ret %a
+bb2():
+    ret %c
+}
+""",
+    ),
+    (
+        "tv_57_k8_atomic_load_5ret_non_poison_csel",
+        "atomic_5ret",
+        "-O3",
+        """module "tv_k8_atomic_5ret"
+fn @atomic_5ret(ptr<as0>, i64) -> (i64, i64, i64, i64, i64) cc(c) {
+bb0(ptr<as0> %p, i64 %x):
+    %flag = atomic_load.acquire.i64 %p
+    %z = const.i64 0
+    %nz = icmp.ne.i1 %flag, %z
+    br %nz, bb_err(), bb_ok()
+bb_ok():
+    %c1 = const.i64 1
+    %c2 = const.i64 2
+    %c3 = const.i64 3
+    %r0 = add.wrap.i64 %x, %c1
+    %r1 = add.wrap.i64 %x, %c2
+    %r2 = xor.i64 %x, %c3
+    ret %r0, %r1, %r2, %z, %z
+bb_err():
+    %e1 = const.i64 99
+    ret %z, %z, %z, %flag, %e1
+}
+""",
+    ),
+    (
+        "tv_58_k8_poison_param_5ret_not_csel",
+        "param_5ret",
+        "-O3",
+        """module "tv_k8_param_5ret"
+fn @param_5ret(i64, i64) -> (i64, i64, i64, i64, i64) cc(c) {
+bb0(i64 %flag, i64 %x):
+    %z = const.i64 0
+    %nz = icmp.ne.i1 %flag, %z
+    br %nz, bb_err(), bb_ok()
+bb_ok():
+    %c1 = const.i64 1
+    %r0 = add.wrap.i64 %x, %c1
+    ret %r0, %x, %c1, %z, %z
+bb_err():
+    %e1 = const.i64 99
+    ret %z, %z, %z, %flag, %e1
+}
+""",
+    ),
 ]
 
 # Pass-specific structural assertions proving the targeted Wave 20/21 transformation actually fired
@@ -1129,6 +1272,19 @@ LIVE_TV_IR_CHECKS = {
     "tv_47_k7_p0_dual_range_const_edge": (["or.i32", "sub.wrap.i32", "icmp.ule.i1"], []),
     "tv_48_k7_5ret_diamond_csel": (["select.i64"], ["br %"]),
     "tv_52_k7_r1_range_b2_trapping_ovf_preserve": (["add.ovf.i64"], []),
+    "tv_53_k8_correlated_branch_thread_map_iter": (["icmp.ne.i1"], ["icmp.eq.i1"]),
+    "tv_54_k8_correlated_branch_thread_map_ok": (["add.wrap.i64"], []),
+    "tv_55_k8_dom_cvp_nested_branch_elim": (["add.wrap.i64"], []),
+    "tv_56_k8_single_bit_and_icmp_zero": (["icmp.ne.i1", "const.i8 0"], ["icmp.eq.i1"]),
+    "tv_57_k8_atomic_load_5ret_non_poison_csel": (["select.i64"], ["br %"]),
+    "tv_58_k8_poison_param_5ret_not_csel": (["br %"], ["select.i64"]),
+}
+
+# Exact conditional-branch (`br %`) count reduction checks `(before_br, after_br)` proving CFG
+# threading / Dom-CVP actually eliminated branches (non-vacuous under `kova fmt` block renaming!).
+LIVE_TV_BR_COUNTS = {
+    "tv_54_k8_correlated_branch_thread_map_ok": (2, 1),
+    "tv_55_k8_dom_cvp_nested_branch_elim": (3, 2),
 }
 
 PAIR_TV_CASES = [
@@ -1491,6 +1647,17 @@ def main() -> int:
                     if "store " in bb0_part:
                         print(f"FAIL pass-specific IR check {name}: bb0 still has dead zero stores:\n{opt_p.stdout}", file=sys.stderr)
                         return 2
+            if name in LIVE_TV_BR_COUNTS:
+                exp_before, exp_after = LIVE_TV_BR_COUNTS[name]
+                got_before = len(re.findall(r"\bbr\s+%", kir_src))
+                got_after = len(re.findall(r"\bbr\s+%", opt_p.stdout))
+                if got_before != exp_before or got_after != exp_after:
+                    print(
+                        f"FAIL pass-specific branch count {name}: expected br % {exp_before}->{exp_after}, "
+                        f"got {got_before}->{got_after} in:\n{opt_p.stdout}",
+                        file=sys.stderr,
+                    )
+                    return 2
             eq_p = subprocess.run(
                 [kova, "verify-equiv", b_path, a_path, "--fn", fn_name, "--out", smt_path],
                 capture_output=True,

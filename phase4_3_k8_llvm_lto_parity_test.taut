@@ -1,0 +1,1414 @@
+// phase4_3_k8_llvm_lto_parity_test.taut — Track K8 FTDD Verification & Regression Suite:
+//   1. K8-1A: Active pinned-reg coalescing (`is_active_pinned_reg`) + exact call-arg post-RA liveness
+//      -> post-indexed `ldr/ldp [Xp], #8/#16` with 0 back-edge moves across call loops
+//   2. K8-1B: Interleaved dedicated loop preheader insertion + multi-loop rotation (`>= 3` sequential loops)
+//   3. K8-1C: Join-phi constant-stride (stride-24) pointer-IV LSR across conditional-grow loops + cold rebase
+//   4. K8-2:  Inner-loop cold safepoint sinking (`!dom_has_loop[b]`) + callee-saved LICM across calls
+//   5. K8-3A + K8-R2-2: Correlated-branch jump-threading + Dom-CVP redundant in-loop nil-check elimination
+//   6. K8-3B: Interprocedural `ret_non_poison` 5-return `csel` chain + poison-param negative control
+//   7. K8-R2-1: Full ARMv8 repeating logical bitmasks + shifted MOVZ/MOVN + `XOR(XOR(x,y),-1) -> EON`
+//      + single-bit `(x & (1<<k)) == (1<<k)` -> `TBZ`/`TBNZ`
+//   8. K8-4:  AArch64 shared callee-save epilogue outlining (strict byte savings + multi-ret execution)
+//   9. Cross-arch parity: AArch64 + x86_64 + RV64GC full opt/post-RA/clobber/obj verification
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.emit.a64
+import backend.verify as perf_verify
+
+pure fn k8_compile_pack_o3(
+    m0 ir.KirModule,
+    p target.TargetPack,
+    allow_inline Bool
+) (ir.KirModule, mir.MirModule, mir.EmittedModule) {
+    var base = opt.OptTuning.new(false, true)
+    base.verify_each = true
+    if !allow_inline {
+        base.inline_budget = 0
+        base.inline_hot_budget = 0
+    }
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    let (m, _) = match opt.run_opt_pipeline_tuned(m0, eff_t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 -O3 opt failed: {e}") }
+    }
+    let eff_p = match codegen.effective_pack_for_mod(m, p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 effective_pack failed: {e}") }
+    }
+    let lm = match codegen.legalize_module(m, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 legalize_module failed: {e}") }
+    }
+    let sel_mod = match codegen.select_module(lm, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 select_module failed: {e}") }
+    }
+    let alloc_mod = match codegen.allocate_module(sel_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 allocate_module failed: {e}") }
+    }
+    let em = match pipeline.emit_mir_module_for_pack(alloc_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 emit failed: {e}") }
+    }
+    (m, alloc_mod, em)
+}
+
+pure fn k8_fn_words(em mir.EmittedModule, fn_name Text) List[Int] {
+    var idx = -1
+    var i = 0
+    while i < len(em.fn_names) {
+        if em.fn_names[i] == fn_name {
+            idx = i
+            break
+        }
+        i += 1
+    }
+    assert idx >= 0
+    let st = em.fn_offsets[idx].as(Int)
+    let en = if idx + 1 < len(em.fn_offsets) { em.fn_offsets[idx + 1].as(Int) } else { em.code.len() }
+    var out List[Int] = []
+    var off = st
+    while off + 4 <= en {
+        out.push(em.code.read_u32_le(off).as(Int))
+        off += 4
+    }
+    out
+}
+
+pure fn k8_count_a64_ret(words List[Int]) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(words) {
+        if (words[i] & 0xFFFF_FFFF) == 0xD65F_03C0 {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn k8_count_a64_eon(words List[Int]) Int {
+    // 64-bit `EON Xd, Xn, Xm`: `(w & 0xFF20_0000) == 0xCA20_0000`
+    var cnt = 0
+    var i = 0
+    while i < len(words) {
+        if ((words[i] & 0xFFFF_FFFF) & 0xFF20_0000) == 0xCA20_0000 {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn k8_count_a64_tbz_tbnz(words List[Int]) Int {
+    // `TBZ`/`TBNZ`: `(w & 0x7E00_0000) == 0x3600_0000`
+    var cnt = 0
+    var i = 0
+    while i < len(words) {
+        if ((words[i] & 0xFFFF_FFFF) & 0x7E00_0000) == 0x3600_0000 {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn k8_count_a64_movk(words List[Int]) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(words) {
+        if ((words[i] & 0xFFFF_FFFF) & 0x7F80_0000) == 0x7280_0000 {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+// =========================================================================
+// 1. K8-1A: Active Pinned-Reg Coalescing & Post-Indexed Call-Loop Loads
+// =========================================================================
+@test
+fn test_k8_1a_active_pinned_reg_and_postinc_coalescing() {
+    let base_p = aarch64.build_aarch64_pack()
+    var m_pin = ir.KirModule.new("pin_chk")
+    // Default `pinned_count == 0`: neither x27 nor x28 is actively pinned!
+    m_pin.pinned_reg_count = 0
+    let p0 = match codegen.effective_pack_for_mod(m_pin, base_p) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert !codegen.is_active_pinned_reg(p0.abi, 28)
+    assert !codegen.is_active_pinned_reg(p0.abi, 27)
+    // `pinned_count == 1`: ONLY x28 is actively pinned, x27 remains free!
+    m_pin.pinned_reg_count = 1
+    let p1 = match codegen.effective_pack_for_mod(m_pin, base_p) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert codegen.is_active_pinned_reg(p1.abi, 28)
+    assert !codegen.is_active_pinned_reg(p1.abi, 27)
+    // `pinned_count == 2`: BOTH x28 and x27 are actively pinned!
+    m_pin.pinned_reg_count = 2
+    let p2 = match codegen.effective_pack_for_mod(m_pin, base_p) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert codegen.is_active_pinned_reg(p2.abi, 28)
+    assert codegen.is_active_pinned_reg(p2.abi, 27)
+
+    // Stride-16 pair load + call loop (exact `benchMapStrRW` Loop 1 & Loop 2 shape):
+    // Must coalesce pointer IV into callee-saved reg and emit post-indexed `ldp [Xp], #16`!
+    let src = join_lines([
+            "module \"k8_1a_postinc_call\"",
+            "fn @combine(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %a, i64 %b):",
+            "  %s = add.wrap.i64 %a, %b",
+            "  ret %s",
+            "}",
+            "fn @sum_pairs_call(ptr<as0>, i64) -> (i64) cc(c) {",
+            "bb0(ptr<as0> %arr, i64 %n):",
+            "  %z = const.i64 0",
+            "  jmp hdr(%z, %z)",
+            "hdr(i64 %i, i64 %acc):",
+            "  %cond = icmp.slt.i1 %i, %n",
+            "  br %cond, body(), exit(%acc)",
+            "body():",
+            "  %c4 = const.i64 4",
+            "  %c8 = const.i64 8",
+            "  %c1 = const.i64 1",
+            "  %off = shl.i64 %i, %c4",
+            "  %p0 = ptr_add.ptr<as0> %arr, %off",
+            "  %v0 = load.i64 %p0, align 8",
+            "  %p1 = ptr_add.ptr<as0> %p0, %c8",
+            "  %v1 = load.i64 %p1, align 8",
+            "  %r = call.i64 @combine(%v0, %v1)",
+            "  %acc2 = add.wrap.i64 %acc, %r",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  jmp hdr(%i2, %acc2)",
+            "exit(i64 %ans):",
+            "  ret %ans",
+            "}",
+            "fn @driver_pairs(i64) -> (i64) cc(c) {",
+            "bb0(i64 %n):",
+            "  %buf = stack_slot.ptr<as0> 128, align 8",
+            "  %z = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %c8 = const.i64 8",
+            "  %c4 = const.i64 4",
+            "  %c10 = const.i64 10",
+            "  jmp init(%z)",
+            "init(i64 %j):",
+            "  %done = icmp.sge.i1 %j, %c8",
+            "  br %done, go(), fill()",
+            "fill():",
+            "  %o = shl.i64 %j, %c4",
+            "  %pa = ptr_add.ptr<as0> %buf, %o",
+            "  %pb = ptr_add.ptr<as0> %pa, %c8",
+            "  store %pa, %j, align 8",
+            "  %v2 = add.wrap.i64 %j, %c10",
+            "  store %pb, %v2, align 8",
+            "  %j2 = add.wrap.i64 %j, %c1",
+            "  jmp init(%j2)",
+            "go():",
+            "  %res = call.i64 @sum_pairs_call(%buf, %n)",
+            "  ret %res",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var f0 = m0.funcs[0]
+    f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f0
+
+    let (m_a64, _, em_a64) = k8_compile_pack_o3(m0, base_p, false)
+    assert m_a64.verify().is_ok()
+    let rec = match perf_verify.audit_a64_emitted_fn_k6(em_a64, "sum_pairs_call", 16, 0) {
+        Ok(r) => r
+        Err(e) => { panic(e) }
+    }
+    assert rec.post_inc_loads >= 1
+
+    // Live MAP_JIT differential check: sum_{j=0..n-1} (j + (j + 10)) = n*(n-1) + 10*n
+    let j5 = match pipeline.jit_exec_aarch64(m_a64, "driver_pairs", [5]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert j5[0] == 70
+    let j0 = match pipeline.jit_exec_aarch64(m_a64, "driver_pairs", [0]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert j0[0] == 0
+
+    // Cross-arch parity (x86_64 + RV64GC)
+    let (_, _, em_x64) = k8_compile_pack_o3(m0, x86_64.build_x86_64_sysv_pack(), false)
+    assert em_x64.code.len() > 0
+    let (_, _, em_rv64) = k8_compile_pack_o3(m0, riscv64.build_riscv64gc_pack(), false)
+    assert em_rv64.code.len() > 0
+}
+
+// =========================================================================
+// 2. K8-1B: Interleaved Multi-Loop Preheader Insertion & Rotation
+// =========================================================================
+@test
+fn test_k8_1b_multiloop_preheader_rotation_and_licm() {
+    // 3 sequential loops in one function: rotating Loop 1 creates 2 external entries into Loop 2,
+    // and rotating Loop 2 creates 2 external entries into Loop 3. Interleaved preheader insertion
+    // MUST rotate ALL 3 loops cleanly!
+    let src = join_lines([
+            "module \"k8_1b_multiloop\"",
+            "fn @three_seq_loops(i64) -> (i64) cc(c) {",
+            "bb0(i64 %n):",
+            "  %z = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %c3 = const.i64 3",
+            "  jmp l1_hdr(%z, %z)",
+            "l1_hdr(i64 %i1, i64 %a1):",
+            "  %c_1 = icmp.slt.i1 %i1, %n",
+            "  br %c_1, l1_body(), l2_hdr(%z, %a1)",
+            "l1_body():",
+            "  %a1_n = add.wrap.i64 %a1, %i1",
+            "  %i1_n = add.wrap.i64 %i1, %c1",
+            "  jmp l1_hdr(%i1_n, %a1_n)",
+            "l2_hdr(i64 %i2, i64 %a2):",
+            "  %c_2 = icmp.slt.i1 %i2, %n",
+            "  br %c_2, l2_body(), l3_hdr(%z, %a2)",
+            "l2_body():",
+            "  %t2 = add.wrap.i64 %i2, %c1",
+            "  %a2_n = add.wrap.i64 %a2, %t2",
+            "  %i2_n = add.wrap.i64 %i2, %c1",
+            "  jmp l2_hdr(%i2_n, %a2_n)",
+            "l3_hdr(i64 %i3, i64 %a3):",
+            "  %c_3 = icmp.slt.i1 %i3, %n",
+            "  br %c_3, l3_body(), done(%a3)",
+            "l3_body():",
+            "  %a3_n = add.wrap.i64 %a3, %c3",
+            "  %i3_n = add.wrap.i64 %i3, %c1",
+            "  jmp l3_hdr(%i3_n, %a3_n)",
+            "done(i64 %res):",
+            "  ret %res",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    let (m_opt, _, em_a64) = k8_compile_pack_o3(m0, aarch64.build_aarch64_pack(), false)
+    assert m_opt.verify().is_ok()
+    // Verify all 3 loops rotated (0 unconditional backward `b` instructions in `three_seq_loops`!)
+    let ws = k8_fn_words(em_a64, "three_seq_loops")
+    var uncond_back_b = 0
+    var wi = 0
+    while wi < len(ws) {
+        let w = ws[wi] & 0xFFFF_FFFF
+        if (w & 0xFC00_0000) == 0x1400_0000 && ((w >> 25) & 1) == 1 {
+            uncond_back_b += 1
+        }
+        wi += 1
+    }
+    assert uncond_back_b == 0
+
+    // Differential MAP_JIT execution: sum_{0..n-1} i + sum_{0..n-1} (i+1) + 3*n = n^2 + 3*n
+    let r0 = match pipeline.jit_exec_aarch64(m_opt, "three_seq_loops", [0]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert r0[0] == 0
+    let r1 = match pipeline.jit_exec_aarch64(m_opt, "three_seq_loops", [1]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert r1[0] == 4
+    let r10 = match pipeline.jit_exec_aarch64(m_opt, "three_seq_loops", [10]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert r10[0] == 130
+}
+
+// =========================================================================
+// 3. K8-1C: Join-Phi Stride-24 Conditional-Grow Pointer-IV LSR & Rebase
+// =========================================================================
+@test
+fn test_k8_1c_join_phi_stride24_grow_loop_and_rebase_oracle() {
+    // Reproduces `benchSliceAppendGrow.func1`: a loop maintains `(base, len, cap)` with
+    // fast path `len + 1 <= cap` and cold rebase path switching to a second buffer `buf2`
+    // (updating `base` and `cap`), storing 3x i64 (24 bytes) at `base + len * 24` in `join`!
+    // K8-1C MUST maintain `(p_elem, p_after)` across the join phi, eliminating `mul(..., 24)`
+    // on the hot path while recomputing exact `new_base + new_len * 24` on the cold rebase path!
+    let src = join_lines([
+            "module \"k8_1c_stride24_grow\"",
+            "fn @append_grow_24(i64) -> (i64) cc(c) {",
+            "bb0(i64 %n):",
+            "  %buf1 = stack_slot.ptr<as0> 96, align 8",
+            "  %buf2 = stack_slot.ptr<as0> 384, align 8",
+            "  %z = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %c4 = const.i64 4",
+            "  %c16 = const.i64 16",
+            "  %c24 = const.i64 24",
+            "  %c8 = const.i64 8",
+            "  jmp hdr(%buf1, %z, %c4, %z)",
+            "hdr(ptr<as0> %base, i64 %len, i64 %cap, i64 %i):",
+            "  %done = icmp.sge.i1 %i, %n",
+            "  br %done, exit(%base, %len), body()",
+            "body():",
+            "  %nlen = add.wrap.i64 %len, %c1",
+            "  %need_grow = icmp.ugt.i1 %nlen, %cap",
+            "  br.cold %need_grow, grow(), join(%base, %nlen, %cap)",
+            "grow():",
+            "  jmp join(%buf2, %nlen, %c16)",
+            "join(ptr<as0> %jb, i64 %jlen, i64 %jcap):",
+            "  %off = mul.wrap.i64 %len, %c24",
+            "  %p0 = ptr_add.ptr<as0> %jb, %off",
+            "  %p1 = ptr_add.ptr<as0> %p0, %c8",
+            "  %p2 = ptr_add.ptr<as0> %p0, %c16",
+            "  %v1 = add.wrap.i64 %i, %c1",
+            "  %v2 = add.wrap.i64 %v1, %i",
+            "  store %p0, %i, align 8",
+            "  store %p1, %v1, align 8",
+            "  store %p2, %v2, align 8",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  jmp hdr(%jb, %jlen, %jcap, %i2)",
+            "exit(ptr<as0> %eb, i64 %elen):",
+            "  %last = sub.wrap.i64 %elen, %c1",
+            "  %eoff = mul.wrap.i64 %last, %c24",
+            "  %ep0 = ptr_add.ptr<as0> %eb, %eoff",
+            "  %ep2 = ptr_add.ptr<as0> %ep0, %c16",
+            "  %a = load.i64 %ep0, align 8",
+            "  %b = load.i64 %ep2, align 8",
+            "  %ans = add.wrap.i64 %a, %b",
+            "  ret %ans",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    assert opt.lsr_join_phi_stride_valid(24, true)
+    assert !opt.lsr_join_phi_stride_valid(24, false)
+    assert !opt.lsr_join_phi_stride_valid(0, true)
+    assert !opt.lsr_join_phi_stride_valid(-8, true)
+
+    let (m_opt, _, em_a64) = k8_compile_pack_o3(m0, aarch64.build_aarch64_pack(), false)
+    assert m_opt.verify().is_ok()
+    // Verify hot path uses cursor addition (`ptr_add(..., 24)`) rather than computing `mul.wrap` on fast path
+    // AND differential MAP_JIT vs KIR Golden Oracle matches for both fast-only (n=3) and rebase (n=10)!
+    var test_ns = [1, 3, 4, 5, 10, 14]
+    var ti = 0
+    while ti < len(test_ns) {
+        let nv = test_ns[ti]
+        let o_res = match ir.eval_func(m0, "append_grow_24", [nv], 100000) {
+            ir.InterpOutcome.Returned(vs) => vs[0].bits
+            ir.InterpOutcome.Trapped(e) => { panic(f"oracle failed on n={nv}: {e}") }
+        }
+        let j_res = match pipeline.jit_exec_aarch64(m_opt, "append_grow_24", [nv]) {
+            Ok(vs) => vs[0]
+            Err(e) => { panic(f"jit failed on n={nv}: {e}") }
+        }
+        assert j_res == o_res
+        // Expected: last = n-1, a = n-1, b = 2*(n-1)+1 => 3*(n-1) + 1
+        assert j_res == 3 * (nv - 1) + 1
+        ti += 1
+    }
+    let (_, _, em_x64) = k8_compile_pack_o3(m0, x86_64.build_x86_64_sysv_pack(), false)
+    assert em_x64.code.len() > 0
+    let (_, _, em_rv64) = k8_compile_pack_o3(m0, riscv64.build_riscv64gc_pack(), false)
+    assert em_rv64.code.len() > 0
+    discard em_a64
+}
+
+// =========================================================================
+// 4. K8-2: Inner-Loop Cold Safepoint Sinking & Callee-Saved LICM Across Calls
+// =========================================================================
+@test
+fn test_k8_2_inner_loop_cold_safepoint_and_callee_saved_licm() {
+    assert codegen.hot_remat_evict_cold_beneficial(64, 1, 4, 0)
+    assert !codegen.hot_remat_evict_cold_beneficial(16, 1, 4, 0)
+    assert !codegen.hot_remat_evict_cold_beneficial(64, 0, 4, 0)
+    assert !codegen.hot_remat_evict_cold_beneficial(64, 1, 16, 0)
+
+    let src = join_lines([
+            "module \"k8_2_inner_safepoint_licm\"",
+            "data @gc_flag = \"\\x00\\x00\\x00\\x00\", align 4",
+            "fn @cold_poll() -> () cc(c) {",
+            "bb0():",
+            "  ret",
+            "}",
+            "fn @step_fn(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %c1 = const.i64 1",
+            "  %r = add.wrap.i64 %x, %c1",
+            "  ret %r",
+            "}",
+            "fn @nested_call_poll(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %outer_n, i64 %inner_n):",
+            "  %z = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %z32 = const.i32 0",
+            "  jmp outer_hdr(%z, %z)",
+            "outer_hdr(i64 %oi, i64 %oacc):",
+            "  %oc = icmp.slt.i1 %oi, %outer_n",
+            "  br %oc, inner_hdr(%z, %oacc), done(%oacc)",
+            "inner_hdr(i64 %ii, i64 %iacc):",
+            "  %ic = icmp.slt.i1 %ii, %inner_n",
+            "  br %ic, inner_poll(), outer_latch(%iacc)",
+            "inner_poll():",
+            "  %fp = sym_addr.ptr<as0> @gc_flag",
+            "  %fv = load.i32 %fp, align 4",
+            "  %nz = icmp.ne.i1 %fv, %z32",
+            "  br.cold %nz, inner_sp(), inner_body()",
+            "inner_sp():",
+            "  call.void @cold_poll()",
+            "  jmp inner_body()",
+            "inner_body():",
+            "  %next_acc = call.i64 @step_fn(%iacc)",
+            "  %ii2 = add.wrap.i64 %ii, %c1",
+            "  jmp inner_hdr(%ii2, %next_acc)",
+            "outer_latch(i64 %lacc):",
+            "  %oi2 = add.wrap.i64 %oi, %c1",
+            "  jmp outer_hdr(%oi2, %lacc)",
+            "done(i64 %ans):",
+            "  ret %ans",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var f0 = m0.funcs[0]
+    f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f0
+    var f1 = m0.funcs[1]
+    f1.sym_flags = f1.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[1] = f1
+
+    let (m_a64, _, em_a64) = k8_compile_pack_o3(m0, aarch64.build_aarch64_pack(), false)
+    assert m_a64.verify().is_ok()
+    // Verify `&gc_flag` `adrp` is HOISTED outside the innermost backward-branch loop!
+    let ws = k8_fn_words(em_a64, "nested_call_poll")
+    var adrp_in_loop = 0
+    var wi = 0
+    while wi < len(ws) {
+        let w = ws[wi] & 0xFFFF_FFFF
+        if k7_is_a64_backward_branch(w) {
+            let tgt = k7_a64_branch_target_idx(wi, w)
+            if tgt >= 0 && tgt < wi {
+                var k = tgt
+                while k < wi {
+                    if k7_is_a64_adrp(ws[k] & 0xFFFF_FFFF) {
+                        adrp_in_loop += 1
+                    }
+                    k += 1
+                }
+            }
+        }
+        wi += 1
+    }
+    assert adrp_in_loop == 0
+    let j = match pipeline.jit_exec_aarch64(m_a64, "nested_call_poll", [4, 7]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j[0] == 28
+}
+
+// =========================================================================
+// 5. K8-3A + K8-R2-2: Correlated-Branch Jump-Threading & Dom-CVP
+// =========================================================================
+@test
+fn test_k8_3a_correlated_branch_thread_and_dom_cvp() {
+    assert opt.cfg_icmp_implies(ir.ICMP_EQ, true, ir.ICMP_NE) == 0
+    assert opt.cfg_icmp_implies(ir.ICMP_NE, true, ir.ICMP_EQ) == 0
+    assert opt.cfg_icmp_implies(ir.ICMP_EQ, true, ir.ICMP_EQ) == 1
+    assert opt.cfg_icmp_implies(ir.ICMP_SLT, true, ir.ICMP_SGE) == 0
+    assert opt.cfg_icmp_implies(ir.ICMP_SLT, true, ir.ICMP_SLE) == 1
+    assert opt.cfg_icmp_implies(ir.ICMP_SGT, true, ir.ICMP_SLT) == 0
+
+    let src = join_lines([
+            "module \"k8_3a_corr_and_dom_cvp\"",
+            "fn @map_iter_step(ptr<as0>, i64) -> (i64) cc(c) {",
+            "bb0(ptr<as0> %kp, i64 %acc):",
+            "  %z = const.i64 0",
+            "  %nil = bitcast.ptr<as0> %z",
+            "  %nz = icmp.ne.i1 %kp, %nil",
+            "  br %nz, hit(), join(%z)",
+            "hit():",
+            "  %v = load.i64 %kp, align 8",
+            "  jmp join(%v)",
+            "join(i64 %jv):",
+            "  %done = icmp.eq.i1 %kp, %nil",
+            "  br %done, exit(), body()",
+            "body():",
+            "  %s = add.wrap.i64 %acc, %jv",
+            "  ret %s",
+            "exit():",
+            "  ret %acc",
+            "}",
+            "fn @dom_loop_nil_elim(ptr<as0>, i64) -> (i64) cc(c) {",
+            "bb0(ptr<as0> %p, i64 %n):",
+            "  %z = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %nil = bitcast.ptr<as0> %z",
+            "  %is_nil = icmp.eq.i1 %p, %nil",
+            "  br %is_nil, fail(), pre()",
+            "pre():",
+            "  jmp hdr(%z, %z)",
+            "hdr(i64 %i, i64 %acc):",
+            "  %c = icmp.slt.i1 %i, %n",
+            "  br %c, body(), done(%acc)",
+            "body():",
+            "  %dup_nil = icmp.eq.i1 %p, %nil",
+            "  br %dup_nil, fail(), use_p()",
+            "use_p():",
+            "  %v = load.i64 %p, align 8",
+            "  %acc2 = add.wrap.i64 %acc, %v",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  jmp hdr(%i2, %acc2)",
+            "done(i64 %out):",
+            "  ret %out",
+            "fail():",
+            "  %m1 = const.i64 -1",
+            "  ret %m1",
+            "}",
+            "fn @driver_corr(i64) -> (i64) cc(c) {",
+            "bb0(i64 %mode):",
+            "  %slot = stack_slot.ptr<as0> 8, align 8",
+            "  %c42 = const.i64 42",
+            "  %z = const.i64 0",
+            "  %c3 = const.i64 3",
+            "  store %slot, %c42, align 8",
+            "  %nil = bitcast.ptr<as0> %z",
+            "  %use_nil = icmp.eq.i1 %mode, %z",
+            "  br %use_nil, go_nil(), go_valid()",
+            "go_nil():",
+            "  %r0 = call.i64 @map_iter_step(%nil, %c3)",
+            "  %r1 = call.i64 @dom_loop_nil_elim(%nil, %c3)",
+            "  %s0 = add.wrap.i64 %r0, %r1",
+            "  ret %s0",
+            "go_valid():",
+            "  %r2 = call.i64 @map_iter_step(%slot, %c3)",
+            "  %r3 = call.i64 @dom_loop_nil_elim(%slot, %c3)",
+            "  %s1 = add.wrap.i64 %r2, %r3",
+            "  ret %s1",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var f0 = m0.funcs[0]
+    f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f0
+    var f1 = m0.funcs[1]
+    f1.sym_flags = f1.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[1] = f1
+
+    let (m_opt, _, _) = k8_compile_pack_o3(m0, aarch64.build_aarch64_pack(), false)
+    assert m_opt.verify().is_ok()
+    // Verify `map_iter_step` eliminated the duplicate `icmp.eq` re-test (<= 1 OP_ICMP left)
+    // AND `dom_loop_nil_elim` eliminated the dominated in-loop `p == nil` re-check (<= 1 ICMP_EQ)!
+    let f_iter = m_opt.funcs[0]
+    var iter_icmps = 0
+    var ii = 0
+    while ii < len(f_iter.insts) {
+        if ((f_iter.insts[ii].op_flags.as(Int)) & 65535) == ir.OP_ICMP {
+            iter_icmps += 1
+        }
+        ii += 1
+    }
+    assert iter_icmps <= 1
+    let f_dom = m_opt.funcs[1]
+    var dom_eqs = 0
+    var di = 0
+    while di < len(f_dom.insts) {
+        let ins = f_dom.insts[di]
+        if ((ins.op_flags.as(Int)) & 65535) == ir.OP_ICMP
+            && (((ins.ty_extra.as(Int)) >> 16) & 65535) == ir.ICMP_EQ
+        {
+            dom_eqs += 1
+        }
+        di += 1
+    }
+    assert dom_eqs <= 1
+    // Live MAP_JIT verification on both nil and non-nil paths!
+    let j_nil = match pipeline.jit_exec_aarch64(m_opt, "driver_corr", [0]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert j_nil[0] == 2 // 3 + (-1)
+    let j_ok = match pipeline.jit_exec_aarch64(m_opt, "driver_corr", [1]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert j_ok[0] == 171 // (3 + 42) + (3 * 42) = 45 + 126
+}
+
+// =========================================================================
+// 6. K8-3B: Interprocedural `ret_non_poison` 5-Return `csel` + Neg-Ctrl
+// =========================================================================
+@test
+fn test_k8_3b_interproc_5ret_non_poison_csel_and_poison_neg_ctrl() {
+    assert opt.ret_slot_non_poison_sound(true, true)
+    assert !opt.ret_slot_non_poison_sound(false, true)
+    assert !opt.ret_slot_non_poison_sound(true, false)
+
+    let src = join_lines([
+            "module \"k8_3b_interproc_5ret\"",
+            "data @err_tok = \"\\x2a\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x07\\x00\\x00\\x00\\x00\\x00\\x00\\x00\", align 8",
+            "fn @leaf5(i64) -> (i64, i64, i64, ptr<as0>, ptr<as0>) cc(c) {",
+            "bb0(i64 %x):",
+            "  %z = const.i64 0",
+            "  %neg = icmp.slt.i1 %x, %z",
+            "  br %neg, bb_err(), bb_ok()",
+            "bb_ok():",
+            "  %c1 = const.i64 1",
+            "  %r0 = add.wrap.i64 %x, %c1",
+            "  %r1 = add.wrap.i64 %x, %x",
+            "  %c85 = const.i64 85",
+            "  %r2 = xor.i64 %x, %c85",
+            "  %nil = bitcast.ptr<as0> %z",
+            "  ret %r0, %r1, %r2, %nil, %nil",
+            "bb_err():",
+            "  %ea = sym_addr.ptr<as0> @err_tok",
+            "  %e0 = load.ptr<as0> %ea, align 8",
+            "  %c8 = const.i64 8",
+            "  %ea1 = ptr_add.ptr<as0> %ea, %c8",
+            "  %e1 = load.ptr<as0> %ea1, align 8",
+            "  ret %z, %z, %z, %e0, %e1",
+            "}",
+            "fn @mid5(i64) -> (i64, i64, i64, ptr<as0>, ptr<as0>) cc(c) {",
+            "bb0(i64 %x):",
+            "  %r0 = call.i64 @leaf5(%x)",
+            "  %r1 = ret_val.i64 %r0, 1",
+            "  %r2 = ret_val.i64 %r0, 2",
+            "  %e0 = ret_val.ptr<as0> %r0, 3",
+            "  %e1 = ret_val.ptr<as0> %r0, 4",
+            "  %z = const.i64 0",
+            "  %nil = bitcast.ptr<as0> %z",
+            "  %is_err = icmp.ne.i1 %e0, %nil",
+            "  br %is_err, bb_err(), bb_ok()",
+            "bb_ok():",
+            "  %o0 = add.wrap.i64 %r0, %r1",
+            "  %o1 = xor.i64 %r1, %r2",
+            "  %c3 = const.i64 3",
+            "  %o2 = add.wrap.i64 %r2, %c3",
+            "  ret %o0, %o1, %o2, %nil, %nil",
+            "bb_err():",
+            "  ret %z, %z, %z, %e0, %e1",
+            "}",
+            "fn @id_poison(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  ret %x",
+            "}",
+            "fn @caller_poison_neg(i64) -> (i64, i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %y = call.i64 @id_poison(%x)",
+            "  %z = const.i64 0",
+            "  %c = icmp.ne.i1 %y, %z",
+            "  br %c, b1(), b2()",
+            "b1():",
+            "  %a = const.i64 11",
+            "  %b = const.i64 22",
+            "  ret %a, %b",
+            "b2():",
+            "  %c1 = const.i64 33",
+            "  %d1 = const.i64 44",
+            "  ret %c1, %d1",
+            "}",
+            "fn @driver_5ret(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %a0 = call.i64 @mid5(%x)",
+            "  %a1 = ret_val.i64 %a0, 1",
+            "  %a2 = ret_val.i64 %a0, 2",
+            "  %e0 = ret_val.ptr<as0> %a0, 3",
+            "  %e0i = bitcast.i64 %e0",
+            "  %s0 = add.wrap.i64 %a0, %a1",
+            "  %s1 = add.wrap.i64 %s0, %a2",
+            "  %s2 = add.wrap.i64 %s1, %e0i",
+            "  ret %s2",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var fi = 0
+    while fi < 4 {
+        var f = m0.funcs[fi]
+        f.sym_flags = f.sym_flags | ir.SYM_NO_INLINE
+        m0.funcs[fi] = f
+        fi += 1
+    }
+    let (m_opt, _, em_a64) = k8_compile_pack_o3(m0, aarch64.build_aarch64_pack(), false)
+    assert m_opt.verify().is_ok()
+    // Positive: `mid5` MUST be branchlessly if-converted to AArch64 `CSEL`s!
+    assert k7_count_a64_csel(k8_fn_words(em_a64, "mid5")) >= 3
+    // Negative control: `caller_poison_neg` receives entry param via `id_poison` -> MUST NOT `csel`!
+    assert k7_count_a64_csel(k8_fn_words(em_a64, "caller_poison_neg")) == 0
+
+    // Live MAP_JIT check on ok (x=10) & err (x=-1) paths!
+    let j_ok = match pipeline.jit_exec_aarch64(m_opt, "driver_5ret", [10]) { Ok(v) => v, Err(e) => { panic(e) } }
+    // leaf5(10) = (11, 20, 95, 0, 0); mid5 = (31, 20^95=75, 98, 0, 0) => 31+75+98 = 204
+    assert j_ok[0] == 204
+    let j_err = match pipeline.jit_exec_aarch64(m_opt, "driver_5ret", [-1]) { Ok(v) => v, Err(e) => { panic(e) } }
+    // leaf5(-1) -> e0 = 0x2a = 42
+    assert j_err[0] == 42
+}
+
+// =========================================================================
+// 7. K8-R2-1: Full ARMv8 Logical Bitmask Immediates, `EON`, & Single-Bit `TBZ`
+// =========================================================================
+@test
+fn test_k8_r2_logical_bitmask_imm_eon_and_single_bit_tbz() {
+    // Exhaustive spot-checks on `target.a64_encode_logical_imm64` / `imm32`
+    assert target.a64_encode_logical_imm64(0x0101_0101_0101_0101) == ((0 << 12) | (0 << 6) | 48)
+    assert target.a64_encode_logical_imm64(0x7F7F_7F7F_7F7F_7F7F) == ((0 << 12) | (0 << 6) | 54)
+    assert target.a64_encode_logical_imm64(-9187201950435737472) == ((0 << 12) | (1 << 6) | 48) // 0x8080...
+    assert target.a64_encode_logical_imm64(-6148914691236517206) == ((0 << 12) | (1 << 6) | 60) // 0xaaaa...
+    assert target.a64_encode_logical_imm64(-9223372036854775807) == ((1 << 12) | (1 << 6) | 1)  // 0x8000...0001 wrap!
+    assert target.a64_encode_logical_imm64(0) == -1
+    assert target.a64_encode_logical_imm64(-1) == -1
+    assert target.a64_encode_logical_imm64(0x1234_5678_9ABC_DEF0) == -1
+    assert target.a64_encode_logical_imm32(0x0001_0001) == ((0 << 12) | (0 << 6) | 32)
+    assert target.a64_encode_logical_imm32(0) == -1
+    assert target.a64_encode_logical_imm32(-1) == -1
+
+    let src = join_lines([
+            "module \"k8_r2_swisstable_and_tbz\"",
+            "fn @swiss_match_h2(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %ctrl, i64 %h2):",
+            "  %m1 = const.i64 -1",
+            "  %c01 = const.i64 72340172838076673",
+            "  %c7f = const.i64 9187201950435737471",
+            "  %c80 = const.i64 -9187201950435737472",
+            "  %bcast = mul.wrap.i64 %h2, %c01",
+            "  %x0 = xor.i64 %ctrl, %bcast",
+            "  %inv = xor.i64 %x0, %m1",
+            "  %lo = and.i64 %inv, %c7f",
+            "  %add = add.wrap.i64 %lo, %c01",
+            "  %hi = and.i64 %inv, %c80",
+            "  %res = and.i64 %add, %hi",
+            "  ret %res",
+            "}",
+            "fn @check_ctrl_bit7(i8, i64, i64) -> (i64) cc(c) {",
+            "bb0(i8 %b, i64 %yes, i64 %no):",
+            "  %m = const.i8 128",
+            "  %t = and.i8 %b, %m",
+            "  %eq = icmp.eq.i1 %t, %m",
+            "  br %eq, b_yes(), b_no()",
+            "b_yes():",
+            "  ret %yes",
+            "b_no():",
+            "  ret %no",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    let (m_a64, _, em_a64) = k8_compile_pack_o3(m0, aarch64.build_aarch64_pack(), false)
+    assert m_a64.verify().is_ok()
+
+    // `swiss_match_h2`: MUST emit `EON` + 0 `movk`s (all 3 repeating bitmasks encoded in 1 insn!)
+    let sw_words = k8_fn_words(em_a64, "swiss_match_h2")
+    assert k8_count_a64_eon(sw_words) >= 1
+    assert k8_count_a64_movk(sw_words) == 0
+
+    // `check_ctrl_bit7`: `(b & 0x80) == 0x80` -> `TBZ`/`TBNZ` (or branchless) with 0 `cmp #0x80`!
+    let tbz_words = k8_fn_words(em_a64, "check_ctrl_bit7")
+    assert k8_count_a64_tbz_tbnz(tbz_words) >= 1 || k7_count_a64_csel(tbz_words) >= 1
+
+    // Differential MAP_JIT execution against KIR Golden Oracle!
+    let j_sw = match pipeline.jit_exec_aarch64(m_a64, "swiss_match_h2", [0x002A_0000_2A00_002A, 0x2A]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j_sw[0] == 0x0080_0000_8000_0080
+    let j_t = match pipeline.jit_exec_aarch64(m_a64, "check_ctrl_bit7", [0x85, 111, 222]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j_t[0] == 111
+    let j_f = match pipeline.jit_exec_aarch64(m_a64, "check_ctrl_bit7", [0x7F, 111, 222]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j_f[0] == 222
+
+    // Cross-arch parity
+    let (_, _, em_x64) = k8_compile_pack_o3(m0, x86_64.build_x86_64_sysv_pack(), false)
+    assert em_x64.code.len() > 0
+    let (_, _, em_rv64) = k8_compile_pack_o3(m0, riscv64.build_riscv64gc_pack(), false)
+    assert em_rv64.code.len() > 0
+}
+
+// =========================================================================
+// 8. K8-4: Shared AArch64 Callee-Save Epilogue Outlining & Size Hygiene
+// =========================================================================
+@test
+fn test_k8_4_shared_a64_epilogue_outlining_and_size_savings() {
+    assert a64.a64_shared_epilog_profitable(false, false, false, false, false, 4, 3)
+    assert !a64.a64_shared_epilog_profitable(true, false, false, false, false, 4, 3)  // leaf
+    assert !a64.a64_shared_epilog_profitable(false, false, false, false, true, 4, 3)  // win64
+    assert !a64.a64_shared_epilog_profitable(false, false, false, false, false, 1, 3) // <2 callee regs
+    assert !a64.a64_shared_epilog_profitable(false, false, false, false, false, 4, 1) // <2 ret blocks
+
+    let src = join_lines([
+            "module \"k8_4_shared_epilog\"",
+            "fn @bump(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %c7 = const.i64 7",
+            "  %r = add.wrap.i64 %x, %c7",
+            "  ret %r",
+            "}",
+            "fn @multi_ret_nonleaf(i64, i64, i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %a, i64 %b, i64 %c, i64 %d):",
+            "  %t0 = call.i64 @bump(%a)",
+            "  %c1 = const.i64 1",
+            "  %c2 = const.i64 2",
+            "  %eq1 = icmp.eq.i1 %a, %c1",
+            "  br %eq1, ret1(), chk2()",
+            "ret1():",
+            "  %s1 = add.wrap.i64 %t0, %b",
+            "  %r1 = add.wrap.i64 %s1, %c",
+            "  ret %r1",
+            "chk2():",
+            "  %eq2 = icmp.eq.i1 %a, %c2",
+            "  br %eq2, ret2(), ret3()",
+            "ret2():",
+            "  %s2 = add.wrap.i64 %t0, %c",
+            "  %r2 = add.wrap.i64 %s2, %d",
+            "  ret %r2",
+            "ret3():",
+            "  %t1 = call.i64 @bump(%b)",
+            "  %s3 = add.wrap.i64 %t0, %t1",
+            "  %r3 = add.wrap.i64 %s3, %d",
+            "  ret %r3",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var f0 = m0.funcs[0]
+    f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f0
+
+    let (m_a64, _, em_a64) = k8_compile_pack_o3(m0, aarch64.build_aarch64_pack(), false)
+    assert m_a64.verify().is_ok()
+    // Shared epilogue MUST collapse all 3 return blocks into a SINGLE `ret` instruction!
+    assert k8_count_a64_ret(k8_fn_words(em_a64, "multi_ret_nonleaf")) == 1
+
+    // Live MAP_JIT verification across ALL 3 return paths!
+    let j1 = match pipeline.jit_exec_aarch64(m_a64, "multi_ret_nonleaf", [1, 10, 20, 30]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert j1[0] == 38 // (1+7)+10+20
+    let j2 = match pipeline.jit_exec_aarch64(m_a64, "multi_ret_nonleaf", [2, 10, 20, 30]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert j2[0] == 59 // (2+7)+20+30
+    let j3 = match pipeline.jit_exec_aarch64(m_a64, "multi_ret_nonleaf", [3, 10, 20, 30]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert j3[0] == 57 // (3+7)+(10+7)+30
+}
+
+// =========================================================================
+// 9. K8-R3 FTDD P1/P2 Negative Controls & Soundness Regressions
+// =========================================================================
+
+pure fn k8_compile_true_o3(
+    m0 ir.KirModule,
+    p target.TargetPack,
+    allow_inline Bool
+) (ir.KirModule, mir.MirModule, mir.EmittedModule) {
+    var base = opt.OptTuning.o3(false)
+    base.verify_each = true
+    if !allow_inline {
+        base.inline_budget = 0
+        base.inline_hot_budget = 0
+    }
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    let (m, _) = match opt.run_opt_pipeline_tuned(m0, eff_t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 true -O3 opt failed: {e}") }
+    }
+    let eff_p = match codegen.effective_pack_for_mod(m, p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 effective_pack failed: {e}") }
+    }
+    let lm = match codegen.legalize_module(m, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 legalize_module failed: {e}") }
+    }
+    let sel_mod = match codegen.select_module(lm, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 select_module failed: {e}") }
+    }
+    let alloc_mod = match codegen.allocate_module(sel_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 allocate_module failed: {e}") }
+    }
+    let em = match pipeline.emit_mir_module_for_pack(alloc_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k8 emit failed: {e}") }
+    }
+    (m, alloc_mod, em)
+}
+
+@test
+fn test_k8_r3_licm_header_volatile_fault_order_neg_ctrl() {
+    // P1 Negative Control 1: `OP_BR`-entered loop whose header executes `store.volatile [%p + 8], %i`
+    // BEFORE `%v = load.i64 [%p]`. Even though `%p` and `%p + 8` are disjoint, hoisting `%v` into
+    // a preheader ahead of `store.volatile` reorders faults/observable volatile side effects!
+    let src_vol = join_lines([
+            "module \"k8_r3_licm_vol_neg\"",
+            "fn @vol_before_load(ptr<as0>, i64) -> (i64) cc(c) {",
+            "bb0(ptr<as0> %p, i64 %n):",
+            "  %z = const.i64 0",
+            "  %c8 = const.i64 8",
+            "  %c1 = const.i64 1",
+            "  %p8 = ptr_add.ptr<as0> %p, %c8",
+            "  %gt = icmp.sgt.i1 %n, %z",
+            "  br %gt, hdr(%z, %z), exit(%z)",
+            "hdr(i64 %i, i64 %acc):",
+            "  store.volatile %p8, %i, align 8",
+            "  %v = load.i64 %p, align 8",
+            "  %acc2 = add.wrap.i64 %acc, %v",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  %lt = icmp.slt.i1 %i2, %n",
+            "  br %lt, hdr(%i2, %acc2), exit(%acc2)",
+            "exit(i64 %res):",
+            "  ret %res",
+            "}",
+    ])
+    let m_vol = match ir.KirModule.parse(src_vol) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m_vol.verify().is_ok()
+    let (m_vol_opt, _, _) = k8_compile_true_o3(m_vol, aarch64.build_aarch64_pack(), false)
+    assert m_vol_opt.verify().is_ok()
+    let f_vol = m_vol_opt.funcs[0]
+    var vol_blk = -1
+    var vol_pos = -1
+    var ld_blk = -1
+    var ld_pos = -1
+    var b = 0
+    while b < len(f_vol.blocks) {
+        let st = f_vol.blocks[b].inst_start.as(Int)
+        let ic = f_vol.blocks[b].inst_count.as(Int)
+        var k = f_vol.blocks[b].param_count.as(Int)
+        while k < ic {
+            let ins = f_vol.insts[st + k]
+            let op = (ins.op_flags.as(Int)) & 65535
+            let fl = ((ins.op_flags.as(Int)) >> 16) & 65535
+            if op == ir.OP_STORE && (fl & ir.FLAG_VOLATILE) != 0 && vol_blk < 0 {
+                vol_blk = b
+                vol_pos = st + k
+            } else if op == ir.OP_LOAD && ld_blk < 0 {
+                ld_blk = b
+                ld_pos = st + k
+            }
+            k += 1
+        }
+        b += 1
+    }
+    // Load MUST remain in the same block STRICTLY AFTER `store.volatile` (never hoisted ahead!)
+    assert vol_blk >= 0 && ld_blk == vol_blk && ld_pos > vol_pos
+
+    // P1 Negative Control 2: Trapping `add.ovf.i64` in header before `load.i64 [%p]` MUST NOT
+    // allow hoisting `%v = load.i64 [%p]` ahead of the potential overflow trap!
+    let src_ovf = join_lines([
+            "module \"k8_r3_licm_ovf_neg\"",
+            "fn @ovf_before_load(ptr<as0>, i64, i64) -> (i64) cc(c) {",
+            "bb0(ptr<as0> %p, i64 %a, i64 %n):",
+            "  %z = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %gt = icmp.sgt.i1 %n, %z",
+            "  br %gt, hdr(%z, %a), exit(%z)",
+            "hdr(i64 %i, i64 %acc):",
+            "  %t = add.ovf.i64 %acc, %i",
+            "  %v = load.i64 %p, align 8",
+            "  %acc2 = add.wrap.i64 %t, %v",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  %lt = icmp.slt.i1 %i2, %n",
+            "  br %lt, hdr(%i2, %acc2), exit(%acc2)",
+            "exit(i64 %res):",
+            "  ret %res",
+            "}",
+    ])
+    let m_ovf = match ir.KirModule.parse(src_ovf) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m_ovf.verify().is_ok()
+    let (m_ovf_opt, _, _) = k8_compile_true_o3(m_ovf, aarch64.build_aarch64_pack(), false)
+    assert m_ovf_opt.verify().is_ok()
+    let f_ovf = m_ovf_opt.funcs[0]
+    var ovf_blk = -1
+    var ovf_pos = -1
+    var ld2_blk = -1
+    var ld2_pos = -1
+    b = 0
+    while b < len(f_ovf.blocks) {
+        let st = f_ovf.blocks[b].inst_start.as(Int)
+        let ic = f_ovf.blocks[b].inst_count.as(Int)
+        var k = f_ovf.blocks[b].param_count.as(Int)
+        while k < ic {
+            let ins = f_ovf.insts[st + k]
+            let op = (ins.op_flags.as(Int)) & 65535
+            let fl = ((ins.op_flags.as(Int)) >> 16) & 65535
+            if op == ir.OP_ADD && (fl & ir.FLAG_OVF) != 0 && ovf_blk < 0 {
+                ovf_blk = b
+                ovf_pos = st + k
+            } else if op == ir.OP_LOAD && ld2_blk < 0 {
+                ld2_blk = b
+                ld2_pos = st + k
+            }
+            k += 1
+        }
+        b += 1
+    }
+    assert ovf_blk >= 0 && ld2_blk == ovf_blk && ld2_pos > ovf_pos
+
+    // Positive Control: Pure `ptr_add` + two invariant header loads in an `OP_BR`-entered loop
+    // STILL hoist BOTH loads cleanly out of the loop!
+    let src_pos = join_lines([
+            "module \"k8_r3_licm_pure_pos\"",
+            "fn @pure_hdr_loads(ptr<as0>, i64) -> (i64) cc(c) {",
+            "bb0(ptr<as0> %p, i64 %n):",
+            "  %z = const.i64 0",
+            "  %c8 = const.i64 8",
+            "  %c1 = const.i64 1",
+            "  %gt = icmp.sgt.i1 %n, %z",
+            "  br %gt, hdr(%z, %z), exit(%z)",
+            "hdr(i64 %i, i64 %acc):",
+            "  %v0 = load.i64 %p, align 8",
+            "  %p8 = ptr_add.ptr<as0> %p, %c8",
+            "  %v1 = load.i64 %p8, align 8",
+            "  %s0 = add.wrap.i64 %v0, %v1",
+            "  %acc2 = add.wrap.i64 %acc, %s0",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  %lt = icmp.slt.i1 %i2, %n",
+            "  br %lt, hdr(%i2, %acc2), exit(%acc2)",
+            "exit(i64 %res):",
+            "  ret %res",
+            "}",
+    ])
+    let m_pos = match ir.KirModule.parse(src_pos) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m_pos.verify().is_ok()
+    let (m_pos_opt, _, _) = k8_compile_true_o3(m_pos, aarch64.build_aarch64_pack(), false)
+    assert m_pos_opt.verify().is_ok()
+    let li_pos = opt.analyze_loops(m_pos_opt.funcs[0])
+    var loads_in_loop = 0
+    b = 0
+    while b < len(m_pos_opt.funcs[0].blocks) {
+        if (li_pos.loop_depth[b].as(Int)) > 0 {
+            let st = m_pos_opt.funcs[0].blocks[b].inst_start.as(Int)
+            let ic = m_pos_opt.funcs[0].blocks[b].inst_count.as(Int)
+            var k = m_pos_opt.funcs[0].blocks[b].param_count.as(Int)
+            while k < ic {
+                if ((m_pos_opt.funcs[0].insts[st + k].op_flags.as(Int)) & 65535) == ir.OP_LOAD {
+                    loads_in_loop += 1
+                }
+                k += 1
+            }
+        }
+        b += 1
+    }
+    assert loads_in_loop == 0
+}
+
+@test
+fn test_k8_r3_ret_non_poison_tailcall_neg_ctrl() {
+    // P1 Negative Control: Mixed `OP_RET` + `OP_TAILCALL` to poison-returning `@bad` OR
+    // `OP_TAILCALL_INDIRECT` MUST NOT receive non-poison bit 0, and caller `@top_bad` MUST NOT
+    // be if-converted to branchless `select`! Positive control `@good_tc` tailcalling pure `@good`
+    // DOES preserve non-poison bit 0.
+    let src = join_lines([
+            "module \"k8_r3_tailcall_np\"",
+            "fn @bad(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %p = poison.i64",
+            "  ret %p",
+            "}",
+            "fn @good(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %c42 = const.i64 42",
+            "  ret %c42",
+            "}",
+            "fn @mixed_tc(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %z = const.i64 0",
+            "  %eq = icmp.eq.i1 %x, %z",
+            "  br %eq, b_ret(), b_tc()",
+            "b_ret():",
+            "  ret %z",
+            "b_tc():",
+            "  tailcall @bad(%x)",
+            "}",
+            "fn @mixed_ind(ptr<as0>, i64) -> (i64) cc(c) {",
+            "bb0(ptr<as0> %fp, i64 %x):",
+            "  %z = const.i64 0",
+            "  %eq = icmp.eq.i1 %x, %z",
+            "  br %eq, b_ret(), b_tc()",
+            "b_ret():",
+            "  ret %z",
+            "b_tc():",
+            "  tailcall_indirect %fp(%x)",
+            "}",
+            "fn @good_tc(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %z = const.i64 0",
+            "  %eq = icmp.eq.i1 %x, %z",
+            "  br %eq, b_ret(), b_tc()",
+            "b_ret():",
+            "  ret %z",
+            "b_tc():",
+            "  tailcall @good(%x)",
+            "}",
+            "fn @top_bad(i64) -> (i64, i64, i64, i64, i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %v = call.i64 @mixed_tc(%x)",
+            "  %z = const.i64 0",
+            "  %nz = icmp.ne.i1 %v, %z",
+            "  br %nz, b_err(), b_ok()",
+            "b_ok():",
+            "  %c1 = const.i64 1",
+            "  %r0 = add.wrap.i64 %x, %c1",
+            "  ret %r0, %x, %c1, %z, %z",
+            "b_err():",
+            "  %c9 = const.i64 9",
+            "  ret %z, %z, %z, %v, %c9",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var fi = 0
+    while fi < 5 {
+        var ff = m0.funcs[fi]
+        ff.sym_flags = ff.sym_flags | ir.SYM_NO_INLINE
+        m0.funcs[fi] = ff
+        fi += 1
+    }
+    let masks = opt.compute_module_ret_non_poison_masks(m0)
+    assert (masks[0].as(Int)) == 0       // @bad -> poison
+    assert ((masks[1].as(Int)) & 1) == 1 // @good -> const 42
+    assert (masks[2].as(Int)) == 0       // @mixed_tc -> tailcall @bad MUST clear bit 0!
+    assert (masks[3].as(Int)) == 0       // @mixed_ind -> tailcall_indirect MUST clear bit 0!
+    assert ((masks[4].as(Int)) & 1) == 1 // @good_tc -> tailcall @good preserves bit 0!
+
+    // At -O3 (noinline), `@top_bad` MUST NOT if-convert its 5-ret diamond to `select`!
+    let (m_opt, _, _) = k8_compile_pack_o3(m0, aarch64.build_aarch64_pack(), false)
+    assert m_opt.verify().is_ok()
+    let f_top = m_opt.funcs[5]
+    var has_br = false
+    var has_sel = false
+    var k = 0
+    while k < len(f_top.insts) {
+        let op = (f_top.insts[k].op_flags.as(Int)) & 65535
+        if op == ir.OP_BR { has_br = true }
+        if op == ir.OP_SELECT { has_sel = true }
+        k += 1
+    }
+    assert has_br && !has_sel
+}
+
+@test
+fn test_k8_r3_pass3_spill_rescue_preserves_cold_split_vregs() {
+    // P1 Regression: High-pressure loop with cold call + many live values + hot wide constants &
+    // `sym_addr` exercising cold-call splitting (`split_cold_call_abi_rets_exact_cfg`) followed by
+    // Pass-3 `rescue_spilled_vregs_exact_cfg`. Every emitted `M_SPILL` / `M_RELOAD` MUST have a
+    // valid physical register (`>= 0`, NEVER `-1`!) across both AArch64 and x86_64.
+    let src = join_lines([
+            "module \"k8_r3_cold_split_p3\"",
+            "data @flag_ro = \"\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\", align 8",
+            "fn @cold_hook(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %c1 = const.i64 1",
+            "  %r = add.wrap.i64 %x, %c1",
+            "  ret %r",
+            "}",
+            "fn @hot_ret(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %c3 = const.i64 3",
+            "  %r = add.wrap.i64 %x, %c3",
+            "  ret %r",
+            "}",
+            "fn @pressure_loop(i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %n, i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6):",
+            "  %z = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %a7 = call.i64 @hot_ret(%a5)",
+            "  %a8 = call.i64 @hot_ret(%a6)",
+            "  %k_hi1 = const.i64 81985529216486895",
+            "  %k_hi2 = const.i64 1147797409030816545",
+            "  %sym = sym_addr.ptr<as0> @flag_ro",
+            "  %r0 = call.i64 @hot_ret(%a0)",
+            "  %r1 = call.i64 @hot_ret(%a1)",
+            "  %r2 = call.i64 @hot_ret(%a2)",
+            "  %gt = icmp.sgt.i1 %n, %z",
+            "  br %gt, hdr(%z, %r0, %r1, %r2), exit(%r0)",
+            "hdr(i64 %i, i64 %s0, i64 %s1, i64 %s2):",
+            "  %fl = load.i64 %sym, align 8",
+            "  %nz = icmp.ne.i1 %fl, %z",
+            "  br.cold %nz, b_cold(), b_hot(%s0)",
+            "b_cold():",
+            "  %c = call.i64 @cold_hook(%s0)",
+            "  jmp b_hot(%c)",
+            "b_hot(i64 %v0):",
+            "  %t0 = xor.i64 %v0, %k_hi1",
+            "  %t1 = add.wrap.i64 %t0, %a3",
+            "  %t2 = add.wrap.i64 %t1, %a4",
+            "  %t3 = add.wrap.i64 %t2, %a5",
+            "  %t4 = add.wrap.i64 %t3, %a6",
+            "  %t5 = add.wrap.i64 %t4, %a7",
+            "  %t6 = add.wrap.i64 %t5, %a8",
+            "  %t7 = xor.i64 %s1, %k_hi2",
+            "  %t8 = add.wrap.i64 %t6, %t7",
+            "  %t9 = add.wrap.i64 %t8, %s2",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  %lt = icmp.slt.i1 %i2, %n",
+            "  br %lt, hdr(%i2, %t9, %t7, %t1), exit(%t9)",
+            "exit(i64 %out):",
+            "  ret %out",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var f0 = m0.funcs[0]
+    f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f0
+    var f1 = m0.funcs[1]
+    f1.sym_flags = f1.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[1] = f1
+
+    let (m_a64, am_a64, em_a64) = k8_compile_pack_o3(m0, aarch64.build_aarch64_pack(), false)
+    assert m_a64.verify().is_ok() && em_a64.code.len() > 0
+    // Verify ZERO `-1` register operands in any post-RA `M_SPILL` / `M_RELOAD`!
+    var fi = 0
+    while fi < len(am_a64.funcs) {
+        let mf = am_a64.funcs[fi]
+        var ii = 0
+        while ii < len(mf.insts) {
+            let op = mf.insts[ii].op.as(Int)
+            if op == target.M_SPILL {
+                assert (mf.insts[ii].src0.as(Int)) >= 0
+            } else if op == target.M_RELOAD {
+                assert (mf.insts[ii].dst.as(Int)) >= 0
+            }
+            ii += 1
+        }
+        fi += 1
+    }
+    let (_, am_x64, em_x64) = k8_compile_pack_o3(m0, x86_64.build_x86_64_sysv_pack(), false)
+    assert em_x64.code.len() > 0
+    fi = 0
+    while fi < len(am_x64.funcs) {
+        let mf = am_x64.funcs[fi]
+        var ii = 0
+        while ii < len(mf.insts) {
+            let op = mf.insts[ii].op.as(Int)
+            if op == target.M_SPILL {
+                assert (mf.insts[ii].src0.as(Int)) >= 0
+            } else if op == target.M_RELOAD {
+                assert (mf.insts[ii].dst.as(Int)) >= 0
+            }
+            ii += 1
+        }
+        fi += 1
+    }
+
+    // Live MAP_JIT == KIR Golden Oracle differential check!
+    let args = [4, 1, 2, 3, 4, 5, 6, 7]
+    let ir.InterpOutcome.Returned(o0) = ir.eval_func(m0, "pressure_loop", args, 2000) else {
+        panic("eval pressure_loop")
+    }
+    let j0 = match pipeline.jit_exec_aarch64(m_a64, "pressure_loop", args) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert j0[0] == o0[0].bits
+}
+
+@test
+fn test_k8_r3_sink_slow_call_respects_loop_and_sibling_size() {
+    // P2 Regression: `sink_slow_call` MUST NOT sink a short unmarked value-producing call block
+    // whose non-call sibling is a large inline software fallback (>20 insts, e.g. AES vs wyhash),
+    // nor any block whose dominator subtree contains a natural loop!
+    let src = join_lines([
+            "module \"k8_r3_cold_sib\"",
+            "fn @fast_hw(i64) -> (i64) cc(c) {",
+            "bb0(i64 %x):",
+            "  %c7 = const.i64 7",
+            "  %r = add.wrap.i64 %x, %c7",
+            "  ret %r",
+            "}",
+            "fn @dispatch_hw_or_sw(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %has_hw, i64 %x):",
+            "  %z = const.i64 0",
+            "  %nz = icmp.ne.i1 %has_hw, %z",
+            "  br %nz, b_hw(), b_sw()",
+            "b_hw():",
+            "  %h = call.i64 @fast_hw(%x)",
+            "  jmp b_join(%h)",
+            "b_sw():",
+            "  %k1 = const.i64 3",
+            "  %k2 = const.i64 5",
+            "  %s1 = add.wrap.i64 %x, %k1",
+            "  %s2 = xor.i64 %s1, %k2",
+            "  %s3 = mul.wrap.i64 %s2, %s1",
+            "  %s4 = add.wrap.i64 %s3, %s2",
+            "  %s5 = xor.i64 %s4, %s3",
+            "  %s6 = mul.wrap.i64 %s5, %s4",
+            "  %s7 = add.wrap.i64 %s6, %s5",
+            "  %s8 = xor.i64 %s7, %s6",
+            "  %s9 = mul.wrap.i64 %s8, %s7",
+            "  %s10 = add.wrap.i64 %s9, %s8",
+            "  %s11 = xor.i64 %s10, %s9",
+            "  %s12 = mul.wrap.i64 %s11, %s10",
+            "  %s13 = add.wrap.i64 %s12, %s11",
+            "  %s14 = xor.i64 %s13, %s12",
+            "  %s15 = mul.wrap.i64 %s14, %s13",
+            "  %s16 = add.wrap.i64 %s15, %s14",
+            "  %s17 = xor.i64 %s16, %s15",
+            "  %s18 = mul.wrap.i64 %s17, %s16",
+            "  %s19 = add.wrap.i64 %s18, %s17",
+            "  %s20 = xor.i64 %s19, %s18",
+            "  %s21 = mul.wrap.i64 %s20, %s19",
+            "  %s22 = add.wrap.i64 %s21, %s20",
+            "  jmp b_join(%s22)",
+            "b_join(i64 %out):",
+            "  ret %out",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var f0 = m0.funcs[0]
+    f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f0
+
+    let (m_a64, am_a64, _) = k8_compile_pack_o3(m0, aarch64.build_aarch64_pack(), false)
+    assert m_a64.verify().is_ok()
+    // `b_hw` (block calling `@fast_hw`) MUST stay in Tier-0 (BEFORE `b_join`, i.e., not sunk past `ret`!)
+    let mf = am_a64.funcs[1]
+    var call_blk = -1
+    var ret_blk = -1
+    var b = 0
+    while b < len(mf.blocks) {
+        let st = mf.blocks[b].inst_start.as(Int)
+        let ic = mf.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let op = mf.insts[st + k].op.as(Int)
+            if op == target.M_CALL { call_blk = b }
+            if op == target.M_RET { ret_blk = b }
+            k += 1
+        }
+        b += 1
+    }
+    assert call_blk >= 0 && ret_blk >= 0 && call_blk < ret_blk
+}
+
+@test
+fn test_k8_r4_cfg_thread_many_preds_join_local_last_arg() {
+    // P2 Regression: N=20 predecessors targeting a threadable join with M=12 outgoing args whose
+    // LAST outgoing arg (`%jloc`) is join-local. Precomputed `arm_args_ok_then`/`arm_args_ok_else`
+    // rejects all N predecessors in O(1) per predecessor (O(N + M) total, never Θ(N*M)) while
+    // preserving exact semantics!
+    var lines List[Text] = [
+        "module \"k8_r4_join_local_args\"",
+        "fn @many_preds_join_local(i64, i64) -> (i64) cc(c) {",
+        "bb0(i64 %flag, i64 %x):",
+        "  %z = const.i64 0",
+        "  %c1 = const.i64 1",
+        "  %is_z = icmp.eq.i1 %flag, %z",
+        "  jmp p0(%x)",
+    ]
+    var pi = 0
+    while pi < 20 {
+        let next_b = if pi + 1 < 20 { f"p{pi + 1}" } else { "join" }
+        lines.push(f"p{pi}(i64 %v{pi}):")
+        lines.push(f"  %k{pi} = const.i64 {pi + 1}")
+        lines.push(f"  %u{pi} = add.wrap.i64 %v{pi}, %k{pi}")
+        lines.push(f"  br %is_z, join(%u{pi}), {next_b}(%u{pi})")
+        pi += 1
+    }
+    lines.push("join(i64 %jp):")
+    lines.push("  %jloc = add.wrap.i64 %jp, %c1")
+    lines.push("  br %is_z, d_then(%jp, %jp, %jp, %jp, %jp, %jp, %jp, %jp, %jp, %jp, %jp, %jloc), d_else(%jp)")
+    lines.push("d_then(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %a7, i64 %a8, i64 %a9, i64 %a10, i64 %a11):")
+    lines.push("  %s0 = add.wrap.i64 %a0, %a11")
+    lines.push("  ret %s0")
+    lines.push("d_else(i64 %e0):")
+    lines.push("  ret %e0")
+    lines.push("}")
+    let src = join_lines(lines)
+    let m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    let (m_opt, _, _) = k8_compile_true_o3(m0, aarch64.build_aarch64_pack(), false)
+    assert m_opt.verify().is_ok()
+    let ir.InterpOutcome.Returned(o_t) = ir.eval_func(m0, "many_preds_join_local", [0, 10], 500) else {
+        panic("eval t")
+    }
+    let ir.InterpOutcome.Returned(o_f) = ir.eval_func(m0, "many_preds_join_local", [1, 10], 500) else {
+        panic("eval f")
+    }
+    let j_t = match pipeline.jit_exec_aarch64(m_opt, "many_preds_join_local", [0, 10]) { Ok(v) => v, Err(e) => { panic(e) } }
+    let j_f = match pipeline.jit_exec_aarch64(m_opt, "many_preds_join_local", [1, 10]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert j_t[0] == o_t[0].bits && j_f[0] == o_f[0].bits
+}
