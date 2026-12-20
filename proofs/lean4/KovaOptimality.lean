@@ -1164,9 +1164,10 @@ inductive K6MoveOptStatus where
   | contradiction
   deriving DecidableEq
 
-/-- Pure model of `backend/verify/k6_witness.taut::certify_loop_mov_bracket`. -/
-def k6ClassifyMoveBracket (lRaw uEmitted : Nat) : K6MoveOptStatus :=
-  if lRaw > uEmitted then .contradiction
+/-- Pure model of `backend/verify/k6_witness.taut::certify_loop_mov_bracket`.
+    Fails closed with `.contradiction` whenever `lRaw > uEmitted` OR `lRaw > c0`! -/
+def k6ClassifyMoveBracket (c0 lRaw uEmitted : Nat) : K6MoveOptStatus :=
+  if lRaw > uEmitted || lRaw > c0 then .contradiction
   else if lRaw = uEmitted then .optimalWithin
   else .boundedGap
 
@@ -1174,22 +1175,24 @@ def k6ClassifyMoveBracket (lRaw uEmitted : Nat) : K6MoveOptStatus :=
     Whenever `lRaw ≤ opt ≤ uEmitted ≤ c0`, the move-count receipt is NEVER `contradiction`,
     certifies `optimalWithin` iff `uEmitted = lRaw` (forcing `opt = lRaw` and `gap = 0`),
     bounds `opt - lRaw ≤ uEmitted - lRaw`, and guarantees non-negative savings `uEmitted ≤ c0`.
-    Conversely, any `lRaw > uEmitted` fails closed with `contradiction`. -/
+    Conversely, ANY `lRaw > uEmitted` OR `lRaw > c0` fails closed with `contradiction`. -/
 theorem k6_loop_mov_optimality_bracket
     (c0 lRaw opt uEmitted : Nat)
     (hLower : lRaw ≤ opt) (hUpper : opt ≤ uEmitted) (hBase : uEmitted ≤ c0) :
-    k6ClassifyMoveBracket lRaw uEmitted ≠ .contradiction ∧
-    (k6ClassifyMoveBracket lRaw uEmitted = .optimalWithin ↔ uEmitted = lRaw) ∧
+    k6ClassifyMoveBracket c0 lRaw uEmitted ≠ .contradiction ∧
+    (k6ClassifyMoveBracket c0 lRaw uEmitted = .optimalWithin ↔ uEmitted = lRaw) ∧
     (uEmitted = lRaw → opt = lRaw ∧ uEmitted - lRaw = 0) ∧
     opt - lRaw ≤ uEmitted - lRaw ∧
     uEmitted ≤ c0 ∧
-    (∀ lBad uBad : Nat, lBad > uBad → k6ClassifyMoveBracket lBad uBad = .contradiction) := by
+    (∀ cBad lBad uBad : Nat, lBad > uBad ∨ lBad > cBad → k6ClassifyMoveBracket cBad lBad uBad = .contradiction) := by
   have hLU : lRaw ≤ uEmitted := Nat.le_trans hLower hUpper
-  have hNotGt : ¬ lRaw > uEmitted := Nat.not_lt.mpr hLU
+  have hLC : lRaw ≤ c0 := Nat.le_trans hLU hBase
+  have hNotGtU : ¬ lRaw > uEmitted := Nat.not_lt.mpr hLU
+  have hNotGtC : ¬ lRaw > c0 := Nat.not_lt.mpr hLC
   refine ⟨?_, ?_, ?_, ?_, hBase, ?_⟩
-  · simp [k6ClassifyMoveBracket, hNotGt]
+  · simp [k6ClassifyMoveBracket, hNotGtU, hNotGtC]
     split <;> decide
-  · simp [k6ClassifyMoveBracket, hNotGt]
+  · simp [k6ClassifyMoveBracket, hNotGtU, hNotGtC]
     constructor
     · intro h
       by_cases heq : lRaw = uEmitted
@@ -1200,7 +1203,9 @@ theorem k6_loop_mov_optimality_bracket
   · intro heq
     omega
   · omega
-  · intro lBad uBad hGt
-    simp [k6ClassifyMoveBracket, hGt]
+  · intro cBad lBad uBad hBad
+    rcases hBad with hGtU | hGtC
+    · simp [k6ClassifyMoveBracket, hGtU]
+    · simp [k6ClassifyMoveBracket, hGtC]
 
 end KovaOptimality

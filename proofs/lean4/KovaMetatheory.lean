@@ -1152,13 +1152,24 @@ theorem unsigned_extreme_icmp_tautology (w : Nat) (x : BitVec w) :
 
 /-- Track K6 Pass 4 (`opt/cfg_ifcvt_k6.taut::speculate_pure_diamonds_k6`):
     Multi-value (`Fin n → Val`) pure diamond if-conversion is strictly equivalent to
-    conditional branching for EVERY arity `n`, EVERY pure state, and EVERY condition `cond : Bool`. -/
+    conditional branching for EVERY arity `n`, EVERY pure state, and EVERY non-poison condition
+    `cond : Bool` (`some cond`). Negative control: branching on `poison` (`none`) traps (`none`)
+    whereas `select` + `freeze` yields a concrete value (`some freezeVal`), proving the
+    `cfg_val_guaranteed_non_poison` guard is mandatory for soundness! -/
 theorem multi_value_diamond_csel_equiv
     {State Val : Type} {n : Nat}
-    (tArm fArm : State → Fin n → Val) (s : State) (cond : Bool) :
-    (fun i : Fin n => if cond then tArm s i else fArm s i) =
-    (if cond then tArm s else fArm s) := by
-  cases cond <;> rfl
+    (tArm fArm : State → Fin n → Val) (s : State) (cond : Bool) (freezeVal : Fin n → Val) :
+    let evalBr : Option Bool → Option (Fin n → Val) := fun
+      | none => none
+      | some b => some (if b then tArm s else fArm s)
+    let evalSelFreeze : Option Bool → Option (Fin n → Val) := fun
+      | none => some freezeVal
+      | some b => some (fun i : Fin n => if b then tArm s i else fArm s i)
+    evalSelFreeze (some cond) = evalBr (some cond) ∧
+    evalSelFreeze none ≠ evalBr none := by
+  constructor
+  · cases cond <;> rfl
+  · simp
 
 /-- Track K6 Pass 4 (`backend/emit/a64/emit_a64_ops.taut::emit_a64_select` `sel_kind=10/11`):
     AArch64 `CSINC rd, rn, XZR, cond` computes `if cond then rn else 1` bit-for-bit across all 2^64 values,

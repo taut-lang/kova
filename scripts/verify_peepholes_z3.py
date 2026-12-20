@@ -3067,6 +3067,51 @@ def build_phase4_3_k6_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, True))
 
+    # 5a. R1 Negative control (P0): if-converting `br poison.i1` into `select poison.i1` + `freeze`
+    #     eliminates the KIR branch trap (divergent trap state => `sat`)!
+    obs.append(("k6_csel_diamond_poison_cond_neg_ctrl", """(set-logic QF_BV)
+(declare-const cond_is_poison Bool)
+(declare-const orig_traps Bool)
+(declare-const opt_traps Bool)
+(assert cond_is_poison)
+(assert (= orig_traps cond_is_poison))
+(assert (= opt_traps false))
+(assert (distinct orig_traps opt_traps))
+(check-sat)
+""", True))
+
+    # 5b. R1 Negative control (P0): strength-reducing `mul.nuw.i64(i, 12)` into wrapping `ptr_add`
+    #     drops unsigned-overflow poison (`i = -1` overflows `nuw` -> `poison`, `freeze` = 0 != base - 12 => `sat`)!
+    obs.append(("k6_lsr_nuw_mul_poison_neg_ctrl", """(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const iv   (_ BitVec 64))
+(declare-const stride (_ BitVec 64))
+(assert (= stride (_ bv12 64)))
+(define-fun mul_wide () (_ BitVec 128) (bvmul ((_ zero_extend 64) iv) ((_ zero_extend 64) stride)))
+(define-fun nuw_poison () Bool (distinct ((_ extract 127 64) mul_wide) (_ bv0 64)))
+(define-fun orig_frozen () (_ BitVec 64) (ite nuw_poison (_ bv0 64) (bvadd base (bvmul iv stride))))
+(define-fun bad_lsr_res () (_ BitVec 64) (bvadd base (bvmul iv stride)))
+(assert (distinct orig_frozen bad_lsr_res))
+(check-sat)
+""", True))
+
+    # 5c. R1 Negative control (P0): x86_64 post-RA copy forwarding across `M_SHL` (which implicitly
+    #     clobbers `rcx` = reg 1 with shift count `r2`) diverges on `M_BR_NZ` (`r6` vs clobbered `rcx` => `sat`)!
+    obs.append(("k6_post_ra_copy_forward_x64_shl_rcx_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(define-fun r_rcx () (_ BitVec 5) (_ bv1 5))
+(define-fun r_r6  () (_ BitVec 5) (_ bv6 5))
+(define-fun r_r2  () (_ BitVec 5) (_ bv2 5))
+(define-fun r_r0  () (_ BitVec 5) (_ bv0 5))
+{bind("s1", REG5, r_set("regs", "r_rcx", r_get("regs", "r_r6")))}
+{bind("s2_clob", REG5, r_set("s1", "r_rcx", r_get("s1", "r_r2")))}
+{bind("s2", REG5, r_set("s2_clob", "r_r0", f"(bvshl {r_get('s1', 'r_rcx')} (bvand {r_get('s1', 'r_r2')} (_ bv63 64)))"))}
+(define-fun br_orig () Bool (distinct {r_get("s2", "r_r6")} (_ bv0 64)))
+(define-fun br_bad  () Bool (distinct {r_get("s2", "r_rcx")} (_ bv0 64)))
+(assert (distinct br_orig br_bad))
+(check-sat)
+""", True))
+
     return obs
 
 
