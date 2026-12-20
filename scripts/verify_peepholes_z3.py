@@ -1873,6 +1873,9 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "enc_rorv_w", "enc_rorv_x", "enc_sdiv_w", "enc_sdiv_x", "enc_smulh_x",
         "enc_smull_x", "enc_udiv_w", "enc_udiv_x", "enc_umulh_x", "enc_umull_x",
     ),
+    "ccmp_nzcv_only": (
+        "enc_ccmp_imm_w", "enc_ccmp_imm_x", "enc_ccmp_w", "enc_ccmp_x",
+    ),
     "atomic_llsc_lse": (
         "enc_casal_sz", "enc_ldar_b", "enc_ldar_h", "enc_ldar_w", "enc_ldar_x",
         "enc_ldaxr_b", "enc_ldaxr_h", "enc_ldaxr_w", "enc_ldaxr_x", "enc_lse_rmw_sz",
@@ -1880,8 +1883,10 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "enc_stlxr_b", "enc_stlxr_h", "enc_stlxr_w", "enc_stlxr_x",
     ),
     "pair_ldp_stp": (
-        "enc_ldp_off_d", "enc_ldp_off_q", "enc_ldp_off_s", "enc_ldp_off_w", "enc_ldp_off_x", "enc_ldp_post_x",
-        "enc_stp_off_d", "enc_stp_off_q", "enc_stp_off_s", "enc_stp_off_w", "enc_stp_off_x", "enc_stp_post_x", "enc_stp_pre_x",
+        "enc_ldp_off_d", "enc_ldp_off_q", "enc_ldp_off_s", "enc_ldp_off_w", "enc_ldp_off_x",
+        "enc_ldp_post_d", "enc_ldp_post_x",
+        "enc_stp_off_d", "enc_stp_off_q", "enc_stp_off_s", "enc_stp_off_w", "enc_stp_off_x",
+        "enc_stp_post_x", "enc_stp_pre_d", "enc_stp_pre_x",
     ),
     "single_ldr_gpr": (
         "enc_ldr_reg_b", "enc_ldr_reg_h", "enc_ldr_reg_uxtw_b", "enc_ldr_reg_uxtw_h",
@@ -1914,11 +1919,12 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "enc_fcmp_fp", "enc_fcsel_fp", "enc_fcvt_d_to_s", "enc_fcvt_s_to_d", "enc_fdiv_fp",
         "enc_fmadd_d", "enc_fmadd_s", "enc_fmax_fp", "enc_fmaxnm_fp", "enc_fmin_fp",
         "enc_fminnm_fp", "enc_fmla_2d", "enc_fmla_4s", "enc_fmov_d_x", "enc_fmov_s_w",
-        "enc_fmul_2d", "enc_fmul_4s", "enc_fmul_fp", "enc_fneg_fp", "enc_frint_fp",
+        "enc_fmul_2d", "enc_fmul_4s", "enc_fmul_fp", "enc_fneg_fp", "enc_fnmul_fp", "enc_frint_fp",
         "enc_fsqrt_fp", "enc_fsub_2d", "enc_fsub_fp", "enc_ins_d_x", "enc_movi_zero_16b", "enc_mul_4s",
         "enc_orr_16b", "enc_pmull_1q", "enc_scvtf_w_fp", "enc_scvtf_x_fp", "enc_sdot_4s",
         "enc_sha256h", "enc_sha256su0", "enc_sha256su1", "enc_smax_4s", "enc_smaxv_4s",
-        "enc_smin_4s", "enc_sminv_4s", "enc_sub_4s", "enc_tbl2_16b", "enc_ucvtf_w_fp",
+        "enc_smin_4s", "enc_sminv_4s", "enc_sub_4s", "enc_tbl2_16b", "enc_uadalp_2d",
+        "enc_uaddlp_4s", "enc_uaddlp_8h", "enc_ucvtf_w_fp",
         "enc_ucvtf_x_fp", "enc_umaxv_16b",
     ),
 }
@@ -1975,7 +1981,8 @@ def build_a64_decoder_totality_obligations() -> List[Tuple[str, str, bool]]:
         (ite (= (bvand (bvlshr w (_ bv21 32)) (_ bv15 32)) (_ bv1 32)) (rbit (_ bv30 32)) (_ bv0 32))
       (ite (= (bvlshr w (_ bv20 32)) #x00000d53) (rbit rd) (_ bv0 32))))
     (ite (= (bvand g (_ bv14 32)) (_ bv8 32)) (rbit rd)
-    (ite (= (bvand g (_ bv7 32)) (_ bv5 32)) (rbit rd)
+    (ite (= (bvand g (_ bv7 32)) (_ bv5 32))
+      (ite (= (bvand w #x3fe00410) #x3a400000) (_ bv0 32) (rbit rd))
     (ite (= (bvand g (_ bv5 32)) (_ bv4 32))
       (ite (= (bvand (bvlshr w (_ bv24 32)) #x0000003f) #x00000008)
         (let ((l (bvand (bvlshr w (_ bv22 32)) (_ bv1 32)))
@@ -2039,19 +2046,31 @@ def build_a64_decoder_totality_obligations() -> List[Tuple[str, str, bool]]:
 """)
 
     # 2. MRS (`0xd53xxxxx`), ADR/ADRP, ALU imm/reg, bitfield/EXTR, DP 1/2/3-src, CSEL/CSET:
-    #    all non-zero-mov encodings recognize & clear rd in zero_gpr_mask across ALL rd in 0..=30!
+    #    all non-zero-mov, non-CCMP/CCMN encodings recognize & clear rd in zero_gpr_mask across ALL rd in 0..=30!
     add_tot("a64_tot_dp_imm_reg_mrs_clears_rd", """
 (declare-const w (_ BitVec 32))
 (declare-const cur (_ BitVec 32))
 (assert (bvult (w_rd w) (_ bv31 32)))
 (assert (or (= (bvlshr w (_ bv20 32)) #x00000d53)
             (= (bvand (g_op w) (_ bv14 32)) (_ bv8 32))
-            (= (bvand (g_op w) (_ bv7 32)) (_ bv5 32))))
+            (and (= (bvand (g_op w) (_ bv7 32)) (_ bv5 32))
+                 (distinct (bvand w #x3fe00410) #x3a400000))))
 (assert (not (and (= (bvand w #x7fe00000) #x52800000) (= (bvand (bvlshr w (_ bv5 32)) #x0000ffff) (_ bv0 32)))))
 (assert (not (= (bvand w #xffe0ffe0) #xaa0003e0)))
 (assert (or (dec_unknown w)
             (distinct (bvand (dec_eff_wmask w) (rbit (w_rd w))) (rbit (w_rd w)))
             (distinct (bvand (step_zero w cur) (rbit (w_rd w))) (_ bv0 32))))
+""")
+
+    # 2b. K5: CCMP/CCMN (register & immediate) write NZCV only (0 GPRs) and are never unknown!
+    add_tot("a64_tot_ccmp_preserves_gprs", """
+(declare-const w (_ BitVec 32))
+(declare-const cur (_ BitVec 32))
+(assert (= (bvand (g_op w) (_ bv7 32)) (_ bv5 32)))
+(assert (= (bvand w #x3fe00410) #x3a400000))
+(assert (or (dec_unknown w)
+            (distinct (dec_eff_wmask w) (_ bv0 32))
+            (distinct (step_zero w cur) cur)))
 """)
 
     # 3. Atomics: CASAL & STLXR clear rm; LDAXR/LDAR & LSE RMW clear rd across ALL regs 0..=30!

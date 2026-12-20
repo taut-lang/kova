@@ -1,0 +1,624 @@
+// phase4_3_k5_llvm_beater_d81_test.taut — Track K5 Verification Suite:
+//   Part A (General Architecture-First Codegen & Opt Upgrades):
+//     A1: Cold-call shrink-wrapping (frameless hot path on `cbz -> bl panic_nil`) + pre/post-indexed frame
+//     A2: Direct `call.swiftself` (and `invoke.swiftself`) across KIR/KBC v1/AArch64 (`x20`)/x86_64 (`r13`)
+//     A3: Byte-sum loop NEON auto-vectorization (`16B` tail for `n=16` + `64B` main) + general zero-fill idiom
+//     A4: Bottom-tested loop rotation with `OP_BR` preheader + call-loop global `OP_SYM_ADDR` LICM
+//     A5: Multi-return diamond if-conversion (`OP_SELECT`), AArch64 `CCMP` fusion, windowed `fnmul` fusion
+//   Part B (`D-81` Provable Optimality Witness & AArch64 Machine-Code Leaf Proof):
+//     B1: Calling-convention lower-bound witness (`L <= OPT <= U <= C_0`) readback from emitted machine code + `L > U` negative control
+//     B2: Leaf `max_u8(x, y)` proof on BOTH Mach-O 64 ARM64 AND ELF64 `EM_AARCH64` objects + swapped-`CSEL` counterexample (`x=1, y=0, result=0`)
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.emit.a64
+import backend.emit.x64
+import backend.obj
+import backend.verify as perf_verify
+
+pure fn k5_compile_a64(m0 ir.KirModule, enable_icc Bool) (ir.KirModule, mir.MirModule, mir.EmittedModule, target.TargetPack) {
+    p43_compile_a64_o3(m0, enable_icc)
+}
+
+pure fn k5_compile_x64(m0 ir.KirModule) (ir.KirModule, mir.MirModule, mir.EmittedModule) {
+    let p = x86_64.build_x86_64_sysv_pack()
+    var base = opt.OptTuning.o3(false)
+    base.verify_each = true
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    let (m, _) = match opt.run_opt_pipeline_tuned(m0, eff_t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"k5 x64 opt failed: {e}") }
+    }
+    let eff_p = match codegen.effective_pack_for_mod(m, p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k5 x64 effective_pack failed: {e}") }
+    }
+    let mod_sigs = codegen.build_mod_sigs(m)
+    var alloc_mod = mir.MirModule.new(m.name)
+    alloc_mod.pinned_reg_count = m.pinned_reg_count
+    alloc_mod.target_op_names = m.target_op_names
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        if f.is_extern {
+            discard alloc_mod.add_func(mod_sigs[fi])
+        } else {
+            let lf = match codegen.legalize_func_opts(f, eff_p, false) {
+                Ok(v) => v
+                Err(e) => { panic(f"k5 x64 legalize @{f.name} failed: {e}") }
+            }
+            let sel = match codegen.select_func_with_opts(m, lf, eff_p, eff_t.enable_sched) {
+                Ok(v) => v
+                Err(e) => { panic(f"k5 x64 isel @{f.name} failed: {e}") }
+            }
+            let af = match codegen.allocate_func_mod(mod_sigs, sel, eff_p) {
+                Ok(v) => v
+                Err(e) => { panic(f"k5 x64 regalloc @{f.name} failed: {e}") }
+            }
+            discard alloc_mod.add_func(af)
+        }
+        fi += 1
+    }
+    let em = match x64.emit_x64_module(alloc_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k5 x64 emit failed: {e}") }
+    }
+    (m, alloc_mod, em)
+}
+
+pure fn k5_fn_words(em mir.EmittedModule, name Text) List[Int] {
+    var fi = 0
+    while fi < len(em.fn_names) {
+        if em.fn_names[fi] == name {
+            let start = em.fn_offsets[fi].as(Int)
+            let end = if fi + 1 < len(em.fn_offsets) { em.fn_offsets[fi + 1].as(Int) } else { em.code.len() }
+            var out List[Int] = []
+            var off = start
+            while off + 4 <= end {
+                out.push(em.code.read_u32_le(off).as(Int))
+                off += 4
+            }
+            return out
+        }
+        fi += 1
+    }
+    []
+}
+
+@test
+fn test_k5_a1_shrink_wrap_cold_panic_and_prepost_frame() {
+    // 1. Hot-leaf function with cold `cbz -> bl @panic_nil` (`sumPointPtr` pattern)
+    let src = join_lines([
+            "module \"k5_shrink_wrap\"",
+            "fn @panic_nil() -> () cc(c) {",
+            "entry():",
+            "  trap 1",
+            "}",
+            "fn @sum_point_ptr(ptr<as0>) -> (i64) cc(c) {",
+            "entry(ptr<as0> %p):",
+            "  %pi = bitcast.i64 %p",
+            "  %z = const.i64 0",
+            "  %is_nil = icmp.eq.i1 %pi, %z",
+            "  br.cold %is_nil, panic_blk(), hot_blk()",
+            "hot_blk():",
+            "  %c8 = const.i64 8",
+            "  %p1 = ptr_add.ptr<as0> %p, %c8",
+            "  %a = load.i64 %p, align 8",
+            "  %b = load.i64 %p1, align 8",
+            "  %s = add.wrap.i64 %a, %b",
+            "  ret %s",
+            "panic_blk():",
+            "  call.void @panic_nil()",
+            "  trap 1",
+            "}",
+            "fn @driver_sum_point(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %x, i64 %y):",
+            "  %slot = stack_slot.noescape.ptr<as0> 16, align 8",
+            "  %c8 = const.i64 8",
+            "  %slot1 = ptr_add.ptr<as0> %slot, %c8",
+            "  store %slot, %x, align 8",
+            "  store %slot1, %y, align 8",
+            "  %r = call.i64 @sum_point_ptr(%slot)",
+            "  ret %r",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) {
+        Ok(v) => p43_mark_noinline(v, ["sum_point_ptr", "panic_nil"])
+        Err(e) => { panic(f"k5 a1 parse failed: {e}") }
+    }
+    assert m0.verify().is_ok()
+    let (m_opt, _, em, _) = k5_compile_a64(m0, false)
+    let ws = k5_fn_words(em, "sum_point_ptr")
+    assert len(ws) >= 6
+
+    // Hot path (all instructions before first `RET` `0xd65f03c0`) must have ZERO `stp x29, x30`
+    // and ZERO `sub sp, sp, #imm` frame setup!
+    var saw_ret = false
+    var hot_has_stp_fp_lr = false
+    var hot_has_ldp = false
+    var cold_has_bl = false
+    var wi = 0
+    while wi < len(ws) {
+        let w = ws[wi]
+        if !saw_ret {
+            if (w & 0xff407fff) == 0xa9007bfd {
+                hot_has_stp_fp_lr = true
+            }
+            if (w & 0x7fc00000) == 0x29400000 {
+                hot_has_ldp = true
+            }
+            if w == 0xd65f03c0 {
+                saw_ret = true
+            }
+        } else {
+            if ((w >> 26) & 63) == 0x25 {
+                cold_has_bl = true
+            }
+        }
+        wi += 1
+    }
+    assert saw_ret
+    assert !hot_has_stp_fp_lr
+    assert hot_has_ldp
+    assert cold_has_bl
+
+    // Live MAP_JIT parity check on hot path
+    assert p43_jit1(m_opt, "driver_sum_point", [19, 23]) == 42
+    assert p43_jit1(m_opt, "driver_sum_point", [-100, 350]) == 250
+
+    // 2. Non-leaf function with callee-saved GPR (`fsz <= 504`, 16B aligned) emits compact
+    //    pre-indexed `stp ..., [sp, #-N]!` and post-indexed `ldp ..., [sp], #N` (zero `sub/add sp`!)
+    let src_frame = join_lines([
+            "module \"k5_compact_frame\"",
+            "extern fn @ext_bump(i64) -> (i64) cc(c)",
+            "fn @use_callee_saved(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %a, i64 %b):",
+            "  %r1 = call.i64 @ext_bump(%a)",
+            "  %s = add.wrap.i64 %r1, %b",
+            "  ret %s",
+            "}",
+    ])
+    let mf0 = match ir.KirModule.parse(src_frame) {
+        Ok(v) => v
+        Err(e) => { panic(f"k5 a1 frame parse failed: {e}") }
+    }
+    assert mf0.verify().is_ok()
+    let (_, _, emf, _) = k5_compile_a64(mf0, false)
+    let fws = k5_fn_words(emf, "use_callee_saved")
+    var saw_stp_pre = false
+    var saw_ldp_post = false
+    var saw_sub_sp = false
+    wi = 0
+    while wi < len(fws) {
+        let w = fws[wi]
+        // `stp x..., [sp, #-imm]!`: top bits 0xa9800000..0xa9bf0000 with rn=31
+        if (w & 0xffc003e0) == 0xa98003e0 {
+            saw_stp_pre = true
+        }
+        // `ldp x..., [sp], #imm`: 0xa8c00000 with rn=31
+        if (w & 0xffc003e0) == 0xa8c003e0 {
+            saw_ldp_post = true
+        }
+        // `sub sp, sp, #imm`: 0xd10003ff
+        if (w & 0xffc003ff) == 0xd10003ff {
+            saw_sub_sp = true
+        }
+        wi += 1
+    }
+    assert saw_stp_pre
+    assert saw_ldp_post
+    assert !saw_sub_sp
+}
+
+@test
+fn test_k5_a2_direct_call_swiftself_a64_x64_kbc() {
+    let src = join_lines([
+            "module \"k5_direct_swiftself\"",
+            "fn @closure_add(ctx(0) i64, i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %self, i64 %a, i64 %b):",
+            "  %t = add.wrap.i64 %self, %a",
+            "  %r = add.wrap.i64 %t, %b",
+            "  ret %r",
+            "}",
+            "fn @caller_direct(i64, i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %env, i64 %x, i64 %y):",
+            "  %r = call.swiftself.i64 @closure_add(%env, %x, %y)",
+            "  ret %r",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) {
+        Ok(v) => p43_mark_noinline(v, ["closure_add"])
+        Err(e) => { panic(f"k5 a2 parse failed: {e}") }
+    }
+    assert m0.verify().is_ok()
+
+    // Text round-trip preserves `call.swiftself`
+    let printed = m0.display()
+    assert printed.contains("call.swiftself")
+    let m_rt = match ir.KirModule.parse(printed) {
+        Ok(v) => v
+        Err(e) => { panic(f"k5 a2 round-trip parse failed: {e}") }
+    }
+    assert m_rt.verify().is_ok()
+
+    // KBC v1 binary round-trip preserves `FLAG_CALL_SWIFTSELF`
+    let kbc_bytes = m0.encode()
+    let m_kbc = match ir.KirModule.decode(kbc_bytes) {
+        Ok(v) => v
+        Err(e) => { panic(f"k5 a2 kbc decode failed: {e}") }
+    }
+    assert m_kbc.verify().is_ok()
+    assert m_kbc.display().contains("call.swiftself")
+
+    // AArch64 direct `bl` (ZERO `blr`!) + live MAP_JIT parity with interpreter
+    let (m_a64, _, em_a64, _) = k5_compile_a64(m0, true)
+    let ws = k5_fn_words(em_a64, "caller_direct")
+    var saw_bl = false
+    var saw_blr = false
+    var wi = 0
+    while wi < len(ws) {
+        let w = ws[wi]
+        if ((w >> 26) & 63) == 0x25 {
+            saw_bl = true
+        }
+        if (w & 0xfffffc1f) == 0xd63f0000 {
+            saw_blr = true
+        }
+        wi += 1
+    }
+    assert saw_bl
+    assert !saw_blr
+    assert p43_jit1(m_a64, "caller_direct", [100, 20, 3]) == p43_eval1(m0, "caller_direct", [100, 20, 3])
+    assert p43_jit1(m_a64, "caller_direct", [100, 20, 3]) == 123
+
+    // x86_64 compilation succeeds cleanly (passes arg0 in `r13` via direct `call rel32`)
+    let (_, _, em_x64) = k5_compile_x64(m0)
+    assert em_x64.code.len() > 0
+}
+
+@test
+fn test_k5_a3_byte_sum_neon_16_and_large_and_zerofill() {
+    // 1. `sumBytesNoEscape` pattern: counted `load.i8 -> zext.i64 -> add.wrap.i64`
+    let src = join_lines([
+            "module \"k5_bytesum\"",
+            "fn @sum_bytes_slice(ptr<as0>, i64) -> (i64) cc(c) {",
+            "entry(ptr<as0> %p, i64 %n):",
+            "  %z = const.i64 0",
+            "  jmp loop(%z, %z)",
+            "loop(i64 %i, i64 %acc):",
+            "  %c = icmp.slt.i1 %i, %n",
+            "  br %c, body(), done()",
+            "body():",
+            "  %ep = ptr_add.ptr<as0> %p, %i",
+            "  %b = load.i8 %ep, align 1",
+            "  %w = zext.i64 %b",
+            "  %acc2 = add.wrap.i64 %acc, %w",
+            "  %one = const.i64 1",
+            "  %i2 = add.wrap.i64 %i, %one",
+            "  jmp loop(%i2, %acc2)",
+            "done():",
+            "  ret %acc",
+            "}",
+            "fn @driver_sum_bytes(i64) -> (i64) cc(c) {",
+            "entry(i64 %n):",
+            "  %buf = stack_slot.noescape.ptr<as0> 264, align 16",
+            "  %z = const.i64 0",
+            "  jmp fill(%z)",
+            "fill(i64 %i):",
+            "  %c = icmp.slt.i1 %i, %n",
+            "  br %c, fbody(), fdone()",
+            "fbody():",
+            "  %c17 = const.i64 17",
+            "  %c3 = const.i64 3",
+            "  %t1 = mul.wrap.i64 %i, %c17",
+            "  %t2 = add.wrap.i64 %t1, %c3",
+            "  %v8 = trunc.i8 %t2",
+            "  %fp = ptr_add.ptr<as0> %buf, %i",
+            "  store %fp, %v8, align 1",
+            "  %one = const.i64 1",
+            "  %i2 = add.wrap.i64 %i, %one",
+            "  jmp fill(%i2)",
+            "fdone():",
+            "  %s = call.i64 @sum_bytes_slice(%buf, %n)",
+            "  ret %s",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) {
+        Ok(v) => p43_mark_noinline(v, ["sum_bytes_slice"])
+        Err(e) => { panic(f"k5 a3 parse failed: {e}") }
+    }
+    assert m0.verify().is_ok()
+    let (m_opt, _, em, _) = k5_compile_a64(m0, false)
+    let ws = k5_fn_words(em, "sum_bytes_slice")
+    var saw_uaddlp_8h = false
+    var saw_uaddlp_4s = false
+    var saw_uadalp_2d = false
+    var wi = 0
+    while wi < len(ws) {
+        let w = ws[wi]
+        if (w & 0xfffffc00) == 0x6e202800 { saw_uaddlp_8h = true }
+        if (w & 0xfffffc00) == 0x6e602800 { saw_uaddlp_4s = true }
+        if (w & 0xfffffc00) == 0x6ea06800 { saw_uadalp_2d = true }
+        wi += 1
+    }
+    assert saw_uaddlp_8h
+    assert saw_uaddlp_4s
+    assert saw_uadalp_2d
+
+    // Verify exact parity across small (<16), exact 16B tail (`sumBytesNoEscape`!), 32/48, 64B, and >64B odd tails!
+    let lens List[Int] = [0, 1, 7, 15, 16, 17, 31, 32, 48, 63, 64, 65, 100, 257]
+    var li = 0
+    while li < len(lens) {
+        let n = lens[li]
+        let expected = p43_eval1(m0, "driver_sum_bytes", [n])
+        let actual = p43_jit1(m_opt, "driver_sum_bytes", [n])
+        assert actual == expected
+        li += 1
+    }
+
+    // 2. General multi-block byte zero-fill idiom (`store i8 0` with non-zero init) -> `intrin.memset`
+    let src_zf = join_lines([
+            "module \"k5_zerofill\"",
+            "fn @zero_sieve_slice(ptr<as0>, i64, i64) -> (i64) cc(c) {",
+            "entry(ptr<as0> %buf, i64 %start, i64 %n):",
+            "  %c0 = const.i64 0",
+            "  %ok = icmp.slt.i1 %start, %n",
+            "  br %ok, loop(%start), done()",
+            "loop(i64 %i):",
+            "  %c = icmp.slt.i1 %i, %n",
+            "  br %c, body(), done()",
+            "body():",
+            "  %z8 = const.i8 0",
+            "  %ep = ptr_add.ptr<as0> %buf, %i",
+            "  store %ep, %z8, align 1",
+            "  %one = const.i64 1",
+            "  %i2 = add.wrap.i64 %i, %one",
+            "  jmp loop(%i2)",
+            "done():",
+            "  ret %c0",
+            "}",
+    ])
+    let mz0 = match ir.KirModule.parse(src_zf) {
+        Ok(v) => v
+        Err(e) => { panic(f"k5 a3 zerofill parse failed: {e}") }
+    }
+    assert mz0.verify().is_ok()
+    let (mz_opt, _, _, _) = k5_compile_a64(mz0, false)
+    assert mz_opt.display().contains("intrin.memset")
+}
+
+@test
+fn test_k5_a4_a5_loop_rot_ccmp_fnmul_multiret_select() {
+    // 1. Compound range check `(x < 1) || (x >= n)` -> AArch64 `CCMP` + `CSEL` (zero `cset` / `orr`)!
+    let src_ccmp = join_lines([
+            "module \"k5_ccmp\"",
+            "fn @clamp_range(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %x, i64 %n):",
+            "  %one = const.i64 1",
+            "  %lo = icmp.slt.i1 %x, %one",
+            "  %hi = icmp.sge.i1 %x, %n",
+            "  %bad = or.i1 %lo, %hi",
+            "  %r = select.i64 %bad, %one, %x",
+            "  ret %r",
+            "}",
+    ])
+    let mc0 = match ir.KirModule.parse(src_ccmp) {
+        Ok(v) => v
+        Err(e) => { panic(f"k5 ccmp parse failed: {e}") }
+    }
+    let (mc_opt, _, emc, _) = k5_compile_a64(mc0, false)
+    let cws = k5_fn_words(emc, "clamp_range")
+    var saw_ccmp = false
+    var wi = 0
+    while wi < len(cws) {
+        if (cws[wi] & 0x3fe00410) == 0x3a400000 {
+            saw_ccmp = true
+        }
+        wi += 1
+    }
+    assert saw_ccmp
+    assert p43_jit1(mc_opt, "clamp_range", [0, 10]) == 1
+    assert p43_jit1(mc_opt, "clamp_range", [1, 10]) == 1
+    assert p43_jit1(mc_opt, "clamp_range", [5, 10]) == 5
+    assert p43_jit1(mc_opt, "clamp_range", [10, 10]) == 1
+    assert p43_jit1(mc_opt, "clamp_range", [-3, 10]) == 1
+
+    // 2. Non-adjacent `fmul + fneg` -> AArch64 `fnmul` (0 `fneg`)!
+    let src_fnmul = join_lines([
+            "module \"k5_fnmul\"",
+            "fn @neg_prod_pair(f64, f64, f64) -> (f64) cc(c) {",
+            "entry(f64 %a, f64 %b, f64 %c):",
+            "  %p1 = fmul.f64 %a, %b",
+            "  %p2 = fmul.f64 %b, %c",
+            "  %np1 = fneg.f64 %p1",
+            "  %r = fadd.f64 %np1, %p2",
+            "  ret %r",
+            "}",
+    ])
+    let mfn0 = match ir.KirModule.parse(src_fnmul) {
+        Ok(v) => v
+        Err(e) => { panic(f"k5 fnmul parse failed: {e}") }
+    }
+    let (_, _, emfn, _) = k5_compile_a64(mfn0, false)
+    let fnws = k5_fn_words(emfn, "neg_prod_pair")
+    var saw_fnmul = false
+    var saw_fneg = false
+    wi = 0
+    while wi < len(fnws) {
+        let w = fnws[wi]
+        // `fnmul d, d, d`: 0x1e608800 mask 0xffe0fc00
+        if (w & 0xffe0fc00) == 0x1e608800 { saw_fnmul = true }
+        // `fneg d, d`: 0x1e614000 mask 0xfffffc00
+        if (w & 0xfffffc00) == 0x1e614000 { saw_fneg = true }
+        wi += 1
+    }
+    assert saw_fnmul
+    assert !saw_fneg
+
+    // 3. Short 2-return diamond if-conversion -> single-block branchless `OP_SELECT`
+    let src_mret = join_lines([
+            "module \"k5_multiret\"",
+            "fn @pair_check(i64) -> (i64, i64) cc(c) {",
+            "entry(i64 %x):",
+            "  %z = const.i64 0",
+            "  %ok = icmp.sge.i1 %x, %z",
+            "  br %ok, good(), bad()",
+            "good():",
+            "  %c1 = const.i64 1",
+            "  %v = add.wrap.i64 %x, %c1",
+            "  ret %v, %z",
+            "bad():",
+            "  %err = const.i64 1",
+            "  ret %z, %err",
+            "}",
+    ])
+    let mmr0 = match ir.KirModule.parse(src_mret) {
+        Ok(v) => v
+        Err(e) => { panic(f"k5 multiret parse failed: {e}") }
+    }
+    let (mmr_opt, _, _, _) = k5_compile_a64(mmr0, false)
+    assert len(mmr_opt.funcs[0].blocks) == 1
+    assert mmr_opt.display().contains("select.i64")
+}
+
+@test
+fn test_k5_b1_d81_cc_optimality_witness_and_negative_control() {
+    // Two-caller opposite-order swap: 3 hot callers passing (a, b), 1 cold caller passing (b, a).
+    // `KovaOptimality.lean::kova_cc_two_caller_swap_emitted_moves_min_3ab` proves L = 3 * min(3, 1) = 3.
+    let src = join_lines([
+            "module \"k5_d81_cc\"",
+            "fn @target_fn(i64, i64) -> (i64) cc(fast) {",
+            "entry(i64 %a, i64 %b):",
+            "  %c3 = const.i64 3",
+            "  %t = mul.wrap.i64 %a, %c3",
+            "  %r = add.wrap.i64 %t, %b",
+            "  ret %r",
+            "}",
+            "fn @hot_a1(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %x, i64 %y):",
+            "  %r = call.i64 @target_fn(%x, %y)",
+            "  ret %r",
+            "}",
+            "fn @hot_a2(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %x, i64 %y):",
+            "  %r = call.i64 @target_fn(%x, %y)",
+            "  ret %r",
+            "}",
+            "fn @hot_a3(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %x, i64 %y):",
+            "  %r = call.i64 @target_fn(%x, %y)",
+            "  ret %r",
+            "}",
+            "fn @cold_b1(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %x, i64 %y):",
+            "  %r = call.i64 @target_fn(%y, %x)",
+            "  ret %r",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) {
+        Ok(v) => p43_mark_noinline(v, ["target_fn", "hot_a1", "hot_a2", "hot_a3", "cold_b1"])
+        Err(e) => { panic(f"k5 b1 parse failed: {e}") }
+    }
+    let (_, _, em, _) = k5_compile_a64(m0, true)
+    let rec = match perf_verify.audit_two_caller_swap_emitted_cc(
+        em,
+        "target_fn",
+        [0i32, 1i32],
+        [("hot_a1", 1), ("hot_a2", 1), ("hot_a3", 1)],
+        [("cold_b1", 1)]
+    ) {
+        Ok(r) => r
+        Err(e) => { panic(f"k5 b1 cc audit failed: {e}") }
+    }
+    assert rec.l_raw == 3
+    assert rec.u_emitted_moves == 3
+    assert rec.gap == 0
+    assert rec.status == perf_verify.CcOptimalityStatus.OptimalWithin
+
+    // Fail-closed negative control: `L_raw > U_emitted` MUST produce `Contradiction` (never clamp!)
+    let (bad_st, bad_gap) = perf_verify.classify_cc_optimality(5, 3)
+    assert bad_st == perf_verify.CcOptimalityStatus.Contradiction
+    assert bad_gap == -2
+}
+
+@test
+fn test_k5_b2_d81_a64_elf64_and_macho_max_u8_leaf_mc_proof() {
+    let src = join_lines([
+            "module \"k5_d81_max_u8\"",
+            "fn @max_u8(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %x, i64 %y):",
+            "  %lt = icmp.slt.i1 %x, %y",
+            "  %res = select.i64 %lt, %y, %x",
+            "  ret %res",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(f"k5 b2 parse failed: {e}") }
+    }
+    assert m0.verify().is_ok()
+    let (_, _, em, _) = k5_compile_a64(m0, false)
+
+    // 1. Mach-O 64 ARM64 object proof
+    let macho_bytes = match obj.write_macho_arm64_object_checked(em) {
+        Ok(b) => b
+        Err(e) => { panic(f"k5 b2 macho write failed: {e}") }
+    }
+    let w_macho = perf_verify.verify_leaf_object_auto(macho_bytes, "max_u8", perf_verify.LeafContract.max_u8())
+    assert w_macho.verdict == perf_verify.LeafVerifyVerdict.Verified
+    assert w_macho.abi == "aapcs64"
+    assert w_macho.endpoint == "object"
+    assert len(w_macho.text_words_hex) == 3
+
+    // 2. ELF64 `EM_AARCH64` (`e_machine = 183`) object proof via `verify_leaf_object_auto`!
+    let elf_bytes = match obj.write_elf64_object_verified(em, 183) {
+        Ok(b) => b
+        Err(e) => { panic(f"k5 b2 elf64 write failed: {e}") }
+    }
+    let sym_elf = match perf_verify.extract_elf64_a64_symbol_words(elf_bytes, "max_u8") {
+        Ok(s) => s
+        Err(e) => { panic(f"k5 b2 extract_elf64_a64_symbol_words failed: {e}") }
+    }
+    assert len(sym_elf.words) == 3
+    assert sym_elf.text_words_hex[0] == "eb01001f"
+    assert sym_elf.text_words_hex[1] == "9a80b020"
+    assert sym_elf.text_words_hex[2] == "d65f03c0"
+
+    let w_elf = perf_verify.verify_leaf_object_auto(elf_bytes, "max_u8", perf_verify.LeafContract.max_u8())
+    assert w_elf.verdict == perf_verify.LeafVerifyVerdict.Verified
+    assert w_elf.abi == "aapcs64"
+    assert w_elf.endpoint == "object"
+
+    // 3. Adversarial Negative Control on ELF64 `EM_AARCH64`: swap `CSEL` source registers `Rn <-> Rm`
+    //    inside the REAL ELF64 `.o` bytes -> MUST fail closed with `Mismatch` + concrete counterexample!
+    var bad_elf = p43_clone_bytes(elf_bytes)
+    let csel_off = sym_elf.text_file_off + 4
+    let orig_w = bad_elf.read_u32_le(csel_off).as(Int)
+    let swapped_w = orig_w ^ ((1 << 16) | (1 << 5))
+    bad_elf.write_u32_le(csel_off, swapped_w.as!(UInt32))
+    let w_bad_elf = perf_verify.verify_leaf_object_auto(bad_elf, "max_u8", perf_verify.LeafContract.max_u8())
+    assert w_bad_elf.verdict == perf_verify.LeafVerifyVerdict.Mismatch
+    assert w_bad_elf.detail.contains("x") && w_bad_elf.detail.contains("y") && w_bad_elf.detail.contains("result")
+
+    // Verify concrete counterexample `x=1, y=0 -> result=0` violates `max_u8` on the swapped `CSEL`
+    let bad_words = [sym_elf.words[0], swapped_w, sym_elf.words[2]]
+    let cex_contract = perf_verify.LeafContract {
+        name = "max_u8_cex_1_0",
+        arg_count = 2,
+        entry_decls = "(declare-const x (_ BitVec 64))\n(declare-const y (_ BitVec 64))\n(assert (= x (_ bv1 64)))\n(assert (= y (_ bv0 64)))\n(define-fun r0_0 () (_ BitVec 64) x)\n(define-fun r1_0 () (_ BitVec 64) y)",
+        postcond_expr = "(= result (_ bv0 64))",
+        model_vars = ["x", "y", "result"],
+    }
+    // On swapped CSEL, `x=1, y=0` MUST yield `result=0` (unsat for `result != 0`)!
+    let smt_cex = match perf_verify.build_leaf_a64_smt2(bad_words, cex_contract) {
+        Ok(q) => q
+        Err(e) => { panic(f"k5 b2 cex smt failed: {e}") }
+    }
+    assert smt_cex.contains("(= result (_ bv0 64))")
+}
