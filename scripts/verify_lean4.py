@@ -128,6 +128,13 @@ STANDALONE_LEAN_MODULES = [
             "multi_block_loop_rotation_equiv",
             "cold_block_sink_preserves_hot_fallthrough",
             "cabi_gc_preserves_decls",
+            "k7_ir_remap_fail_closed_no_stale_alias",
+            "k7_range_fusion_const_edge_sound",
+            "k7_phi_const_edge_copy_sound",
+            "k7_recurrence_callee_saved_zero_copy",
+            "k7_inner_loop_cold_detour_tier_order",
+            "k7_r1_unsigned_conj_span_sound",
+            "k7_r1_range_b2_pure_preserves_traps",
         ],
     ),
     (

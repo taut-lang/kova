@@ -21,7 +21,32 @@ pure fn cold_dom_is_anc(tin List[Int32], tout List[Int32], u Int, v Int) Bool {
     tu >= 0 && tv >= 0 && tu <= tv && (tout[v].as(Int)) <= (tout[u].as(Int))
 }
 
-pure fn classify_cold_regions_post_ra(
+// Track K7 Pass 1: True iff block `b` contains >=1 direct void side-effect-only call
+// (`mir_call_ret_count(src1) == 0`, `<= 3` args, 0 indirect/value-producing calls) — the general
+// structural shape of runtime slow-path detours (GC safepoint, preemption poll, stack check,
+// write barrier) inside hot inner loops! Uses `src1` ret-count because post-RA `M_CALL` sets `dst = -1`.
+pub pure fn cold_blk_only_void_direct_calls(mf mir.MirFunc, b Int) Bool {
+    let st = mf.blocks[b].inst_start.as(Int)
+    let ic = mf.blocks[b].inst_count.as(Int)
+    var seen_void_call = false
+    var k = 0
+    while k < ic {
+        let ins = mf.insts[st + k]
+        let op = ins.op.as(Int)
+        if op == target.M_CALL {
+            if mir.mir_call_ret_count(ins.src1.as(Int)) != 0 || (ins.src0.as(Int)) > 3 {
+                return false
+            }
+            seen_void_call = true
+        } else if op == target.M_CALL_INDIRECT || op == target.M_INVOKE {
+            return false
+        }
+        k += 1
+    }
+    seen_void_call
+}
+
+pub pure fn classify_cold_regions_post_ra(
     mf mir.MirFunc,
     is_trap_only List[Bool],
     has_call List[Bool],
@@ -201,8 +226,18 @@ pure fn classify_cold_regions_post_ra(
         }
     }
 
-    // 3. Detect natural loop headers & back-edge reachability (backward BFS from back-edge latches).
+    // 3. Detect natural loop headers, strict O(V + E) exact natural loop membership `in_loop[b]`,
+    //    and back-edge reachability `can_reach_be[b]` (for cold loop-exit classification).
+    //    Group back-edge latches by header `h` via a flat linked list, then process headers in
+    //    dominator preorder (`dom_pre`, outermost first): if `in_loop[h]` is already true, every
+    //    block in `h`'s inner loop is already inside the enclosing outer loop and skipped in O(1).
+    //    Each block enters `in_loop` at most once -> strictly `<= |E|` total predecessor inspections!
     var is_loop_hdr = List.filled(nb, false)
+    var hdr_be_head = List.filled(nb, -1i32)
+    var be_latch List[Int32] = []
+    var be_next List[Int32] = []
+    var in_loop = List.filled(nb, false)
+    var l_bfs List[Int32] = []
     var can_reach_be = List.filled(nb, false)
     var bfs List[Int32] = []
     var has_back_edge = false
@@ -216,6 +251,10 @@ pure fn classify_cold_regions_post_ra(
                 if cold_dom_is_anc(tin, tout, t, b) {
                     has_back_edge = true
                     is_loop_hdr[t] = true
+                    let e_id = len(be_latch)
+                    be_latch.push(b.as!(Int32))
+                    be_next.push(hdr_be_head[t])
+                    hdr_be_head[t] = e_id.as!(Int32)
                     if !can_reach_be[b] {
                         can_reach_be[b] = true
                         bfs.push(b.as!(Int32))
@@ -229,6 +268,42 @@ pure fn classify_cold_regions_post_ra(
             }
         }
         b += 1
+    }
+    if has_back_edge {
+        var hdi = 0
+        while hdi < len(dom_pre) {
+            let h = dom_pre[hdi].as(Int)
+            let eh0 = hdr_be_head[h].as(Int)
+            if eh0 >= 0 && !in_loop[h] {
+                in_loop[h] = true
+                l_bfs.clear()
+                var ei = eh0
+                while ei >= 0 {
+                    let u = be_latch[ei].as(Int)
+                    if !in_loop[u] {
+                        in_loop[u] = true
+                        l_bfs.push(u.as!(Int32))
+                    }
+                    ei = be_next[ei].as(Int)
+                }
+                var lqi = 0
+                while lqi < len(l_bfs) {
+                    let cur_l = l_bfs[lqi].as(Int)
+                    lqi += 1
+                    var lpi = p_off[cur_l].as(Int)
+                    let lpe = p_off[cur_l + 1].as(Int)
+                    while lpi < lpe {
+                        let pr_l = preds[lpi].as(Int)
+                        if !in_loop[pr_l] && cold_dom_is_anc(tin, tout, h, pr_l) {
+                            in_loop[pr_l] = true
+                            l_bfs.push(pr_l.as!(Int32))
+                        }
+                        lpi += 1
+                    }
+                }
+            }
+            hdi += 1
+        }
     }
     var qi = 0
     while qi < len(bfs) {
@@ -342,8 +417,25 @@ pure fn classify_cold_regions_post_ra(
             let explicit_cold = mf.is_block_cold(b) && !mf.is_block_cold(sib) && !dom_has_loop[b]
             let call_cold = !dom_has_pure_loop[b] && cb > 0 && call_dense && sib_cleaner
                 && (msw == 0 || (cb * 8 >= hb && msw <= 32))
+            // Track K7 Pass 1: Sink single-block cold/void-call bypass triangles inside ANY hot loop
+            // (including innermost nested loops whose hot body `sib` contains calls or inner loops!),
+            // keeping the hot inner loop completely fall-through (`cbnz cold_out_of_line`).
+            let s0_b = s_off[b].as(Int)
+            let s1_b = s_off[b + 1].as(Int)
+            let is_single_bypass = (s1_b - s0_b) == 1 && (succs[s0_b].as(Int)) == sib
+            let inner_loop_call_detour = in_loop[b]
+                && in_loop[sib]
+                && !is_loop_hdr[b]
+                && !dom_has_loop[b]
+                && (dom_size[b].as(Int)) == 1
+                && has_call[b]
+                && (mf.blocks[b].inst_count.as(Int)) <= 6
+                && is_single_bypass
+                && !mf.is_block_cold(sib)
+                && (mf.is_block_cold(b) || cold_blk_only_void_direct_calls(mf, b))
             var detour_cold = false
-            if !call_cold && !explicit_cold && !is_cold_exit[b] && !dom_has_loop[b] && dom_has_ce_edge[b] && msw == 0
+            if !call_cold && !explicit_cold && !inner_loop_call_detour && !is_cold_exit[b] && !dom_has_loop[b]
+                && dom_has_ce_edge[b] && msw == 0
                 && (!has_back_edge || can_reach_be[sib])
                 && (dom_size[b].as(Int)) <= 64
             {
@@ -371,7 +463,7 @@ pure fn classify_cold_regions_post_ra(
                 }
                 detour_cold = all_rejoin_sib
             }
-            if call_cold || explicit_cold || detour_cold {
+            if call_cold || explicit_cold || detour_cold || inner_loop_call_detour {
                 let lo_t = tin[b].as(Int)
                 let hi_t = tout[b].as(Int)
                 var ti = lo_t

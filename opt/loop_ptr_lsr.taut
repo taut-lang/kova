@@ -52,9 +52,39 @@ pure fn lsr_k6_find_edge_args(f ir.KirFunc, src_bb Int, dst_bb Int, want_pc Int)
     (false, -1)
 }
 
-// Match `shl(pvid, k)` (`k in 3..=8`, `n_loop_blks >= 2`) OR non-ovf `mul(pvid, S)` (`lsr_ptr_stride_valid(S)`).
+// Track K7: True iff any block inside natural loop `lp` executes a call (`OP_CALL*`/`OP_INVOKE*`).
+pure fn lsr_k7_loop_has_call(f ir.KirFunc, lp NaturalLoop) Bool {
+    let nb = len(f.blocks)
+    var b = 0
+    while b < nb {
+        if lp.blocks[b] {
+            let blk = f.blocks[b]
+            let st = blk.inst_start.as(Int)
+            let ic = blk.inst_count.as(Int)
+            var k = blk.param_count.as(Int)
+            while k < ic {
+                let op = (f.insts[st + k].op_flags.as(Int)) & 65535
+                if op.match(ir.OP_CALL | ir.OP_CALL_INDIRECT | ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT) {
+                    return true
+                }
+                k += 1
+            }
+        }
+        b += 1
+    }
+    false
+}
+
+// Match `shl(pvid, k)` (`k in 3..=8` when `n_loop_blks >= 2 || loop_has_call`, else `k in 4..=8`)
+// OR non-ovf `mul(pvid, S)` (`lsr_ptr_stride_valid(S)`).
 // Returns `(ok, stride_bytes, is_mul)`.
-pure fn lsr_k6_match_affine_off(f ir.KirFunc, off_v Int, pvid Int, n_loop_blks Int) (Bool, Int, Bool) {
+pure fn lsr_k6_match_affine_off(
+    f ir.KirFunc,
+    off_v Int,
+    pvid Int,
+    n_loop_blks Int,
+    loop_has_call Bool
+) (Bool, Int, Bool) {
     let ins = f.insts[off_v]
     let op = (ins.op_flags.as(Int)) & 65535
     let fl = ((ins.op_flags.as(Int)) >> 16) & 65535
@@ -66,7 +96,7 @@ pure fn lsr_k6_match_affine_off(f ir.KirFunc, off_v Int, pvid Int, n_loop_blks I
     let a1 = ins.arg1.as(Int)
     if op == ir.OP_SHL && a0 == pvid {
         let (ok_k, kval) = ir_const_i64(f, a1)
-        if ok_k && ((n_loop_blks >= 2 && kval >= 3 && kval <= 8) || (kval >= 4 && kval <= 8)) {
+        if ok_k && (((n_loop_blks >= 2 || loop_has_call) && kval >= 3 && kval <= 8) || (kval >= 4 && kval <= 8)) {
             return (true, 1 << kval, false)
         }
     } else if op == ir.OP_MUL {
@@ -90,7 +120,7 @@ pure fn lsr_k6_match_affine_off(f ir.KirFunc, off_v Int, pvid Int, n_loop_blks I
 pure fn lsr_one_multiblock_or_struct_ptr(f ir.KirFunc, max_loop_params Int) (Bool, ir.KirFunc) {
     let nb = len(f.blocks)
     let ni = len(f.insts)
-    if nb < 2 || ni <= 0 {
+    if nb < 2 || ni <= 0 || !ir_is_forward_ssa(f) {
         return (false, f)
     }
     let li = analyze_loops(f)
@@ -109,8 +139,42 @@ pure fn lsr_one_multiblock_or_struct_ptr(f ir.KirFunc, max_loop_params Int) (Boo
     var pick_init_v = -1
     var pick_stride = 0
 
-    var lpi = 0
-    while lpi < len(li.loops) && pick_off < 0 {
+    // Track K7: Order loops innermost-first (descending enclosing loop depth) so hot inner loops of
+    // nested loops ALWAYS receive pointer-IV strength reduction before outer loops!
+    let nl = len(li.loops)
+    var lp_depth = List.filled(nl, 0i32)
+    var lp_order List[Int32] = []
+    var di = 0
+    while di < nl {
+        let hdr_d = li.loops[di].header.as_int()
+        var dep = 0
+        var dj = 0
+        while dj < nl {
+            if li.loops[dj].contains(hdr_d) {
+                dep += 1
+            }
+            dj += 1
+        }
+        lp_depth[di] = dep.as!(Int32)
+        lp_order.push(di.as!(Int32))
+        di += 1
+    }
+    var si = 1
+    while si < nl {
+        let cur_l = lp_order[si]
+        let cur_d = lp_depth[cur_l.as(Int)].as(Int)
+        var sj = si - 1
+        while sj >= 0 && (lp_depth[lp_order[sj].as(Int)].as(Int)) < cur_d {
+            lp_order[sj + 1] = lp_order[sj]
+            sj -= 1
+        }
+        lp_order[sj + 1] = cur_l
+        si += 1
+    }
+
+    var oi = 0
+    while oi < nl && pick_off < 0 {
+        let lpi = lp_order[oi].as(Int)
         let lp = li.loops[lpi]
         let hdr = lp.header.as_int()
         let pre = lp.preheader.as_int()
@@ -129,8 +193,24 @@ pure fn lsr_one_multiblock_or_struct_ptr(f ir.KirFunc, max_loop_params Int) (Boo
                         if lp.blocks[lb] { n_lblks += 1 }
                         lb += 1
                     }
+                    let has_call_lp = lsr_k7_loop_has_call(f, lp)
                     // Candidate use blocks that execute strictly once per loop iteration:
-                    // `latch` (preferred — puts ptr increment right next to loads/stores) and `hdr`.
+                    // `latch` (preferred — puts ptr increment right next to loads/stores), `hdr`,
+                    // and any intermediate loop block dominating `latch` (`hdr <= ubb <= latch`)!
+                    var cand_ubbs List[Int32] = [latch.as!(Int32)]
+                    if hdr != latch {
+                        cand_ubbs.push(hdr.as!(Int32))
+                    }
+                    var ub_scan = hdr + 1
+                    while ub_scan < latch {
+                        if lp.blocks[ub_scan]
+                            && (li.inner_loop[ub_scan].as(Int)) == lpi
+                            && ir.dominates(li.idom, ir.BlockId.from_int(ub_scan), ir.BlockId.from_int(latch))
+                        {
+                            cand_ubbs.push(ub_scan.as!(Int32))
+                        }
+                        ub_scan += 1
+                    }
                     var pi = 0
                     while pi < hpc && pick_off < 0 {
                         let pvid = hst + pi
@@ -163,10 +243,9 @@ pure fn lsr_one_multiblock_or_struct_ptr(f ir.KirFunc, max_loop_params Int) (Boo
                             }
                             if is_inc1 {
                                 var pass_u = 0
-                                while pass_u < 2 && pick_off < 0 {
-                                    let ubb = if pass_u == 0 { latch } else { hdr }
-                                    if (pass_u == 0 || ubb != latch)
-                                        && (li.inner_loop[ubb].as(Int)) == lpi
+                                while pass_u < len(cand_ubbs) && pick_off < 0 {
+                                    let ubb = cand_ubbs[pass_u].as(Int)
+                                    if (li.inner_loop[ubb].as(Int)) == lpi
                                         && ir.dominates(li.idom, ir.BlockId.from_int(ubb), ir.BlockId.from_int(latch))
                                     {
                                         let ublk = f.blocks[ubb]
@@ -176,7 +255,9 @@ pure fn lsr_one_multiblock_or_struct_ptr(f ir.KirFunc, max_loop_params Int) (Boo
                                         var k = upc
                                         while k < uic - 1 && pick_off < 0 {
                                             let ov = ust + k
-                                            let (ok_m, stride, _) = lsr_k6_match_affine_off(f, ov, pvid, n_lblks)
+                                            let (ok_m, stride, _) = lsr_k6_match_affine_off(
+                                                f, ov, pvid, n_lblks, has_call_lp
+                                            )
                                             if ok_m {
                                                 // Verify EVERY use of `ov` in the function is `ptr_add(base_j, ov)`
                                                 // inside `ubb` with equivalent invariant base dominating `pre`.
@@ -247,7 +328,7 @@ pure fn lsr_one_multiblock_or_struct_ptr(f ir.KirFunc, max_loop_params Int) (Boo
                 }
             }
         }
-        lpi += 1
+        oi += 1
     }
 
     if pick_off < 0 {

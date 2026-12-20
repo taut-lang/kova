@@ -874,6 +874,243 @@ entry(i64 %x):
 }
 """,
     ),
+    (
+        "tv_46_k7_p0_short_circuit_range_const_edge",
+        "sc_range_const",
+        "-O2",
+        """module "tv_k7_p0_sc"
+fn @sc_range_const(i32, i32) -> (i32) cc(c) {
+bb0(i32 %x, i32 %y):
+    %c10 = const.i32 10
+    %g1 = icmp.uge.i1 %y, %c10
+    br %g1, bb1(), bb2()
+bb1():
+    %c20 = const.i32 20
+    %l1 = icmp.ule.i1 %y, %c20
+    br %l1, bb_early(), bb2()
+bb_early():
+    %r0 = const.i32 99
+    ret %r0
+bb2():
+    %c30 = const.i32 30
+    %g2 = icmp.uge.i1 %y, %c30
+    br %g2, bb3(), bb4()
+bb3():
+    %c40 = const.i32 40
+    %l2 = icmp.ule.i1 %y, %c40
+    br %l2, bb_early(), bb4()
+bb4():
+    %c50 = const.i32 50
+    %g3 = icmp.uge.i1 %y, %c50
+    br %g3, bb5(), bb6()
+bb5():
+    %c60 = const.i32 60
+    %l3 = icmp.ule.i1 %y, %c60
+    br %l3, bb_early(), bb6()
+bb6():
+    %c70 = const.i32 70
+    %g4 = icmp.uge.i1 %y, %c70
+    br %g4, bb7a(), bb8()
+bb7a():
+    %c75 = const.i32 75
+    %l4 = icmp.ule.i1 %y, %c75
+    br %l4, bb_early(), bb8()
+bb8():
+    %c77 = const.i32 77
+    %is77 = icmp.eq.i1 %y, %c77
+    br %is77, bb_early(), bb9()
+bb9():
+    %c80 = const.i32 80
+    %a1 = icmp.uge.i1 %x, %c80
+    br %a1, bb10(), bb12()
+bb10():
+    %c90 = const.i32 90
+    %a2 = icmp.ule.i1 %x, %c90
+    %pad = const.i32 0
+    %one1 = const.i1 1
+    br %a2, bb13(%one1), bb12()
+bb12():
+    %c172 = const.i32 172
+    %e1 = icmp.eq.i1 %x, %c172
+    jmp bb13(%e1)
+bb13(i1 %res):
+    %z = zext.i32 %res
+    ret %z
+}
+""",
+    ),
+    (
+        "tv_47_k7_p0_dual_range_const_edge",
+        "dual_range_const",
+        "-O2",
+        """module "tv_k7_p0_dual"
+fn @dual_range_const(i32) -> (i32) cc(c) {
+bb0(i32 %x):
+    %c65 = const.i32 65
+    %d1 = sub.wrap.i32 %x, %c65
+    %c25 = const.i32 25
+    %r1 = icmp.ule.i1 %d1, %c25
+    %t1 = const.i32 1
+    br %r1, bb_m(%t1), bb1()
+bb1():
+    %c97 = const.i32 97
+    %d2 = sub.wrap.i32 %x, %c97
+    %c25b = const.i32 25
+    %r2 = icmp.ule.i1 %d2, %c25b
+    %f0 = const.i32 0
+    br %r2, bb_m(%t1), bb_m(%f0)
+bb_m(i32 %res):
+    ret %res
+}
+""",
+    ),
+    (
+        "tv_48_k7_5ret_diamond_csel",
+        "diamond_5val",
+        "-O2",
+        """module "tv_k7_5val"
+fn @diamond_5val(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %y):
+    %xf = freeze.i64 %x
+    %z0 = const.i64 0
+    %neg = icmp.slt.i1 %xf, %z0
+    br %neg, bb_err(), bb_ok()
+bb_err():
+    %e0 = const.i64 0
+    %e1 = const.i64 0
+    %e2 = const.i64 0
+    %k11 = const.i64 11
+    %etab = add.wrap.i64 %y, %k11
+    %k19 = const.i64 19
+    %eval = xor.i64 %y, %k19
+    jmp bb_m(%e0, %e1, %e2, %etab, %eval)
+bb_ok():
+    %k1 = const.i64 1
+    %a0 = add.wrap.i64 %xf, %k1
+    %k3 = const.i64 3
+    %a1 = sub.wrap.i64 %xf, %k3
+    %k7 = const.i64 7
+    %a2 = xor.i64 %xf, %k7
+    %n0 = const.i64 0
+    %n1 = const.i64 0
+    jmp bb_m(%a0, %a1, %a2, %n0, %n1)
+bb_m(i64 %r0, i64 %r1, i64 %r2, i64 %r3, i64 %r4):
+    %s0 = xor.i64 %r0, %r1
+    %s1 = xor.i64 %r2, %r3
+    %s2 = add.wrap.i64 %s0, %s1
+    %out = add.wrap.i64 %s2, %r4
+    ret %out
+}
+""",
+    ),
+    (
+        "tv_49_k7_r1_nonforward_ssa_5val_diamond",
+        "def_after_host",
+        "-O2",
+        """module "tv_k7_r1_nonfwd_diamond"
+fn @def_after_host(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %y):
+    %xf = freeze.i64 %x
+    jmp def()
+host():
+    %z0 = const.i64 0
+    %neg = icmp.slt.i1 %xf, %z0
+    br %neg, bb_t(), bb_f()
+def():
+    %d = add.wrap.i64 %y, %xf
+    jmp host()
+bb_t():
+    %v = xor.i64 %d, %y
+    %e0 = const.i64 0
+    %e1 = const.i64 0
+    %e2 = const.i64 0
+    %e3 = const.i64 0
+    jmp merge(%v, %e0, %e1, %e2, %e3)
+bb_f():
+    %k1 = const.i64 1
+    %a0 = add.wrap.i64 %d, %k1
+    %a1 = sub.wrap.i64 %d, %k1
+    %n0 = const.i64 0
+    %n1 = const.i64 0
+    %n2 = const.i64 0
+    jmp merge(%a0, %a1, %n0, %n1, %n2)
+merge(i64 %r0, i64 %r1, i64 %r2, i64 %r3, i64 %r4):
+    %s0 = add.wrap.i64 %r0, %r1
+    %s1 = add.wrap.i64 %r2, %r3
+    %s2 = add.wrap.i64 %s0, %s1
+    %out = add.wrap.i64 %s2, %r4
+    ret %out
+}
+""",
+    ),
+    (
+        "tv_50_k7_r1_nonforward_ssa_jump_thread",
+        "edge",
+        "-O2",
+        """module "tv_k7_r1_nonfwd_edge"
+fn @edge(i1, i64) -> (i64) cc(c) {
+entry(i1 %c, i64 %x):
+    jmp def()
+host():
+    br %c, pass(), out(%x)
+def():
+    %d = add.wrap.i64 %x, %x
+    jmp host()
+pass():
+    jmp out(%d)
+out(i64 %ans):
+    ret %ans
+}
+""",
+    ),
+    (
+        "tv_51_k7_r1_unsigned_range_neg1_to_10",
+        "bounded",
+        "-O2",
+        """module "tv_k7_r1_u64_neg1"
+fn @bounded(i64) -> (i32) cc(c) {
+entry(i64 %x):
+    %lo = const.i64 -1
+    %c1 = icmp.uge.i1 %x, %lo
+    br %c1, second(), fail()
+second():
+    %hi = const.i64 10
+    %c2 = icmp.ule.i1 %x, %hi
+    %t = const.i32 1
+    br %c2, merge(%t), fail()
+fail():
+    %z = const.i32 0
+    jmp merge(%z)
+merge(i32 %res):
+    ret %res
+}
+""",
+    ),
+    (
+        "tv_52_k7_r1_range_b2_trapping_ovf_preserve",
+        "bounded_ovf",
+        "-O2",
+        """module "tv_k7_r1_ovf_b2"
+fn @bounded_ovf(i64) -> (i32) cc(c) {
+entry(i64 %x):
+    %lo = const.i64 0
+    %c1 = icmp.sge.i1 %x, %lo
+    br %c1, second(), fail()
+second():
+    %one = const.i64 1
+    %unused = add.ovf.i64 %x, %one
+    %hi = const.i64 10
+    %c2 = icmp.sle.i1 %x, %hi
+    %t = const.i32 1
+    br %c2, merge(%t), fail()
+fail():
+    %z = const.i32 0
+    jmp merge(%z)
+merge(i32 %res):
+    ret %res
+}
+""",
+    ),
 ]
 
 # Pass-specific structural assertions proving the targeted Wave 20/21 transformation actually fired
@@ -888,6 +1125,10 @@ LIVE_TV_IR_CHECKS = {
     "tv_43_wave21_p06_ptr_add_wrap_preserve": (["icmp.eq.i1"], []),
     "tv_44_wave21_def155_rotr32_fusion": (["intrin.rotr.i32"], ["lshr.i32", "shl.i32"]),
     "tv_45_wave21_def155_rotr64_fusion": (["intrin.rotr.i64"], ["lshr.i64", "shl.i64"]),
+    "tv_46_k7_p0_short_circuit_range_const_edge": (["sub.wrap.i32", "icmp.ule.i1", "const.i1 1"], []),
+    "tv_47_k7_p0_dual_range_const_edge": (["or.i32", "sub.wrap.i32", "icmp.ule.i1"], []),
+    "tv_48_k7_5ret_diamond_csel": (["select.i64"], ["br %"]),
+    "tv_52_k7_r1_range_b2_trapping_ovf_preserve": (["add.ovf.i64"], []),
 }
 
 PAIR_TV_CASES = [

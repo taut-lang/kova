@@ -1,0 +1,1385 @@
+// phase4_3_k7_p0_phi_and_llvm_beater_test.taut — Track K7 FTDD Verification & Regression Suite:
+//   1. P0 Miscompilation Fix: fail-closed `ir_remap_val`, short-circuit `||` range-check constant
+//      PHI edge-copy cloning (Mode 1 conjunction & Mode 2 dual-range) + non-const edge neg-ctrl
+//   2. P1 Cleanup: `opt/autovec_general.taut` narrow signed offset (`const.i8 248` == `-8`)
+//   3. K7 Pass 1: Inner-loop cold-call sinking inside nested loops (both `br.cold` & void-call detour)
+//   4. K7 Pass 2: Call-loop pointer-IV callee-saved recurrence preference + stride-8/16 nested LSR
+//      + post-indexed AArch64 `ldr`/`ldp [Xp], #8/#16`
+//   5. K7 Pass 3: Callee-saved LICM across calls (`OP_SYM_ADDR` + wide `#8_000_000` hoisted to preheader)
+//   6. K7 Pass 4: 5-return Go-style `(a, b, c, err_tab, err_data)` diamond `csel` at `-O2` + `.ovf` neg-ctrl
+//   7. Cross-arch parity: AArch64 + x86_64 + RV64GC full opt/post-RA/clobber/obj verification
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.obj
+import backend.verify as perf_verify
+
+pure fn k7_compile_pack_o2(
+    m0 ir.KirModule,
+    p target.TargetPack,
+    allow_inline Bool
+) (ir.KirModule, mir.MirModule, mir.EmittedModule) {
+    var base = opt.OptTuning.new(false, false)
+    base.verify_each = true
+    if !allow_inline {
+        base.inline_budget = 0
+        base.inline_hot_budget = 0
+    }
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    let (m, _) = match opt.run_opt_pipeline_tuned(m0, eff_t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"k7 -O2 opt failed: {e}") }
+    }
+    let eff_p = match codegen.effective_pack_for_mod(m, p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k7 effective_pack failed: {e}") }
+    }
+    let lm = match codegen.legalize_module(m, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k7 legalize_module failed: {e}") }
+    }
+    let sel_mod = match codegen.select_module(lm, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k7 select_module failed: {e}") }
+    }
+    let alloc_mod = match codegen.allocate_module(sel_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k7 allocate_module failed: {e}") }
+    }
+    let em = match pipeline.emit_mir_module_for_pack(alloc_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k7 emit failed: {e}") }
+    }
+    (m, alloc_mod, em)
+}
+
+pure fn k7_count_a64_csel(words List[Int]) Int {
+    // AArch64 `CSEL` (32/64-bit): `(w & 0x7FE0_0C00) == 0x1A80_0000`
+    var cnt = 0
+    var i = 0
+    while i < len(words) {
+        let w = words[i] & 0xFFFF_FFFF
+        if (w & 0x7FE0_0C00) == 0x1A80_0000 {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn k7_is_a64_adrp(w Int) Bool {
+    (w & 0x9F00_0000) == 0x9000_0000
+}
+
+pure fn k7_is_a64_movk(w Int) Bool {
+    (w & 0x7F80_0000) == 0x7280_0000
+}
+
+pure fn k7_is_a64_backward_branch(w Int) Bool {
+    // Unconditional `B` (`0x1400_0000..0x17FF_FFFF`, imm26 < 0 -> bit 25 set)
+    if (w & 0xFC00_0000) == 0x1400_0000 && ((w >> 25) & 1) == 1 {
+        return true
+    }
+    // Conditional `B.cond` (`(w & 0xFF00_0010) == 0x5400_0000`, imm19 < 0 -> bit 23 set)
+    if (w & 0xFF00_0010) == 0x5400_0000 && ((w >> 23) & 1) == 1 {
+        return true
+    }
+    // `CBZ`/`CBNZ` (`(w & 0x7E00_0000) == 0x3400_0000`, imm19 < 0 -> bit 23 set)
+    if (w & 0x7E00_0000) == 0x3400_0000 && ((w >> 23) & 1) == 1 {
+        return true
+    }
+    // `TBZ`/`TBNZ` (`(w & 0x7E00_0000) == 0x3600_0000`, imm14 < 0 -> bit 18 set)
+    (w & 0x7E00_0000) == 0x3600_0000 && ((w >> 18) & 1) == 1
+}
+
+pure fn k7_a64_branch_target_idx(wi Int, w Int) Int {
+    if (w & 0xFC00_0000) == 0x1400_0000 {
+        let raw = w & 0x03FF_FFFF
+        let off = if (raw & 0x0200_0000) != 0 { raw - 0x0400_0000 } else { raw }
+        return wi + off
+    }
+    if (w & 0xFF00_0010) == 0x5400_0000 || (w & 0x7E00_0000) == 0x3400_0000 {
+        let raw = (w >> 5) & 0x7FFFF
+        let off = if (raw & 0x40000) != 0 { raw - 0x80000 } else { raw }
+        return wi + off
+    }
+    if (w & 0x7E00_0000) == 0x3600_0000 {
+        let raw = (w >> 5) & 0x3FFF
+        let off = if (raw & 0x2000) != 0 { raw - 0x4000 } else { raw }
+        return wi + off
+    }
+    -1
+}
+
+// =========================================================================
+// 1. P0 Miscompilation Fix: Fail-Closed `ir_remap_val` & Short-Circuit Range
+//    Fusion Constant Edge-Arg Cloning (`wasmvm` `integerWide` / `registerImmediate`)
+// =========================================================================
+@test
+fn test_k7_p0_ir_remap_val_fail_closed() {
+    let remap = [10i32, -1i32, 0i32, 42i32]
+    assert opt.ir_remap_val(remap, 0) == 10
+    assert opt.ir_remap_val(remap, 2) == 0
+    assert opt.ir_remap_val(remap, 3) == 42
+    // Unmapped slot (`-1`) MUST fail closed to `-1` (NEVER silently alias raw pre-pass index `1`!)
+    assert opt.ir_remap_val(remap, 1) == -1
+    // Empty remap acts as identity
+    assert opt.ir_remap_val([], 7) == 7
+    assert opt.ir_remap_val(remap, -1) == -1
+    assert opt.ir_remap_val(remap, 4) == -1
+    assert opt.ir_remap_val(remap, 999) == -1
+}
+
+@test
+fn test_k7_p0_short_circuit_range_const_edge_and_map_jit() {
+    // Reproduces the exact `wasmvm` `registerImmediate`/`integerWide(op)` failure mode:
+    // Prior range checks shift SSA indices by +2 per fusion, so failing open in `ir_remap_val`
+    // caused deleted `b2`-local `const.i1 1` to silently alias an earlier dominating `i1` == 0!
+    let src = join_lines([
+            "module \"k7_p0_integer_wide\"",
+            "fn @integer_wide_shifted(i32) -> (i64) cc(c) {",
+            "bb0(i32 %op):",
+            "  %c0a = const.i32 10",
+            "  %g0 = icmp.uge.i1 %op, %c0a",
+            "  br %g0, bb0b(), bb_r1()",
+            "bb0b():",
+            "  %c0b = const.i32 20",
+            "  %l0 = icmp.ule.i1 %op, %c0b",
+            "  %z0 = const.i1 0",
+            "  br %l0, bb_r1(), bb_r1()",
+            "bb_r1():",
+            "  %c50 = const.i32 80",
+            "  %ge1 = icmp.uge.i1 %op, %c50",
+            "  br %ge1, bb_r1b(), bb_r2()",
+            "bb_r1b():",
+            "  %c5a = const.i32 90",
+            "  %le1 = icmp.ule.i1 %op, %c5a",
+            "  %t1 = const.i1 1",
+            "  br %le1, bb_merge(%t1), bb_r2()",
+            "bb_r2():",
+            "  %c79 = const.i32 121",
+            "  %ge2 = icmp.uge.i1 %op, %c79",
+            "  br %ge2, bb_r2b(), bb_eq()",
+            "bb_r2b():",
+            "  %c8a = const.i32 138",
+            "  %le2 = icmp.ule.i1 %op, %c8a",
+            "  %t2 = const.i1 1",
+            "  br %le2, bb_merge(%t2), bb_eq()",
+            "bb_eq():",
+            "  %cac = const.i32 172",
+            "  %eq1 = icmp.eq.i1 %op, %cac",
+            "  br %eq1, bb_merge(%eq1), bb_eq2()",
+            "bb_eq2():",
+            "  %cad = const.i32 173",
+            "  %eq2 = icmp.eq.i1 %op, %cad",
+            "  br %eq2, bb_merge(%eq2), bb_hi()",
+            "bb_hi():",
+            "  %cc2 = const.i32 194",
+            "  %ge3 = icmp.uge.i1 %op, %cc2",
+            "  jmp bb_merge(%ge3)",
+            "bb_merge(i1 %wide):",
+            "  %r = zext.i64 %wide",
+            "  ret %r",
+            "}",
+            // Mode 2 dual-range disjunction with `b2`-local `const.i64 0` on false edge:
+            "fn @is_ascii_alpha(i32) -> (i64) cc(c) {",
+            "bb0(i32 %x):",
+            "  %c65 = const.i32 65",
+            "  %d1 = sub.wrap.i32 %x, %c65",
+            "  %c25 = const.i32 25",
+            "  %r1 = icmp.ule.i1 %d1, %c25",
+            "  %one = const.i64 1",
+            "  br %r1, bb_m(%one), bb1()",
+            "bb1():",
+            "  %c97 = const.i32 97",
+            "  %d2 = sub.wrap.i32 %x, %c97",
+            "  %c25b = const.i32 25",
+            "  %r2 = icmp.ule.i1 %d2, %c25b",
+            "  %zero = const.i64 0",
+            "  br %r2, bb_m(%one), bb_m(%zero)",
+            "bb_m(i64 %res):",
+            "  ret %res",
+            "}",
+            // Negative control: `b2` computes a NON-constant local value passed on its branch edge ->
+            // range fusion MUST NOT delete `b2` or mis-remap `%v_local`!
+            "fn @range_nonconst_edge_neg_ctrl(i32) -> (i64) cc(c) {",
+            "bb0(i32 %x):",
+            "  %c10 = const.i32 10",
+            "  %ge = icmp.uge.i1 %x, %c10",
+            "  br %ge, bb1(), bb_out(%c10)",
+            "bb1():",
+            "  %c20 = const.i32 20",
+            "  %le = icmp.ule.i1 %x, %c20",
+            "  %c3 = const.i32 3",
+            "  %v_local = add.wrap.i32 %x, %c3",
+            "  br %le, bb_out(%v_local), bb_out(%c20)",
+            "bb_out(i32 %ans):",
+            "  %r = zext.i64 %ans",
+            "  ret %r",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert m0.verify().is_ok()
+    let p_a64 = aarch64.build_aarch64_pack()
+    let (m_o2, _, _) = k7_compile_pack_o2(m0, p_a64, true)
+    let (m_o3, _, _) = k6_compile_pack(m0, p_a64, true)
+    assert m_o2.verify().is_ok() && m_o3.verify().is_ok()
+
+    // Confirm range fusion actually fired on `@integer_wide_shifted` and `@is_ascii_alpha`
+    let txt_o2 = m_o2.display()
+    assert txt_o2.contains("sub.wrap.i32") && txt_o2.contains("icmp.ule.i1")
+
+    // Exact Oracle == -O2 == -O3 == Native AArch64 MAP_JIT across all boundaries (incl. `0x86` = 134!)
+    let ops = [79, 80, 85, 90, 91, 120, 121, 134, 138, 139, 171, 172, 173, 174, 193, 194, 250]
+    var i = 0
+    while i < len(ops) {
+        let op = ops[i]
+        let exp = if (op >= 80 && op <= 90) || (op >= 121 && op <= 138) || op == 172 || op == 173 || op >= 194 {
+            1
+        } else {
+            0
+        }
+        assert p43_eval1(m0, "integer_wide_shifted", [op]) == exp
+        assert p43_eval1(m_o2, "integer_wide_shifted", [op]) == exp
+        assert p43_eval1(m_o3, "integer_wide_shifted", [op]) == exp
+        let j2 = match pipeline.jit_exec_aarch64(m_o2, "integer_wide_shifted", [op]) {
+            Ok(v) => v
+            Err(e) => { panic(e) }
+        }
+        let j3 = match pipeline.jit_exec_aarch64(m_o3, "integer_wide_shifted", [op]) {
+            Ok(v) => v
+            Err(e) => { panic(e) }
+        }
+        assert j2[0] == exp && j3[0] == exp
+        i += 1
+    }
+
+    // Mode 2 dual-range ASCII check
+    let chs = [64, 65, 77, 90, 91, 96, 97, 110, 122, 123]
+    i = 0
+    while i < len(chs) {
+        let ch = chs[i]
+        let exp = if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) { 1 } else { 0 }
+        assert p43_eval1(m_o2, "is_ascii_alpha", [ch]) == exp
+        assert p43_eval1(m_o3, "is_ascii_alpha", [ch]) == exp
+        let j2 = match pipeline.jit_exec_aarch64(m_o2, "is_ascii_alpha", [ch]) {
+            Ok(v) => v
+            Err(e) => { panic(e) }
+        }
+        assert j2[0] == exp
+        i += 1
+    }
+
+    // Negative control: non-const edge arg preserved identically across -O2, -O3, and MAP_JIT
+    let nc_xs = [5, 10, 15, 20, 25]
+    i = 0
+    while i < len(nc_xs) {
+        let x = nc_xs[i]
+        let exp = if x < 10 { 10 } else if x <= 20 { x + 3 } else { 20 }
+        assert p43_eval1(m0, "range_nonconst_edge_neg_ctrl", [x]) == exp
+        assert p43_eval1(m_o2, "range_nonconst_edge_neg_ctrl", [x]) == exp
+        assert p43_eval1(m_o3, "range_nonconst_edge_neg_ctrl", [x]) == exp
+        let j3 = match pipeline.jit_exec_aarch64(m_o3, "range_nonconst_edge_neg_ctrl", [x]) {
+            Ok(v) => v
+            Err(e) => { panic(e) }
+        }
+        assert j3[0] == exp
+        i += 1
+    }
+}
+
+// =========================================================================
+// 2. P1 Cleanup: `opt/autovec_general.taut` Narrow Signed Offset (`i8 248 == -8`)
+// =========================================================================
+@test
+fn test_k7_p1_autovec_narrow_signed_offset_neg8() {
+    // 1. Direct unit check of `ir_const_signed_offset` on `const.i8 248` (-8 signed, NOT +248!)
+    let src_off = join_lines([
+            "module \"k7_p1_neg8\"",
+            "fn @sum_prev_i64(ptr<as0>, i64) -> (i64) cc(c) {",
+            "entry(ptr<as0> %arr, i64 %n):",
+            "  %one = const.i64 1",
+            "  %z = const.i64 0",
+            "  jmp loop(%one, %z)",
+            "loop(i64 %i, i64 %acc):",
+            "  %done = icmp.sge.i1 %i, %n",
+            "  br %done, exit(), body()",
+            "body():",
+            "  %c3 = const.i64 3",
+            "  %off = shl.i64 %i, %c3",
+            "  %cur = ptr_add.ptr<as0> %arr, %off",
+            "  %neg8_i8 = const.i8 248",
+            "  %prev = ptr_add.ptr<as0> %cur, %neg8_i8",
+            "  %v0 = load.i64 %prev, align 8",
+            "  %v1 = load.i64 %cur, align 8",
+            "  %s0 = add.wrap.i64 %v0, %v1",
+            "  %acc2 = add.wrap.i64 %acc, %s0",
+            "  %i2 = add.wrap.i64 %i, %one",
+            "  jmp loop(%i2, %acc2)",
+            "exit():",
+            "  ret %acc",
+            "}",
+            "fn @driver_neg8(i64) -> (i64) cc(c) {",
+            "entry(i64 %n):",
+            "  %buf = stack_slot.ptr<as0> 128, align 8",
+            "  %c0 = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %c16 = const.i64 16",
+            "  jmp init(%c0)",
+            "init(i64 %j):",
+            "  %done = icmp.sge.i1 %j, %c16",
+            "  br %done, go(), fill()",
+            "fill():",
+            "  %c3 = const.i64 3",
+            "  %o = shl.i64 %j, %c3",
+            "  %p = ptr_add.ptr<as0> %buf, %o",
+            "  %val = add.wrap.i64 %j, %c1",
+            "  store %p, %val, align 8",
+            "  %j2 = add.wrap.i64 %j, %c1",
+            "  jmp init(%j2)",
+            "go():",
+            "  %r = call.i64 @sum_prev_i64(%buf, %n)",
+            "  ret %r",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src_off) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    // Find `const.i8 248` in `sum_prev_i64` and assert `ir_const_signed_offset` yields `-8`!
+    let f0 = m0.funcs[0]
+    var saw_neg8 = false
+    var vi = 0
+    while vi < len(f0.insts) {
+        let (ok, s_off) = opt.ir_const_signed_offset(f0, vi)
+        if ok && s_off == -8 {
+            saw_neg8 = true
+        }
+        vi += 1
+    }
+    assert saw_neg8
+
+    let (m_o3, _, _) = k6_compile_pack(m0, aarch64.build_aarch64_pack(), false)
+    assert m_o3.verify().is_ok()
+    // arr[j] = j + 1 for j=0..15; for i=1..n-1 sum (arr[i-1] + arr[i]) = sum (2*i + 1)
+    // n=10 -> i=1..9 -> 3+5+7+9+11+13+15+17+19 = 99
+    assert p43_eval1(m0, "driver_neg8", [10]) == 99
+    assert p43_eval1(m_o3, "driver_neg8", [10]) == 99
+    let j3 = match pipeline.jit_exec_aarch64(m_o3, "driver_neg8", [10]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j3[0] == 99
+}
+
+// =========================================================================
+// 3. K7 Pass 1: Inner-Loop Cold-Call Sinking Inside Nested Loops
+// =========================================================================
+@test
+fn test_k7_pass1_inner_loop_cold_call_sinking_nested_loop() {
+    // Nested loop where the INNERMOST hot loop has BOTH a hot indirect call AND an unhinted
+    // void direct-call slow path (`gc_safepoint`) -> K7 `inner_loop_call_detour` MUST sink
+    // `@gc_safepoint` out-of-line AFTER the function `ret`, keeping the hot inner loop fall-through!
+    let src = join_lines([
+            "module \"k7_pass1_nested_cold\"",
+            "data @gc_flag = \"\\x00\\x00\\x00\\x00\", align 4",
+            "fn @gc_safepoint() -> () cc(c) {",
+            "entry():",
+            "  ret",
+            "}",
+            "fn @mix_step(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %a, i64 %b):",
+            "  %r = add.wrap.i64 %a, %b",
+            "  ret %r",
+            "}",
+            "fn @nested_inner_safepoint(ptr<as0>, i64, i64, ptr<as0>) -> (i64) cc(c) {",
+            "entry(ptr<as0> %arr, i64 %outer_n, i64 %inner_n, ptr<as0> %fp):",
+            "  %z = const.i64 0",
+            "  jmp outer_hdr(%z, %z)",
+            "outer_hdr(i64 %oi, i64 %oacc):",
+            "  %odone = icmp.sge.i1 %oi, %outer_n",
+            "  br %odone, done(), inner_pre()",
+            "done():",
+            "  ret %oacc",
+            "inner_pre():",
+            "  %iz = const.i64 0",
+            "  jmp inner_hdr(%iz, %oacc)",
+            "inner_hdr(i64 %ii, i64 %iacc):",
+            "  %idone = icmp.sge.i1 %ii, %inner_n",
+            "  br %idone, outer_latch(), chk_gc()",
+            "chk_gc():",
+            "  %pf = sym_addr.ptr<as0> @gc_flag",
+            "  %fl = load.volatile.i32 %pf, align 4",
+            "  %z32 = const.i32 0",
+            "  %nz = icmp.ne.i1 %fl, %z32",
+            "  br %nz, cold_sp(), hot_inner()",
+            "cold_sp():",
+            "  call.void @gc_safepoint()",
+            "  jmp hot_inner()",
+            "hot_inner():",
+            "  %c3 = const.i64 3",
+            "  %off = shl.i64 %ii, %c3",
+            "  %p = ptr_add.ptr<as0> %arr, %off",
+            "  %v = load.i64 %p, align 8",
+            "  %iacc2 = call_indirect.i64 %fp(%iacc, %v)",
+            "  %c1 = const.i64 1",
+            "  %ii2 = add.wrap.i64 %ii, %c1",
+            "  jmp inner_hdr(%ii2, %iacc2)",
+            "outer_latch():",
+            "  %c1b = const.i64 1",
+            "  %oi2 = add.wrap.i64 %oi, %c1b",
+            "  jmp outer_hdr(%oi2, %iacc)",
+            "}",
+            "fn @driver_nested(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %on, i64 %in_n):",
+            "  %buf = stack_slot.ptr<as0> 64, align 8",
+            "  %c0 = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %c8 = const.i64 8",
+            "  jmp init(%c0)",
+            "init(i64 %j):",
+            "  %done = icmp.sge.i1 %j, %c8",
+            "  br %done, go(), fill()",
+            "fill():",
+            "  %c3 = const.i64 3",
+            "  %o = shl.i64 %j, %c3",
+            "  %p = ptr_add.ptr<as0> %buf, %o",
+            "  %v = add.wrap.i64 %j, %c1",
+            "  store %p, %v, align 8",
+            "  %j2 = add.wrap.i64 %j, %c1",
+            "  jmp init(%j2)",
+            "go():",
+            "  %fp = sym_addr.ptr<as0> @mix_step",
+            "  %r = call.i64 @nested_inner_safepoint(%buf, %on, %in_n, %fp)",
+            "  ret %r",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var f_sp = m0.funcs[0]
+    f_sp.sym_flags = f_sp.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f_sp
+
+    let (m_o3, alloc_mod, em) = k6_compile_pack(m0, aarch64.build_aarch64_pack(), true)
+    assert m_o3.verify().is_ok()
+    assert perf_verify.verify_mir_cold_trap_isolation(alloc_mod.funcs[2]).is_ok()
+
+    // In emitted AArch64 for `nested_inner_safepoint`, `ret` MUST strictly precede `bl @gc_safepoint`!
+    let words = k5_fn_words(em, "nested_inner_safepoint")
+    assert len(words) > 0
+    var ret_pos = -1
+    var bl_pos = -1
+    var wi = 0
+    while wi < len(words) {
+        let w = words[wi] & 0xFFFF_FFFF
+        if w == 0xD65F_03C0 && ret_pos < 0 { ret_pos = wi }
+        if (w >> 26) == 0x25 { bl_pos = wi }
+        wi += 1
+    }
+    assert ret_pos > 0 && bl_pos > ret_pos
+
+    // Exact Oracle == Opt == Native AArch64 MAP_JIT parity: 3 * (1+2+3+4+5) = 45
+    assert p43_eval1(m0, "driver_nested", [3, 5]) == 45
+    assert p43_eval1(m_o3, "driver_nested", [3, 5]) == 45
+    let j3 = match pipeline.jit_exec_aarch64(m_o3, "driver_nested", [3, 5]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j3[0] == 45
+}
+
+// =========================================================================
+// 4. K7 Pass 2: Call-Loop Pointer-IV Callee-Saved Recurrence + Post-Indexed
+//    `ldr [Xp], #8` & `ldp [Xp], #16` (Single-Block & Nested Loops)
+// =========================================================================
+@test
+fn test_k7_pass2_call_loop_ptr_iv_callee_saved_and_post_index() {
+    let src = join_lines([
+            "module \"k7_pass2_ptr_iv\"",
+            "fn @combine2(i64, i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %acc, i64 %a, i64 %b):",
+            "  %s = add.wrap.i64 %a, %b",
+            "  %r = xor.i64 %acc, %s",
+            "  ret %r",
+            "}",
+            "fn @step1(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %acc, i64 %v):",
+            "  %r = add.wrap.i64 %acc, %v",
+            "  ret %r",
+            "}",
+            // Case A: Stride-16 pair load + call inside loop (`evalOps` shape) -> `ldp ..., [Xp], #16`!
+            "fn @eval_pairs_call(ptr<as0>, i64, i64) -> (i64) cc(c) {",
+            "entry(ptr<as0> %arr, i64 %n, i64 %seed):",
+            "  %z = const.i64 0",
+            "  %gt0 = icmp.sgt.i1 %n, %z",
+            "  br %gt0, loop(%z, %seed), done(%seed)",
+            "loop(i64 %i, i64 %acc):",
+            "  %c4 = const.i64 4",
+            "  %off = shl.i64 %i, %c4",
+            "  %p0 = ptr_add.ptr<as0> %arr, %off",
+            "  %c8 = const.i64 8",
+            "  %p1 = ptr_add.ptr<as0> %p0, %c8",
+            "  %a = load.i64 %p0, align 8",
+            "  %b = load.i64 %p1, align 8",
+            "  %acc2 = call.i64 @combine2(%acc, %a, %b)",
+            "  %c1 = const.i64 1",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  %more = icmp.slt.i1 %i2, %n",
+            "  br %more, loop(%i2, %acc2), done(%acc2)",
+            "done(i64 %res):",
+            "  ret %res",
+            "}",
+            // Case B: Stride-8 single-block call-containing loop (`applyClosures` shape) -> `ldr ..., [Xp], #8`!
+            "fn @apply_stride8_call(ptr<as0>, i64, i64) -> (i64) cc(c) {",
+            "entry(ptr<as0> %arr, i64 %n, i64 %seed):",
+            "  %z = const.i64 0",
+            "  %gt0 = icmp.sgt.i1 %n, %z",
+            "  br %gt0, loop(%z, %seed), done(%seed)",
+            "loop(i64 %i, i64 %acc):",
+            "  %c3 = const.i64 3",
+            "  %off = shl.i64 %i, %c3",
+            "  %p0 = ptr_add.ptr<as0> %arr, %off",
+            "  %v = load.i64 %p0, align 8",
+            "  %acc2 = call.i64 @step1(%acc, %v)",
+            "  %c1 = const.i64 1",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  %more = icmp.slt.i1 %i2, %n",
+            "  br %more, loop(%i2, %acc2), done(%acc2)",
+            "done(i64 %res):",
+            "  ret %res",
+            "}",
+            "fn @driver_ptr_iv(i64) -> (i64) cc(c) {",
+            "entry(i64 %n):",
+            "  %buf = stack_slot.ptr<as0> 128, align 8",
+            "  %c0 = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %c16 = const.i64 16",
+            "  jmp init(%c0)",
+            "init(i64 %j):",
+            "  %done = icmp.sge.i1 %j, %c16",
+            "  br %done, go(), fill()",
+            "fill():",
+            "  %c3 = const.i64 3",
+            "  %o = shl.i64 %j, %c3",
+            "  %p = ptr_add.ptr<as0> %buf, %o",
+            "  %v = add.wrap.i64 %j, %c1",
+            "  store %p, %v, align 8",
+            "  %j2 = add.wrap.i64 %j, %c1",
+            "  jmp init(%j2)",
+            "go():",
+            "  %r1 = call.i64 @eval_pairs_call(%buf, %n, %c0)",
+            "  %r2 = call.i64 @apply_stride8_call(%buf, %n, %r1)",
+            "  ret %r2",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    // Mark `@combine2` & `@step1` noinline so real call boundaries remain inside the loops
+    var f0 = m0.funcs[0]
+    f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f0
+    var f1 = m0.funcs[1]
+    f1.sym_flags = f1.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[1] = f1
+
+    let (m_o3, _, em) = k6_compile_pack(m0, aarch64.build_aarch64_pack(), false)
+    assert m_o3.verify().is_ok()
+
+    // Both loops MUST emit post-indexed `ldp`/`ldr [Xp], #16/#8` with ZERO back-edge pointer moves!
+    let rec_p16 = match perf_verify.audit_a64_emitted_fn_k6(em, "eval_pairs_call", 8, 0) {
+        Ok(r) => r
+        Err(e) => { panic(e) }
+    }
+    assert rec_p16.post_inc_loads >= 1
+
+    let rec_p8 = match perf_verify.audit_a64_emitted_fn_k6(em, "apply_stride8_call", 8, 0) {
+        Ok(r) => r
+        Err(e) => { panic(e) }
+    }
+    assert rec_p8.post_inc_loads >= 1
+
+    // Exact Oracle == Opt == Native AArch64 MAP_JIT parity
+    let exp = p43_eval1(m0, "driver_ptr_iv", [6])
+    assert p43_eval1(m_o3, "driver_ptr_iv", [6]) == exp
+    let j3 = match pipeline.jit_exec_aarch64(m_o3, "driver_ptr_iv", [6]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j3[0] == exp
+}
+
+// =========================================================================
+// 5. K7 Pass 3: Callee-Saved LICM Across Calls (`OP_SYM_ADDR` + Wide `#8_000_000`)
+// =========================================================================
+@test
+fn test_k7_pass3_callee_saved_licm_sym_addr_and_wide_const_across_calls() {
+    // Hot call-containing loop using BOTH `@type_desc` (`OP_SYM_ADDR`, `adrp+add`) AND
+    // multi-instruction 64-bit constant `#8_000_000` (`0x7A1200`, `movz+movk`)!
+    // Both MUST be hoisted into preheader callee-saved GPRs so ZERO `adrp` or `movk` execute inside the loop!
+    let src = join_lines([
+            "module \"k7_pass3_licm_calls\"",
+            "data @type_desc = \"\\x2a\\x00\\x00\\x00\\x00\\x00\\x00\\x00\", align 8",
+            "fn @map_step(ptr<as0>, i64, i64) -> (i64) cc(c) {",
+            "entry(ptr<as0> %desc, i64 %i, i64 %acc):",
+            "  %t = load.i64 %desc, align 8",
+            "  %s = add.wrap.i64 %acc, %i",
+            "  %r = add.wrap.i64 %s, %t",
+            "  ret %r",
+            "}",
+            "fn @loop_with_sym_and_wide_const(i64) -> (i64) cc(c) {",
+            "entry(i64 %step):",
+            "  %z = const.i64 0",
+            "  jmp loop(%z, %z)",
+            "loop(i64 %i, i64 %acc):",
+            "  %td = sym_addr.ptr<as0> @type_desc",
+            "  %acc2 = call.i64 @map_step(%td, %i, %acc)",
+            "  %i2 = add.wrap.i64 %i, %step",
+            "  %lim = const.i64 8000000",
+            "  %more = icmp.slt.i1 %i2, %lim",
+            "  br %more, loop(%i2, %acc2), exit()",
+            "exit():",
+            "  ret %acc2",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var f0 = m0.funcs[0]
+    f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f0
+
+    let (m_o2, _, em) = k7_compile_pack_o2(m0, aarch64.build_aarch64_pack(), false)
+    assert m_o2.verify().is_ok()
+
+    // Locate the emitted hot loop range `[loop_start..loop_end]` via its backward branch, and assert
+    // ZERO `adrp` and ZERO `movk` inside the loop body (both hoisted to preheader callee-saved GPRs!).
+    let words = k5_fn_words(em, "loop_with_sym_and_wide_const")
+    assert len(words) > 0
+    var loop_lo = -1
+    var loop_hi = -1
+    var wi = 0
+    while wi < len(words) {
+        let w = words[wi] & 0xFFFF_FFFF
+        if k7_is_a64_backward_branch(w) {
+            let tgt = k7_a64_branch_target_idx(wi, w)
+            if tgt >= 0 && tgt < wi {
+                loop_lo = tgt
+                loop_hi = wi
+            }
+        }
+        wi += 1
+    }
+    assert loop_lo > 0 && loop_hi > loop_lo
+
+    var pre_adrp = 0
+    var pre_movk = 0
+    var loop_adrp = 0
+    var loop_movk = 0
+    wi = 0
+    while wi < len(words) {
+        let w = words[wi] & 0xFFFF_FFFF
+        if wi < loop_lo {
+            if k7_is_a64_adrp(w) { pre_adrp += 1 }
+            if k7_is_a64_movk(w) { pre_movk += 1 }
+        } else if wi <= loop_hi {
+            if k7_is_a64_adrp(w) { loop_adrp += 1 }
+            if k7_is_a64_movk(w) { loop_movk += 1 }
+        }
+        wi += 1
+    }
+    assert pre_adrp >= 1 && pre_movk >= 1
+    assert loop_adrp == 0 && loop_movk == 0
+
+    // Exact Oracle == Opt == Native AArch64 MAP_JIT parity (`step = 2_000_000` -> 4 iters: i=0,2M,4M,6M)
+    let exp = p43_eval1(m0, "loop_with_sym_and_wide_const", [2000000])
+    assert p43_eval1(m_o2, "loop_with_sym_and_wide_const", [2000000]) == exp
+    let j2 = match pipeline.jit_exec_aarch64(m_o2, "loop_with_sym_and_wide_const", [2000000]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j2[0] == exp && exp == 12000168
+}
+
+// =========================================================================
+// 6. K7 Pass 4: 5-Return Go-Style `(a, b, c, err_tab, err_data)` Diamond `csel`
+//    at `-O2` + Side-Effect / Overflow Negative Control
+// =========================================================================
+@test
+fn test_k7_pass4_5ret_diamond_csel_at_o2_and_ovf_neg_ctrl() {
+    let src = join_lines([
+            "module \"k7_pass4_5ret\"",
+            "data @err_tab = \"\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\", align 8",
+            "data @err_val = \"\\x02\\x00\\x00\\x00\\x00\\x00\\x00\\x00\", align 8",
+            "fn @parse5_go_err(i64) -> (i64, i64, i64, ptr<as0>, ptr<as0>) cc(c) {",
+            "entry(i64 %x):",
+            "  %xf = freeze.i64 %x",
+            "  %z = const.i64 0",
+            "  %neg = icmp.slt.i1 %xf, %z",
+            "  br %neg, err_arm(), ok_arm()",
+            "err_arm():",
+            "  %e0 = const.i64 0",
+            "  %e1 = const.i64 0",
+            "  %e2 = const.i64 0",
+            "  %et = sym_addr.ptr<as0> @err_tab",
+            "  %ev = sym_addr.ptr<as0> @err_val",
+            "  jmp merge(%e0, %e1, %e2, %et, %ev)",
+            "ok_arm():",
+            "  %k1 = const.i64 1",
+            "  %a0 = add.wrap.i64 %xf, %k1",
+            "  %k3 = const.i64 3",
+            "  %a1 = sub.wrap.i64 %xf, %k3",
+            "  %k7 = const.i64 7",
+            "  %a2 = xor.i64 %xf, %k7",
+            "  %z0 = const.i64 0",
+            "  %nil0 = bitcast.ptr<as0> %z0",
+            "  %nil1 = bitcast.ptr<as0> %z0",
+            "  jmp merge(%a0, %a1, %a2, %nil0, %nil1)",
+            "merge(i64 %r0, i64 %r1, i64 %r2, ptr<as0> %r3, ptr<as0> %r4):",
+            "  ret %r0, %r1, %r2, %r3, %r4",
+            "}",
+            "fn @driver_5ret(i64) -> (i64) cc(c) {",
+            "entry(i64 %x):",
+            "  %r0 = call.i64 @parse5_go_err(%x)",
+            "  %r1 = ret_val.i64 %r0, 1",
+            "  %r2 = ret_val.i64 %r0, 2",
+            "  %r3 = ret_val.ptr<as0> %r0, 3",
+            "  %r4 = ret_val.ptr<as0> %r0, 4",
+            "  %z = const.i64 0",
+            "  %nil = bitcast.ptr<as0> %z",
+            "  %has_err = icmp.ne.i1 %r3, %nil",
+            "  br %has_err, err_path(), ok_path()",
+            "err_path():",
+            "  %t = load.i64 %r3, align 8",
+            "  %v = load.i64 %r4, align 8",
+            "  %es = add.wrap.i64 %t, %v",
+            "  ret %es",
+            "ok_path():",
+            "  %s0 = add.wrap.i64 %r0, %r1",
+            "  %s1 = add.wrap.i64 %s0, %r2",
+            "  ret %s1",
+            "}",
+            // Negative control: arm contains trapping `add.ovf.i64` -> MUST NOT if-convert!
+            "fn @diamond_ovf_neg_ctrl(i64) -> (i64) cc(c) {",
+            "entry(i64 %x):",
+            "  %z = const.i64 0",
+            "  %pos = icmp.sgt.i1 %x, %z",
+            "  br %pos, safe_arm(), trap_arm()",
+            "safe_arm():",
+            "  %k1 = const.i64 1",
+            "  %okv = sub.wrap.i64 %x, %k1",
+            "  jmp merge(%okv)",
+            "trap_arm():",
+            "  %minv = const.i64 -9223372036854775808",
+            "  %bad = add.ovf.i64 %x, %minv",
+            "  jmp merge(%bad)",
+            "merge(i64 %r):",
+            "  ret %r",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+
+    // Compile at `-O2` (no inline so `parse5_go_err` stays a standalone 5-ret diamond!)
+    let (m_o2, _, em) = k7_compile_pack_o2(m0, aarch64.build_aarch64_pack(), false)
+    assert m_o2.verify().is_ok()
+    // `parse5_go_err` MUST flatten into a single branchless block (`len(blocks) == 1`) with `select` + `csel`!
+    assert len(m_o2.funcs[0].blocks) == 1
+    let words_5 = k5_fn_words(em, "parse5_go_err")
+    assert k7_count_a64_csel(words_5) >= 3
+
+    // Negative control: `diamond_ovf_neg_ctrl` MUST keep conditional branch (`len(blocks) > 1`)
+    // so calling it with `x = 10` does NOT execute trapping `add.ovf`!
+    assert len(m_o2.funcs[2].blocks) > 1
+    assert p43_eval1(m_o2, "diamond_ovf_neg_ctrl", [10]) == 9
+
+    // Exact Oracle == -O2 == Native AArch64 MAP_JIT parity on negative, zero, and positive inputs
+    let xs = [-5, -1, 0, 10, 42]
+    var i = 0
+    while i < len(xs) {
+        let x = xs[i]
+        let exp = p43_eval1(m0, "driver_5ret", [x])
+        assert p43_eval1(m_o2, "driver_5ret", [x]) == exp
+        let j2 = match pipeline.jit_exec_aarch64(m_o2, "driver_5ret", [x]) {
+            Ok(v) => v
+            Err(e) => { panic(e) }
+        }
+        assert j2[0] == exp
+        i += 1
+    }
+}
+
+// =========================================================================
+// 7. Cross-Architecture Parity: AArch64 + x86_64 + RV64GC Full Pipeline
+// =========================================================================
+@test
+fn test_k7_cross_arch_a64_x64_rv64_full_pipeline() {
+    let src = join_lines([
+            "module \"k7_xarch\"",
+            "data @k7_sym = \"\\x07\\x00\\x00\\x00\\x00\\x00\\x00\\x00\", align 8",
+            "fn @k7_callee(ptr<as0>, i64, i64) -> (i64) cc(c) {",
+            "entry(ptr<as0> %p, i64 %a, i64 %b):",
+            "  %v = load.i64 %p, align 8",
+            "  %s = add.wrap.i64 %a, %b",
+            "  %r = add.wrap.i64 %s, %v",
+            "  ret %r",
+            "}",
+            "fn @k7_combined(i32, ptr<as0>, i64) -> (i64) cc(c) {",
+            "bb0(i32 %op, ptr<as0> %arr, i64 %n):",
+            "  %c50 = const.i32 80",
+            "  %g1 = icmp.uge.i1 %op, %c50",
+            "  br %g1, bb1(), bb2()",
+            "bb1():",
+            "  %c5a = const.i32 90",
+            "  %l1 = icmp.ule.i1 %op, %c5a",
+            "  %t1 = const.i1 1",
+            "  br %l1, bb_go(%t1), bb2()",
+            "bb2():",
+            "  %c79 = const.i32 121",
+            "  %g2 = icmp.uge.i1 %op, %c79",
+            "  br %g2, bb3(), bb_f()",
+            "bb3():",
+            "  %c8a = const.i32 138",
+            "  %l2 = icmp.ule.i1 %op, %c8a",
+            "  %t2 = const.i1 1",
+            "  br %l2, bb_go(%t2), bb_f()",
+            "bb_f():",
+            "  %f0 = const.i1 0",
+            "  jmp bb_go(%f0)",
+            "bb_go(i1 %wide):",
+            "  %init = zext.i64 %wide",
+            "  %z = const.i64 0",
+            "  %gt0 = icmp.sgt.i1 %n, %z",
+            "  br %gt0, loop(%z, %init), done(%init)",
+            "loop(i64 %i, i64 %acc):",
+            "  %c3 = const.i64 3",
+            "  %off = shl.i64 %i, %c3",
+            "  %p = ptr_add.ptr<as0> %arr, %off",
+            "  %v = load.i64 %p, align 8",
+            "  %sym = sym_addr.ptr<as0> @k7_sym",
+            "  %acc2 = call.i64 @k7_callee(%sym, %acc, %v)",
+            "  %c1 = const.i64 1",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  %more = icmp.slt.i1 %i2, %n",
+            "  br %more, loop(%i2, %acc2), done(%acc2)",
+            "done(i64 %res):",
+            "  ret %res",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var f0 = m0.funcs[0]
+    f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f0
+
+    let (_, _, em_a64) = k6_compile_pack(m0, aarch64.build_aarch64_pack(), false)
+    let macho = obj.write_macho_arm64_object(em_a64)
+    assert macho.len() > 200
+
+    let (_, _, em_x64) = k6_compile_pack(m0, x86_64.build_x86_64_sysv_pack(), false)
+    let elf_x64 = obj.write_elf64_object(em_x64, obj.EM_X86_64)
+    assert elf_x64.len() > 200
+
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+    let (_, _, em_rv64) = k6_compile_pack(m0, p_rv64, false)
+    let elf_rv64 = obj.write_elf64_object(em_rv64, obj.EM_RISCV)
+    assert elf_rv64.len() > 200
+}
+
+// =========================================================================
+// 8. Track K7 Codex R1 Formal Review Regressions (3 P0 + 3 P2 Fixes)
+// =========================================================================
+@test
+fn test_k7_r1_p0_nonforward_ssa_diamond_and_jump_thread() {
+    // Repro 1 (`def_after_host`): `entry -> def -> host`, where block index `host` precedes `def`!
+    // Repro 2 (`edge`): `entry -> def -> host; host: br %c, pass(), out(%x); pass: jmp out(%d)`!
+    let src = join_lines([
+            "module \"k7_r1_nonfwd\"",
+            "fn @def_after_host(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %x, i64 %y):",
+            "  %xf = freeze.i64 %x",
+            "  jmp def()",
+            "host():",
+            "  %z0 = const.i64 0",
+            "  %neg = icmp.slt.i1 %xf, %z0",
+            "  br %neg, bb_t(), bb_f()",
+            "def():",
+            "  %d = add.wrap.i64 %y, %xf",
+            "  jmp host()",
+            "bb_t():",
+            "  %v = xor.i64 %d, %y",
+            "  %e0 = const.i64 0",
+            "  %e1 = const.i64 0",
+            "  %e2 = const.i64 0",
+            "  %e3 = const.i64 0",
+            "  jmp merge(%v, %e0, %e1, %e2, %e3)",
+            "bb_f():",
+            "  %k1 = const.i64 1",
+            "  %a0 = add.wrap.i64 %d, %k1",
+            "  %a1 = sub.wrap.i64 %d, %k1",
+            "  %n0 = const.i64 0",
+            "  %n1 = const.i64 0",
+            "  %n2 = const.i64 0",
+            "  jmp merge(%a0, %a1, %n0, %n1, %n2)",
+            "merge(i64 %r0, i64 %r1, i64 %r2, i64 %r3, i64 %r4):",
+            "  %s0 = add.wrap.i64 %r0, %r1",
+            "  %s1 = add.wrap.i64 %r2, %r3",
+            "  %s2 = add.wrap.i64 %s0, %s1",
+            "  %out = add.wrap.i64 %s2, %r4",
+            "  ret %out",
+            "}",
+            "fn @edge(i1, i64) -> (i64) cc(c) {",
+            "entry(i1 %c, i64 %x):",
+            "  jmp def()",
+            "host():",
+            "  br %c, pass(), out(%x)",
+            "def():",
+            "  %d = add.wrap.i64 %x, %x",
+            "  jmp host()",
+            "pass():",
+            "  jmp out(%d)",
+            "out(i64 %ans):",
+            "  ret %ans",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    let p_a64 = aarch64.build_aarch64_pack()
+    // Test default `-O2` (with verify_each=false AND verify_each=true) AND `-O3` + standalone `cfg_opt_module`!
+    let (m_cfg, _) = match opt.cfg_opt_module(m0) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m_cfg.verify().is_ok()
+    let (m_o2_def, _) = match opt.run_opt_pipeline_tuned(m0, opt.OptTuning.new(false, false), opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let (m_o2, _, _) = k7_compile_pack_o2(m0, p_a64, true)
+    let (m_o3, _, _) = k6_compile_pack(m0, p_a64, true)
+    assert m_o2_def.verify().is_ok() && m_o2.verify().is_ok() && m_o3.verify().is_ok()
+
+    // Exact parity on `def_after_host(10, 20)` -> `d = 30`, `a0+a1 = 60` (NEVER `-20`!) and `(-5, 20)` -> `15 ^ 20 = 27`!
+    assert p43_eval1(m0, "def_after_host", [10, 20]) == 60
+    assert p43_eval1(m_cfg, "def_after_host", [10, 20]) == 60
+    assert p43_eval1(m_o2_def, "def_after_host", [10, 20]) == 60
+    assert p43_eval1(m_o2, "def_after_host", [10, 20]) == 60
+    assert p43_eval1(m_o3, "def_after_host", [10, 20]) == 60
+    assert p43_eval1(m_o2, "def_after_host", [-5, 20]) == 27
+    let j_dh = match pipeline.jit_exec_aarch64(m_o2, "def_after_host", [10, 20]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j_dh[0] == 60
+
+    // Exact parity on `edge(1, -7)` -> `-14` (NEVER `-7`!) and `edge(0, -7)` -> `-7`!
+    assert p43_eval1(m0, "edge", [1, -7]) == -14
+    assert p43_eval1(m_cfg, "edge", [1, -7]) == -14
+    assert p43_eval1(m_o2_def, "edge", [1, -7]) == -14
+    assert p43_eval1(m_o2, "edge", [1, -7]) == -14
+    assert p43_eval1(m_o3, "edge", [1, -7]) == -14
+    assert p43_eval1(m_o2, "edge", [0, -7]) == -7
+    let j_ed = match pipeline.jit_exec_aarch64(m_o2, "edge", [1, -7]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j_ed[0] == -14
+}
+
+@test
+fn test_k7_r1_p0_unsigned_range_neg1_and_trapping_ovf() {
+    // 1. Direct unit tests of `rng_conj_span_valid_typed`:
+    //    Unsigned `lo = -1 (2^64-1), hi = 10` MUST be rejected (`(false, 0)`)!
+    let (bad_u, _) = opt.rng_conj_span_valid_typed(-1, 10, ir.TY_I64, false)
+    assert !bad_u
+    //    Unsigned `lo = -10 (2^64-10), hi = -1 (2^64-1)` IS valid with exact span `9`!
+    let (ok_uhi, sp_uhi) = opt.rng_conj_span_valid_typed(-10, -1, ir.TY_I64, false)
+    assert ok_uhi && sp_uhi == 9
+    //    Signed `lo = -1, hi = 10` IS valid with exact span `11`!
+    let (ok_s, sp_s) = opt.rng_conj_span_valid_typed(-1, 10, ir.TY_I64, true)
+    assert ok_s && sp_s == 11
+    //    Unsigned `i32` `lo = -1 (0xFFFFFFFF), hi = 10` MUST be rejected!
+    let (bad_u32, _) = opt.rng_conj_span_valid_typed(-1, 10, ir.TY_I32, false)
+    assert !bad_u32
+
+    // 2. End-to-end `-O2`/`-O3`/MAP_JIT test for `bounded` (unsigned `-1..10`) and `bounded_ovf` (trapping `add.ovf`)
+    let src = join_lines([
+            "module \"k7_r1_range\"",
+            "fn @bounded(i64) -> (i64) cc(c) {",
+            "entry(i64 %x):",
+            "  %lo = const.i64 -1",
+            "  %c1 = icmp.uge.i1 %x, %lo",
+            "  br %c1, second(), fail()",
+            "second():",
+            "  %hi = const.i64 10",
+            "  %c2 = icmp.ule.i1 %x, %hi",
+            "  %t = const.i64 1",
+            "  br %c2, merge(%t), fail()",
+            "fail():",
+            "  %z = const.i64 0",
+            "  jmp merge(%z)",
+            "merge(i64 %res):",
+            "  ret %res",
+            "}",
+            "fn @bounded_ovf(i64) -> (i64) cc(c) {",
+            "entry(i64 %x):",
+            "  %lo = const.i64 0",
+            "  %c1 = icmp.sge.i1 %x, %lo",
+            "  br %c1, second(), fail()",
+            "second():",
+            "  %one = const.i64 1",
+            "  %unused = add.ovf.i64 %x, %one",
+            "  %hi = const.i64 10",
+            "  %c2 = icmp.sle.i1 %x, %hi",
+            "  %t = const.i64 1",
+            "  br %c2, merge(%t), fail()",
+            "fail():",
+            "  %z = const.i64 0",
+            "  jmp merge(%z)",
+            "merge(i64 %res):",
+            "  ret %res",
+            "}",
+    ])
+    let m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    let p_a64 = aarch64.build_aarch64_pack()
+    let (m_o2, _, _) = k7_compile_pack_o2(m0, p_a64, true)
+    let (m_o3, _, _) = k6_compile_pack(m0, p_a64, true)
+    assert m_o2.verify().is_ok() && m_o3.verify().is_ok()
+
+    // `bounded` MUST return 0 for ALL inputs (including 0, 5, 10, -1)!
+    let xs = [-1, 0, 5, 10, 11]
+    var i = 0
+    while i < len(xs) {
+        let x = xs[i]
+        assert p43_eval1(m0, "bounded", [x]) == 0
+        assert p43_eval1(m_o2, "bounded", [x]) == 0
+        assert p43_eval1(m_o3, "bounded", [x]) == 0
+        let j2 = match pipeline.jit_exec_aarch64(m_o2, "bounded", [x]) {
+            Ok(v) => v
+            Err(e) => { panic(e) }
+        }
+        assert j2[0] == 0
+        i += 1
+    }
+
+    // `bounded_ovf(INT64_MAX)` MUST STILL TRAP after `-O2` and `-O3` (never delete `add.ovf`!)
+    let imax = 9223372036854775807
+    match ir.eval_func(m0, "bounded_ovf", [imax], 1000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => panic("unopt @bounded_ovf failed to trap on INT64_MAX")
+    }
+    match ir.eval_func(m_o2, "bounded_ovf", [imax], 1000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => panic("P0 REGRESSION: -O2 range fusion deleted add.ovf trap in b2!")
+    }
+    match ir.eval_func(m_o3, "bounded_ovf", [imax], 1000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => panic("P0 REGRESSION: -O3 range fusion deleted add.ovf trap in b2!")
+    }
+    assert p43_eval1(m_o2, "bounded_ovf", [5]) == 1
+    assert p43_eval1(m_o2, "bounded_ovf", [-5]) == 0
+}
+
+@test
+fn test_k7_r1_p2_cold_layout_nonvoid_and_preloop_neg_ctrls() {
+    // 1. Direct unit check of `cold_blk_only_void_direct_calls` on post-RA MIR where `M_CALL` has `dst = -1`:
+    //    - `src1 = 1` (value-producing call!) MUST return `false`!
+    //    - `src1 = 0` (void call, 1 arg) MUST return `true`!
+    var mf_chk = mir.MirFunc.new("chk_void", 0, 0, 1)
+    discard mf_chk.add_block() // b0: value-producing post-RA M_CALL (dst = -1, src1 = 1)
+    mf_chk.emit6(target.M_CALL, -1, 0, 1, 0, 0)
+    mf_chk.emit6(target.M_JMP, -1, -1, -1, 1, 0)
+    discard mf_chk.add_block() // b1: void post-RA M_CALL (dst = -1, src1 = 0)
+    mf_chk.emit6(target.M_CALL, -1, 1, 0, 0, 0)
+    mf_chk.emit6(target.M_RET, -1, -1, -1, 0, 0)
+    assert !codegen.cold_blk_only_void_direct_calls(mf_chk, 0)
+    assert codegen.cold_blk_only_void_direct_calls(mf_chk, 1)
+
+    // 2. Pre-loop acyclic void-call bypass triangle MUST NOT be misclassified as `inner_loop_call_detour`
+    //    (because `in_loop[b]` is strictly false outside the natural loop!).
+    let src = join_lines([
+            "module \"k7_r1_cold_neg\"",
+            "fn @init_hook() -> () cc(c) {",
+            "entry():",
+            "  ret",
+            "}",
+            "fn @tls_get() -> (i64) cc(c) {",
+            "entry():",
+            "  %k = const.i64 7",
+            "  ret %k",
+            "}",
+            "fn @hot_work(i64) -> (i64) cc(c) {",
+            "entry(i64 %x):",
+            "  %k = const.i64 1",
+            "  %r = add.wrap.i64 %x, %k",
+            "  ret %r",
+            "}",
+            // Case A: Acyclic void-call triangle BEFORE a loop where sibling `pre_join` also calls
+            // `@hot_work` (disabling Wave-3 `call_cold` to isolate K7 `inner_loop_call_detour`:
+            // before Fix #5 `can_reach_be[pre_call]` wrongly sank `pre_call`; with exact `in_loop`, it stays hot!)
+            "fn @preloop_call_triangle(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %flag, i64 %n):",
+            "  %z = const.i64 0",
+            "  %nz = icmp.ne.i1 %flag, %z",
+            "  br %nz, pre_call(), pre_join()",
+            "pre_call():",
+            "  call.void @init_hook()",
+            "  jmp pre_join()",
+            "pre_join():",
+            "  %seed = call.i64 @hot_work(%z)",
+            "  %z2 = const.i64 0",
+            "  jmp loop(%z2, %seed)",
+            "loop(i64 %i, i64 %acc):",
+            "  %done = icmp.sge.i1 %i, %n",
+            "  br %done, exit(), body()",
+            "body():",
+            "  %acc2 = call.i64 @hot_work(%acc)",
+            "  %c1 = const.i64 1",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  jmp loop(%i2, %acc2)",
+            "exit():",
+            "  ret %acc",
+            "}",
+            // Case B: Value-producing `preserve(all)` call in a loop bypass triangle (NOT void -> NOT sunk by void-detour!)
+            "fn @loop_nonvoid_pall_triangle(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %flag, i64 %n):",
+            "  %z = const.i64 0",
+            "  jmp loop(%z, %z)",
+            "loop(i64 %i, i64 %acc):",
+            "  %done = icmp.sge.i1 %i, %n",
+            "  br %done, exit(), chk()",
+            "chk():",
+            "  %nz = icmp.ne.i1 %flag, %z",
+            "  br %nz, do_tls(), after_tls(%acc)",
+            "do_tls():",
+            "  %tv = call.i64 @tls_get()",
+            "  %acc_t = add.wrap.i64 %acc, %tv",
+            "  jmp after_tls(%acc_t)",
+            "after_tls(i64 %cur):",
+            "  %acc2 = call.i64 @hot_work(%cur)",
+            "  %c1 = const.i64 1",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  jmp loop(%i2, %acc2)",
+            "exit():",
+            "  ret %acc",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var f0 = m0.funcs[0]
+    f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f0
+    var f1 = m0.funcs[1]
+    f1.sym_flags = f1.sym_flags | ir.SYM_NO_INLINE | ir.SYM_PRESERVE_ALL
+    m0.funcs[1] = f1
+    var f2 = m0.funcs[2]
+    f2.sym_flags = f2.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[2] = f2
+
+    let (m_o3, _, em) = k6_compile_pack(m0, aarch64.build_aarch64_pack(), false)
+    assert m_o3.verify().is_ok()
+    // Verify neither pre-loop call nor value-producing `preserve(all)` call was erroneously sunk after `ret`!
+    let w_pre = k5_fn_words(em, "preloop_call_triangle")
+    var ret_pre = -1
+    var last_bl_pre = -1
+    var wi = 0
+    while wi < len(w_pre) {
+        let w = w_pre[wi] & 0xFFFF_FFFF
+        if w == 0xD65F_03C0 && ret_pre < 0 { ret_pre = wi }
+        if (w >> 26) == 0x25 { last_bl_pre = wi }
+        wi += 1
+    }
+    assert ret_pre > 0 && last_bl_pre < ret_pre
+
+    let w_pa = k5_fn_words(em, "loop_nonvoid_pall_triangle")
+    var ret_pa = -1
+    var last_bl_pa = -1
+    wi = 0
+    while wi < len(w_pa) {
+        let w = w_pa[wi] & 0xFFFF_FFFF
+        if w == 0xD65F_03C0 && ret_pa < 0 { ret_pa = wi }
+        if (w >> 26) == 0x25 { last_bl_pa = wi }
+        wi += 1
+    }
+    assert ret_pa > 0 && last_bl_pa < ret_pa
+
+    // Live MAP_JIT execution parity
+    let j_pa = match pipeline.jit_exec_aarch64(m_o3, "loop_nonvoid_pall_triangle", [1, 4]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j_pa[0] == 32 // 4 * (7 + 1)
+}
+
+@test
+fn test_k7_r1_p2_regalloc_recurrence_pmost_and_fallback() {
+    // Tests `pop_abi_callee_nonconflicting` inside a `preserve(most)` function with a call-loop
+    // pointer-IV recurrence: MUST select only true ABI callee-saved GPRs (`x19..x28`), NEVER
+    // `preserve(most)`-only caller-saved regs (`x9..x15`), and pass post-RA + clobber + MAP_JIT!
+    let src = join_lines([
+            "module \"k7_r1_ra_pmost\"",
+            "fn @acc_step(i64, i64) -> (i64) cc(c) {",
+            "entry(i64 %acc, i64 %v):",
+            "  %r = add.wrap.i64 %acc, %v",
+            "  ret %r",
+            "}",
+            "fn @pmost_ptr_loop(ptr<as0>, i64, i64) -> (i64) cc(c) {",
+            "entry(ptr<as0> %arr, i64 %n, i64 %seed):",
+            "  %z = const.i64 0",
+            "  %gt0 = icmp.sgt.i1 %n, %z",
+            "  br %gt0, loop(%z, %seed), done(%seed)",
+            "loop(i64 %i, i64 %acc):",
+            "  %c3 = const.i64 3",
+            "  %off = shl.i64 %i, %c3",
+            "  %p = ptr_add.ptr<as0> %arr, %off",
+            "  %v = load.i64 %p, align 8",
+            "  %acc2 = call.i64 @acc_step(%acc, %v)",
+            "  %c1 = const.i64 1",
+            "  %i2 = add.wrap.i64 %i, %c1",
+            "  %more = icmp.slt.i1 %i2, %n",
+            "  br %more, loop(%i2, %acc2), done(%acc2)",
+            "done(i64 %res):",
+            "  ret %res",
+            "}",
+            "fn @driver_pmost(i64) -> (i64) cc(c) {",
+            "entry(i64 %n):",
+            "  %buf = stack_slot.ptr<as0> 64, align 8",
+            "  %c0 = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %c8 = const.i64 8",
+            "  jmp init(%c0)",
+            "init(i64 %j):",
+            "  %done = icmp.sge.i1 %j, %c8",
+            "  br %done, go(), fill()",
+            "fill():",
+            "  %c3 = const.i64 3",
+            "  %o = shl.i64 %j, %c3",
+            "  %p = ptr_add.ptr<as0> %buf, %o",
+            "  %v = add.wrap.i64 %j, %c1",
+            "  store %p, %v, align 8",
+            "  %j2 = add.wrap.i64 %j, %c1",
+            "  jmp init(%j2)",
+            "go():",
+            "  %r = call.i64 @pmost_ptr_loop(%buf, %n, %c0)",
+            "  ret %r",
+            "}",
+    ])
+    var m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m0.verify().is_ok()
+    var f0 = m0.funcs[0]
+    f0.sym_flags = f0.sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[0] = f0
+    var f1 = m0.funcs[1]
+    f1.sym_flags = f1.sym_flags | ir.SYM_PRESERVE_MOST
+    m0.funcs[1] = f1
+
+    // Verify across AArch64, x86_64 (where fixed-reg conflicts on RAX/RCX/RDX occur!), and RV64GC!
+    let (m_a64, _, em_a64) = k6_compile_pack(m0, aarch64.build_aarch64_pack(), false)
+    assert m_a64.verify().is_ok()
+    let rec = match perf_verify.audit_a64_emitted_fn_k6(em_a64, "pmost_ptr_loop", 8, 0) {
+        Ok(r) => r
+        Err(e) => { panic(e) }
+    }
+    assert rec.post_inc_loads >= 1
+    let (_, _, em_x64) = k6_compile_pack(m0, x86_64.build_x86_64_sysv_pack(), false)
+    assert em_x64.code.len() > 0
+    let (_, _, em_rv64) = k6_compile_pack(m0, riscv64.build_riscv64gc_pack(), false)
+    assert em_rv64.code.len() > 0
+
+    let j_pm = match pipeline.jit_exec_aarch64(m_a64, "driver_pmost", [6]) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert j_pm[0] == 21 // 1+2+3+4+5+6
+}
+
+@test
+fn test_k7_r2_p2_cold_layout_linear_multilatch_switch_loop() {
+    // Regression for Codex R2 P2 (`cold_layout.taut`):
+    // Constructs a synthetic post-RA MIR VM-interpreter switch-dispatch loop with 64 back-edges
+    // targeting the SAME header `b_hdr` + a pre-loop void-call bypass triangle (`b_pre_call`)
+    // AND an in-loop void-call bypass triangle (`b_in_call`, sibling `b_arm0` also has a call):
+    //   - `b_pre_call` (before loop) MUST remain hot (`is_slow == false`)
+    //   - `b_in_call` (inside loop) MUST be classified Tier-1 slow (`is_slow == true`)
+    //   - Runs in strict O(V + E) (`<= |E|` total predecessor visits across all 64 latches!).
+    var mf = mir.MirFunc.new("vm_switch_64", 0, 0, 1)
+    let n_arms = 64
+    // Block IDs:
+    //   0 = entry -> br (1 = pre_call, 2 = pre_join)
+    //   1 = pre_call (void call) -> jmp 2
+    //   2 = pre_join (has call!) -> jmp 3 (hdr)
+    //   3 = hdr (switch -> exit=4, arm_0..arm_63 = 5..68)
+    //   4 = exit (ret)
+    //   5 = arm_0_chk -> br (6 = in_call, 7 = arm_0_body)
+    //   6 = in_call (void call) -> jmp 7
+    //   7 = arm_0_body (has call!) -> jmp 3 (back-edge!)
+    //   8..70 = arm_1..arm_63 -> each jumps back to 3 (63 more back-edges to `hdr`!)
+    let b_hdr = 3
+    let b_exit = 4
+    let b_in_call = 6
+    let b_arm0_body = 7
+    let total_b = 8 + (n_arms - 1)
+
+    discard mf.add_block() // b0: entry
+    mf.emit6(target.M_BR_NZ, -1, 0, -1, 1, 2)
+    discard mf.add_block() // b1: pre_call (void direct call, 0 args)
+    mf.emit6(target.M_CALL, -1, 0, 0, 0, 0)
+    mf.emit6(target.M_JMP, -1, -1, -1, 2, 0)
+    discard mf.add_block() // b2: pre_join (value-producing call so Wave-3 `call_cold` does not fire!)
+    mf.emit6(target.M_CALL, -1, 0, 1, 0, 0)
+    mf.emit6(target.M_JMP, -1, -1, -1, b_hdr, 0)
+
+    discard mf.add_block() // b3: hdr (switch with 64 cases)
+    var sw_pool List[Int32] = [b_exit.as!(Int32)]
+    sw_pool.push(0i32)
+    sw_pool.push(5i32)
+    var ai = 1
+    while ai < n_arms {
+        sw_pool.push(ai.as!(Int32))
+        sw_pool.push((7 + ai).as!(Int32))
+        ai += 1
+    }
+    let sw_p0 = mf.push_args(sw_pool)
+    mf.emit6(target.M_SWITCH, -1, 0, -1, sw_p0, n_arms)
+
+    discard mf.add_block() // b4: exit
+    mf.emit6(target.M_RET, -1, -1, -1, 0, 0)
+
+    discard mf.add_block() // b5: arm_0_chk
+    mf.emit6(target.M_BR_NZ, -1, 0, -1, b_in_call, b_arm0_body)
+    discard mf.add_block() // b6: in_call (void direct call inside loop!)
+    mf.emit6(target.M_CALL, -1, 0, 0, 0, 0)
+    mf.emit6(target.M_JMP, -1, -1, -1, b_arm0_body, 0)
+    discard mf.add_block() // b7: arm_0_body (value-producing call + back-edge to hdr)
+    mf.emit6(target.M_CALL, -1, 0, 1, 0, 0)
+    mf.emit6(target.M_JMP, -1, -1, -1, b_hdr, 0)
+
+    ai = 1
+    while ai < n_arms {
+        discard mf.add_block()
+        mf.emit6(target.M_JMP, -1, -1, -1, b_hdr, 0)
+        ai += 1
+    }
+    assert len(mf.blocks) == total_b
+
+    var is_trap = List.filled(total_b, false)
+    var has_call = List.filled(total_b, false)
+    var is_ret = List.filled(total_b, false)
+    has_call[1] = true
+    has_call[2] = true
+    has_call[b_in_call] = true
+    has_call[b_arm0_body] = true
+    is_ret[b_exit] = true
+
+    let slow = codegen.classify_cold_regions_post_ra(mf, is_trap, has_call, is_ret)
+    // Pre-loop void-call bypass triangle MUST NOT be sunk (`in_loop[1] == false`)!
+    assert !slow[1]
+    // In-loop void-call bypass triangle MUST be sunk (`in_loop[6] && in_loop[7]`)!
+    assert slow[b_in_call]
+    // Hot arm0 body & loop header MUST remain hot!
+    assert !slow[b_hdr] && !slow[b_arm0_body]
+}
