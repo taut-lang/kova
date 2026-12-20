@@ -51,18 +51,15 @@ def run_z3(z3: str, smt_text: str, name: str, expect_sat: bool = False) -> None:
         path = f.name
     try:
         res = subprocess.run([z3, path], capture_output=True, text=True, timeout=30)
-        out = res.stdout.strip().splitlines()
-        verdict = out[0].strip() if out else ""
-        if expect_sat:
-            if verdict != "sat":
-                raise RuntimeError(
-                    f"[G1 FAIL] negative control `{name}` expected sat, got `{verdict}`\n{res.stdout}\n{res.stderr}"
-                )
-        else:
-            if verdict != "unsat":
-                raise RuntimeError(
-                    f"[G1 FAIL] obligation `{name}` expected unsat, got `{verdict}`\n{res.stdout}\n{res.stderr}"
-                )
+        out = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        expected = "sat" if expect_sat else "unsat"
+        if res.returncode != 0 or out != [expected]:
+            kind = "negative control" if expect_sat else "obligation"
+            verdict = out[0] if out else ""
+            raise RuntimeError(
+                f"[G1 FAIL] {kind} `{name}` expected {expected} (rc=0, exact single-line verdict), "
+                f"got `{verdict}` (rc={res.returncode}, lines={len(out)})\n{res.stdout}\n{res.stderr}"
+            )
     finally:
         if os.path.exists(path):
             os.remove(path)
