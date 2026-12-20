@@ -9,8 +9,19 @@
 import ir
 import target
 import backend.mir
-import backend.verify as perf_verify
-import guard
+
+// Track K8-2B (formally pinned): Strictly profitable to promote a loop-hot rematerialized
+// `M_SYM_ADDR` or wide 64-bit constant (`remat_w >= 32, remat_d > 0`, 2+ insns/iter) by evicting
+// a strictly shallower-depth cold value (`victim_d < remat_d, victim_w * 8 <= remat_w`, e.g.
+// post-loop `depth == 0, weight <= 4` save/restore outside the loop).
+pub pure fn hot_remat_evict_cold_beneficial(
+    remat_w Int,
+    remat_d Int,
+    victim_w Int,
+    victim_d Int
+) Bool {
+    remat_w >= 32 && remat_d > 0 && victim_d < remat_d && victim_w >= 0 && victim_w * 8 <= remat_w
+}
 
 // Exact-CFG interference test using precomputed `VregTouchIndex` + `(sv_blks, sv_los, sv_his)`:
 // Zero instruction scans, zero `mir_inst_reads_vreg` calls, binary-search clipped to `[ub_min, ub_max]`!
@@ -199,7 +210,7 @@ pure fn rescue_spilled_vregs_exact_cfg(
             let pref_pr = mir.PhysReg.from_int(pref_r)
             if pref_r >= 0 && pref_r < PHYS_REG_BUCKETS
                 && (pref_r >= target.FPR_REG_BASE) == is_fp
-                && !contains_i32(p.abi.pinned_regs, pref_r)
+                && !is_active_pinned_reg(p.abi, pref_r)
                 && is_reg_safe_for_call_mask(p.abi, pref_pr, vcls, cm)
                 && !fixed_idx.conflicts_for(pref_r, cs, ce, sv)
             {
@@ -271,14 +282,18 @@ pure fn rescue_spilled_vregs_exact_cfg(
             pass += 1
         }
 
-        // Pass 3 (Greedy Hot-Loop Eviction / Live-Range Split):
-        // If a loop-hot spilled vreg (`sw >= 8`, never remat `M_SYM_ADDR` so spills never increase!) was blocked ONLY
-        // by strictly colder holders (`(tot_w + uw) * 3 < sw * 2`, i.e., >= 33% net spill-weight savings,
-        // discounting remat constants), evict the cold holders and promote `sv` into `cand`!
+        // Pass 3 (Greedy Hot-Loop Eviction / Live-Range Split + Track K8-2B Hot-Remat LICM):
+        //   - For spilled vregs (`!is_remat_only`, `sw >= 8`): evict strictly colder holders
+        //     (`tot_w * 3 < sw * 2`).
+        //   - For loop-hot rematerialized `M_SYM_ADDR` / wide 64-bit constants (`is_remat_only`,
+        //     `sw >= 32, sv_d > 0`): evict strictly shallower-depth outer-scope holders satisfying
+        //     `hot_remat_evict_cold_beneficial(sw, sv_d, raw_uw, vreg_loop_depth[u])` (`tot_w * 8 <= sw`)!
         let is_remat_only = (vreg_slot[sv].as(Int)) < 0
-        if found_reg < 0 && sw >= 8 && !is_remat_only {
+        let sv_d = if sv < len(li.vreg_loop_depth) { li.vreg_loop_depth[sv].as(Int) } else { 0 }
+        let allow_pass3 = if !is_remat_only { sw >= 8 } else { sw >= 32 && sv_d > 0 }
+        if found_reg < 0 && allow_pass3 {
             var best_cand = -1
-            var best_ev_cost = (sw * 2) * 2
+            var best_ev_cost = if is_remat_only { sw + 2 } else { (sw * 2) * 2 }
             var best_victims List[Int32] = []
             var ci = 0
             while ci < len(cands) {
@@ -306,22 +321,41 @@ pure fn rescue_spilled_vregs_exact_cfg(
                                     sv_blks, sv_los, sv_his, ub_min, ub_max
                                 ) {
                                     let raw_uw = use_weight[u].as(Int)
-                                    let is_remat_c = (def_count[u].as(Int)) == 1 && (imm_def_idx[u].as(Int)) >= 0
-                                    let uw = if is_remat_c { raw_uw / 3 } else { raw_uw }
-                                    let ev_cost = (tot_w + uw) * 3 + fresh_pen
-                                    if (tot_w + uw) * 3 >= sw * 2 || ev_cost >= best_ev_cost {
-                                        ok_ev = false
+                                    let u_d = if u < len(li.vreg_loop_depth) {
+                                        li.vreg_loop_depth[u].as(Int)
                                     } else {
-                                        victims.push(u.as!(Int32))
-                                        tot_w += uw
+                                        0
+                                    }
+                                    if is_remat_only {
+                                        let next_tw = tot_w + raw_uw
+                                        let ev_cost = next_tw * 8 + fresh_pen
+                                        if !hot_remat_evict_cold_beneficial(sw, sv_d, raw_uw, u_d)
+                                            || next_tw * 8 > sw || ev_cost >= best_ev_cost
+                                        {
+                                            ok_ev = false
+                                        } else {
+                                            victims.push(u.as!(Int32))
+                                            tot_w = next_tw
+                                        }
+                                    } else {
+                                        let is_remat_c = (def_count[u].as(Int)) == 1 && (imm_def_idx[u].as(Int)) >= 0
+                                        let uw = if is_remat_c { raw_uw / 3 } else { raw_uw }
+                                        let ev_cost = (tot_w + uw) * 3 + fresh_pen
+                                        if (tot_w + uw) * 3 >= sw * 2 || ev_cost >= best_ev_cost {
+                                            ok_ev = false
+                                        } else {
+                                            victims.push(u.as!(Int32))
+                                            tot_w += uw
+                                        }
                                     }
                                 }
                             }
                         }
                         u = holders.next[u].as(Int)
                     }
-                    let final_cost = tot_w * 3 + fresh_pen
-                    if ok_ev && len(victims) > 0 && tot_w * 3 < sw * 2 && final_cost < best_ev_cost {
+                    let final_cost = if is_remat_only { tot_w * 8 + fresh_pen } else { tot_w * 3 + fresh_pen }
+                    let thresh_ok = if is_remat_only { tot_w * 8 <= sw } else { tot_w * 3 < sw * 2 }
+                    if ok_ev && len(victims) > 0 && thresh_ok && final_cost < best_ev_cost {
                         best_cand = cand
                         best_ev_cost = final_cost
                         best_victims = victims
@@ -495,7 +529,7 @@ pure fn rescue_cold_call_spills_exact_cfg(
         while ci < len(regs) && found_reg < 0 {
             let cand = regs[ci].as(Int)
             if cand >= 0 && cand < PHYS_REG_BUCKETS
-                && !contains_i32(p.abi.pinned_regs, cand)
+                && !is_active_pinned_reg(p.abi, cand)
                 && !fixed_idx.conflicts_for(cand, cs, ce, sv)
             {
                 var conflict = false
@@ -536,6 +570,134 @@ pure fn rescue_cold_call_spills_exact_cfg(
         si += 1
     }
     split_cnt
+}
+
+// Track K8-2B: Proactive Cold-Call-Only ABI-Hint Splitting!
+// When a loop-hot vreg `v` (e.g., multi-return values `r0/r1/r2` of a call inside a loop) was
+// forced into a scarce callee-saved GPR ONLY because it crosses a cold/slow call (like a panic
+// throw or cold error handler with `call_w * 8 < use_w`), and its preferred caller-saved ABI
+// register `want_r = abi_hint[v]` is conflict-free across `v`'s exact CFG live blocks, move `v`
+// directly into `want_r` as a cold-call-split vreg (saving/reloading strictly around the cold
+// call!). Eliminates hot-path `mov x21, x0` copies AND frees callee-saved GPRs for LICM!
+pure fn split_cold_call_abi_rets_exact_cfg(
+    mf mir.MirFunc,
+    p target.TargetPack,
+    has_fp Bool,
+    slot_bytes Int,
+    abi_hint List[Int32],
+    call_mask List[Int32],
+    call_cross_weight List[Int32],
+    call_cross_count List[Int32],
+    crosses_invoke_or_rt List[Bool],
+    li LiveInfo,
+    fixed_idx FixedOccIndex,
+    tidx VregTouchIndex,
+    inout vreg_reg List[Int32],
+    inout vreg_cold_split List[Bool],
+    inout cold_save_slot List[Int32],
+    inout cold_split_vregs List[Int32],
+    inout holders RegHolders,
+    inout spill_count Int,
+    inout cur_spill_bytes Int,
+    inout spill_slot_off List[Int32],
+    inout spill_slot_bytes List[Int32]
+) Int {
+    let nv = mf.vreg_count
+    let nb = len(mf.blocks)
+    if nv <= 0 || nb <= 0 || nv > 32768 || nb > 4096 || (mf.sym_flags & ir.SYM_NAKED) != 0 {
+        return 0
+    }
+    let iv_start = li.iv_start
+    let iv_end = li.iv_end
+    let use_weight = li.use_weight
+    let inst_blk = li.inst_blk
+    let ninst = len(inst_blk)
+
+    var cands List[Int32] = []
+    var v = 0
+    while v < nv {
+        let old_r = vreg_reg[v].as(Int)
+        let want_r = abi_hint[v].as(Int)
+        if old_r >= 0 && old_r < PHYS_REG_BUCKETS
+            && want_r >= 0 && want_r < PHYS_REG_BUCKETS && want_r != old_r
+            && !vreg_cold_split[v]
+            && (iv_start[v].as(Int)) >= 0
+            && !crosses_invoke_or_rt[v]
+            && ((call_mask[v].as(Int)) & CALL_CROSS_RETURNS_TWICE) == 0
+            && (call_mask[v].as(Int)) != 0
+            && is_callee_saved(p.abi, mir.PhysReg.from_int(old_r))
+            && !is_callee_saved(p.abi, mir.PhysReg.from_int(want_r))
+            && !fn_must_preserve_reg(mf, p.abi, mir.PhysReg.from_int(want_r))
+            && !is_active_pinned_reg(p.abi, want_r)
+            && !contains_i32(p.abi.reserved_regs, want_r)
+        {
+            let vcls = mf.get_vreg_class(v)
+            let is_fp = has_fp && is_fp_or_vec_class(vcls)
+            let uw = use_weight[v].as(Int)
+            let cw = call_cross_weight[v].as(Int)
+            let cc = call_cross_count[v].as(Int)
+            if (want_r >= target.FPR_REG_BASE) == is_fp
+                && cold_split_cost_beneficial(uw, cw, cc)
+                && cw * 8 < uw
+            {
+                cands.push(v.as!(Int32))
+            }
+        }
+        v += 1
+    }
+    if len(cands) == 0 {
+        return 0
+    }
+    sort_by_weight_desc(cands, use_weight)
+
+    var moved = 0
+    var sv_blks List[Int32] = []
+    var sv_los List[Int32] = []
+    var sv_his List[Int32] = []
+    var ci = 0
+    while ci < len(cands) && len(cold_split_vregs) < 60 {
+        let sv = cands[ci].as(Int)
+        let old_r = vreg_reg[sv].as(Int)
+        let want_r = abi_hint[sv].as(Int)
+        let cs = iv_start[sv].as(Int)
+        let ce = iv_end[sv].as(Int)
+        if !fixed_idx.conflicts_for(want_r, cs, ce, sv) {
+            collect_vreg_live_blocks(mf, tidx, sv, cs, ce, li, sv_blks, sv_los, sv_his)
+            var conflict = false
+            var u = holders.head[want_r].as(Int)
+            while u >= 0 && !conflict {
+                if u != sv {
+                    let us = iv_start[u].as(Int)
+                    let ue = iv_end[u].as(Int)
+                    if us >= 0 && !(ue < cs || us > ce) {
+                        let ub_min = if us < ninst { inst_blk[us].as(Int) } else { 0 }
+                        let ub_max = if ue < ninst { inst_blk[ue].as(Int) } else { nb - 1 }
+                        if vregs_interfere_exact_cfg_fast(
+                            mf, tidx, u, li, sv_blks, sv_los, sv_his, ub_min, ub_max
+                        ) {
+                            conflict = true
+                        }
+                    }
+                }
+                u = holders.next[u].as(Int)
+            }
+            if !conflict {
+                let sl = alloc_spill_slot(
+                    mf.get_vreg_class(sv), slot_bytes, spill_count, cur_spill_bytes,
+                    spill_slot_off, spill_slot_bytes
+                )
+                holders.remove(old_r, sv)
+                vreg_reg[sv] = want_r.as!(Int32)
+                vreg_cold_split[sv] = true
+                cold_save_slot[sv] = sl.as!(Int32)
+                cold_split_vregs.push(sv.as!(Int32))
+                holders.insert(want_r, sv)
+                moved += 1
+            }
+        }
+        ci += 1
+    }
+    moved
 }
 
 // Spill-Slot Compaction & Coloring (`FPD-007` + unbounded `O(nsp log nsp)` interval sweep):
@@ -925,944 +1087,4 @@ pure fn build_cold_call_save_table(
         range_off = range_off,
         save_vregs = save_vregs,
     }
-}
-
-// Post-RA Basic-Block Redundant Spill-Reload CSE:
-// Eliminates redundant `M_RELOAD rd, slot` when `rd` already holds the exact, unmodified value
-// of `slot` within the same basic block (and eliminates `M_RELOAD rn, slot` immediately following
-// `M_SPILL rn, slot`). 100% audited immediately afterward by Track-C Kildall symbolic value-flow!
-pure fn eliminate_redundant_reloads_post_ra(mf mir.MirFunc, p target.TargetPack) mir.MirFunc {
-    if mf.is_extern || mf.spill_slot_count <= 0 || len(mf.blocks) == 0 {
-        return mf
-    }
-    var out = mir.MirFunc.new_like(mf)
-    out.vreg_count = mf.vreg_count
-    out.vreg_class = mf.vreg_class
-    out.local_stack_bytes = mf.local_stack_bytes
-    out.spill_slot_count = mf.spill_slot_count
-    out.spill_slot_off = mf.spill_slot_off
-    out.spill_slot_bytes = mf.spill_slot_bytes
-    out.spill_bytes = mf.spill_bytes
-    out.used_callee_regs = mf.used_callee_regs
-    out.out_arg_bytes = mf.out_arg_bytes
-    out.frame_size = mf.frame_size
-    out.imms = mf.imms
-    out.arg_pool = mf.arg_pool
-    out.is_allocated = mf.is_allocated
-
-    let nregs = 128
-    let s0_reg = p.abi.scratch0_reg.as(Int)
-    let s1_reg = p.abi.scratch1_reg.as(Int)
-    let has_fp = (p.abi.fp_phys_reg_count.as(Int)) > 0
-    let fs0_reg = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch0_reg.as(Int)) } else { -1 }
-    let fs1_reg = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch1_reg.as(Int)) } else { -1 }
-    let is_x64 = (p.arch_id.as(Int)) == target.ARCH_X86_64
-    let is_a64 = (p.arch_id.as(Int)) == target.ARCH_AARCH64
-
-    var held = List.filled(nregs, -1i32)
-    var b = 0
-    while b < len(mf.blocks) {
-        let st = mf.blocks[b].inst_start.as(Int)
-        let ic = mf.blocks[b].inst_count.as(Int)
-        discard out.add_block()
-
-        var ri = 0
-        while ri < nregs {
-            if (held[ri].as(Int)) != -1 { held[ri] = -1i32 }
-            ri += 1
-        }
-        var k = 0
-        while k < ic {
-            let idx = st + k
-            let op = mf.insts[idx].op.as(Int)
-            let d = mf.insts[idx].dst.as(Int)
-            let s0 = mf.insts[idx].src0.as(Int)
-            let a0 = mf.insts[idx].aux0.as(Int)
-
-            if op == target.M_RELOAD {
-                if d >= 0 && d < nregs && a0 >= 0 && (held[d].as(Int)) == a0 {
-                    // Exact redundant reload into the same physical register -> eliminate!
-                    k += 1
-                    continue
-                }
-                if d >= 0 && d < nregs {
-                    held[d] = a0.as!(Int32)
-                }
-                // Large-offset FP/vec reloads may borrow integer scratch `s0_reg` internally
-                if d >= target.FPR_REG_BASE && s0_reg >= 0 && s0_reg < nregs {
-                    held[s0_reg] = -1i32
-                }
-                out.emit_from(mf, idx)
-            } else if op == target.M_SPILL {
-                // Slot `a0` was written -> invalidate any other reg caching old `a0`
-                var r = 0
-                while r < nregs {
-                    if (held[r].as(Int)) == a0 {
-                        held[r] = -1i32
-                    }
-                    r += 1
-                }
-                if s0 >= 0 && s0 < nregs && a0 >= 0 {
-                    held[s0] = a0.as!(Int32)
-                }
-                // Large-offset spills on RISC-V/ARM32 (or FP/large-frame on AArch64) may borrow scratch `s0_reg`
-                let spill_clobbers_s0 = !(is_a64 && s0 >= 0 && s0 < target.FPR_REG_BASE && mf.frame_size <= 32760)
-                if spill_clobbers_s0 && s0_reg >= 0 && s0_reg < nregs && s0_reg != s0 {
-                    held[s0_reg] = -1i32
-                }
-                out.emit_from(mf, idx)
-            } else if op == target.M_CALL || op == target.M_CALL_INDIRECT || op == target.M_INVOKE {
-                var r = 0
-                while r < nregs {
-                    if (held[r].as(Int)) != -1 { held[r] = -1i32 }
-                    r += 1
-                }
-                out.emit_from(mf, idx)
-            } else if op == target.M_COPY {
-                if d >= 0 && d < nregs {
-                    held[d] = if s0 >= 0 && s0 < nregs { held[s0] } else { -1i32 }
-                }
-                out.emit_from(mf, idx)
-            } else {
-                if d >= 0 && d < nregs {
-                    held[d] = -1i32
-                }
-                // Target-precise scratch clobber check (P12a): keeps AArch64 scratch reloads alive across
-                // single-instruction ALU/load/store/add_imm ops instead of wiping `x16`/`x17` unnecessarily!
-                if mir.mir_inst_may_clobber_scratch(p, mf, idx) {
-                    if s0_reg >= 0 && s0_reg < nregs { held[s0_reg] = -1i32 }
-                    if s1_reg >= 0 && s1_reg < nregs { held[s1_reg] = -1i32 }
-                    if fs0_reg >= 0 && fs0_reg < nregs { held[fs0_reg] = -1i32 }
-                    if fs1_reg >= 0 && fs1_reg < nregs { held[fs1_reg] = -1i32 }
-                }
-                // Unified single-source-of-truth x86_64 implicit fixed-register clobbers
-                if is_x64 {
-                    let cmask = mir.mir_x64_implicit_clobber_mask(op, a0)
-                    if (cmask & mir.CLOBBER_X64_RAX) != 0 { held[0] = -1i32 }
-                    if (cmask & mir.CLOBBER_X64_RCX) != 0 { held[1] = -1i32 }
-                    if (cmask & mir.CLOBBER_X64_RDX) != 0 { held[2] = -1i32 }
-                }
-                out.emit_from(mf, idx)
-            }
-            k += 1
-        }
-        b += 1
-    }
-    out
-}
-
-// LLGO2-3: Post-RA Intra-Block Cross-Register Spill-Slot Reload Coalescing & Forwarding!
-// Runs after `check_post_ra_symbolic_mod` and BEFORE `fold_post_ra_copy_chains_mod`:
-//   1. Tracks `held[0..128]` = spill slot ID currently residing unmodified in physical reg `r`.
-//   2. On `M_RELOAD d, slot`:
-//      - If `held[d] == slot` -> delete completely (0 insns, 0 stack loads!).
-//      - Else if any same-bank `r != d` holds `slot` -> replace with `M_COPY d, r` (0 stack loads!),
-//        feeding directly into `fold_post_ra_copy_chains_mod` to fold/delete copy chains!
-//   3. Preserves non-`ctx`/non-`pinned` callee-saved GPR cache entries across normal calls
-//      (clearing all regs on `M_INVOKE`, `M_CALL_INDIRECT`, `SYM_RETURNS_TWICE`, `M_EXT_OP`, `M_BARRIER`),
-//      and invalidates fail-closed on every register write, `M_SPILL` to same slot, scratch clobber,
-//      and x86_64 implicit GPR/XMM clobber!
-pure fn forward_redundant_reloads_post_ra(
-    mod_funcs List[mir.MirFunc],
-    mf mir.MirFunc,
-    p target.TargetPack
-) mir.MirFunc {
-    if mf.is_extern || mf.spill_slot_count <= 0 || len(mf.blocks) == 0 {
-        return mf
-    }
-    let nregs = 128
-    let s0_reg = p.abi.scratch0_reg.as(Int)
-    let s1_reg = p.abi.scratch1_reg.as(Int)
-    let has_fp = (p.abi.fp_phys_reg_count.as(Int)) > 0
-    let fs0_reg = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch0_reg.as(Int)) } else { -1 }
-    let fs1_reg = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch1_reg.as(Int)) } else { -1 }
-    let is_x64 = (p.arch_id.as(Int)) == target.ARCH_X86_64
-    let is_a64 = (p.arch_id.as(Int)) == target.ARCH_AARCH64
-    let fp_copy_full128 = is_a64 || is_x64
-
-    // Precompute GPR callee-saved mask excluding `ctx_regs` & `pinned_regs` (100% preserved across normal `M_CALL`)
-    var call_keep_gpr = 0
-    var ci_k = 0
-    while ci_k < len(p.abi.callee_saved_regs) {
-        let cr = p.abi.callee_saved_regs[ci_k].as(Int)
-        if cr >= 0 && cr < 62
-            && !contains_i32(p.abi.ctx_regs, cr)
-            && !contains_i32(p.abi.pinned_regs, cr)
-        {
-            call_keep_gpr = call_keep_gpr | (1 << cr)
-        }
-        ci_k += 1
-    }
-
-    var out = mir.MirFunc.new_like(mf)
-    out.vreg_count = mf.vreg_count
-    out.vreg_class = mf.vreg_class
-    out.local_stack_bytes = mf.local_stack_bytes
-    out.spill_slot_count = mf.spill_slot_count
-    out.spill_slot_off = mf.spill_slot_off
-    out.spill_slot_bytes = mf.spill_slot_bytes
-    out.spill_bytes = mf.spill_bytes
-    out.used_callee_regs = mf.used_callee_regs
-    out.out_arg_bytes = mf.out_arg_bytes
-    out.frame_size = mf.frame_size
-    out.imms = mf.imms
-    out.arg_pool = mf.arg_pool
-    out.is_allocated = mf.is_allocated
-
-    var held = List.filled(nregs, -1i32)
-    var changed = false
-    var b = 0
-    while b < len(mf.blocks) {
-        let st = mf.blocks[b].inst_start.as(Int)
-        let ic = mf.blocks[b].inst_count.as(Int)
-        discard out.add_block()
-
-        var ri = 0
-        while ri < nregs {
-            if (held[ri].as(Int)) != -1 { held[ri] = -1i32 }
-            ri += 1
-        }
-        var k = 0
-        while k < ic {
-            let idx = st + k
-            let ins = mf.insts[idx]
-            let op = ins.op.as(Int)
-            let d = ins.dst.as(Int)
-            let s0 = ins.src0.as(Int)
-            let s1 = ins.src1.as(Int)
-            let a0 = ins.aux0.as(Int)
-            let a1 = ins.aux1.as(Int)
-
-            if op == target.M_RELOAD {
-                let d_fp = d >= target.FPR_REG_BASE
-                if d >= 0 && d < nregs && a0 >= 0 && (held[d].as(Int)) == a0 {
-                    changed = true
-                    k += 1
-                    continue
-                }
-                let can_fwd_bank = !d_fp || fp_copy_full128 || mf.spill_size(a0, 8) <= 8
-                var src_r = -1
-                if d >= 0 && d < nregs && a0 >= 0 && can_fwd_bank {
-                    let lo_r = if d_fp { target.FPR_REG_BASE } else { 0 }
-                    let hi_r = if d_fp { nregs } else { target.FPR_REG_BASE }
-                    var rr = lo_r
-                    while rr < hi_r {
-                        if rr != d && (held[rr].as(Int)) == a0 {
-                            src_r = rr
-                            break
-                        }
-                        rr += 1
-                    }
-                }
-                if src_r >= 0 {
-                    out.emit6(target.M_COPY, d, src_r, -1, 0, 0)
-                    held[d] = a0.as!(Int32)
-                    changed = true
-                } else {
-                    if d >= 0 && d < nregs {
-                        held[d] = a0.as!(Int32)
-                    }
-                    let reload_clobbers_s0 = d_fp || !(is_a64 && mf.frame_size <= 32760)
-                    if reload_clobbers_s0 && !is_x64 {
-                        if s0_reg >= 0 && s0_reg < nregs && s0_reg != d { held[s0_reg] = -1i32 }
-                        if s1_reg >= 0 && s1_reg < nregs && s1_reg != d { held[s1_reg] = -1i32 }
-                    }
-                    out.emit_from(mf, idx)
-                }
-            } else if op == target.M_SPILL {
-                var r = 0
-                while r < nregs {
-                    if (held[r].as(Int)) == a0 {
-                        held[r] = -1i32
-                    }
-                    r += 1
-                }
-                if s0 >= 0 && s0 < nregs && a0 >= 0 {
-                    held[s0] = a0.as!(Int32)
-                }
-                let spill_clobbers_s0 = !is_x64
-                    && !(is_a64 && s0 >= 0 && s0 < target.FPR_REG_BASE && mf.frame_size <= 32760)
-                if spill_clobbers_s0 {
-                    if s0_reg >= 0 && s0_reg < nregs && s0_reg != s0 { held[s0_reg] = -1i32 }
-                    if s1_reg >= 0 && s1_reg < nregs && s1_reg != s0 { held[s1_reg] = -1i32 }
-                }
-                out.emit_from(mf, idx)
-            } else if op == target.M_CALL {
-                let keep_g = if a0 >= 0 && a0 < len(mod_funcs)
-                    && (mod_funcs[a0].sym_flags & ir.SYM_RETURNS_TWICE) == 0
-                {
-                    call_keep_gpr
-                } else {
-                    0
-                }
-                var r = 0
-                while r < nregs {
-                    if (held[r].as(Int)) != -1 {
-                        let keep_r = r < 62 && r < target.FPR_REG_BASE && ((keep_g >> r) & 1) != 0 && r != d
-                        if !keep_r {
-                            held[r] = -1i32
-                        }
-                    }
-                    r += 1
-                }
-                out.emit_from(mf, idx)
-            } else if op == target.M_CALL_INDIRECT || op == target.M_INVOKE
-                || op == target.M_TAILCALL || op == target.M_TAILCALL_INDIRECT
-                || op == target.M_EXT_OP || op == target.M_LANDINGPAD || op == target.M_BARRIER
-            {
-                var r = 0
-                while r < nregs {
-                    if (held[r].as(Int)) != -1 { held[r] = -1i32 }
-                    r += 1
-                }
-                out.emit_from(mf, idx)
-            } else if op == target.M_COPY {
-                if d >= 0 && d < nregs {
-                    let same_bank = s0 >= 0 && s0 < nregs && ((d >= target.FPR_REG_BASE) == (s0 >= target.FPR_REG_BASE))
-                    held[d] = if same_bank { held[s0] } else { -1i32 }
-                }
-                out.emit_from(mf, idx)
-            } else {
-                if d >= 0 && d < nregs {
-                    held[d] = -1i32
-                }
-                if op == target.M_PINNED_SET && a0 >= 0 && a0 < len(p.abi.pinned_regs) {
-                    let pr = p.abi.pinned_regs[a0].as(Int)
-                    if pr >= 0 && pr < nregs { held[pr] = -1i32 }
-                }
-                if mir.mir_inst_may_clobber_scratch(p, mf, idx) {
-                    if s0_reg >= 0 && s0_reg < nregs { held[s0_reg] = -1i32 }
-                    if s1_reg >= 0 && s1_reg < nregs { held[s1_reg] = -1i32 }
-                    if fs0_reg >= 0 && fs0_reg < nregs { held[fs0_reg] = -1i32 }
-                    if fs1_reg >= 0 && fs1_reg < nregs { held[fs1_reg] = -1i32 }
-                }
-                if is_x64 {
-                    let cmask = mir.mir_x64_implicit_clobber_mask(op, a0)
-                    if (cmask & mir.CLOBBER_X64_RAX) != 0 { held[0] = -1i32 }
-                    if (cmask & mir.CLOBBER_X64_RCX) != 0 { held[1] = -1i32 }
-                    if (cmask & mir.CLOBBER_X64_RDX) != 0 { held[2] = -1i32 }
-                    let xm = x64_mir_inst_implicit_xmm_clobber_mask(op, a0, a1, d, s0, s1)
-                    if xm != 0 {
-                        var xr = 0
-                        while xr < 16 {
-                            if ((xm >> xr) & 1) != 0 && target.FPR_REG_BASE + xr < nregs {
-                                held[target.FPR_REG_BASE + xr] = -1i32
-                            }
-                            xr += 1
-                        }
-                    }
-                }
-                out.emit_from(mf, idx)
-            }
-            k += 1
-        }
-        b += 1
-    }
-    if !changed {
-        return mf
-    }
-    out
-}
-
-// Spill/remat materialization & post-RA frame finalization helpers (same-package split from `regalloc.taut`).
-pure fn materialize_read(
-    inout out mir.MirFunc,
-    v Int,
-    vreg_reg List[Int32],
-    vreg_slot List[Int32],
-    vreg_remat_imm List[Int32],
-    vreg_remat_bw List[Int32],
-    scratch Int
-) Int {
-    let pr = vreg_reg[v].as(Int)
-    if pr >= 0 {
-        pr
-    } else if (vreg_remat_imm[v].as(Int)) >= 0 {
-        let rbw = vreg_remat_bw[v].as(Int)
-        if rbw == -2 {
-            out.emit6(target.M_SLOT_ADDR, scratch, -1, -1, vreg_remat_imm[v].as(Int), 0)
-        } else if rbw <= -10 {
-            out.emit6(target.M_SYM_ADDR, scratch, -1, -1, vreg_remat_imm[v].as(Int), -10 - rbw)
-        } else {
-            out.emit6(target.M_MOV_IMM, scratch, -1, -1, vreg_remat_imm[v].as(Int), rbw)
-        }
-        scratch
-    } else {
-        let slot = vreg_slot[v].as(Int)
-        out.emit6(target.M_RELOAD, scratch, -1, -1, slot, 0)
-        scratch
-    }
-}
-
-pure fn emit_to_fixed_reg(
-    inout out mir.MirFunc,
-    target_r Int,
-    v Int,
-    vreg_reg List[Int32],
-    vreg_slot List[Int32],
-    vreg_remat_imm List[Int32],
-    vreg_remat_bw List[Int32]
-) {
-    let pr = vreg_reg[v].as(Int)
-    if pr >= 0 {
-        out.emit6(target.M_COPY, target_r, pr, -1, 0, 0)
-    } else {
-        discard materialize_read(out, v, vreg_reg, vreg_slot, vreg_remat_imm, vreg_remat_bw, target_r)
-    }
-}
-
-pure fn finish_write(
-    inout out mir.MirFunc,
-    v Int,
-    vreg_reg List[Int32],
-    vreg_slot List[Int32],
-    scratch Int
-) {
-    if v < 0 { return }
-    let pr = vreg_reg[v].as(Int)
-    if pr < 0 {
-        let slot = vreg_slot[v].as(Int)
-        if slot >= 0 {
-            out.emit6(target.M_SPILL, -1, scratch, -1, slot, 0)
-        }
-    }
-}
-
-// Lookup per-instruction 3-op fallback scratch register resolved by `resolve_3op_fallback_regs`.
-pure fn lookup_3op_fallback(fb_pos List[Int32], fb_reg List[Int32], pos Int, default_reg Int) Int {
-    var i = 0
-    while i < len(fb_pos) {
-        if (fb_pos[i].as(Int)) == pos {
-            return fb_reg[i].as(Int)
-        }
-        i += 1
-    }
-    default_reg
-}
-
-pure fn reg_live_at_inst_pos(
-    mf mir.MirFunc,
-    holders RegHolders,
-    tidx VregTouchIndex,
-    li LiveInfo,
-    cand Int,
-    b_pos Int,
-    pos Int
-) Bool {
-    if cand < 0 || cand >= PHYS_REG_BUCKETS {
-        return true
-    }
-    var u = holders.head[cand].as(Int)
-    while u >= 0 {
-        let pk = tidx.blk_live_range_packed(mf, b_pos, u, li)
-        if pk >= 0 {
-            let lo = (pk >> 32) - 1
-            let hi = (pk & 4294967295) - 1
-            if lo <= pos && hi >= pos {
-                return true
-            }
-        }
-        u = holders.next[u].as(Int)
-    }
-    false
-}
-
-// Phase 4.1 (Win 3A): On-demand 3-op fallback register resolver!
-// Replaces the unconditional `fixed_occ` reservation of `arg_regs[0]` (`x0`) / `fp_arg_regs[0]` (`d0`)
-// at every `mir_has_aux0_vreg` instruction (`M_SELECT`, `M_MADD`, `M_FMADD`, `M_ATOMIC_CAS`,
-// `M_STORE_IDX`, `M_INTRIN3`) so leaf functions keep `x0` unblocked when < 3 operands are spilled.
-// When all 3 distinct same-bank operands ARE simultaneously unallocated (spilled or rematerialized),
-// selects a genuinely dead physical register at `pos`, or—under 100% saturation—evicts the lowest-weight
-// live holder of a legal candidate register in a monotone fixpoint loop (100% Track-C verified).
-pure fn resolve_3op_fallback_regs(
-    mf mir.MirFunc,
-    p target.TargetPack,
-    has_fp Bool,
-    slot_bytes Int,
-    def_count List[Int32],
-    imm_def_idx List[Int32],
-    imm_def_bw List[Int32],
-    li LiveInfo,
-    fixed_idx FixedOccIndex,
-    tidx VregTouchIndex,
-    inout vreg_reg List[Int32],
-    inout vreg_slot List[Int32],
-    inout vreg_remat_imm List[Int32],
-    inout vreg_remat_bw List[Int32],
-    inout vreg_cold_split List[Bool],
-    inout cold_save_slot List[Int32],
-    inout cold_split_vregs List[Int32],
-    inout holders RegHolders,
-    inout spill_count Int,
-    inout cur_spill_bytes Int,
-    inout spill_slot_off List[Int32],
-    inout spill_slot_bytes List[Int32]
-) (List[Int32], List[Int32]) {
-    let use_weight = li.use_weight
-    let inst_blk = li.inst_blk
-    let ni = len(mf.insts)
-    let nv = mf.vreg_count
-    var need_any = false
-    var pos = 0
-    while pos < ni {
-        let ins = mf.insts[pos]
-        if mir.mir_has_aux0_vreg(ins.op.as(Int)) {
-            let a0 = ins.aux0.as(Int)
-            let s0 = ins.src0.as(Int)
-            let s1 = ins.src1.as(Int)
-            if a0 >= 0 && a0 < nv && s0 >= 0 && s0 < nv && s1 >= 0 && s1 < nv
-                && s0 != a0 && s1 != a0 && s1 != s0
-                && (vreg_reg[a0].as(Int)) < 0
-                && (vreg_reg[s0].as(Int)) < 0
-                && (vreg_reg[s1].as(Int)) < 0
-            {
-                let a0_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(a0))
-                let s0_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(s0))
-                let s1_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(s1))
-                if a0_fp == s0_fp && s0_fp == s1_fp {
-                    need_any = true
-                    break
-                }
-            }
-        }
-        pos += 1
-    }
-    if !need_any {
-        return ([], [])
-    }
-
-    let s0_reg = p.abi.scratch0_reg.as(Int)
-    let s1_reg = p.abi.scratch1_reg.as(Int)
-    let fs0_reg = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch0_reg.as(Int)) } else { s0_reg }
-    let fs1_reg = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch1_reg.as(Int)) } else { s1_reg }
-    let is_naked = (mf.sym_flags & ir.SYM_NAKED) != 0
-    let is_x64 = (p.arch_id.as(Int)) == target.ARCH_X86_64
-
-    // Ordered candidate pools: non-preserve temporaries -> non-preserve arg/ret -> preserved callee-saved
-    var gpr_cands List[Int32] = []
-    var pass = 0
-    while pass < 3 {
-        var ri = 0
-        while ri < len(p.abi.alloc_regs) {
-            let r = p.abi.alloc_regs[ri].as(Int)
-            let pr = mir.PhysReg.from_int(r)
-            if r != s0_reg && r != s1_reg
-                && !contains_i32(p.abi.pinned_regs, r)
-                && !contains_i32(p.abi.reserved_regs, r)
-            {
-                let must_save = fn_must_preserve_reg(mf, p.abi, pr)
-                let is_abi = is_arg_or_ret_reg(p.abi, pr)
-                let match_pass = if pass == 0 {
-                    !must_save && !is_abi
-                } else if pass == 1 {
-                    !must_save && is_abi
-                } else {
-                    must_save && !is_naked
-                }
-                if match_pass && !contains_i32(gpr_cands, r) {
-                    gpr_cands.push(r.as!(Int32))
-                }
-            }
-            ri += 1
-        }
-        pass += 1
-    }
-    var fpr_cands List[Int32] = []
-    if has_fp {
-        pass = 0
-        while pass < 3 {
-            var ri = 0
-            while ri < len(p.abi.fp_alloc_regs) {
-                let r = target.FPR_REG_BASE + (p.abi.fp_alloc_regs[ri].as(Int))
-                let pr = mir.PhysReg.from_int(r)
-                if r != fs0_reg && r != fs1_reg
-                    && !contains_i32(p.abi.pinned_regs, r)
-                    && !contains_i32(p.abi.reserved_regs, r)
-                {
-                    let must_save = fn_must_preserve_reg(mf, p.abi, pr)
-                    let is_abi = is_arg_or_ret_reg(p.abi, pr)
-                    let match_pass = if pass == 0 {
-                        !must_save && !is_abi
-                    } else if pass == 1 {
-                        !must_save && is_abi
-                    } else {
-                        must_save && !is_naked
-                    }
-                    if match_pass && !contains_i32(fpr_cands, r) {
-                        fpr_cands.push(r.as!(Int32))
-                    }
-                }
-                ri += 1
-            }
-            pass += 1
-        }
-    }
-
-    var fb_pos List[Int32] = []
-    var fb_reg List[Int32] = []
-    var evicted_any_cold = false
-    var iter = 0
-    var changed = true
-    while changed && iter <= nv + 1 {
-        changed = false
-        iter += 1
-        pos = 0
-        while pos < ni {
-            let ins = mf.insts[pos]
-            let op = ins.op.as(Int)
-            if mir.mir_has_aux0_vreg(op) && lookup_3op_fallback(fb_pos, fb_reg, pos, -1) < 0 {
-                let a0 = ins.aux0.as(Int)
-                let s0 = ins.src0.as(Int)
-                let s1 = ins.src1.as(Int)
-                if a0 >= 0 && a0 < nv && s0 >= 0 && s0 < nv && s1 >= 0 && s1 < nv
-                    && s0 != a0 && s1 != a0 && s1 != s0
-                    && (vreg_reg[a0].as(Int)) < 0
-                    && (vreg_reg[s0].as(Int)) < 0
-                    && (vreg_reg[s1].as(Int)) < 0
-                {
-                    let a0_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(a0))
-                    let s0_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(s0))
-                    let s1_fp = has_fp && is_fp_or_vec_class(mf.get_vreg_class(s1))
-                    if a0_fp == s0_fp && s0_fp == s1_fp {
-                        let b_pos = inst_blk[pos].as(Int)
-                        let dst = ins.dst.as(Int)
-                        let dst_reg = if dst >= 0 && dst < nv { vreg_reg[dst].as(Int) } else { -1 }
-                        let avoid_x64_impl = !a0_fp && is_x64
-                            && (op == target.M_ATOMIC_CAS || op == target.M_INTRIN3)
-                        let cands = if a0_fp { fpr_cands } else { gpr_cands }
-
-                        // Pass A: pick a genuinely dead candidate register at `pos` (zero evictions!)
-                        var chosen = -1
-                        var ci = 0
-                        while ci < len(cands) && chosen < 0 {
-                            let cand = cands[ci].as(Int)
-                            if cand != dst_reg
-                                && !(avoid_x64_impl && (cand == 0 || cand == 1 || cand == 2))
-                                && !fixed_idx.conflicts(cand, pos, pos)
-                                && !reg_live_at_inst_pos(mf, holders, tidx, li, cand, b_pos, pos)
-                            {
-                                chosen = cand
-                            }
-                            ci += 1
-                        }
-                        if chosen >= 0 {
-                            fb_pos.push(pos.as!(Int32))
-                            fb_reg.push(chosen.as!(Int32))
-                        } else {
-                            // Pass B: 100% register saturation at `pos` — evict lowest-weight live holder(s)
-                            var best_r = -1
-                            var best_score = 9223372036854775807
-                            ci = 0
-                            while ci < len(cands) {
-                                let cand = cands[ci].as(Int)
-                                if cand != dst_reg
-                                    && !(avoid_x64_impl && (cand == 0 || cand == 1 || cand == 2))
-                                    && !fixed_idx.conflicts(cand, pos, pos)
-                                {
-                                    var score = 0
-                                    var u = holders.head[cand].as(Int)
-                                    while u >= 0 {
-                                        let pk = tidx.blk_live_range_packed(mf, b_pos, u, li)
-                                        if pk >= 0 {
-                                            let lo = (pk >> 32) - 1
-                                            let hi = (pk & 4294967295) - 1
-                                            if lo <= pos && hi >= pos {
-                                                let w = use_weight[u].as(Int)
-                                                score += if w > 0 { w } else { 1 }
-                                                if vreg_cold_split[u] {
-                                                    score += 100000
-                                                }
-                                            }
-                                        }
-                                        u = holders.next[u].as(Int)
-                                    }
-                                    if best_r < 0 || score < best_score {
-                                        best_r = cand
-                                        best_score = score
-                                    }
-                                }
-                                ci += 1
-                            }
-                            // Relax `avoid_x64_impl` / `dst_reg` only if no other candidate exists
-                            if best_r < 0 {
-                                ci = 0
-                                while ci < len(cands) && best_r < 0 {
-                                    let cand = cands[ci].as(Int)
-                                    if !fixed_idx.conflicts(cand, pos, pos) {
-                                        best_r = cand
-                                    }
-                                    ci += 1
-                                }
-                            }
-                            if best_r >= 0 {
-                                var to_evict List[Int32] = []
-                                var u = holders.head[best_r].as(Int)
-                                while u >= 0 {
-                                    let pk = tidx.blk_live_range_packed(mf, b_pos, u, li)
-                                    if pk >= 0 {
-                                        let lo = (pk >> 32) - 1
-                                        let hi = (pk & 4294967295) - 1
-                                        if lo <= pos && hi >= pos {
-                                            to_evict.push(u.as!(Int32))
-                                        }
-                                    }
-                                    u = holders.next[u].as(Int)
-                                }
-                                var ei = 0
-                                while ei < len(to_evict) {
-                                    let ev = to_evict[ei].as(Int)
-                                    holders.remove(best_r, ev)
-                                    vreg_reg[ev] = -1i32
-                                    if vreg_cold_split[ev] {
-                                        vreg_cold_split[ev] = false
-                                        vreg_slot[ev] = cold_save_slot[ev]
-                                        cold_save_slot[ev] = -1i32
-                                        evicted_any_cold = true
-                                    } else if (vreg_remat_imm[ev].as(Int)) >= 0 {
-                                        // Already rematerializable
-                                    } else if (def_count[ev].as(Int)) == 1 && (imm_def_idx[ev].as(Int)) >= 0 {
-                                        vreg_remat_imm[ev] = imm_def_idx[ev]
-                                        vreg_remat_bw[ev] = imm_def_bw[ev]
-                                    } else if (vreg_slot[ev].as(Int)) < 0 {
-                                        let sl = alloc_spill_slot(
-                                            mf.get_vreg_class(ev), slot_bytes,
-                                            spill_count, cur_spill_bytes, spill_slot_off, spill_slot_bytes
-                                        )
-                                        vreg_slot[ev] = sl.as!(Int32)
-                                    }
-                                    ei += 1
-                                }
-                                fb_pos.push(pos.as!(Int32))
-                                fb_reg.push(best_r.as!(Int32))
-                                if len(to_evict) > 0 {
-                                    changed = true
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            pos += 1
-        }
-    }
-
-    if evicted_any_cold {
-        var kept List[Int32] = []
-        var ki = 0
-        while ki < len(cold_split_vregs) {
-            let cv = cold_split_vregs[ki].as(Int)
-            if cv >= 0 && cv < nv && vreg_cold_split[cv] {
-                kept.push(cv.as!(Int32))
-            }
-            ki += 1
-        }
-        cold_split_vregs = kept
-    }
-    (fb_pos, fb_reg)
-}
-
-// Phase 4.1g: Prune strictly untouched callee-saved GPRs after identity-copy & dead-copy removal!
-// Unlocks literal 0-save leaf & pass-through `ctx(k)` callees (and reclaims saves when `fold_post_ra_copy_chains_mod`
-// eliminates the last write to a callee-saved register), immediately re-verified by `check_post_ra`.
-pure fn prune_untouched_callee_regs_post_ra(
-    mod_funcs List[mir.MirFunc],
-    mf mir.MirFunc,
-    no_id mir.MirFunc,
-    p target.TargetPack,
-    is_win64_x64 Bool,
-    slot_bytes Int,
-    out_arg_bytes Int
-) mir.MirFunc {
-    if (no_id.sym_flags & ir.SYM_NAKED) != 0 || len(no_id.used_callee_regs) == 0 {
-        return no_id
-    }
-    let is_x64 = (p.arch_id.as(Int)) == target.ARCH_X86_64
-    var written_g = 0
-    var i = 0
-    while i < len(no_id.insts) {
-        let ins = no_id.insts[i]
-        let op = ins.op.as(Int)
-        let d = ins.dst.as(Int)
-        let a0 = ins.aux0.as(Int)
-        if op == target.M_EXT_OP || op == target.M_LANDINGPAD || op == target.M_BARRIER
-            || op == target.M_CALL_INDIRECT || op == target.M_TAILCALL_INDIRECT
-        {
-            return no_id
-        }
-        if d >= 0 && d < target.FPR_REG_BASE && d < 62 {
-            written_g = written_g | (1 << d)
-        }
-        if op == target.M_CALL || op == target.M_INVOKE || op == target.M_TAILCALL {
-            if a0 >= 0 && a0 < len(mod_funcs) {
-                let callee = mod_funcs[a0]
-                if (callee.sym_flags & ir.SYM_RETURNS_TWICE) != 0 {
-                    return no_id
-                }
-                var rai = 0
-                while rai < len(callee.ret_attrs) {
-                    let rat = callee.ret_attrs[rai].as(Int)
-                    if (rat & ir.PATTR_HAS_CTX) != 0 {
-                        let csl = ir.attr_ctx_slot(rat)
-                        if csl >= 0 && csl < len(p.abi.ctx_regs) {
-                            let cr = p.abi.ctx_regs[csl].as(Int)
-                            if cr >= 0 && cr < 62 {
-                                written_g = written_g | (1 << cr)
-                            }
-                        }
-                    }
-                    rai += 1
-                }
-            } else {
-                return no_id
-            }
-        }
-        if is_x64 {
-            let cm = mir.mir_x64_implicit_clobber_mask(op, a0)
-            if (cm & mir.CLOBBER_X64_RAX) != 0 { written_g = written_g | (1 << 0) }
-            if (cm & mir.CLOBBER_X64_RCX) != 0 { written_g = written_g | (1 << 1) }
-            if (cm & mir.CLOBBER_X64_RDX) != 0 { written_g = written_g | (1 << 2) }
-        }
-        i += 1
-    }
-    var kept List[mir.PhysReg] = []
-    var callee_raw = 0
-    var pruned_any = false
-    var ci = 0
-    while ci < len(no_id.used_callee_regs) {
-        let pr = no_id.used_callee_regs[ci]
-        let r = pr.as_int()
-        let keep = r >= target.FPR_REG_BASE
-            || !is_callee_saved(p.abi, pr)
-            || r < 0
-            || r >= 62
-            || ((written_g >> r) & 1) != 0
-        if keep {
-            kept.push(pr)
-            callee_raw += if is_win64_x64 && r >= target.FPR_REG_BASE { 16 } else { slot_bytes }
-        } else {
-            pruned_any = true
-        }
-        ci += 1
-    }
-    if !pruned_any {
-        return no_id
-    }
-    var res = no_id
-    res.used_callee_regs = kept
-    let callee_bytes = align_up(callee_raw, 16)
-    let spill_bytes = res.spill_bytes
-    let local_bytes = align_up(mf.local_stack_bytes, 16)
-    let raw_frame = out_arg_bytes + 16 + callee_bytes + spill_bytes + local_bytes
-    res.frame_size = align_up(raw_frame, p.abi.stack_align.as(Int))
-    res
-}
-
-pure fn ra_finalize_frame_and_verify(
-    mod_funcs List[mir.MirFunc],
-    mf mir.MirFunc,
-    inout out mir.MirFunc,
-    p target.TargetPack,
-    inout used_callee List[Int32],
-    is_win64_x64 Bool,
-    slot_bytes Int,
-    out_arg_bytes Int
-) Result[mir.MirFunc, Text] {
-    var wi = 0
-    while wi < len(out.insts) {
-        let wins = out.insts[wi]
-        let wd = wins.dst.as(Int)
-        if wd >= 0 && fn_must_preserve_reg(out, p.abi, mir.PhysReg.from_int(wd)) && !contains_i32(used_callee, wd) {
-            used_callee.push(wd.as(Int32))
-        }
-        // P0-08: Record Win64 nonvolatile XMM6..XMM15 implicitly clobbered by emitter/intrinsics!
-        if is_win64_x64 {
-            let imask = x64_mir_inst_implicit_xmm_clobber_mask(
-                wins.op.as(Int),
-                wins.aux0.as(Int),
-                wins.aux1.as(Int),
-                wd,
-                wins.src0.as(Int),
-                wins.src1.as(Int)
-            )
-            if imask != 0 {
-                var xr = 6
-                while xr <= 15 {
-                    if ((imask >> xr) & 1) != 0 {
-                        let raw_x = target.FPR_REG_BASE + xr
-                        if fn_must_preserve_reg(out, p.abi, mir.PhysReg.from_int(raw_x))
-                            && !contains_i32(used_callee, raw_x)
-                        {
-                            used_callee.push(raw_x.as(Int32))
-                        }
-                    }
-                    xr += 1
-                }
-            }
-        }
-        wi += 1
-    }
-    var out_callee List[mir.PhysReg] = []
-    var callee_raw = 0
-    var csi = 0
-    while csi < len(used_callee) {
-        let cr = used_callee[csi].as(Int)
-        out_callee.push(mir.PhysReg.from_int(cr))
-        callee_raw += if is_win64_x64 && cr >= target.FPR_REG_BASE { 16 } else { slot_bytes }
-        csi += 1
-    }
-    out.used_callee_regs = out_callee
-    let callee_bytes = align_up(callee_raw, 16)
-    let spill_bytes = out.spill_bytes
-    let local_bytes = align_up(mf.local_stack_bytes, 16)
-    let raw_frame = out_arg_bytes + 16 + callee_bytes + spill_bytes + local_bytes
-    out.frame_size = align_up(raw_frame, p.abi.stack_align.as(Int))
-    if (mf.sym_flags & ir.SYM_NAKED) != 0 {
-        out.used_callee_regs = []
-        out.out_arg_bytes = 0
-        out.frame_size = 0
-    }
-
-    let opt_out = eliminate_redundant_reloads_post_ra(out, p)
-    discard check_post_ra(opt_out, p)?
-    discard check_post_ra_symbolic_mod(mod_funcs, mf, opt_out, p)?
-    discard check_post_ra_abi_invariants(mod_funcs, mf, opt_out, p)?
-    let fwd_out = forward_redundant_reloads_post_ra(mod_funcs, opt_out, p)
-    let folded = mir.fold_post_ra_copy_chains_mod(mod_funcs, fwd_out, p)
-    let no_id = strip_identity_copies_post_ra(folded)
-    let pruned = prune_untouched_callee_regs_post_ra(mod_funcs, mf, no_id, p, is_win64_x64, slot_bytes, out_arg_bytes)
-    let dedup = dedup_trap_blocks_post_ra(pruned)
-    let laid = sink_cold_blocks_post_ra(dedup)
-    discard check_post_ra(laid, p)?
-    discard perf_verify.verify_mir_cold_trap_isolation(laid)?
-    discard perf_verify.verify_mir_no_identity_copies(laid)?
-    Ok(laid)
-}
-
-pub pure fn allocate_func(mf mir.MirFunc, p target.TargetPack) Result[mir.MirFunc, Text] {
-    allocate_func_mod([], mf, p)
-}
-
-pub pure fn verify_post_ra(post mir.MirFunc, p target.TargetPack) Result[Bool, Text] {
-    check_post_ra(post, p)
-}
-
-pub pure fn verify_post_ra_symbolic(pre mir.MirFunc, post mir.MirFunc, p target.TargetPack) Result[Bool, Text] {
-    check_post_ra_symbolic(pre, post, p)
-}
-
-@guard.ring0_pass
-@guard.codegen_pass
-pub pure fn allocate_module(mm mir.MirModule, p target.TargetPack) Result[mir.MirModule, Text] {
-    let eff_p = apply_pinned_regs_pack(p, mm.pinned_reg_count)?
-    var out = mir.MirModule.new(mm.name)
-    out.data_blobs = mm.data_blobs
-    out.pinned_reg_count = mm.pinned_reg_count
-    out.target_op_names = mm.target_op_names
-    var i = 0
-    while i < len(mm.funcs) {
-        let af = allocate_func_mod(mm.funcs, mm.funcs[i], eff_p)?
-        discard out.add_func(af)
-        i += 1
-    }
-    Ok(out)
 }

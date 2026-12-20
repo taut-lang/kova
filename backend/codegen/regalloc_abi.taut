@@ -1,0 +1,349 @@
+// backend/codegen/regalloc_abi.taut — ABI Register Role Queries, Parallel Moves & Active Pinned-Reg Filtering
+
+import ir
+import target
+import backend.mir
+
+const CALL_CROSS_NORMAL        Int = 1
+const CALL_CROSS_PMOST         Int = 2
+const CALL_CROSS_PALL          Int = 4
+const CALL_CROSS_RETURNS_TWICE Int = 8
+
+pure fn contains_i32(xs List[Int32], val Int) Bool {
+    var i = 0
+    while i < len(xs) {
+        if (xs[i].as(Int)) == val {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn is_fp_or_vec_class(cls Int) Bool {
+    cls == target.REG_CLASS_FPR || cls == target.REG_CLASS_VEC
+}
+
+pure fn is_arg_or_ret_reg(abi target.AbiSpec, pr mir.PhysReg) Bool {
+    let r = pr.as_int()
+    if r >= target.FPR_REG_BASE {
+        let fr = r - target.FPR_REG_BASE
+        contains_i32(abi.fp_arg_regs, fr) || contains_i32(abi.fp_ret_regs, fr)
+    } else {
+        contains_i32(abi.arg_regs, r) || contains_i32(abi.ret_regs, r)
+    }
+}
+
+pure fn is_callee_saved(abi target.AbiSpec, pr mir.PhysReg) Bool {
+    let r = pr.as_int()
+    if r >= target.FPR_REG_BASE {
+        contains_i32(abi.fp_callee_saved_regs, r - target.FPR_REG_BASE)
+    } else {
+        contains_i32(abi.callee_saved_regs, r)
+    }
+}
+
+pure fn is_callee_saved_for_class(abi target.AbiSpec, pr mir.PhysReg, cls Int) Bool {
+    let r = pr.as_int()
+    if cls == target.REG_CLASS_VEC {
+        r >= target.FPR_REG_BASE && contains_i32(abi.vec_callee_saved_regs, r - target.FPR_REG_BASE)
+    } else if cls == target.REG_CLASS_FPR {
+        r >= target.FPR_REG_BASE && contains_i32(abi.fp_callee_saved_regs, r - target.FPR_REG_BASE)
+    } else {
+        r < target.FPR_REG_BASE && contains_i32(abi.callee_saved_regs, r)
+    }
+}
+
+pure fn fn_returns_ctx_reg(mf mir.MirFunc, abi target.AbiSpec, pr mir.PhysReg) Bool {
+    let r = pr.as_int()
+    var ri = 0
+    while ri < len(mf.ret_attrs) {
+        let at = mf.ret_attrs[ri].as(Int)
+        if (at & ir.PATTR_HAS_CTX) != 0 {
+            let slot = ir.attr_ctx_slot(at)
+            if slot >= 0 && slot < len(abi.ctx_regs) && (abi.ctx_regs[slot].as(Int)) == r {
+                return true
+            }
+        }
+        ri += 1
+    }
+    false
+}
+
+// Clang `preserve_all` FP/SIMD callee-saved rule (verified against Clang AArch64 & x86_64 ABI):
+//   - x86_64 (SysV & Win64): callee preserves all xmm0..xmm15 EXCEPT FP return regs (`fp_ret_regs`).
+//   - AArch64 / RISC-V: callee clobbers ALL FP arg/ret regs (`v0..v7` on AArch64), preserving `v8..v31`.
+pub pure fn abi_fp_preserved_by_pall(abi target.AbiSpec, fr mir.PhysReg) Bool {
+    let f = fr.as_int()
+    if (abi.phys_reg_count.as(Int)) == 16 {
+        return !contains_i32(abi.fp_ret_regs, f)
+    }
+    !contains_i32(abi.fp_arg_regs, f) && !contains_i32(abi.fp_ret_regs, f)
+}
+
+// Cycle-Safe Parallel-Copy Resolver for ABI Call Args, Tailcall Args & Multi-Value Returns:
+//   Step 1: Resolve all register-to-register moves in topological order, breaking any cycles
+//           (e.g. x0 <-> x1) cleanly via `s0_reg` / `fs0_reg` with zero live-arg clobber!
+//   Step 2: Materialize spilled/rematerialized args directly into their target ABI registers
+//           (FP/VEC before GPR so FP imm/reload never clobbers a live GPR scratch!).
+pure fn emit_parallel_reg_moves(
+    inout out mir.MirFunc,
+    dst_regs List[Int32],
+    src_vregs List[Int32],
+    vreg_reg List[Int32],
+    vreg_slot List[Int32],
+    vreg_remat_imm List[Int32],
+    vreg_remat_bw List[Int32],
+    s0_reg Int,
+    fs0_reg Int
+) {
+    var r_dst List[Int32] = []
+    var r_src List[Int32] = []
+    var r_done List[Bool] = []
+    var nr_dst List[Int32] = []
+    var nr_v List[Int32] = []
+    var i = 0
+    while i < len(dst_regs) {
+        let dr = dst_regs[i].as(Int)
+        let sv = src_vregs[i].as(Int)
+        let sr = vreg_reg[sv].as(Int)
+        if sr >= 0 {
+            if dr != sr {
+                r_dst.push(dr.as(Int32))
+                r_src.push(sr.as(Int32))
+                r_done.push(false)
+            }
+        } else {
+            nr_dst.push(dr.as(Int32))
+            nr_v.push(sv.as(Int32))
+        }
+        i += 1
+    }
+
+    let n_reg = len(r_dst)
+    var rem = n_reg
+    var guard_iters = 0
+    while rem > 0 && guard_iters < n_reg * 3 + 4 {
+        guard_iters += 1
+        var ready = -1
+        var mi = 0
+        while mi < n_reg {
+            if !r_done[mi] {
+                let d_cand = r_dst[mi].as(Int)
+                var blocked = false
+                var mj = 0
+                while mj < n_reg {
+                    if mj != mi && !r_done[mj] && (r_src[mj].as(Int)) == d_cand {
+                        blocked = true
+                    }
+                    mj += 1
+                }
+                if !blocked {
+                    ready = mi
+                    mi = n_reg
+                } else {
+                    mi += 1
+                }
+            } else {
+                mi += 1
+            }
+        }
+        if ready >= 0 {
+            out.emit6(target.M_COPY, r_dst[ready].as(Int), r_src[ready].as(Int), -1, 0, 0)
+            r_done[ready] = true
+            rem -= 1
+        } else {
+            var pick = -1
+            var ci = 0
+            while ci < n_reg {
+                if !r_done[ci] {
+                    pick = ci
+                    ci = n_reg
+                } else {
+                    ci += 1
+                }
+            }
+            if pick < 0 {
+                rem = 0
+            } else {
+                let old_src = r_src[pick].as(Int)
+                let tmp = if old_src >= target.FPR_REG_BASE { fs0_reg } else { s0_reg }
+                out.emit6(target.M_COPY, tmp, old_src, -1, 0, 0)
+                var ui = 0
+                while ui < n_reg {
+                    if !r_done[ui] && (r_src[ui].as(Int)) == old_src {
+                        r_src[ui] = tmp.as!(Int32)
+                    }
+                    ui += 1
+                }
+            }
+        }
+    }
+
+    var ni = 0
+    while ni < len(nr_dst) {
+        if (nr_dst[ni].as(Int)) >= target.FPR_REG_BASE {
+            emit_to_fixed_reg(
+                out,
+                nr_dst[ni].as(Int),
+                nr_v[ni].as(Int),
+                vreg_reg,
+                vreg_slot,
+                vreg_remat_imm,
+                vreg_remat_bw
+            )
+        }
+        ni += 1
+    }
+    ni = 0
+    while ni < len(nr_dst) {
+        if (nr_dst[ni].as(Int)) < target.FPR_REG_BASE {
+            emit_to_fixed_reg(
+                out,
+                nr_dst[ni].as(Int),
+                nr_v[ni].as(Int),
+                vreg_reg,
+                vreg_slot,
+                vreg_remat_imm,
+                vreg_remat_bw
+            )
+        }
+        ni += 1
+    }
+}
+
+pure fn fn_must_preserve_reg(mf mir.MirFunc, abi target.AbiSpec, pr mir.PhysReg) Bool {
+    let r = pr.as_int()
+    if r < 0 { return false }
+    if fn_returns_ctx_reg(mf, abi, pr) { return false }
+    if r < target.FPR_REG_BASE && abi.is_reserved_reg(r) { return false }
+    let pmost = (mf.sym_flags & ir.SYM_PRESERVE_MOST) != 0
+    let pall = (mf.sym_flags & ir.SYM_PRESERVE_ALL) != 0
+    if r >= target.FPR_REG_BASE {
+        let fr = r - target.FPR_REG_BASE
+        if pall {
+            return abi_fp_preserved_by_pall(abi, mir.PhysReg.from_int(fr))
+        }
+        return contains_i32(abi.fp_callee_saved_regs, fr)
+    }
+    if pmost || pall {
+        return contains_i32(abi.callee_saved_regs, r) || contains_i32(abi.preserve_most_saved_regs, r)
+    }
+    contains_i32(abi.callee_saved_regs, r)
+}
+
+pure fn is_reg_safe_for_call_mask(abi target.AbiSpec, pr mir.PhysReg, cls Int, cmask Int) Bool {
+    let r = pr.as_int()
+    if cmask == 0 {
+        return true
+    }
+    if (cmask & CALL_CROSS_RETURNS_TWICE) != 0 {
+        return false
+    }
+    if (cmask & CALL_CROSS_NORMAL) != 0 {
+        return is_callee_saved_for_class(abi, pr, cls)
+    }
+    if (cmask & CALL_CROSS_PMOST) != 0 {
+        if cls == target.REG_CLASS_GPR {
+            return r < target.FPR_REG_BASE
+                && (contains_i32(abi.callee_saved_regs, r) || contains_i32(abi.preserve_most_saved_regs, r))
+        }
+        return is_callee_saved_for_class(abi, pr, cls)
+    }
+    // Only crosses `preserve(all)` calls
+    if cls == target.REG_CLASS_GPR {
+        return r < target.FPR_REG_BASE
+            && (contains_i32(abi.callee_saved_regs, r) || contains_i32(abi.preserve_most_saved_regs, r))
+    }
+    if cls == target.REG_CLASS_VEC {
+        return is_callee_saved_for_class(abi, pr, cls)
+    }
+    r >= target.FPR_REG_BASE && abi_fp_preserved_by_pall(abi, mir.PhysReg.from_int(r - target.FPR_REG_BASE))
+}
+
+pure fn filter_out_i32(xs List[Int32], rm List[Int32]) List[Int32] {
+    var out List[Int32] = []
+    var i = 0
+    while i < len(xs) {
+        if !contains_i32(rm, xs[i].as(Int)) {
+            out.push(xs[i])
+        }
+        i += 1
+    }
+    out
+}
+
+// Track K8-1A (formally pinned): True iff `r` is an ACTUALLY active module-pinned register
+// (both listed in `abi.pinned_regs` AND reserved in `abi.reserved_regs` by `apply_pinned_regs_pack`).
+// Keeps unused candidate `pinned_regs` slots (e.g. AArch64 `x27/x28`, x86_64 `r14/r15`, RV64
+// `s10/s11` when `pinned_reg_count == 0`) fully eligible for copy coalescing & 2-addr reuse!
+pub pure fn is_active_pinned_reg(abi target.AbiSpec, r Int) Bool {
+    contains_i32(abi.pinned_regs, r) && contains_i32(abi.reserved_regs, r)
+}
+
+pure fn apply_pinned_regs_pack(p target.TargetPack, pinned_count Int) Result[target.TargetPack, Text] {
+    if pinned_count > len(p.abi.pinned_regs) {
+        return Err(
+            f"regalloc: module requests pinned_regs {pinned_count}, but target '{p.name}' only supports {len(p.abi.pinned_regs)}"
+        )
+    }
+    var pin_set List[Int32] = []
+    var pi = 0
+    while pi < pinned_count {
+        pin_set.push(p.abi.pinned_regs[pi])
+        pi += 1
+    }
+    var new_res List[Int32] = []
+    var ri = 0
+    while ri < len(p.abi.reserved_regs) {
+        new_res.push(p.abi.reserved_regs[ri])
+        ri += 1
+    }
+    pi = 0
+    while pi < len(pin_set) {
+        if !contains_i32(new_res, pin_set[pi].as(Int)) {
+            new_res.push(pin_set[pi])
+        }
+        pi += 1
+    }
+    let a = p.abi
+    let new_abi = target.AbiSpec {
+        phys_reg_count = a.phys_reg_count,
+        sp_reg = a.sp_reg,
+        fp_reg = a.fp_reg,
+        lr_reg = a.lr_reg,
+        zero_reg = a.zero_reg,
+        scratch0_reg = a.scratch0_reg,
+        scratch1_reg = a.scratch1_reg,
+        stack_align = a.stack_align,
+        callee_pops_stack = a.callee_pops_stack,
+        caller_shadow_bytes = a.caller_shadow_bytes,
+        arg_regs = a.arg_regs,
+        ret_regs = a.ret_regs,
+        alloc_regs = if pinned_count > 0 { filter_out_i32(a.alloc_regs, pin_set) } else { a.alloc_regs },
+        callee_saved_regs = if pinned_count > 0 { filter_out_i32(a.callee_saved_regs, pin_set) } else { a.callee_saved_regs },
+        reserved_regs = new_res,
+        ctx_regs = a.ctx_regs,
+        pinned_regs = pin_set,
+        preserve_most_saved_regs = if pinned_count > 0 { filter_out_i32(a.preserve_most_saved_regs, pin_set) } else { a.preserve_most_saved_regs },
+        fp_phys_reg_count = a.fp_phys_reg_count,
+        fp_scratch0_reg = a.fp_scratch0_reg,
+        fp_scratch1_reg = a.fp_scratch1_reg,
+        fp_arg_regs = a.fp_arg_regs,
+        fp_ret_regs = a.fp_ret_regs,
+        fp_alloc_regs = a.fp_alloc_regs,
+        fp_callee_saved_regs = a.fp_callee_saved_regs,
+        vec_callee_saved_regs = a.vec_callee_saved_regs,
+    }
+    Ok(target.TargetPack {
+            name = p.name,
+            arch_id = p.arch_id,
+            os_abi = p.os_abi,
+            obj_format = p.obj_format,
+            caps = p.caps,
+            abi = new_abi,
+            isel_rules = p.isel_rules,
+            encodings = p.encodings,
+            cisc_encodings = p.cisc_encodings,
+    })
+}
