@@ -292,6 +292,209 @@ pure fn speculate_pure_diamonds(
     out
 }
 
+// K5: Conservative non-poison check for branch conditions before if-converting `OP_BR` -> `OP_SELECT`
+// (`br poison` traps in KIR whereas `select poison, a, b` returns poison without trapping).
+pure fn cfg_val_guaranteed_non_poison(f ir.KirFunc, v Int, depth Int) Bool {
+    if depth > 4 || v < 0 || v >= len(f.insts) {
+        return false
+    }
+    let ins = f.insts[v]
+    let op = ((ins.op_flags.as(Int)) & 65535)
+    let fl = (((ins.op_flags.as(Int)) >> 16) & 65535)
+    match op {
+        ir.OP_CONST_INT | ir.OP_CONST_FLOAT | ir.OP_LOAD => true
+        ir.OP_PARAM => {
+            let b0_end = (f.blocks[0].inst_start.as(Int)) + (f.blocks[0].param_count.as(Int))
+            v < b0_end
+        }
+        ir.OP_ICMP | ir.OP_FCMP | ir.OP_AND | ir.OP_OR | ir.OP_XOR => {
+            cfg_val_guaranteed_non_poison(f, ins.arg0.as(Int), depth + 1)
+                && cfg_val_guaranteed_non_poison(f, ins.arg1.as(Int), depth + 1)
+        }
+        ir.OP_ADD | ir.OP_SUB | ir.OP_MUL => {
+            (fl & (ir.FLAG_NSW | ir.FLAG_NUW | ir.FLAG_OVF)) == 0
+                && cfg_val_guaranteed_non_poison(f, ins.arg0.as(Int), depth + 1)
+                && cfg_val_guaranteed_non_poison(f, ins.arg1.as(Int), depth + 1)
+        }
+        ir.OP_TRUNC | ir.OP_ZEXT | ir.OP_SEXT | ir.OP_BITCAST => {
+            cfg_val_guaranteed_non_poison(f, ins.arg0.as(Int), depth + 1)
+        }
+        _ => false
+    }
+}
+
+// K5: Pure-Return Arm Check & Multi-Return Diamond If-Conversion (`br c, T(), F()` where both
+// `T` and `F` are small single-pred pure non-trapping blocks ending in `OP_RET` with `1..=4`
+// scalar return values -> speculated ops + per-slot `OP_SELECT` + single `OP_RET`!).
+pure fn cfg_is_pure_ret_arm(f ir.KirFunc, arm Int, pred_cnt List[Int32], max_insts Int) (Bool, Int, Int) {
+    let nb = len(f.blocks)
+    if arm <= 0 || arm >= nb || (pred_cnt[arm].as(Int)) != 1 {
+        return (false, 0, 0)
+    }
+    let blk = f.blocks[arm]
+    let st = blk.inst_start.as(Int)
+    let ic = blk.inst_count.as(Int)
+    let pc = blk.param_count.as(Int)
+    if pc != 0 || ic < 1 || ic > max_insts + 1 {
+        return (false, 0, 0)
+    }
+    let term = f.insts[st + ic - 1]
+    if ((term.op_flags.as(Int)) & 65535) != ir.OP_RET {
+        return (false, 0, 0)
+    }
+    let rcnt = term.arg1.as(Int)
+    if rcnt < 2 || rcnt > 4 {
+        return (false, 0, 0)
+    }
+    var k = 0
+    while k < ic - 1 {
+        if !cfg_is_pure_speculable_inst(f, st + k) {
+            return (false, 0, 0)
+        }
+        k += 1
+    }
+    (true, term.arg0.as(Int), rcnt)
+}
+
+pure fn speculate_pure_ret_diamonds(
+    f ir.KirFunc,
+    t OptTuning,
+    pgo PgoProfile,
+    inout stats CfgOptStats
+) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if nb <= 2 || t.ifcvt_max_params <= 0 {
+        return f
+    }
+    let pred_cnt = ir_count_preds(f)
+    var do_ret_spec = List.filled(nb, false)
+    var dead_arm = List.filled(nb, false)
+    var any_spec = false
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count.as(Int)
+        if ic > 0 && !dead_arm[b] {
+            let tidx = (blk.inst_start.as(Int)) + ic - 1
+            let term = f.insts[tidx]
+            if ((term.op_flags.as(Int)) & 65535) == ir.OP_BR {
+                let flags = (((term.op_flags.as(Int)) >> 16) & 65535)
+                let is_biased = t.ifcvt_respect_bias
+                    && ((flags & (ir.FLAG_HOT | ir.FLAG_COLD)) != 0
+                    || pgo.branch_is_biased(f.name, b, t.pgo_bias_pct))
+                if !is_biased && cfg_val_guaranteed_non_poison(f, term.arg0.as(Int), 0) {
+                    let bp = term.arg1.as(Int)
+                    let tb = f.arg_pool[bp].as(Int)
+                    let t_cn = f.arg_pool[bp + 2].as(Int)
+                    let fb = f.arg_pool[bp + 3].as(Int)
+                    let f_cn = f.arg_pool[bp + 5].as(Int)
+                    if tb != fb && tb > b && fb > b && t_cn == 0 && f_cn == 0 {
+                        let (tok, tast, tacn) = cfg_is_pure_ret_arm(f, tb, pred_cnt, 4)
+                        let (fok, fast, facn) = cfg_is_pure_ret_arm(f, fb, pred_cnt, 4)
+                        if tok && fok && tacn == facn && tacn <= t.ifcvt_max_params {
+                            var types_ok = true
+                            var sj = 0
+                            while sj < tacn && types_ok {
+                                let tv = f.arg_pool[tast + sj].as(Int)
+                                let fv = f.arg_pool[fast + sj].as(Int)
+                                if tv != fv {
+                                    let tty = ((f.insts[tv].ty_extra.as(Int)) & 65535)
+                                    if tty != ((f.insts[fv].ty_extra.as(Int)) & 65535) || !is_select_scalar_ty(tty) {
+                                        types_ok = false
+                                    }
+                                }
+                                sj += 1
+                            }
+                            if types_ok {
+                                do_ret_spec[b] = true
+                                dead_arm[tb] = true
+                                dead_arm[fb] = true
+                                any_spec = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    if !any_spec {
+        return f
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, false)
+        if dead_arm[b] {
+            discard out.emit6(ir.OP_UNREACHABLE, ir.FLAG_NONE, ir.TY_VOID, 0, 0, 0)
+            b += 1
+            continue
+        }
+        let lim = if do_ret_spec[b] { ic - 1 } else { ic }
+        ir_clone_inst_range(f, st, pc, lim, [], false, out, remap)
+        if do_ret_spec[b] {
+            let tidx = st + ic - 1
+            let term = f.insts[tidx]
+            let rc = ir_remap_val(remap, term.arg0.as(Int))
+            let bp = term.arg1.as(Int)
+            let tb = f.arg_pool[bp].as(Int)
+            let fb = f.arg_pool[bp + 3].as(Int)
+            let tblk = f.blocks[tb]
+            let tst = tblk.inst_start.as(Int)
+            let tic = tblk.inst_count.as(Int)
+            var tk = 0
+            while tk < tic - 1 {
+                remap[tst + tk] = ir_emit_remapped_inst(out, f, tst + tk, remap, []).as!(Int32)
+                tk += 1
+            }
+            let tterm = f.insts[tst + tic - 1]
+            let fblk = f.blocks[fb]
+            let fst = fblk.inst_start.as(Int)
+            let fic = fblk.inst_count.as(Int)
+            var fk = 0
+            while fk < fic - 1 {
+                remap[fst + fk] = ir_emit_remapped_inst(out, f, fst + fk, remap, []).as!(Int32)
+                fk += 1
+            }
+            let fterm = f.insts[fst + fic - 1]
+            let tast = tterm.arg0.as(Int)
+            let fast = fterm.arg0.as(Int)
+            let rcnt = tterm.arg1.as(Int)
+            var sel_rets List[Int32] = []
+            var sj = 0
+            while sj < rcnt {
+                let tv = f.arg_pool[tast + sj].as(Int)
+                let fv = f.arg_pool[fast + sj].as(Int)
+                let rtv = ir_remap_val(remap, tv)
+                let rfv = ir_remap_val(remap, fv)
+                if rtv == rfv {
+                    sel_rets.push(rtv.as!(Int32))
+                } else {
+                    let sty = ((f.insts[tv].ty_extra.as(Int)) & 65535)
+                    let sp = out.push_args([rc.as!(Int32), rtv.as!(Int32), rfv.as!(Int32)])
+                    let sv = out.emit6(ir.OP_SELECT, ir.FLAG_NONE, sty, 0, sp, 3)
+                    sel_rets.push(sv.as!(Int32))
+                }
+                sj += 1
+            }
+            let rp = out.push_args(sel_rets)
+            remap[tidx] = out.emit6(ir.OP_RET, ir.FLAG_NONE, ir.TY_VOID, 0, rp, rcnt).as!(Int32)
+            stats.diamonds_converted += 1
+        }
+        b += 1
+    }
+    out
+}
+
 pure fn cfg_thread_edge(
     f ir.KirFunc,
     remap List[Int32],
@@ -1150,7 +1353,7 @@ pub pure fn cfg_opt_func_tuned(f ir.KirFunc, t OptTuning, pgo PgoProfile) (ir.Ki
     if len(f.blocks) == 1 {
         return (fold_negated_branches(f), stats)
     }
-    let f0 = speculate_pure_diamonds(f, t, pgo, stats)
+    let f0 = speculate_pure_ret_diamonds(speculate_pure_diamonds(f, t, pgo, stats), t, pgo, stats)
     let f0t = thread_const_arg_branches(thread_branch_on_param(f0, stats), stats)
     let f0k = fold_known_cond_branches(f0t, stats)
     let f0n = fold_negated_branches(f0k)
