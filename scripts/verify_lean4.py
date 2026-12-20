@@ -291,6 +291,7 @@ def audit_axioms(
     module_name: str,
     theorems: list[str],
     allowed_axioms: set[str] | frozenset[str] | None = None,
+    lean_threads: int = 1,
 ) -> int:
     allowed = allowed_axioms if allowed_axioms is not None else ALLOWED_AXIOMS
     forbidden_in_allowed = DISALLOWED_COMPILER_AXIOMS.intersection(allowed)
@@ -312,7 +313,12 @@ def audit_axioms(
         f.write("\n")
         for thm in theorems:
             f.write(f"#print axioms {module_name}.{thm}\n")
-    proc = subprocess.run([lean_bin, "-j", "1", check_path], capture_output=True, text=True, timeout=360)
+    proc = subprocess.run(
+        [lean_bin, "-j", str(max(1, lean_threads)), check_path],
+        capture_output=True,
+        text=True,
+        timeout=360,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"lean axiom audit failed:\n{proc.stdout}\n{proc.stderr}")
     expected_full = [f"{module_name}.{thm}" for thm in theorems]
@@ -338,8 +344,9 @@ def run_audit_exported(
     ax_dir: str,
     module_name: str,
     theorems: list[str],
+    lean_threads: int = 1,
 ) -> int:
-    ax_checked = audit_axioms(lean, spec_path, ax_dir, module_name, theorems)
+    ax_checked = audit_axioms(lean, spec_path, ax_dir, module_name, theorems, lean_threads=lean_threads)
     if ax_checked != len(theorems):
         raise RuntimeError(f"FAIL {mod_rel}: axiom audit checked {ax_checked} != {len(theorems)} theorems")
     return ax_checked
@@ -352,12 +359,57 @@ def run_audit_standalone(
     mod_ns: str,
     thms: list[str],
     tmp_dir: str,
+    lean_threads: int = 1,
 ) -> int:
     abs_lean = os.path.join(repo_root, lean_rel)
-    ax_checked = audit_axioms(lean, abs_lean, tmp_dir, mod_ns, thms, STANDARD_AXIOMS_ONLY)
+    ax_checked = audit_axioms(
+        lean, abs_lean, tmp_dir, mod_ns, thms, STANDARD_AXIOMS_ONLY, lean_threads=lean_threads
+    )
     if ax_checked != len(thms):
         raise RuntimeError(f"FAIL {lean_rel}: axiom audit checked {ax_checked} != {len(thms)} theorems")
     return ax_checked
+
+
+def parse_shard_spec(spec: str) -> tuple[int, int]:
+    """Parse `K/N` (1-indexed shard K out of N total shards)."""
+    parts = spec.strip().split("/")
+    if len(parts) != 2:
+        raise ValueError(f"invalid --shard `{spec}` (expected K/N, e.g. 1/2)")
+    k, n = int(parts[0]), int(parts[1])
+    if n < 1 or k < 1 or k > n:
+        raise ValueError(f"invalid --shard `{spec}` (must satisfy 1 <= K <= N)")
+    return k, n
+
+
+def partition_lpt(
+    modules: list[tuple[str, int]],
+    standalone: list[tuple[str, str, list[str]]],
+    shard_idx: int,
+    shard_total: int,
+) -> tuple[list[tuple[str, int]], list[tuple[str, str, list[str]]]]:
+    """Deterministic LPT bin-packing across `shard_total` shards by expected theorem load.
+    Guarantees every module and standalone Lean file is assigned to exactly one shard."""
+    if shard_total == 1:
+        return list(modules), list(standalone)
+    weighted: list[tuple[int, str, int]] = []
+    for i, (_, min_exp) in enumerate(modules):
+        weighted.append((min_exp, "mod", i))
+    for i, (_, _, thms) in enumerate(standalone):
+        weighted.append((max(1, len(thms)), "raw", i))
+    weighted.sort(key=lambda item: (-item[0], item[1], item[2]))
+    loads = [0] * shard_total
+    mod_buckets: list[list[int]] = [[] for _ in range(shard_total)]
+    raw_buckets: list[list[int]] = [[] for _ in range(shard_total)]
+    for weight, kind, idx in weighted:
+        b = min(range(shard_total), key=lambda s: (loads[s], s))
+        loads[b] += weight
+        if kind == "mod":
+            mod_buckets[b].append(idx)
+        else:
+            raw_buckets[b].append(idx)
+    sel_mods = [modules[i] for i in sorted(mod_buckets[shard_idx - 1])]
+    sel_raw = [standalone[i] for i in sorted(raw_buckets[shard_idx - 1])]
+    return sel_mods, sel_raw
 
 
 def main() -> int:
@@ -369,8 +421,15 @@ def main() -> int:
         default=min(4, max(1, os.cpu_count() or 2)),
         help="Parallel Lean 4 verification workers (default: min(4, cpu_count))",
     )
+    ap.add_argument(
+        "--shard",
+        default="1/1",
+        help="Deterministic LPT shard `K/N` (1-indexed, e.g. `1/2`, `2/2`; default: `1/1` = all)",
+    )
     args = ap.parse_args()
     jobs = max(1, args.jobs)
+    shard_idx, shard_total = parse_shard_spec(args.shard)
+    lean_threads = max(1, (os.cpu_count() or 2) // jobs)
 
     run_auditor_negative_controls()
     print("  [Lean 4] auditor negative controls (trustCompiler/ofReduceBool/multiline sorryAx/dup/unclosed) -> PASS")
@@ -384,14 +443,23 @@ def main() -> int:
         print("ERR: `lean` not found on PATH", file=sys.stderr)
         return 1
 
+    sel_modules, sel_standalone = partition_lpt(MODULES, STANDALONE_LEAN_MODULES, shard_idx, shard_total)
+    if shard_total > 1:
+        print(
+            f"  [Lean 4] shard {shard_idx}/{shard_total}: "
+            f"{len(sel_modules)}/{len(MODULES)} Taut modules + "
+            f"{len(sel_standalone)}/{len(STANDALONE_LEAN_MODULES)} standalone Lean files "
+            f"(jobs={jobs}, lean_threads={lean_threads})"
+        )
+
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     total_theorems = 0
     total_axiom_checked = 0
 
     with tempfile.TemporaryDirectory(prefix="kova_lean4_suite_") as root_tmp:
-        # Phase 1: Export all Taut modules into isolated directories (sequential to avoid cache races)
+        # Phase 1: Export selected Taut modules into isolated directories (sequential to avoid cache races)
         exported: list[tuple[int, str, str, str, str, list[str]]] = []
-        for idx, (mod_rel, min_expected) in enumerate(MODULES):
+        for idx, (mod_rel, min_expected) in enumerate(sel_modules):
             mod_tmp = os.path.join(root_tmp, f"mod_{idx:02d}")
             ax_tmp = os.path.join(root_tmp, f"ax_{idx:02d}")
             os.makedirs(mod_tmp, exist_ok=True)
@@ -431,16 +499,18 @@ def main() -> int:
                 spec_path = os.path.join(mod_tmp, "TautSpec.lean")
                 ver_futs[idx] = pool.submit(run_verify_proofs, taut, repo_root, mod_rel, mod_tmp)
                 ax_futs[idx] = pool.submit(
-                    run_audit_exported, lean, mod_rel, spec_path, ax_tmp, module_name, theorems
+                    run_audit_exported, lean, mod_rel, spec_path, ax_tmp, module_name, theorems, lean_threads
                 )
-            for sidx, (lean_rel, mod_ns, thms) in enumerate(STANDALONE_LEAN_MODULES):
+            for sidx, (lean_rel, mod_ns, thms) in enumerate(sel_standalone):
                 raw_tmp = os.path.join(root_tmp, f"raw_{sidx:02d}")
                 os.makedirs(raw_tmp, exist_ok=True)
                 raw_futs.append(
                     (
                         lean_rel,
                         thms,
-                        pool.submit(run_audit_standalone, lean, repo_root, lean_rel, mod_ns, thms, raw_tmp),
+                        pool.submit(
+                            run_audit_standalone, lean, repo_root, lean_rel, mod_ns, thms, raw_tmp, lean_threads
+                        ),
                     )
                 )
 
@@ -473,9 +543,10 @@ def main() -> int:
                     f"{ax_checked} #print axioms clean [std-only], 0 sorry)"
                 )
 
+    shard_tag = f", shard={shard_idx}/{shard_total}" if shard_total > 1 else ""
     print(
         f"LEAN 4 KERNEL AUDIT PASS: {total_theorems}/{total_theorems} theorems verified "
-        f"({total_axiom_checked} axiom checks clean, 0 sorry, 0 disallowed axioms, jobs={jobs})!"
+        f"({total_axiom_checked} axiom checks clean, 0 sorry, 0 disallowed axioms, jobs={jobs}{shard_tag})!"
     )
     return 0
 

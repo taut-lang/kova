@@ -26,6 +26,8 @@ Key formal guarantees:
 
 from __future__ import annotations
 
+import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import subprocess
@@ -49,18 +51,15 @@ def run_z3(z3: str, smt_text: str, name: str, expect_sat: bool = False) -> None:
         path = f.name
     try:
         res = subprocess.run([z3, path], capture_output=True, text=True, timeout=30)
-        out = res.stdout.strip().splitlines()
-        verdict = out[0].strip() if out else ""
-        if expect_sat:
-            if verdict != "sat":
-                raise RuntimeError(
-                    f"[G1 FAIL] negative control `{name}` expected sat, got `{verdict}`\n{res.stdout}\n{res.stderr}"
-                )
-        else:
-            if verdict != "unsat":
-                raise RuntimeError(
-                    f"[G1 FAIL] obligation `{name}` expected unsat, got `{verdict}`\n{res.stdout}\n{res.stderr}"
-                )
+        out = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        expected = "sat" if expect_sat else "unsat"
+        if res.returncode != 0 or out != [expected]:
+            kind = "negative control" if expect_sat else "obligation"
+            verdict = out[0] if out else ""
+            raise RuntimeError(
+                f"[G1 FAIL] {kind} `{name}` expected {expected} (rc=0, exact single-line verdict), "
+                f"got `{verdict}` (rc={res.returncode}, lines={len(out)})\n{res.stdout}\n{res.stderr}"
+            )
     finally:
         if os.path.exists(path):
             os.remove(path)
@@ -3337,8 +3336,9 @@ def build_phase4_3_k6_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
-def run_all_peephole_checks(z3: str | None = None) -> int:
+def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
+    max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
     groups = [
         ("A64-PEEP", build_a64_obligations()),
         ("A64-TOT ", build_a64_decoder_totality_obligations()),
@@ -3352,19 +3352,44 @@ def run_all_peephole_checks(z3: str | None = None) -> int:
         ("P43-K6  ", build_phase4_3_k6_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
-    total = 0
+    tasks: List[Tuple[str, str, str, bool]] = []
     for tag, items in groups:
         for name, smt_text, expect_sat in items:
-            run_z3(z3_bin, smt_text, name, expect_sat=expect_sat)
+            tasks.append((tag, name, smt_text, expect_sat))
+
+    def _check_one(task: Tuple[str, str, str, bool]) -> Tuple[str, str, bool]:
+        tag, name, smt_text, expect_sat = task
+        run_z3(z3_bin, smt_text, name, expect_sat=expect_sat)
+        return (tag, name, expect_sat)
+
+    total = 0
+    if max_workers <= 1:
+        for task in tasks:
+            tag, name, expect_sat = _check_one(task)
             verdict = "NEG-CTRL REFUTED (sat)" if expect_sat else "PROVED 2^64 (unsat)"
             print(f"  [G1 {tag}] {name:<44} -> {verdict}")
             total += 1
-    print(f"G1 Z3 64-BIT EMITTER PEEPHOLE EQUIVALENCE PASS: {total}/{total} obligations verified!")
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for tag, name, expect_sat in pool.map(_check_one, tasks):
+                verdict = "NEG-CTRL REFUTED (sat)" if expect_sat else "PROVED 2^64 (unsat)"
+                print(f"  [G1 {tag}] {name:<44} -> {verdict}")
+                total += 1
+    print(f"G1 Z3 64-BIT EMITTER PEEPHOLE EQUIVALENCE PASS: {total}/{total} obligations verified (jobs={max_workers})!")
     return total
 
 
 def main() -> int:
-    run_all_peephole_checks()
+    ap = argparse.ArgumentParser(description="G1 64-bit QF_BV/QF_ABV Z3 Emitter Peephole Equivalence Verifier")
+    ap.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=min(4, max(1, os.cpu_count() or 2)),
+        help="Parallel Z3 workers (default: min(4, cpu_count))",
+    )
+    args = ap.parse_args()
+    run_all_peephole_checks(jobs=args.jobs)
     return 0
 
 

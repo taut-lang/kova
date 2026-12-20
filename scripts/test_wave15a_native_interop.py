@@ -397,14 +397,17 @@ def test_k9_libkova_rc3_error(libkova_path: str):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--kova", required=True, help="Path to kova CLI binary")
+    ap.add_argument("--kova", default="", help="Path to kova CLI binary")
     ap.add_argument("--libkova", default="", help="Optional path to libkova.{dylib,so}")
     args = ap.parse_args()
+    if not args.kova and not args.libkova:
+        ap.error("at least one of --kova or --libkova must be provided")
 
     tgt = host_target()
     with tempfile.TemporaryDirectory(prefix="kova_w15a_") as tmp:
-        test_k11_clang_preserve_interop(args.kova, tmp, tgt)
-        test_k5_k3_k4_macos(args.kova, tmp, tgt)
+        if args.kova:
+            test_k11_clang_preserve_interop(args.kova, tmp, tgt)
+            test_k5_k3_k4_macos(args.kova, tmp, tgt)
         if args.libkova:
             test_k9_libkova_rc3_error(args.libkova)
     print("WAVE 15A NATIVE INTEROP SUITE PASS!")
