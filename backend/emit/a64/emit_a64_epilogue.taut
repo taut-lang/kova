@@ -1,0 +1,872 @@
+// backend/emit/a64/emit_a64_epilogue.taut — AArch64 Prologue, Epilogue, Shrink-Wrapping & Shared Epilogue Outlining
+// Owns System V / Apple ARM64 compact-unwind frames, entry & cold-region CSR shrink-wrapping,
+// and shared epilogue outlining (`verify/pins.txt`).
+
+import ir
+import target
+import target.aarch64
+import backend.mir
+
+record ShrinkWrapInfo {
+    active Bool,
+    copy_count Int,
+    cmp_arg_reg Int,
+    cmp_imm Int,
+    slow_pred Int,
+    fast_kind Int, // 1=void ret, 2=const imm_idx ret, 3=arg reg ret
+    fast_val Int,
+    fast_bb Int,
+    slow_bb Int,
+    skip_fast_bb Bool,
+}
+
+pure fn bb_has_incoming_edge(f mir.MirFunc, target_bb Int, min_src_bb Int) Bool {
+    var bi = min_src_bb
+    while bi < len(f.blocks) {
+        let blk = f.blocks[bi]
+        let b_st = blk.inst_start.as(Int)
+        let b_cnt = blk.inst_count.as(Int)
+        if b_cnt > 0 {
+            let term = f.insts[b_st + b_cnt - 1]
+            let top = term.op.as(Int)
+            match top {
+                target.M_JMP => {
+                    if (term.aux0.as(Int)) == target_bb { return true }
+                }
+                target.M_BR_NZ => {
+                    if (term.aux0.as(Int)) == target_bb || (term.aux1.as(Int)) == target_bb {
+                        return true
+                    }
+                }
+                target.M_CMP_BR | target.M_CMP_IMM_BR => {
+                    if mir.cmp_br_bb(term.aux0.as(Int)) == target_bb
+                        || mir.cmp_br_bb(term.aux1.as(Int)) == target_bb
+                    {
+                        return true
+                    }
+                }
+                target.M_SWITCH => {
+                    let p0 = term.aux0.as(Int)
+                    let nc = mir.switch_case_count(term.aux1.as(Int))
+                    if (f.arg_pool[p0].as(Int)) == target_bb { return true }
+                    var si = 0
+                    while si < nc {
+                        if (f.arg_pool[p0 + 2 + si * 2].as(Int)) == target_bb { return true }
+                        si += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+        bi += 1
+    }
+    false
+}
+
+// Nominal ABI input register ID (`x0..x7`) for K-P3b entry-block shrink-wrapping.
+@derive(Eq, Ord, Hash)
+pub type A64AbiArgReg = Int where self >= 0 && self <= 7
+
+// Formal soundness guard for K-P3b early-exit shrink-wrapping:
+// Proves the fast-path return touches ZERO callee-saved regs (`x19..x28`), ZERO stack slots/SP,
+// ZERO calls, and ONLY reads ABI arg `x0..x7` + optionally writes `x0` before immediate `ret`!
+pub pure fn a64_shrink_wrap_fast_path_safe(
+    has_preserve_cc Bool,
+    is_interrupt Bool,
+    has_personality Bool,
+    cmp_arg_reg Int,
+    cmp_imm Int,
+    fast_kind Int,
+    fast_val Int
+) Bool
+    ensures !result || (!has_preserve_cc && !is_interrupt && !has_personality
+    && cmp_arg_reg >= 0 && cmp_arg_reg <= 7
+    && cmp_imm >= 0 && cmp_imm <= 4095
+    && (fast_kind == 1 || fast_kind == 2 || (fast_kind == 3 && fast_val >= 0 && fast_val <= 7)))
+{
+    !has_preserve_cc && !is_interrupt && !has_personality
+        && cmp_arg_reg >= 0 && cmp_arg_reg <= 7
+        && cmp_imm >= 0 && cmp_imm <= 4095
+        && (fast_kind == 1 || fast_kind == 2 || (fast_kind == 3 && fast_val >= 0 && fast_val <= 7))
+}
+
+pure fn check_fast_ret_bb(
+    f mir.MirFunc,
+    cand_bb Int,
+    copy_dsts List[Int32],
+    copy_srcs List[Int32]
+) (Int, Int) {
+    let blk = f.blocks[cand_bb]
+    let st = blk.inst_start.as(Int)
+    let ic = blk.inst_count.as(Int)
+    if ic == 1 {
+        let r0 = f.insts[st]
+        let ret_cnt = r0.aux1.as(Int)
+        // Void return (`ret_cnt == 0`) OR direct passthrough of entry ABI arg(s) already in `x0..` (`1..=8`):
+        // since `bb0` has zero writes to `x0..x7` (only deferred copies to `x8..x28`), immediate `ret` is exact!
+        if (r0.op.as(Int)) == target.M_RET && ret_cnt >= 0 && ret_cnt <= 8 {
+            return (1, 0)
+        }
+        return (0, 0)
+    }
+    if ic == 2 {
+        let i0 = f.insts[st]
+        let i1 = f.insts[st + 1]
+        if (i1.op.as(Int)) != target.M_RET || (i1.aux1.as(Int)) != 1 {
+            return (0, 0)
+        }
+        let op0 = i0.op.as(Int)
+        let d0 = i0.dst.as(Int)
+        if d0 != 0 {
+            return (0, 0)
+        }
+        if op0 == target.M_MOV_IMM {
+            let imm_idx = i0.aux0.as(Int)
+            if imm_idx >= 0 && imm_idx < len(f.imms) {
+                return (2, imm_idx)
+            }
+        } else if op0 == target.M_COPY {
+            let s0 = i0.src0.as(Int)
+            if s0 >= 0 && s0 <= 7 {
+                return (3, s0)
+            }
+            var ci = 0
+            while ci < len(copy_dsts) {
+                if (copy_dsts[ci].as(Int)) == s0 {
+                    let orig_s = copy_srcs[ci].as(Int)
+                    if orig_s >= 0 && orig_s <= 7 {
+                        return (3, orig_s)
+                    }
+                }
+                ci += 1
+            }
+        }
+    }
+    (0, 0)
+}
+
+// General Hot-Leaf / Cold-Call Region Shrink-Wrapping (with deferred entry-arg CSR copies).
+// When `bb0` (modulo deferrable `M_COPY x19..x28, x0..x7` entry copies) and all hot paths run
+// purely in caller-saved registers with zero calls/stack ops, and calls/stack/CSR writes are
+// confined to a forward-closed cold region whose <= 2 entry blocks have ONLY hot predecessors,
+// `emit_prologue` + deferred `mov x<d>, x<s>` are pushed into each cold-entry block!
+record ColdRegionShrinkWrap {
+    active         Bool
+    is_cold        List[Bool]
+    is_cold_entry  List[Bool]
+    defer_count    Int
+    defer_bb0_mask Int
+    defer_src      List[Int32]
+}
+
+// Formal soundness guard for hot-leaf / cold-call region shrink-wrapping.
+pub pure fn a64_cold_region_shrink_wrap_safe(
+    has_preserve_cc Bool,
+    is_interrupt Bool,
+    has_personality Bool,
+    is_win_cc Bool,
+    entry_is_cold Bool,
+    has_hot_exit Bool,
+    has_cold_entry Bool,
+    all_entries_hot_only Bool
+) Bool
+    ensures !result || (!has_preserve_cc && !is_interrupt && !has_personality && !is_win_cc
+    && !entry_is_cold && has_hot_exit && has_cold_entry && all_entries_hot_only)
+{
+    !has_preserve_cc && !is_interrupt && !has_personality && !is_win_cc
+        && !entry_is_cold && has_hot_exit && has_cold_entry && all_entries_hot_only
+}
+
+// Formally pinned & Lean 4 verified guard for deferred entry-arg CSR copies (`M_COPY x19..x28, x0..x7`).
+pub pure fn a64_csw_defer_copy_safe(
+    has_bb0_pred Bool,
+    cold_entry_count Int,
+    defer_count Int,
+    src_clob_on_cold_reach Bool,
+    hot_read_clob_or_undef Bool
+) Bool
+    ensures !result || (!has_bb0_pred && cold_entry_count >= 1 && cold_entry_count <= 2
+    && defer_count >= 0 && defer_count <= 8 && !src_clob_on_cold_reach && !hot_read_clob_or_undef)
+{
+    !has_bb0_pred && cold_entry_count >= 1 && cold_entry_count <= 2
+        && defer_count >= 0 && defer_count <= 8
+        && !src_clob_on_cold_reach && !hot_read_clob_or_undef
+}
+
+pure fn a64_reg_in_callee_list(regs List[mir.PhysReg], r Int) Bool {
+    var i = 0
+    while i < len(regs) {
+        if regs[i].as_int() == r {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn a64_csw_read_regs(ins mir.MirInst) (Int, Int, Int) {
+    let op = ins.op.as(Int)
+    if mir.mir_reads_no_vregs(op) || op == target.M_RET || op == target.M_TAILCALL {
+        return (-1, -1, -1)
+    }
+    if op == target.M_TAILCALL_INDIRECT {
+        return (-1, ins.src1.as(Int), -1)
+    }
+    let a0 = if mir.mir_has_aux0_vreg(op) { ins.aux0.as(Int) } else { -1 }
+    (ins.src0.as(Int), ins.src1.as(Int), a0)
+}
+
+pure fn a64_block_needs_frame_for_csw(f mir.MirFunc, b Int, skip_bb0_mask Int) Bool {
+    let blk = f.blocks[b]
+    let st = blk.inst_start.as(Int)
+    let ic = blk.inst_count.as(Int)
+    var k = 0
+    while k < ic {
+        if b == 0 && k < 32 && ((skip_bb0_mask >> k) & 1) != 0 {
+            k += 1
+            continue
+        }
+        let ins = f.insts[st + k]
+        let op = ins.op.as(Int)
+        match op {
+            target.M_CALL | target.M_CALL_INDIRECT | target.M_INVOKE
+                | mir.M_STACK_ARG_IN | mir.M_STACK_ARG_OUT
+                | mir.M_BYVAL_ARG_ADDR | mir.M_BYVAL_COPY_OUT
+                | target.M_SLOT_ADDR | target.M_SPILL | target.M_RELOAD => return true
+            target.M_TAILCALL | target.M_TAILCALL_INDIRECT => {
+                if f.out_arg_bytes > 0 { return true }
+            }
+            _ => {}
+        }
+        let d = ins.dst.as(Int)
+        if d == 29 || d == 30 || (d >= 0 && a64_reg_in_callee_list(f.used_callee_regs, d)) {
+            return true
+        }
+        let s0 = ins.src0.as(Int)
+        let s1 = ins.src1.as(Int)
+        if s0 == 29 || s0 == 30 || s1 == 29 || s1 == 30 {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+pure fn a64_push_block_succs(f mir.MirFunc, b Int, inout out List[Int32]) {
+    let nb = len(f.blocks)
+    let blk = f.blocks[b]
+    let st = blk.inst_start.as(Int)
+    let ic = blk.inst_count.as(Int)
+    if ic <= 0 {
+        return
+    }
+    let term = f.insts[st + ic - 1]
+    let top = term.op.as(Int)
+    match top {
+        target.M_JMP => {
+            let t = term.aux0.as(Int)
+            if t >= 0 && t < nb { out.push(t.as!(Int32)) }
+        }
+        target.M_BR_NZ => {
+            let t = term.aux0.as(Int)
+            let fl = term.aux1.as(Int)
+            if t >= 0 && t < nb { out.push(t.as!(Int32)) }
+            if fl >= 0 && fl < nb && fl != t { out.push(fl.as!(Int32)) }
+        }
+        target.M_CMP_BR | target.M_CMP_IMM_BR => {
+            let t = mir.cmp_br_bb(term.aux0.as(Int))
+            let fl = mir.cmp_br_bb(term.aux1.as(Int))
+            if t >= 0 && t < nb { out.push(t.as!(Int32)) }
+            if fl >= 0 && fl < nb && fl != t { out.push(fl.as!(Int32)) }
+        }
+        target.M_SWITCH => {
+            let p0 = term.aux0.as(Int)
+            let nc = mir.switch_case_count(term.aux1.as(Int))
+            if p0 >= 0 && p0 < len(f.arg_pool) {
+                let db = f.arg_pool[p0].as(Int)
+                if db >= 0 && db < nb { out.push(db.as!(Int32)) }
+                var si = 0
+                while si < nc && p0 + 2 + si * 2 < len(f.arg_pool) {
+                    let cb = f.arg_pool[p0 + 2 + si * 2].as(Int)
+                    if cb >= 0 && cb < nb { out.push(cb.as!(Int32)) }
+                    si += 1
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pure fn a64_csw_check_read_safe(r Int, defer_src List[Int32], cm Int, used List[mir.PhysReg]) Bool {
+    if r >= 19 && r <= 28 {
+        let s = defer_src[r - 19].as(Int)
+        return s >= 0 && ((cm >> s) & 1) == 0
+    }
+    if r >= target.FPR_REG_BASE && a64_reg_in_callee_list(used, r) {
+        return false
+    }
+    true
+}
+
+pure fn a64_csw_verify_defer(
+    f mir.MirFunc,
+    is_cold List[Bool],
+    is_cold_entry List[Bool],
+    defer_bb0_mask Int,
+    defer_src List[Int32]
+) (Bool, Bool) {
+    let nb = len(f.blocks)
+    var defer_src_mask = 0
+    var di = 0
+    while di < 10 {
+        let s = defer_src[di].as(Int)
+        if s >= 0 && s <= 7 { defer_src_mask = defer_src_mask | (1 << s) }
+        di += 1
+    }
+    // 1. Backward BFS over hot blocks from every `cold_entry` -> `reaches_cold`.
+    var reaches_cold = List.filled(nb, false)
+    var b = 0
+    while b < nb {
+        if is_cold_entry[b] { reaches_cold[b] = true }
+        b += 1
+    }
+    var succs List[Int32] = []
+    var changed = true
+    var rounds = 0
+    while changed && rounds <= nb {
+        changed = false
+        b = 0
+        while b < nb {
+            if !is_cold[b] && !reaches_cold[b] {
+                succs.clear()
+                a64_push_block_succs(f, b, succs)
+                var si = 0
+                while si < len(succs) {
+                    if reaches_cold[succs[si].as(Int)] {
+                        reaches_cold[b] = true
+                        changed = true
+                        break
+                    }
+                    si += 1
+                }
+            }
+            b += 1
+        }
+        rounds += 1
+    }
+    if changed {
+        return (true, true)
+    }
+    // 2. Forward clobber-mask fixpoint over hot blocks (`defer_src_mask` has <= 8 bits).
+    //    Fail closed `(true, true)` if the fixpoint ever fails to converge within `nb` sweeps!
+    var clob_in = List.filled(nb, 0i32)
+    var src_clob_on_cold = false
+    var hot_read_bad = false
+    var f_chg = true
+    var f_rnd = 0
+    while f_chg && f_rnd <= nb && !src_clob_on_cold && !hot_read_bad {
+        f_chg = false
+        b = 0
+        while b < nb && !src_clob_on_cold && !hot_read_bad {
+            if !is_cold[b] {
+                let st = f.blocks[b].inst_start.as(Int)
+                let ic = f.blocks[b].inst_count.as(Int)
+                var cm = clob_in[b].as(Int)
+                var k = 0
+                while k < ic {
+                    if b == 0 && k < 32 && ((defer_bb0_mask >> k) & 1) != 0 {
+                        k += 1
+                        continue
+                    }
+                    let ins = f.insts[st + k]
+                    let op = ins.op.as(Int)
+                    if op.match(
+                        target.M_EXT_OP | target.M_LANDINGPAD | target.M_BARRIER
+                        | target.M_INTRIN | target.M_INTRIN3
+                    ) {
+                        hot_read_bad = true
+                        break
+                    }
+                    let (r0, r1, r2) = a64_csw_read_regs(ins)
+                    if !a64_csw_check_read_safe(r0, defer_src, cm, f.used_callee_regs)
+                        || !a64_csw_check_read_safe(r1, defer_src, cm, f.used_callee_regs)
+                        || !a64_csw_check_read_safe(r2, defer_src, cm, f.used_callee_regs)
+                    {
+                        hot_read_bad = true
+                        break
+                    }
+                    let d = ins.dst.as(Int)
+                    if mir.mir_has_dst(op) && d >= 0 && d <= 7 && ((defer_src_mask >> d) & 1) != 0 {
+                        if reaches_cold[b] {
+                            src_clob_on_cold = true
+                            break
+                        }
+                        cm = cm | (1 << d)
+                    }
+                    k += 1
+                }
+                if !src_clob_on_cold && !hot_read_bad {
+                    succs.clear()
+                    a64_push_block_succs(f, b, succs)
+                    var si = 0
+                    while si < len(succs) {
+                        let s = succs[si].as(Int)
+                        if !is_cold[s] {
+                            let nxt_c = (clob_in[s].as(Int)) | cm
+                            if nxt_c != (clob_in[s].as(Int)) {
+                                clob_in[s] = nxt_c.as!(Int32)
+                                f_chg = true
+                            }
+                        } else if cm != 0 {
+                            src_clob_on_cold = true
+                        }
+                        si += 1
+                    }
+                }
+            }
+            b += 1
+        }
+        f_rnd += 1
+    }
+    if f_chg {
+        return (true, true)
+    }
+    (src_clob_on_cold, hot_read_bad)
+}
+
+pure fn detect_cold_call_shrink_wrap(f mir.MirFunc, leaf Bool) ColdRegionShrinkWrap {
+    let none = ColdRegionShrinkWrap {
+        active = false, is_cold = [], is_cold_entry = [],
+        defer_count = 0, defer_bb0_mask = 0, defer_src = [],
+    }
+    let nb = len(f.blocks)
+    if leaf || nb < 2 || nb > 512 {
+        return none
+    }
+    let has_preserve_cc = (f.sym_flags & ir.SYM_PRESERVE_MASK) != 0
+    let is_interrupt = f.cc == ir.CC_INTERRUPT
+    let has_personality = f.personality_sym.len() > 0
+    let is_win_cc = f.cc == ir.CC_WIN64
+    if has_preserve_cc || is_interrupt || has_personality || is_win_cc {
+        return none
+    }
+    // Collect deferrable `bb0` entry-arg CSR copies (`M_COPY x19..x28, x0..x7`).
+    let has_bb0_pred = bb_has_incoming_edge(f, 0, 0)
+    var defer_src = List.filled(10, -1i32)
+    var defer_count = 0
+    var defer_bb0_mask = 0
+    if !has_bb0_pred {
+        let st0 = f.blocks[0].inst_start.as(Int)
+        let ic0 = f.blocks[0].inst_count.as(Int)
+        let k_lim = if ic0 - 1 < 32 { ic0 - 1 } else { 32 }
+        var written_g = 0
+        var touched_csr = 0
+        var k0 = 0
+        while k0 < k_lim {
+            let ins = f.insts[st0 + k0]
+            let op = ins.op.as(Int)
+            let d = ins.dst.as(Int)
+            let s = ins.src0.as(Int)
+            if op == target.M_COPY && defer_count < 8
+                && d >= 19 && d <= 28 && s >= 0 && s <= 7
+                && a64_reg_in_callee_list(f.used_callee_regs, d)
+                && (defer_src[d - 19].as(Int)) < 0
+                && ((written_g >> s) & 1) == 0 && ((touched_csr >> (d - 19)) & 1) == 0
+            {
+                defer_src[d - 19] = s.as!(Int32)
+                defer_bb0_mask = defer_bb0_mask | (1 << k0)
+                defer_count += 1
+                touched_csr = touched_csr | (1 << (d - 19))
+            } else {
+                if mir.mir_has_dst(op) && d >= 0 && d < 32 {
+                    written_g = written_g | (1 << d)
+                    if d >= 19 && d <= 28 { touched_csr = touched_csr | (1 << (d - 19)) }
+                }
+                let (r0, r1, r2) = a64_csw_read_regs(ins)
+                if r0 >= 19 && r0 <= 28 { touched_csr = touched_csr | (1 << (r0 - 19)) }
+                if r1 >= 19 && r1 <= 28 { touched_csr = touched_csr | (1 << (r1 - 19)) }
+                if r2 >= 19 && r2 <= 28 { touched_csr = touched_csr | (1 << (r2 - 19)) }
+            }
+            k0 += 1
+        }
+    }
+    var is_cold = List.filled(nb, false)
+    var work List[Int32] = []
+    var b = 0
+    while b < nb {
+        if a64_block_needs_frame_for_csw(f, b, defer_bb0_mask) {
+            is_cold[b] = true
+            work.push(b.as!(Int32))
+        }
+        b += 1
+    }
+    if len(work) == 0 || is_cold[0] {
+        return none
+    }
+    // Forward closure: any block reachable from a cold block is also cold (strict 1-way hot -> cold!).
+    var wi = 0
+    var succs List[Int32] = []
+    while wi < len(work) {
+        let cur = work[wi].as(Int)
+        wi += 1
+        succs.clear()
+        a64_push_block_succs(f, cur, succs)
+        var si = 0
+        while si < len(succs) {
+            let s = succs[si].as(Int)
+            if s >= 0 && s < nb && !is_cold[s] {
+                is_cold[s] = true
+                work.push(s.as!(Int32))
+            }
+            si += 1
+        }
+    }
+    if is_cold[0] {
+        return none
+    }
+    var has_hot_pred = List.filled(nb, false)
+    var has_cold_pred = List.filled(nb, false)
+    var has_hot_exit = false
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count.as(Int)
+        if !is_cold[b] && ic > 0 {
+            let top = f.insts[(blk.inst_start.as(Int)) + ic - 1].op.as(Int)
+            if top.match(target.M_RET | target.M_TAILCALL | target.M_TAILCALL_INDIRECT) {
+                has_hot_exit = true
+            }
+        }
+        succs.clear()
+        a64_push_block_succs(f, b, succs)
+        var si = 0
+        while si < len(succs) {
+            let s = succs[si].as(Int)
+            if s >= 0 && s < nb {
+                if is_cold[b] {
+                    has_cold_pred[s] = true
+                } else {
+                    has_hot_pred[s] = true
+                }
+            }
+            si += 1
+        }
+        b += 1
+    }
+    var is_cold_entry = List.filled(nb, false)
+    var cold_entry_count = 0
+    var all_entries_hot_only = true
+    b = 1
+    while b < nb {
+        if is_cold[b] && has_hot_pred[b] {
+            is_cold_entry[b] = true
+            cold_entry_count += 1
+            if has_cold_pred[b] {
+                all_entries_hot_only = false
+            }
+        }
+        b += 1
+    }
+    if !a64_cold_region_shrink_wrap_safe(
+        has_preserve_cc, is_interrupt, has_personality, is_win_cc,
+        is_cold[0], has_hot_exit, cold_entry_count > 0, all_entries_hot_only
+    ) {
+        return none
+    }
+    if defer_count > 0 {
+        let (src_clob, hot_bad) = a64_csw_verify_defer(f, is_cold, is_cold_entry, defer_bb0_mask, defer_src)
+        if !a64_csw_defer_copy_safe(has_bb0_pred, cold_entry_count, defer_count, src_clob, hot_bad) {
+            return none
+        }
+    }
+    ColdRegionShrinkWrap {
+        active = true, is_cold = is_cold, is_cold_entry = is_cold_entry,
+        defer_count = defer_count, defer_bb0_mask = defer_bb0_mask, defer_src = defer_src,
+    }
+}
+
+pure fn apply_csw_defer_to_mir(f_in mir.MirFunc, csw ColdRegionShrinkWrap) mir.MirFunc {
+    var out = f_in
+    let nb = len(out.blocks)
+    var b = 0
+    while b < nb {
+        if !csw.is_cold[b] {
+            let st = out.blocks[b].inst_start.as(Int)
+            let ic = out.blocks[b].inst_count.as(Int)
+            var k = 0
+            while k < ic {
+                let idx = st + k
+                let ins = out.insts[idx]
+                if b == 0 && k < 32 && ((csw.defer_bb0_mask >> k) & 1) != 0 {
+                    let s = ins.src0.as(Int)
+                    out.insts[idx] = mir.MirInst.new(target.M_COPY, s, s, -1, 0, 0)
+                } else {
+                    let op = ins.op.as(Int)
+                    if !mir.mir_reads_no_vregs(op) && op != target.M_RET && op != target.M_TAILCALL {
+                        let s0 = ins.src0.as(Int)
+                        let s1 = ins.src1.as(Int)
+                        let a0 = ins.aux0.as(Int)
+                        let ns0 = if op == target.M_TAILCALL_INDIRECT || s0 < 19 || s0 > 28 { s0 } else {
+                            let m = csw.defer_src[s0 - 19].as(Int)
+                            if m >= 0 { m } else { s0 }
+                        }
+                        let ns1 = if s1 < 19 || s1 > 28 { s1 } else {
+                            let m = csw.defer_src[s1 - 19].as(Int)
+                            if m >= 0 { m } else { s1 }
+                        }
+                        let na0 = if !mir.mir_has_aux0_vreg(op) || a0 < 19 || a0 > 28 { a0 } else {
+                            let m = csw.defer_src[a0 - 19].as(Int)
+                            if m >= 0 { m } else { a0 }
+                        }
+                        if ns0 != s0 || ns1 != s1 || na0 != a0 {
+                            out.insts[idx] = mir.MirInst.new(op, ins.dst.as(Int), ns0, ns1, na0, ins.aux1.as(Int))
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+        b += 1
+    }
+    out
+}
+
+pure fn emit_csw_deferred_copies(inout code Bytes, csw ColdRegionShrinkWrap) {
+    var i = 0
+    while i < 10 {
+        let s = csw.defer_src[i].as(Int)
+        if s >= 0 && s <= 7 {
+            emit_u32(code, aarch64.enc_mov_x(clamp_reg5(19 + i), clamp_reg5(s)))
+        }
+        i += 1
+    }
+}
+
+pure fn detect_entry_shrink_wrap(f mir.MirFunc, leaf Bool) ShrinkWrapInfo {
+    let none = ShrinkWrapInfo {
+        active = false, copy_count = 0, cmp_arg_reg = 0, cmp_imm = 0,
+        slow_pred = 0, fast_kind = 0, fast_val = 0, fast_bb = -1, slow_bb = -1, skip_fast_bb = false,
+    }
+    if leaf || len(f.blocks) < 3 {
+        return none
+    }
+    let has_preserve_cc = (f.sym_flags & ir.SYM_PRESERVE_MASK) != 0
+    let is_interrupt = f.cc == ir.CC_INTERRUPT
+    let has_personality = f.personality_sym.len() > 0
+    if has_preserve_cc || is_interrupt || has_personality {
+        return none
+    }
+    if bb_has_incoming_edge(f, 0, 0) {
+        return none
+    }
+    let b0 = f.blocks[0]
+    let st0 = b0.inst_start.as(Int)
+    let ic0 = b0.inst_count.as(Int)
+    if ic0 < 1 || ic0 > 9 {
+        return none
+    }
+    let term = f.insts[st0 + ic0 - 1]
+    let top = term.op.as(Int)
+    var t_bb = -1
+    var f_bb = -1
+    var pred = ir.ICMP_NE
+    var imm_raw = 0
+    if top == target.M_CMP_IMM_BR {
+        let a0 = term.aux0.as(Int)
+        let a1 = term.aux1.as(Int)
+        if mir.cmp_imm_is32(a0) || mir.cmp_imm_is_neg(a0) || mir.cmp_imm_is_lsl12(a0) {
+            return none
+        }
+        t_bb = mir.cmp_br_bb(a0)
+        pred = mir.cmp_imm_pred(a0)
+        f_bb = mir.cmp_br_bb(a1)
+        imm_raw = mir.cmp_imm_val12(a0, a1)
+    } else if top == target.M_BR_NZ {
+        // `M_BR_NZ rn, t_bb, f_bb` is 64-bit `cbnz x<rn>, t_bb; b f_bb` == `cmp x<rn>, #0; b.ne t_bb`!
+        t_bb = term.aux0.as(Int)
+        f_bb = term.aux1.as(Int)
+        pred = ir.ICMP_NE
+        imm_raw = 0
+    } else {
+        return none
+    }
+    var copy_dsts List[Int32] = []
+    var copy_srcs List[Int32] = []
+    var k = 0
+    while k < ic0 - 1 {
+        let ci = f.insts[st0 + k]
+        if (ci.op.as(Int)) != target.M_COPY {
+            return none
+        }
+        let d = ci.dst.as(Int)
+        let s = ci.src0.as(Int)
+        if d < 8 || d > 28 || s < 0 || s > 7 {
+            return none
+        }
+        var dj = 0
+        while dj < len(copy_dsts) {
+            if (copy_dsts[dj].as(Int)) == d { return none }
+            dj += 1
+        }
+        copy_dsts.push(d.as(Int32))
+        copy_srcs.push(s.as(Int32))
+        k += 1
+    }
+    let cmp_rn = term.src0.as(Int)
+    var cmp_arg = -1
+    if cmp_rn >= 0 && cmp_rn <= 7 {
+        cmp_arg = cmp_rn
+    } else {
+        var ci = 0
+        while ci < len(copy_dsts) {
+            if (copy_dsts[ci].as(Int)) == cmp_rn {
+                cmp_arg = copy_srcs[ci].as(Int)
+            }
+            ci += 1
+        }
+    }
+    if cmp_arg < 0 || cmp_arg > 7 {
+        return none
+    }
+    if imm_raw < 0 || imm_raw > 4095 {
+        return none
+    }
+    if t_bb <= 0 || t_bb >= len(f.blocks) || f_bb <= 0 || f_bb >= len(f.blocks) || t_bb == f_bb {
+        return none
+    }
+    let (tk, tv) = check_fast_ret_bb(f, t_bb, copy_dsts, copy_srcs)
+    if tk != 0
+        && a64_shrink_wrap_fast_path_safe(has_preserve_cc, is_interrupt, has_personality, cmp_arg, imm_raw, tk, tv) {
+        let skip = !bb_has_incoming_edge(f, t_bb, 1)
+        return ShrinkWrapInfo {
+            active = true, copy_count = ic0 - 1, cmp_arg_reg = A64AbiArgReg.from(cmp_arg).raw(), cmp_imm = imm_raw,
+            slow_pred = mir.invert_icmp_pred(pred), fast_kind = tk, fast_val = tv,
+            fast_bb = t_bb, slow_bb = f_bb, skip_fast_bb = skip,
+        }
+    }
+    let (fk, fv) = check_fast_ret_bb(f, f_bb, copy_dsts, copy_srcs)
+    if fk != 0
+        && a64_shrink_wrap_fast_path_safe(has_preserve_cc, is_interrupt, has_personality, cmp_arg, imm_raw, fk, fv) {
+        let skip = !bb_has_incoming_edge(f, f_bb, 1)
+        return ShrinkWrapInfo {
+            active = true, copy_count = ic0 - 1, cmp_arg_reg = A64AbiArgReg.from(cmp_arg).raw(), cmp_imm = imm_raw,
+            slow_pred = pred, fast_kind = fk, fast_val = fv,
+            fast_bb = f_bb, slow_bb = t_bb, skip_fast_bb = skip,
+        }
+    }
+    none
+}
+
+pure fn emit_a64_shrink_wrap_entry(
+    inout code Bytes,
+    inout intra_fixups List[PatchSite],
+    f mir.MirFunc,
+    p target.TargetPack,
+    sw ShrinkWrapInfo,
+    f_off Int
+) Int {
+    let arg_r = clamp_reg5(sw.cmp_arg_reg)
+    let is_cbz_br = sw.cmp_imm == 0 && (sw.slow_pred == ir.ICMP_EQ || sw.slow_pred == ir.ICMP_NE)
+    if !is_cbz_br {
+        let sw_imm = if sw.cmp_imm >= 0 && sw.cmp_imm <= 4095 { sw.cmp_imm } else { 0 }
+        emit_u32(code, aarch64.enc_subs_imm_x(31, arg_r, sw_imm))
+    }
+    let br_pos = code.len()
+    emit_u32(code, aarch64.enc_nop())
+    if sw.fast_kind == 2 {
+        emit_mov_imm64(code, 0, f.imms[sw.fast_val])
+    } else if sw.fast_kind == 3 && sw.fast_val != 0 {
+        emit_u32(code, aarch64.enc_mov_x(0, clamp_reg5(sw.fast_val)))
+    }
+    emit_u32(code, aarch64.enc_ret())
+    let slow_rel = (code.len() - br_pos) / 4
+    let rel_clamped = if slow_rel >= -262144 && slow_rel <= 262143 { slow_rel } else { 1 }
+    let br_word = if is_cbz_br {
+        if sw.slow_pred == ir.ICMP_EQ {
+            aarch64.enc_cbz_x(arg_r, rel_clamped)
+        } else {
+            aarch64.enc_cbnz_x(arg_r, rel_clamped)
+        }
+    } else {
+        aarch64.enc_b_cond(aarch64.icmp_to_arm_cond(sw.slow_pred), rel_clamped)
+    }
+    code.write_u32_le(br_pos, br_word)
+    emit_prologue(code, f, p.is_windows())
+    let prologue_len = code.len() - f_off
+    let st0 = f.blocks[0].inst_start.as(Int)
+    var ci = 0
+    while ci < sw.copy_count {
+        let cp = f.insts[st0 + ci]
+        let crd = clamp_reg5(cp.dst.as(Int))
+        let crn = clamp_reg5(cp.src0.as(Int))
+        if crd != crn {
+            emit_u32(code, aarch64.enc_mov_x(crd, crn))
+        }
+        ci += 1
+    }
+    let fallthrough_to_slow = sw.slow_bb == 1 || (sw.slow_bb == 2 && sw.fast_bb == 1 && sw.skip_fast_bb)
+    if !fallthrough_to_slow {
+        intra_fixups.push(PatchSite { byte_off = code.len(), kind = FIX_B, target = sw.slow_bb, reg = 0 })
+        emit_u32(code, aarch64.enc_nop())
+    }
+    prologue_len
+}
+
+// Formally pinned & Lean 4 verified shared epilogue outlining profitability & safety predicate:
+// Preserves Win64 ARM64 SEH (`!is_windows`), shrink-wrapping (`!csw_active && !sw_active`),
+// leaf/naked functions (`!is_leaf && !is_naked`), and requires >=2 callee-saved regs + >=2 rets
+// so outlining strictly saves code bytes (`(ret_blk_count - 1) * (epilog_insns - 1) * 4 > 0`).
+pub pure fn a64_shared_epilog_profitable(
+    is_leaf Bool,
+    is_naked Bool,
+    csw_active Bool,
+    sw_active Bool,
+    is_windows Bool,
+    callee_count Int,
+    ret_blk_count Int
+) Bool
+    ensures !result || (!is_leaf && !is_naked && !csw_active && !sw_active && !is_windows
+    && callee_count >= 2 && ret_blk_count >= 2)
+{
+    !is_leaf && !is_naked && !csw_active && !sw_active && !is_windows
+        && callee_count >= 2 && ret_blk_count >= 2
+}
+
+// Plan shared epilogue target block for `f`: returns the index of the last `M_RET` block when
+// `a64_shared_epilog_profitable` holds, or `-1` to emit inline epilogues.
+pure fn a64_plan_shared_epilogue(
+    f mir.MirFunc,
+    is_leaf Bool,
+    is_naked Bool,
+    csw_active Bool,
+    sw_active Bool,
+    is_windows Bool
+) Int {
+    if is_leaf || is_naked || csw_active || sw_active || is_windows
+        || len(f.used_callee_regs) < 2 || len(f.insts) > 1048576
+    {
+        return -1
+    }
+    var ret_cnt = 0
+    var last_ret = -1
+    var b = 0
+    let nb = len(f.blocks)
+    while b < nb {
+        let ic = f.blocks[b].inst_count.as(Int)
+        if ic > 0 {
+            let tidx = (f.blocks[b].inst_start.as(Int)) + ic - 1
+            if (f.insts[tidx].op.as(Int)) == target.M_RET {
+                ret_cnt += 1
+                last_ret = b
+            }
+        }
+        b += 1
+    }
+    if a64_shared_epilog_profitable(
+        is_leaf, is_naked, csw_active, sw_active, is_windows, len(f.used_callee_regs), ret_cnt
+    ) {
+        last_ret
+    } else {
+        -1
+    }
+}

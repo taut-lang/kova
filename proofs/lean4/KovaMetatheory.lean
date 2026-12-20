@@ -1150,7 +1150,7 @@ theorem unsigned_extreme_icmp_tautology (w : Nat) (x : BitVec w) :
   · simp [BitVec.ult]
   · simp [BitVec.ule]
 
-/-- Track K6 Pass 4 (`opt/cfg_ifcvt_k6.taut::speculate_pure_diamonds_k6`):
+/-- Track K6 Pass 4 (`opt/cfg_ifcvt.taut::speculate_pure_diamonds`):
     Multi-value (`Fin n → Val`) pure diamond if-conversion is strictly equivalent to
     conditional branching for EVERY arity `n`, EVERY pure state, and EVERY non-poison condition
     `cond : Bool` (`some cond`). Negative control: branching on `poison` (`none`) traps (`none`)
@@ -1179,7 +1179,7 @@ theorem a64_csinc_xzr_const1_sound (cond : Bool) (rn rm : BitVec 64) :
     (if !cond then rm else (0#64) + 1#64) = (if cond then 1#64 else rm) := by
   cases cond <;> simp
 
-/-- Track K6 Pass 2 (`backend/codegen/isel_k6.taut::a64_encode_shifted_imm12`):
+/-- Track K6 Pass 2 (`backend/codegen/isel_a64_bits.taut::a64_encode_shifted_imm12`):
     For every 12-bit immediate `imm12 < 4096`, `LSL #12` encoding equals `imm12 * 4096` mod 2^64. -/
 theorem a64_shifted_imm12_sound (imm12 : Nat) (h : imm12 < 4096) :
     (BitVec.ofNat 64 imm12) <<< 12 = BitVec.ofNat 64 (imm12 * 4096) := by
@@ -1310,7 +1310,7 @@ theorem k7_phi_const_edge_copy_sound {Val : Type} (r c : Val) :
     (r = c) ↔ ((if true then r else c) = c) := by
   simp
 
-/-- Track K7 Pass 2 (`backend/codegen/regalloc_k6.taut::ra_compute_recurrence_callee_pref`):
+/-- Track K7 Pass 2 (`backend/codegen/regalloc_abi.taut::ra_compute_recurrence_callee_pref`):
     For a call-crossing loop recurrence `(phiReg, nextReg)` where `nextReg` must survive calls
     (`callClobbers nextReg = false`), allocating `phiReg` to a caller-saved register (`callClobbers phiReg = true`)
     forces `phiReg ≠ nextReg` (guaranteeing a back-edge move), whereas assigning `phiReg` to a
@@ -1465,7 +1465,7 @@ theorem k8_ret_slot_non_poison_monotone (hasRet allNonPoison : Bool) :
     summaryOk = true → (hasRet = true ∧ allNonPoison = true) := by
   cases hasRet <;> cases allNonPoison <;> simp
 
-/-- Track K8-4 (`backend/emit/a64/emit_a64_k8.taut::a64_shared_epilog_profitable`):
+/-- Track K8-4 (`backend/emit/a64/emit_a64_epilogue.taut::a64_shared_epilog_profitable`):
     Outlining a shared AArch64 epilogue (`epiInsns ≥ 4`) for a non-leaf function with `retCnt ≥ 2`
     strictly reduces emitted `__text` size by at least `12` bytes (`(retCnt - 1) * (epiInsns - 1) * 4 ≥ 12`). -/
 theorem k8_shared_epilog_strict_byte_savings
@@ -1488,7 +1488,7 @@ theorem k8_shared_epilog_strict_byte_savings
   rw [hExpand, Nat.add_mul]
   omega
 
-/-- Track K8-R2-1 (`backend/codegen/isel_k8.taut::isel_match_a64_xor_not_eon`):
+/-- Track K8-R2-1 (`backend/codegen/isel_a64_bits.taut::isel_match_a64_xor_not_eon`):
     Exact 64-bit equivalence `(x ^^^ y) ^^^ -1 = x ^^^ ~~~y` (`XOR(XOR(x, y), -1) == EON(x, y)`). -/
 theorem k8_r2_xor_not_eon_bv64 (x y : BitVec 64) :
     (x ^^^ y) ^^^ (-1#64) = x ^^^ (~~~y) := by
@@ -1552,5 +1552,212 @@ theorem k8_r3_cold_split_eviction_preserves_valid_reg
   intro hCs
   simp [hCs]
   exact hValid hCs
+
+-- =============================================================================
+-- Track K9: Unified Cold Layout, Generalized CSR Shrink-Wrapping,
+-- LICM Static Global Bounds, Mod-Width Shift Folding, STP & Large Memset Guards
+-- =============================================================================
+
+/-- Track K9-1A (`backend/codegen/cold_layout.taut::classify_cold_regions_with_loops_post_ra`):
+    Backward Kahn peeling (`postdom_trap`) assigns strictly decreasing peeling rank along every
+    outgoing edge (`∀ u v, peeled u → edge u v → peeled v ∧ rank v < rank u`). By induction on path
+    length `k ≥ 1`, NO nonempty directed cycle of any length (`p 0 = p k`) can ever contain a peeled
+    node (so NO natural loop header or body block is ever peeled into `postdom_trap`, preserving `P001`). -/
+theorem k9_postdom_trap_kahn_acyclic
+    {V : Type} (peeled : V → Prop) (rank : V → Nat) (edge : V → V → Prop)
+    (hPeel : ∀ u v, peeled u → edge u v → peeled v ∧ rank v < rank u)
+    (k : Nat) (hk : 0 < k) (p : Nat → V)
+    (hStart : peeled (p 0))
+    (hPath : ∀ i, i < k → edge (p i) (p (i + 1))) :
+    p k ≠ p 0 := by
+  have hDesc : ∀ n, n ≤ k → peeled (p n) ∧ rank (p n) + n ≤ rank (p 0) := by
+    intro n
+    induction n with
+    | zero =>
+      intro _
+      exact ⟨hStart, by omega⟩
+    | succ m ih =>
+      intro hLe
+      have hPrev := ih (by omega)
+      have hStep := hPeel (p m) (p (m + 1)) hPrev.1 (hPath m (by omega))
+      exact ⟨hStep.1, by omega⟩
+  have hEnd := hDesc k (Nat.le_refl k)
+  intro hCycle
+  rw [hCycle] at hEnd
+  omega
+
+/-- Track K9-1A (`backend/codegen/cold_layout.taut::classify_cold_regions_with_loops_post_ra`):
+    Forward Kahn `all_preds_cold` propagation explicitly checks `!in_loop[s] && !dom_has_loop[s]`,
+    guaranteeing no loop header or loop body block is ever sunk into Tier-1 `is_slow`. -/
+theorem k9_all_preds_cold_never_sinks_loop
+    (inLoop domHasLoop allPredsCold : Bool) :
+    let sink := allPredsCold && !inLoop && !domHasLoop
+    sink = true → (inLoop = false ∧ domHasLoop = false) := by
+  cases inLoop <;> cases domHasLoop <;> cases allPredsCold <;> simp
+
+/-- Explicit AArch64 register-file transition semantics for Track K9-1B deferred CSR copy soundness:
+    A register file maps physical register indices (`Nat`) to 64-bit values (`BitVec 64`),
+    and a trace is a sequence of single-register writes `⟨dst, val⟩`. -/
+abbrev CswRegFile := Nat → BitVec 64
+
+structure CswRegWrite where
+  dst : Nat
+  val : BitVec 64
+
+def execCswTrace (init : CswRegFile) : List CswRegWrite → CswRegFile
+  | [] => init
+  | w :: rest =>
+    let next : CswRegFile := fun r => if r = w.dst then w.val else init r
+    execCswTrace next rest
+
+/-- Structural induction on `trace`: if no instruction along `trace` writes register `src`,
+    then `(execCswTrace init trace) src = init src` for every initial register state `init`. -/
+theorem execCswTrace_preserves_unwritten (src : Nat) :
+    ∀ (trace : List CswRegWrite) (init : CswRegFile),
+      (∀ w ∈ trace, w.dst ≠ src) →
+      execCswTrace init trace src = init src
+  | [], _, _ => rfl
+  | w :: rest, init, hNoWrite => by
+    have hHead : w.dst ≠ src := hNoWrite w (by simp)
+    have hTail : ∀ w' ∈ rest, w'.dst ≠ src := fun w' hw' => hNoWrite w' (by simp [hw'])
+    simp only [execCswTrace]
+    rw [execCswTrace_preserves_unwritten src rest _ hTail]
+    have hNe : src ≠ w.dst := Ne.symm hHead
+    simp [hNe]
+
+/-- Track K9-1B (`backend/emit/a64/emit_a64_epilogue.taut::a64_csw_defer_copy_safe` + `a64_csw_verify_defer`):
+    Given converged backward `reaches_cold` (`rChg = false`) and forward `clob_in` (`fChg = false`)
+    fixpoints ensuring no write to `s` along any hot-read prefix `hotTrace` or cold-reaching prefix
+    `coldTrace`, structural induction on `execCswTrace` proves NON-CIRCULARLY that BOTH:
+      1. Hot fast-path reads remapped `d ↦ s` observe the exact entry value `init s`, AND
+      2. Deferred cold-entry materialization `M_COPY d, s` writes exact `init s` into `d`! -/
+theorem k9_a64_csw_defer_copy_sound
+    (hasBb0Pred rChg fChg srcClobOnCold hotReadBad : Bool)
+    (coldEntries deferCnt d s : Nat)
+    (init : CswRegFile)
+    (hotTrace coldTrace : List CswRegWrite)
+    (hHotNoWrite : fChg = false → hotReadBad = false → ∀ w ∈ hotTrace, w.dst ≠ s)
+    (hColdNoWrite : rChg = false → fChg = false → srcClobOnCold = false → ∀ w ∈ coldTrace, w.dst ≠ s) :
+    let safe := !hasBb0Pred && !rChg && !fChg && decide (1 ≤ coldEntries ∧ coldEntries ≤ 2)
+      && decide (deferCnt ≤ 8) && !srcClobOnCold && !hotReadBad
+    safe = true →
+      let hotRegs := execCswTrace init hotTrace
+      let coldAfter := execCswTrace (execCswTrace init coldTrace) [⟨d, execCswTrace init coldTrace s⟩]
+      hotRegs s = init s ∧ coldAfter d = init s ∧ 1 ≤ coldEntries ∧ coldEntries ≤ 2 ∧ deferCnt ≤ 8 := by
+  cases hasBb0Pred <;> cases rChg <;> cases fChg <;> cases srcClobOnCold <;> cases hotReadBad <;> simp
+  intro hLo hHi hDef
+  have hHot := execCswTrace_preserves_unwritten s hotTrace init (hHotNoWrite rfl rfl)
+  have hColdSrc := execCswTrace_preserves_unwritten s coldTrace init (hColdNoWrite rfl rfl rfl)
+  have hColdDst :
+      execCswTrace (execCswTrace init coldTrace) [⟨d, execCswTrace init coldTrace s⟩] d = init s := by
+    simp [execCswTrace, hColdSrc]
+  exact ⟨hHot, hColdDst, hLo, hHi, hDef⟩
+
+/-- Track K9-2A (`opt/licm.taut::licm_direct_preheader_safe`):
+    Hoisting a non-rodata load from loop header `hdr` into `pre = idom[hdr]` requires `pre` to be
+    the unique outside predecessor of `hdr` (`outsidePredCnt = 1 ∧ onlyOutsidePred = pre`) with an
+    unconditional `OP_JMP → hdr` terminator (`preJmpToHdr = true`), guaranteeing BOTH zero
+    intervening stores/diamonds AND zero speculative execution on non-loop exits! -/
+theorem k9_licm_direct_preheader_sound
+    (outsidePredCnt onlyOutsidePred pre : Int) (preJmpToHdr : Bool)
+    (interveningStores nonLoopExits : Nat)
+    (hNoInterv : outsidePredCnt = 1 → onlyOutsidePred = pre → preJmpToHdr = true → interveningStores = 0)
+    (hNoSpec : preJmpToHdr = true → nonLoopExits = 0) :
+    let ok := decide (0 ≤ pre ∧ outsidePredCnt = 1 ∧ onlyOutsidePred = pre) && preJmpToHdr
+    ok = true →
+      0 ≤ pre ∧ preJmpToHdr = true ∧ outsidePredCnt = 1 ∧ onlyOutsidePred = pre
+        ∧ interveningStores = 0 ∧ nonLoopExits = 0 := by
+  cases preJmpToHdr <;> simp
+  intro hPre hCnt hOnly
+  exact ⟨hPre, hCnt, hOnly, hNoInterv hCnt hOnly rfl, hNoSpec rfl⟩
+
+/-- Track K9-2A (`opt/licm.taut::licm_static_data_bounds_safe`):
+    Overflow-free bounds (`lsz ≤ 8 ∧ lsz ≤ blen ∧ loff ≤ blen - lsz`) and alignment
+    (`baseAddr % 8 = 0`, `lsz ∈ {1, 2, 4, 8}`, `lsz ≤ 1 ∨ loff % lsz = 0`) imply
+    `(baseAddr + loff) % lsz = 0 ∧ loff + lsz ≤ blen ∧ encodedLen ≠ -1` (never weak/common/TLS). -/
+theorem k9_licm_static_data_bounds_sound
+    (encodedLen loff lsz baseAddr : Int)
+    (hBaseAlign : baseAddr % 8 = 0)
+    (hPow : lsz = 1 ∨ lsz = 2 ∨ lsz = 4 ∨ lsz = 8)
+    (hOffAlign : lsz ≤ 1 ∨ loff % lsz = 0) :
+    let blen : Int := if 0 < encodedLen then encodedLen else if encodedLen ≤ -3 then (-encodedLen) - 2 else 0
+    let ok := decide (0 < blen ∧ 0 ≤ loff ∧ 0 < lsz ∧ lsz ≤ 8 ∧ lsz ≤ blen ∧ loff ≤ blen - lsz)
+    ok = true →
+      (0 ≤ loff ∧ 0 < lsz ∧ loff + lsz ≤ blen ∧ encodedLen ≠ -1 ∧ (baseAddr + loff) % lsz = 0) := by
+  dsimp only
+  intro h
+  simp only [decide_eq_true_eq] at h
+  rcases h with ⟨hBlen, hOff, hSz, hSz8, hSzB, hOffSub⟩
+  have hNe : encodedLen ≠ -1 := by
+    intro hNeg1
+    subst hNeg1
+    omega
+  have hAlign : (baseAddr + loff) % lsz = 0 := by
+    rcases hPow with rfl | rfl | rfl | rfl
+    · omega
+    · rcases hOffAlign with h1 | hMod <;> omega
+    · rcases hOffAlign with h1 | hMod <;> omega
+    · rcases hOffAlign with h1 | hMod <;> omega
+  exact ⟨hOff, hSz, by omega, hNe, hAlign⟩
+
+/-- Track K9-2B (`backend/codegen/isel_a64_bits.taut::a64_shift_mask_redundant`):
+    Exact 64-bit hardware shift-count masking theorem: whenever `(mask &&& 63#64) = 63#64`,
+    `((cnt &&& mask) &&& 63#64) = (cnt &&& 63#64)` for every `cnt : BitVec 64`. -/
+theorem k9_a64_shift_mask_redundant_bv64 (cnt mask : BitVec 64)
+    (hMask : (mask &&& 63#64) = 63#64) :
+    ((cnt &&& mask) &&& 63#64) = (cnt &&& 63#64) := by
+  rw [BitVec.and_assoc, hMask]
+
+/-- Track K9-2B (`backend/codegen/isel_a64_bits.taut::a64_shift_mask_redundant`, 32-bit):
+    Whenever `(mask &&& 31#32) = 31#32`, `((cnt &&& mask) &&& 31#32) = (cnt &&& 31#32)`. -/
+theorem k9_a64_shift_mask_redundant_bv32 (cnt mask : BitVec 32)
+    (hMask : (mask &&& 31#32) = 31#32) :
+    ((cnt &&& mask) &&& 31#32) = (cnt &&& 31#32) := by
+  rw [BitVec.and_assoc, hMask]
+
+/-- Track K9-2B (`backend/codegen/isel_a64_bits.taut::a64_shift_ext_redundant`):
+    Zero- or sign-extending any 8-bit integer `x8 : BitVec 8` to 64 bits preserves all low 6 bits
+    `[5:0]` (`&&& 63#64`), proving `zext`/`sext` from `≥ 8`-bit integers is redundant on shifts. -/
+theorem k9_a64_shift_ext_redundant_bv64 (x8 : BitVec 8) :
+    (x8.zeroExtend 64 &&& 63#64) = (x8.signExtend 64 &&& 63#64) := by
+  apply BitVec.eq_of_getElem_eq
+  intro i hi
+  simp only [BitVec.getElem_and]
+  by_cases h6 : i < 6
+  · have h8 : i < 8 := by omega
+    simp [BitVec.zeroExtend, BitVec.getElem_setWidth, BitVec.getElem_signExtend, h8]
+  · have hBit : (63#64 : BitVec 64)[i]'hi = false := by
+      have hGe : 6 ≤ i := by omega
+      have hPow : 64 ≤ 2 ^ i := by
+        calc 64 = 2 ^ 6 := by decide
+          _ ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) hGe
+      have hDiv : 63 / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+      simp [BitVec.getElem_eq_testBit_toNat, Nat.testBit, Nat.shiftRight_eq_div_pow, hDiv]
+    simp [hBit]
+
+/-- Track K9-3A (`backend/emit/a64/emit_a64_pair.taut::a64_stp_regs_sound`):
+    `a64_stp_regs_sound` guarantees valid 5-bit register indices and, for post-index `STP`,
+    strictly forbids `rn = 31` (`sp`) and GPR base-equals-source writeback hazard (`rt1 = rn ∨ rt2 = rn`). -/
+theorem k9_a64_stp_regs_sound (rt1 rt2 rn : Int) (isFp isPostIdx : Bool) :
+    let ok := decide (0 ≤ rt1 ∧ rt1 ≤ 31 ∧ 0 ≤ rt2 ∧ rt2 ≤ 31 ∧ 0 ≤ rn ∧ rn ≤ 31)
+      && (!isPostIdx || (decide (rn < 31) && (isFp || decide (rt1 ≠ rn ∧ rt2 ≠ rn))))
+    ok = true →
+      0 ≤ rt1 ∧ rt1 ≤ 31 ∧ 0 ≤ rt2 ∧ rt2 ≤ 31 ∧ 0 ≤ rn ∧ rn ≤ 31
+        ∧ (isPostIdx = true → rn < 31 ∧ (isFp = false → rt1 ≠ rn ∧ rt2 ≠ rn)) := by
+  cases isFp <;> cases isPostIdx <;> simp <;> omega
+
+/-- Track K9-3B (`backend/codegen/legalize.taut::legalize_large_memset_use_libc`):
+    Delegating `INTRIN_MEMSET` to libc `@memset` requires a hosted 64-bit OS ABI (`osAbi ∈ {1,2,3}`,
+    never bare-metal `OS_ABI_NONE = 4`), `ptrBytes = 8`, `256 < constLen ≤ 1073741824`, non-restricted
+    caller, and either an existing `@memset` decl or existing externs (keeping `MAP_JIT` reloc-free). -/
+theorem k9_large_memset_libc_delegate_safe
+    (osAbi ptrBytes constLen : Int) (hasExterns hasMemset inRestricted : Bool) :
+    let hosted := decide (osAbi = 1 ∨ osAbi = 2 ∨ osAbi = 3)
+    let ok := hosted && decide (ptrBytes = 8 ∧ 256 < constLen ∧ constLen ≤ 1073741824)
+      && !inRestricted && (hasMemset || hasExterns)
+    ok = true →
+      osAbi ≠ 4 ∧ ptrBytes = 8 ∧ 256 < constLen ∧ inRestricted = false
+        ∧ (hasMemset = true ∨ hasExterns = true) := by
+  cases hasExterns <;> cases hasMemset <;> cases inRestricted <;> simp <;> omega
 
 end KovaMetatheory

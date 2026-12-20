@@ -21,10 +21,39 @@ pub pure fn licm_is_cheap_remat_const(op Int, imm_val Int) Bool {
     false
 }
 
-// Pure formal helper (pinned & Lean 4 verified): immutable `DataKind.Rodata` global bounds & alignment check
-// guaranteeing a loop-invariant load from `sym_addr(rodata) + loff` can never fault or be mutated.
+// Pure formal helper (pinned & Lean 4 verified): immutable `DataKind.Rodata` global overflow-free
+// bounds & alignment check (base alignment >= 8 enforced by `build_data_lens_impl`), guaranteeing
+// a loop-invariant load from `sym_addr(rodata) + loff` can never fault or be mutated.
 pub pure fn licm_rodata_bounds_safe(blob_len Int, loff Int, lsz Int) Bool {
-    blob_len > 0 && loff >= 0 && lsz > 0 && loff + lsz <= blob_len && (lsz <= 1 || (loff & (lsz - 1)) == 0)
+    blob_len > 0 && loff >= 0 && lsz > 0 && lsz <= 8 && lsz <= blob_len && loff <= blob_len - lsz
+        && (lsz <= 1 || (loff & (lsz - 1)) == 0)
+}
+
+// Formally pinned & Lean 4 verified non-faulting static global (`Rodata` > 0, `Data`/`Bss` <= -3
+// with base alignment >= 8) overflow-free bounds & alignment check; mutable `Data`/`Bss` loads
+// still undergo full alias/store checking and never bypass via `FLAG_INVARIANT`.
+pub pure fn licm_static_data_bounds_safe(encoded_len Int, loff Int, lsz Int) Bool
+    ensures !result || (loff >= 0 && lsz > 0 && lsz <= 8)
+{
+    let blen = if encoded_len > 0 { encoded_len } else if encoded_len <= -3 { (-encoded_len) - 2 } else { 0 }
+    blen > 0 && loff >= 0 && lsz > 0 && lsz <= 8 && lsz <= blen && loff <= blen - lsz
+        && (lsz <= 1 || (loff & (lsz - 1)) == 0)
+}
+
+// Formally pinned, Z3 & Lean 4 verified (`KovaMetatheory.k9_licm_direct_preheader_sound`):
+// Hoisting a non-rodata `OP_LOAD` from loop `lp` into `pre = idom[lp.header]` is sound ONLY when
+// `pre` is the UNIQUE outside predecessor of `lp.header` (`outside_pred_cnt == 1 && only_outside_pred == pre`)
+// and terminates in an unconditional `OP_JMP -> lp.header` (`pre_jmp_to_hdr`), guaranteeing BOTH
+// zero intervening stores/diamonds AND zero speculative execution on non-loop exits!
+pub pure fn licm_direct_preheader_safe(
+    outside_pred_cnt Int,
+    only_outside_pred Int,
+    pre Int,
+    pre_jmp_to_hdr Bool
+) Bool
+    ensures !result || (pre >= 0 && pre_jmp_to_hdr && outside_pred_cnt == 1 && only_outside_pred == pre)
+{
+    pre >= 0 && pre_jmp_to_hdr && outside_pred_cnt == 1 && only_outside_pred == pre
 }
 
 // Pure formal helper (target-neutral, FPD-008): true iff constant byte displacement `disp`
@@ -268,18 +297,34 @@ pure fn licm_is_dedup_candidate_out(out ir.KirFunc, ev Int, rodata_lens List[Int
     ir.is_licm_hoistable_op(op, fl) && (ir.is_binary_val_op(op) || ir.is_unary_val_op(op))
 }
 
-pub pure fn build_rodata_lens(m ir.KirModule) List[Int32] {
+pure fn build_data_lens_impl(m ir.KirModule, include_mut Bool) List[Int32] {
     var out List[Int32] = []
     var i = 0
     while i < len(m.data_blobs) {
         let db = m.data_blobs[i]
-        let is_ro = db.kind == ir.DataKind.Rodata
-            && (db.sym_flags & (ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON)) == 0
-            && db.bytes.len() > 0
-        out.push(if is_ro { db.bytes.len().as!(Int32) } else { -1i32 })
+        let non_weak = (db.sym_flags & (ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON)) == 0
+        let align_ok = db.align >= 8 && (db.align & (db.align - 1)) == 0
+        let dsz = db.size()
+        if non_weak && align_ok && dsz > 0 && dsz < 1073741824 {
+            match db.kind {
+                ir.DataKind.Rodata => out.push(dsz.as!(Int32))
+                ir.DataKind.Data | ir.DataKind.Bss => out.push(if include_mut { (-(dsz + 2)).as!(Int32) } else { -1i32 })
+                ir.DataKind.Tls => out.push(-1i32)
+            }
+        } else {
+            out.push(-1i32)
+        }
         i += 1
     }
     out
+}
+
+pub pure fn build_rodata_lens(m ir.KirModule) List[Int32] {
+    build_data_lens_impl(m, false)
+}
+
+pub pure fn build_static_data_lens(m ir.KirModule) List[Int32] {
+    build_data_lens_impl(m, true)
 }
 
 pure fn licm_is_stack_slot_addr_depth(f ir.KirFunc, vid Int, depth Int) Bool {
@@ -466,7 +511,8 @@ pure fn licm_load_fault_safe(
     pre Int,
     is_hoisted List[Bool],
     eff_blk List[Int32],
-    idom List[ir.BlockId]
+    idom List[ir.BlockId],
+    rodata_lens List[Int32]
 ) Bool {
     if pre < 0 || pre >= len(f.blocks) {
         return false
@@ -488,13 +534,22 @@ pure fn licm_load_fault_safe(
         return false
     }
     let base_ins = f.insts[lbase]
-    if ((base_ins.op_flags.as(Int)) & 65535) == ir.OP_STACK_SLOT {
+    let base_op = (base_ins.op_flags.as(Int)) & 65535
+    if base_op == ir.OP_STACK_SLOT {
         // P1.5: Restrict speculative stack-slot hoisting strictly to `TY_PTR_AS0` (excluding IRAM & MMIO!).
         if ((base_ins.ty_extra.as(Int)) & 65535) != ir.TY_PTR_AS0 {
             return false
         }
         let slot_sz = base_ins.arg0.as(Int)
         return loff >= 0 && loff + lsz <= slot_sz && (lsz <= 1 || (loff & (lsz - 1)) == 0)
+    }
+    if base_op == ir.OP_SYM_ADDR && (base_ins.arg0.as(Int)) == 0 {
+        let sidx = base_ins.extra()
+        if sidx >= 0 && sidx < len(rodata_lens)
+            && licm_static_data_bounds_safe(rodata_lens[sidx].as(Int), loff, lsz)
+        {
+            return true
+        }
     }
     var seen = false
     var min_off = 0
@@ -517,7 +572,7 @@ pure fn licm_load_fault_safe(
                 && ((((dins.op_flags.as(Int)) >> 16) & 65535) & ir.FLAG_VOLATILE) == 0 {
                 let da0 = dins.arg0.as(Int)
                 if da0 >= 0 && da0 < len(f.insts) && ((f.insts[da0].ty_extra.as(Int)) & 65535) != ir.TY_PTR_MMIO {
-                    let (dbase, doff) = resolve_mem_loc(f, da0)
+                    let (dbase, doff) = resolve_mem_loc_fwd(f, da0, [])
                     if dbase == lbase {
                         let dty = if dop == ir.OP_LOAD {
                             ((dins.ty_extra.as(Int)) & 65535)
@@ -643,6 +698,7 @@ pure fn licm_load_can_hoist(
     b Int,
     vid Int,
     pre Int,
+    direct_preheader Bool,
     escaped List[Bool],
     is_hoisted List[Bool],
     eff_blk List[Int32],
@@ -666,7 +722,7 @@ pure fn licm_load_can_hoist(
     if ((f.insts[la0].ty_extra.as(Int)) & 65535) != ir.TY_PTR_AS0 {
         return false
     }
-    let (lslot, loff) = resolve_mem_loc(f, la0)
+    let (lslot, loff) = resolve_mem_loc_fwd(f, la0, [])
     let lbase = if lslot >= 0 { lslot } else { resolve_mem_base(f, la0) }
     if lbase == -2 {
         return false
@@ -686,32 +742,33 @@ pure fn licm_load_can_hoist(
             }
         }
     }
+    // Non-rodata loads MUST NEVER hoist across intervening blocks (e.g., if/else diamond
+    // storing to a stack slot between `idom[header]` and `header`) or across `OP_INVOKE`!
+    if !direct_preheader {
+        return false
+    }
     let is_stack_base = lbase >= 0 && lbase < len(f.insts)
         && ((f.insts[lbase].op_flags.as(Int)) & 65535) == ir.OP_STACK_SLOT
-    let is_inv_non_stack = (lfl & ir.FLAG_INVARIANT) != 0 && !is_stack_base
+    // Known mutable `Data`/`Bss` (and any non-rodata `OP_SYM_ADDR`) MUST NEVER bypass barrier,
+    // mutating-call, or store-alias checks via `FLAG_INVARIANT`.
+    let is_non_ro_global = lbase >= 0 && lbase < len(f.insts)
+        && ((f.insts[lbase].op_flags.as(Int)) & 65535) == ir.OP_SYM_ADDR
+    let is_inv_non_stack = (lfl & ir.FLAG_INVARIANT) != 0 && !is_stack_base && !is_non_ro_global
     if !is_inv_non_stack {
-        // O(1) precomputed loop barrier / call / preheader rejection BEFORE scanning dominators or loop blocks!
+        // O(1) precomputed loop barrier / call rejection BEFORE scanning dominators or loop blocks.
+        // Fault safety (`OP_JMP` header-prefix purity OR non-faulting stack/static/dominator hull)
+        // is verified immediately below in `licm_load_fault_safe`.
         if loop_has_barrier {
             return false
         }
         if loop_has_mut_call && !base_is_non_escaped_slot(f, lbase, escaped) {
             return false
         }
-        let pblk = f.blocks[pre]
-        let pic = pblk.inst_count.as(Int)
-        if pic <= 0 {
-            return false
-        }
-        let pterm = f.insts[(pblk.inst_start.as(Int)) + pic - 1]
-        if ((pterm.op_flags.as(Int)) & 65535) != ir.OP_JMP
-            || (((pterm.ty_extra.as(Int)) >> 16) & 65535) != lp.header.as_int() {
-            return false
-        }
         if lbase < 0 || lsz <= 0 {
             return false
         }
     }
-    if !licm_load_fault_safe(f, lp, b, vid, lslot, loff, lsz, pre, is_hoisted, eff_blk, idom) {
+    if !licm_load_fault_safe(f, lp, b, vid, lslot, loff, lsz, pre, is_hoisted, eff_blk, idom, rodata_lens) {
         return false
     }
     if is_inv_non_stack || !loop_has_store {
@@ -730,7 +787,7 @@ pure fn licm_load_can_hoist(
                 let op = ((ins.op_flags.as(Int)) & 65535)
                 if op == ir.OP_STORE {
                     let sa0 = ins.arg0.as(Int)
-                    let (sslot, soff) = resolve_mem_loc(f, sa0)
+                    let (sslot, soff) = resolve_mem_loc_fwd(f, sa0, [])
                     let sbase = if sslot >= 0 { sslot } else { resolve_mem_base(f, sa0) }
                     if sbase == -2 {
                         return false
@@ -849,14 +906,46 @@ pub pure fn hoist_loop_constants_func_with_rodata(
     var loop_has_mut_call = List.filled(len(li.loops), false)
     var loop_has_store = List.filled(len(li.loops), false)
     var loop_large_or_sw = List.filled(len(li.loops), false)
+    var loop_direct_pre = List.filled(len(li.loops), false)
+    let (pred_start, pred_count, pred_pool) = ir_collect_cfg_preds_csr(f)
     var lpi = 0
     while lpi < len(li.loops) {
-        let (pi_ok, hb, hmc, hst, lsw) = licm_loop_mem_summary(f, li.loops[lpi])
+        let lp0 = li.loops[lpi]
+        let (pi_ok, hb, hmc, hst, lsw) = licm_loop_mem_summary(f, lp0)
         loop_pinned_inv[lpi] = pi_ok
         loop_has_barrier[lpi] = hb
         loop_has_mut_call[lpi] = hmc
         loop_has_store[lpi] = hst
         loop_large_or_sw[lpi] = lsw
+        let hdr0 = lp0.header.as_int()
+        let pre0 = lp0.preheader.as_int()
+        var out_cnt = 0
+        var only_out = -1
+        let ps = pred_start[hdr0].as(Int)
+        let pc = pred_count[hdr0].as(Int)
+        var pi = 0
+        while pi < pc {
+            let pb = pred_pool[ps + pi].as(Int)
+            if pb >= 0 && pb < nb && !lp0.blocks[pb] {
+                if out_cnt == 0 {
+                    only_out = pb
+                    out_cnt = 1
+                } else if pb != only_out {
+                    out_cnt += 1
+                }
+            }
+            pi += 1
+        }
+        var pre_jmp = false
+        if pre0 >= 0 && pre0 < nb {
+            let pic0 = f.blocks[pre0].inst_count.as(Int)
+            if pic0 > 0 {
+                let pterm0 = f.insts[(f.blocks[pre0].inst_start.as(Int)) + pic0 - 1]
+                pre_jmp = ((pterm0.op_flags.as(Int)) & 65535) == ir.OP_JMP
+                    && (((pterm0.ty_extra.as(Int)) >> 16) & 65535) == hdr0
+            }
+        }
+        loop_direct_pre[lpi] = licm_direct_preheader_safe(out_cnt, only_out, pre0, pre_jmp)
         lpi += 1
     }
 
@@ -956,11 +1045,11 @@ pub pure fn hoist_loop_constants_func_with_rodata(
                                     || (is_rodata_hoist && (rodata_already_seen || (loop_rodata_cnt[lidx].as(Int)) < eff_max_rodata))
                                 if load_budget_ok {
                                     if licm_load_can_hoist(
-                                        f, lp, b, vid, pre, escaped, is_hoisted, eff_blk, li.idom, rodata_lens,
+                                        f, lp, b, vid, pre, loop_direct_pre[lidx], escaped, is_hoisted, eff_blk, li.idom, rodata_lens,
                                         loop_has_barrier[lidx], loop_has_mut_call[lidx], loop_has_store[lidx]
                                     ) {
                                         is_load_hoist = true
-                                    } else {
+                                    } else if b != lp.header.as_int() {
                                         load_rejected[vid] = true
                                     }
                                 }
@@ -1022,7 +1111,7 @@ pub pure fn hoist_loop_constants_func_with_rodata(
                                         && (!is_pinned_hoist || loop_pinned_inv[olidx])
                                         && outer_call_ok
                                         && (!is_load_hoist || licm_load_can_hoist(
-                                            f, olp, b, vid, opre, escaped, is_hoisted, eff_blk, li.idom, rodata_lens,
+                                            f, olp, b, vid, opre, loop_direct_pre[olidx], escaped, is_hoisted, eff_blk, li.idom, rodata_lens,
                                             loop_has_barrier[olidx], loop_has_mut_call[olidx], loop_has_store[olidx]
                                     ))
                                     {
@@ -1081,7 +1170,12 @@ pub pure fn hoist_loop_constants_func_with_rodata(
                 let ol = li.inner_loop[ob].as(Int)
                 if ol >= 0 {
                     let is_hdr = ob == li.loops[ol].header.as_int()
-                    if (spass == 0 && is_hdr) || (spass == 1 && !is_hdr) {
+                    let ob_ic = f.blocks[ob].inst_count.as(Int)
+                    let ob_trap = ob_ic > 0
+                        && ((f.insts[(f.blocks[ob].inst_start.as(Int)) + ob_ic - 1].op_flags.as(Int)) & 65535).match(
+                        ir.OP_TRAP | ir.OP_UNREACHABLE
+                    )
+                    if (spass == 0 && is_hdr) || (spass == 1 && !is_hdr && !ob_trap) {
                         if loop_pinned_inv[ol] {
                             sym_hoist_ok[shi] = true
                         } else {

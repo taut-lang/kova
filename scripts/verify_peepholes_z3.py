@@ -3791,6 +3791,216 @@ def build_phase4_3_k8_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_phase4_3_k9_obligations() -> List[Tuple[str, str, bool]]:
+    """Track K9 formal 64/32-bit QF_BV & QF_ABV soundness proofs + negative controls:
+      - K9-2B: AArch64 mod-width shift-count mask & >=8-bit ext/trunc folding (bv64 & bv32 + rotl)
+      - K9-3A: Adjacent 64-bit store pairing (`stp`, both forward & reversed offsets, xzr, + post-idx)
+    """
+    obs: List[Tuple[str, str, bool]] = []
+
+    # K9-2B.1: 64-bit shift & rotate count mask folding (`(mask & 63) == 63`).
+    obs.append(("k9_a64_shift_mask_redundant_bv64_equiv", """(set-logic QF_BV)
+(declare-const v    (_ BitVec 64))
+(declare-const cnt  (_ BitVec 64))
+(declare-const mask (_ BitVec 64))
+(assert (= (bvand mask (_ bv63 64)) (_ bv63 64)))
+(define-fun c_raw () (_ BitVec 64) (bvand cnt (_ bv63 64)))
+(define-fun c_msk () (_ BitVec 64) (bvand (bvand cnt mask) (_ bv63 64)))
+(define-fun rotl_raw () (_ BitVec 64) (bvand (bvneg cnt) (_ bv63 64)))
+(define-fun rotl_msk () (_ BitVec 64) (bvand (bvneg (bvand cnt mask)) (_ bv63 64)))
+(assert (or
+  (distinct (bvshl v c_raw) (bvshl v c_msk))
+  (distinct (bvlshr v c_raw) (bvlshr v c_msk))
+  (distinct (bvashr v c_raw) (bvashr v c_msk))
+  (distinct rotl_raw rotl_msk)))
+(check-sat)
+""", False))
+
+    # K9-2B.2: 32-bit shift & rotate count mask folding (`(mask & 31) == 31`).
+    obs.append(("k9_a64_shift_mask_redundant_bv32_equiv", """(set-logic QF_BV)
+(declare-const v    (_ BitVec 32))
+(declare-const cnt  (_ BitVec 32))
+(declare-const mask (_ BitVec 32))
+(assert (= (bvand mask (_ bv31 32)) (_ bv31 32)))
+(define-fun c_raw () (_ BitVec 32) (bvand cnt (_ bv31 32)))
+(define-fun c_msk () (_ BitVec 32) (bvand (bvand cnt mask) (_ bv31 32)))
+(define-fun rotl_raw () (_ BitVec 32) (bvand (bvneg cnt) (_ bv31 32)))
+(define-fun rotl_msk () (_ BitVec 32) (bvand (bvneg (bvand cnt mask)) (_ bv31 32)))
+(assert (or
+  (distinct (bvshl v c_raw) (bvshl v c_msk))
+  (distinct (bvlshr v c_raw) (bvlshr v c_msk))
+  (distinct (bvashr v c_raw) (bvashr v c_msk))
+  (distinct rotl_raw rotl_msk)))
+(check-sat)
+""", False))
+
+    # K9-2B.3: `zext`/`sext` from `i8` (and hence `i16`/`i32`) preserves low 6 bits (64b) and low 5 bits (32b).
+    obs.append(("k9_a64_shift_ext_redundant_bv64_equiv", """(set-logic QF_BV)
+(declare-const x8 (_ BitVec 8))
+(declare-const hi56 (_ BitVec 56))
+(define-fun raw64  () (_ BitVec 64) (concat hi56 x8))
+(define-fun zext64 () (_ BitVec 64) ((_ zero_extend 56) x8))
+(define-fun sext64 () (_ BitVec 64) ((_ sign_extend 56) x8))
+(assert (or
+  (distinct (bvand raw64 (_ bv63 64)) (bvand zext64 (_ bv63 64)))
+  (distinct (bvand raw64 (_ bv63 64)) (bvand sext64 (_ bv63 64)))
+  (distinct (bvand ((_ extract 31 0) raw64) (_ bv31 32)) (bvand ((_ extract 31 0) zext64) (_ bv31 32)))
+  (distinct (bvand ((_ extract 31 0) raw64) (_ bv31 32)) (bvand ((_ extract 31 0) sext64) (_ bv31 32)))))
+(check-sat)
+""", False))
+
+    # K9-2B Neg-Ctrl 1: `mask = 62` drops bit 0 -> NOT redundant on 64-bit shift (sat!).
+    obs.append(("k9_a64_shift_mask_bad_62_neg_ctrl", """(set-logic QF_BV)
+(declare-const cnt (_ BitVec 64))
+(assert (distinct (bvand cnt (_ bv63 64)) (bvand (bvand cnt (_ bv62 64)) (_ bv63 64))))
+(check-sat)
+""", True))
+
+    # K9-2B Neg-Ctrl 2: `mask = 31` drops bit 5 -> NOT redundant on 64-bit shift (sat!).
+    obs.append(("k9_a64_shift_mask_31_on_64b_neg_ctrl", """(set-logic QF_BV)
+(declare-const cnt (_ BitVec 64))
+(assert (distinct (bvand cnt (_ bv63 64)) (bvand (bvand cnt (_ bv31 64)) (_ bv63 64))))
+(check-sat)
+""", True))
+
+    # K9-2B Neg-Ctrl 3: `sext(i1)` maps `1 -> -1` (`63 != 1`) -> NOT redundant (sat!).
+    obs.append(("k9_a64_shift_ext_i1_sext_neg_ctrl", """(set-logic QF_BV)
+(declare-const b1 (_ BitVec 1))
+(define-fun z1 () (_ BitVec 64) ((_ zero_extend 63) b1))
+(define-fun s1 () (_ BitVec 64) ((_ sign_extend 63) b1))
+(assert (distinct (bvand z1 (_ bv63 64)) (bvand s1 (_ bv63 64))))
+(check-sat)
+""", True))
+
+    # K9-3A.1: Actual 32-bit AArch64 signed-offset `STP Xt1, Xt2, [Xn, #simm7*8]` instruction
+    # encoding (`0xA9000000 | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1`) independently decoded
+    # into `(opc, imm7, rt2, rn, rt1)` bitfields and compared against two separate 64-bit `STR`s
+    # (both forward and reversed order, all 32 regs incl. `rt=31 -> xzr=0`, `rn=31 -> sp`, and
+    # `(base + off) % 8 == 0` alignment preservation when `base % 8 == 0`)!
+    obs.append(("k9_a64_stp_signed_off_full_reg_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_t1 (_ BitVec 5))
+(declare-const r_t2 (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const simm7 (_ BitVec 7))
+(declare-const probe_addr (_ BitVec 64))
+(define-fun gpr_or_xzr ((r (_ BitVec 5))) (_ BitVec 64)
+  (ite (= r (_ bv31 5)) {bv(0)} (select regs r)))
+; Actual 32-bit `enc_stp_off_x(r_t1, r_t2, r_n, simm7)` machine word:
+(define-fun stp_word () (_ BitVec 32)
+  (bvor #xa9000000
+    (concat #b0000000000 simm7 r_t2 r_n r_t1)))
+; Independent ARMv8-A decoder on the 32-bit `stp_word`:
+(define-fun dec_opc  () (_ BitVec 10) ((_ extract 31 22) stp_word))
+(define-fun dec_imm7 () (_ BitVec 7)  ((_ extract 21 15) stp_word))
+(define-fun dec_rt2  () (_ BitVec 5)  ((_ extract 14 10) stp_word))
+(define-fun dec_rn   () (_ BitVec 5)  ((_ extract 9 5)   stp_word))
+(define-fun dec_rt1  () (_ BitVec 5)  ((_ extract 4 0)   stp_word))
+(define-fun dec_off  () (_ BitVec 64) (bvmul ((_ sign_extend 57) dec_imm7) {bv(8)}))
+(define-fun stp_a0   () (_ BitVec 64) (bvadd (select regs dec_rn) dec_off))
+(define-fun stp_a1   () (_ BitVec 64) (bvadd stp_a0 {bv(8)}))
+{bind("ms1", MEM8, store_le("mem", "stp_a0", "(gpr_or_xzr dec_rt1)", 8))}
+{bind("m_stp", MEM8, store_le("ms1", "stp_a1", "(gpr_or_xzr dec_rt2)", 8))}
+; Two separate architectural 64-bit STR instructions (forward and reversed order):
+(define-fun str_off () (_ BitVec 64) (bvmul ((_ sign_extend 57) simm7) {bv(8)}))
+(define-fun str_a0  () (_ BitVec 64) (bvadd (select regs r_n) str_off))
+(define-fun str_a1  () (_ BitVec 64) (bvadd str_a0 {bv(8)}))
+{bind("mf1", MEM8, store_le("mem", "str_a0", "(gpr_or_xzr r_t1)", 8))}
+{bind("m_str_fwd", MEM8, store_le("mf1", "str_a1", "(gpr_or_xzr r_t2)", 8))}
+{bind("mr1", MEM8, store_le("mem", "str_a1", "(gpr_or_xzr r_t2)", 8))}
+{bind("m_str_rev", MEM8, store_le("mr1", "str_a0", "(gpr_or_xzr r_t1)", 8))}
+; Alignment preservation check: aligned base => 8-byte aligned STP effective address!
+(define-fun align_bad () Bool
+  (and (= (bvand (select regs r_n) {bv(7)}) {bv(0)})
+       (or (distinct (bvand stp_a0 {bv(7)}) {bv(0)})
+           (distinct (bvand stp_a1 {bv(7)}) {bv(0)}))))
+(assert (or
+  (distinct dec_opc #b1010100100)
+  align_bad
+  {mem_diff("m_stp", "m_str_fwd")}
+  {mem_diff("m_stp", "m_str_rev")}))
+(check-sat)
+""", False))
+
+    # K9-3A.2: Actual AArch64 post-index `STP Xt1, Xt2, [Xn], #simm7*8` under `a64_stp_regs_sound`
+    # (`r_n != 31 ∧ r_t1 != r_n ∧ r_t2 != r_n`): proves bit-exact equivalence of memory AND all
+    # registers `r_q` between `[str v1, [rn]; str v2, [rn+8]; add rn, rn, stride]` and `stp` writeback!
+    obs.append(("k9_a64_stp_post_index_guarded_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_t1 (_ BitVec 5))
+(declare-const r_t2 (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(declare-const simm7 (_ BitVec 7))
+(declare-const probe_addr (_ BitVec 64))
+; Exact `a64_stp_regs_sound` post-index GPR guard:
+(assert (distinct r_n (_ bv31 5)))
+(assert (distinct r_t1 r_n))
+(assert (distinct r_t2 r_n))
+(define-fun gpr_or_xzr ((rs {REG5}) (r (_ BitVec 5))) (_ BitVec 64)
+  (ite (= r (_ bv31 5)) {bv(0)} (select rs r)))
+(define-fun stride () (_ BitVec 64) (bvmul ((_ sign_extend 57) simm7) {bv(8)}))
+(define-fun base () (_ BitVec 64) (select regs r_n))
+; Original: str v1, [base]; str v2, [base+8]; add rn, rn, stride
+{bind("o_m1", MEM8, store_le("mem", "base", "(gpr_or_xzr regs r_t1)", 8))}
+{bind("o_m2", MEM8, store_le("o_m1", f"(bvadd base {bv(8)})", "(gpr_or_xzr regs r_t2)", 8))}
+{bind("o_regs", REG5, r_set("regs", "r_n", "(bvadd base stride)"))}
+; Post-index STP with architectural writeback order hazard model (writeback before source read if aliased):
+{bind("p_regs", REG5, r_set("regs", "r_n", "(bvadd base stride)"))}
+{bind("p_m1", MEM8, store_le("mem", "base", "(gpr_or_xzr p_regs r_t1)", 8))}
+{bind("p_m2", MEM8, store_le("p_m1", f"(bvadd base {bv(8)})", "(gpr_or_xzr p_regs r_t2)", 8))}
+(assert (or {mem_diff("o_m2", "p_m2")} (distinct (select o_regs r_q) (select p_regs r_q))))
+(check-sat)
+""", False))
+
+    # K9-2A Neg-Ctrl (FTDD regression from compress/flate): diamond if/else intervening store
+    # between `idom[header]` and `header` invalidates hoisting a load into `idom[header]` (`sat`)!
+    obs.append(("k9_licm_diamond_intervening_store_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const cond Bool)
+(declare-const slot (_ BitVec 64))
+(declare-const v_then (_ BitVec 64))
+(declare-const v_else (_ BitVec 64))
+(assert (distinct v_then v_else))
+{bind("m_init", MEM8, store_le("mem", "slot", bv(0), 8))}
+{bind("m_hdr",  MEM8, f"(ite cond {store_le('m_init', 'slot', 'v_then', 8)} {store_le('m_init', 'slot', 'v_else', 8)})")}
+{bind("ld_orig", "(_ BitVec 64)", load_le("m_hdr", "slot", 8, False))}
+{bind("ld_bad_hoist", "(_ BitVec 64)", load_le("m_init", "slot", 8, False))}
+(assert (distinct ld_orig ld_bad_hoist))
+(check-sat)
+""", True))
+
+    # K9-3A Neg-Ctrl: Relaxing ONLY `r_t1 != r_n` from `k9_a64_stp_post_index_guarded_equiv`
+    # immediately produces a concrete memory divergence counterexample (`sat`)!
+    obs.append(("k9_a64_stp_post_base_eq_src_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_t1 (_ BitVec 5))
+(declare-const r_t2 (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const simm7 (_ BitVec 7))
+(declare-const probe_addr (_ BitVec 64))
+(assert (distinct r_n (_ bv31 5)))
+(assert (distinct r_t2 r_n))
+; Relaxed guard: `r_t1 != r_n` dropped (`r_t1 = r_n` permitted!)
+(define-fun gpr_or_xzr ((rs {REG5}) (r (_ BitVec 5))) (_ BitVec 64)
+  (ite (= r (_ bv31 5)) {bv(0)} (select rs r)))
+(define-fun stride () (_ BitVec 64) (bvmul ((_ sign_extend 57) simm7) {bv(8)}))
+(define-fun base () (_ BitVec 64) (select regs r_n))
+{bind("o_m1", MEM8, store_le("mem", "base", "(gpr_or_xzr regs r_t1)", 8))}
+{bind("o_m2", MEM8, store_le("o_m1", f"(bvadd base {bv(8)})", "(gpr_or_xzr regs r_t2)", 8))}
+{bind("p_regs", REG5, r_set("regs", "r_n", "(bvadd base stride)"))}
+{bind("p_m1", MEM8, store_le("mem", "base", "(gpr_or_xzr p_regs r_t1)", 8))}
+{bind("p_m2", MEM8, store_le("p_m1", f"(bvadd base {bv(8)})", "(gpr_or_xzr p_regs r_t2)", 8))}
+(assert {mem_diff("o_m2", "p_m2")})
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -3807,6 +4017,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("P43-K6  ", build_phase4_3_k6_obligations()),
         ("P43-K7  ", build_phase4_3_k7_obligations()),
         ("P43-K8  ", build_phase4_3_k8_obligations()),
+        ("P43-K9  ", build_phase4_3_k9_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

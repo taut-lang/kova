@@ -1,0 +1,987 @@
+// phase4_3_k9_arch_and_parity_test.taut — Track K9 FTDD Verification & Regression Suite:
+//   1. K9-1A: Unified cold-block tail layout (`postdom_trap` backward Kahn + explicit cold `Dom(b)` + forward Kahn `all_preds_cold`)
+//   2. K9-1B: Generalized CSR shrink-wrapping with deferred entry-arg copies (`a64_csw_defer_copy_safe`)
+//   3. K9-2A: General LICM static `Data`/`Bss` bounds (`licm_static_data_bounds_safe`) + `resolve_mem_loc_fwd` hull/aliasing + K8-R3 neg-ctrl
+//   4. K9-2B: AArch64 mod-width shift-count mask & >=8-bit ext folding (`a64_shift_mask_redundant`, `a64_shift_ext_redundant`) + neg-ctrls
+//   5. K9-3A: General post-RA adjacent 64-bit store pairing (`stp` + `a64_stp_regs_sound` + load-barrier neg-ctrl)
+//   6. K9-3B: Compact large constant `memset` (>256B) libc delegation (`legalize_large_memset_use_libc`) + zero-extern MAP_JIT & bare-metal neg-ctrls
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.emit.a64
+import backend.verify as perf_verify
+
+pure fn k9_compile_o3(
+    m0 ir.KirModule,
+    p target.TargetPack,
+    allow_inline Bool
+) (ir.KirModule, mir.MirModule, mir.EmittedModule) {
+    var base = opt.OptTuning.new(false, true)
+    base.verify_each = true
+    if !allow_inline {
+        base.inline_budget = 0
+        base.inline_hot_budget = 0
+    }
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    let (m, _) = match opt.run_opt_pipeline_tuned(m0, eff_t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"k9 -O3 opt failed: {e}") }
+    }
+    let eff_p = match codegen.effective_pack_for_mod(m, p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k9 effective_pack failed: {e}") }
+    }
+    let lm = match codegen.legalize_module(m, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k9 legalize_module failed: {e}") }
+    }
+    let sel_mod = match codegen.select_module(lm, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k9 select_module failed: {e}") }
+    }
+    let alloc_mod = match codegen.allocate_module(sel_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k9 allocate_module failed: {e}") }
+    }
+    let em = match pipeline.emit_mir_module_for_pack(alloc_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"k9 emit failed: {e}") }
+    }
+    (m, alloc_mod, em)
+}
+
+pure fn k9_fn_words(em mir.EmittedModule, fn_name Text) List[Int] {
+    var idx = -1
+    var i = 0
+    while i < len(em.fn_names) {
+        if em.fn_names[i] == fn_name {
+            idx = i
+            break
+        }
+        i += 1
+    }
+    assert idx >= 0
+    let st = em.fn_offsets[idx].as(Int)
+    let en = if idx + 1 < len(em.fn_offsets) { em.fn_offsets[idx + 1].as(Int) } else { em.code.len() }
+    var out List[Int] = []
+    var off = st
+    while off + 4 <= en {
+        out.push(em.code.read_u32_le(off).as(Int))
+        off += 4
+    }
+    out
+}
+
+pure fn k9_a64_is_stp_signed_x(w Int) Bool {
+    // 64-bit signed-offset `STP Xt1, Xt2, [Xn, #imm7*8]` (bits 31..22 == 0b1010100100)
+    (w & 0xFFC0_0000) == 0xA900_0000
+}
+
+pure fn k9_a64_is_prologue_frame_op(w Int) Bool {
+    // `STP X29, X30, [SP, #imm]!` / `STP Xt1, Xt2, [SP, #-imm]!` / `SUB SP, SP, #imm`
+    let rn = (w >> 5) & 31
+    let is_stp_pre_sp = (w & 0xFFC0_0000) == 0xA980_0000 && rn == 31
+    let is_sub_sp_imm = (w & 0xFF80_03FF) == 0xD100_03FF
+    is_stp_pre_sp || is_sub_sp_imm
+}
+
+pure fn k9_a64_is_and_imm_or_uxtb(w Int) Bool {
+    // 64-bit `AND Xd, Xn, #imm` (`0x92000000`) or 32-bit `AND Wd, Wn, #imm` (`0x12000000`) or `UBFM` (`0xD3400000`/`0x53000000`)
+    (w & 0x7F80_0000) == 0x1200_0000 || (w & 0x7F80_0000) == 0x5300_0000
+}
+
+fn k9_jit_assert_eq(m_opt ir.KirModule, fn_name Text, args List[Int], expected Int) {
+    match pipeline.jit_exec_aarch64(m_opt, fn_name, args) {
+        Ok(v) => {
+            assert len(v) == 1
+            assert v[0] == expected
+        }
+        Err(e) => {
+            if e != "jit_exec_aarch64 requires an aarch64 host CPU" {
+                panic(e)
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 1. K9-1A: Unified Cold-Block Tail Layout (`postdom_trap` + `all_preds_cold`)
+// =============================================================================
+@test
+fn test_k9_1a_cold_layout_postdom_trap_and_all_preds_cold() {
+    let src = """
+module "k9_cold_layout"
+fn @panic_helper(i64) -> (i64) cc(c) {
+entry(i64 %code):
+    %one = const.i64 1
+    %r = add.i64 %code, %one
+    ret %r
+}
+fn @fast_with_panic_diamond(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %y):
+    %zero = const.i64 0
+    %bad = icmp.slt.i1 %x, %zero
+    br.cold %bad, cold_split(), hot_body()
+cold_split():
+    %is_y0 = icmp.eq.i1 %y, %zero
+    br %is_y0, panic_a(), panic_b()
+panic_a():
+    %c1 = const.i64 101
+    %r1 = call.i64 @panic_helper(%c1)
+    trap
+panic_b():
+    %c2 = const.i64 202
+    %r2 = call.i64 @panic_helper(%c2)
+    trap
+hot_body():
+    %sum = add.i64 %x, %y
+    %two = const.i64 2
+    %ans = mul.i64 %sum, %two
+    ret %ans
+}
+"""
+    let m0 = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let p = aarch64.build_aarch64_pack()
+    let (m_opt, alloc_mod, _) = k9_compile_o3(m0, p, false)
+    // Verify P001 cold-trap isolation & that the fast path block comes immediately after entry
+    // while `cold_split`, `panic_a`, and `panic_b` are ALL sunk to the tail!
+    var fi = 0
+    while fi < len(alloc_mod.funcs) {
+        if alloc_mod.funcs[fi].name == "fast_with_panic_diamond" {
+            let mf = alloc_mod.funcs[fi]
+            assert perf_verify.verify_mir_cold_trap_isolation(mf).is_ok()
+            // Block 1 (immediately after entry block 0) must end in `M_RET` (hot_body straight-line!)
+            let b1 = mf.blocks[1]
+            let b1_top = mf.insts[(b1.inst_start.as(Int)) + (b1.inst_count.as(Int)) - 1].op.as(Int)
+            assert b1_top == target.M_RET
+        }
+        fi += 1
+    }
+    k9_jit_assert_eq(m_opt, "fast_with_panic_diamond", [10, 5], 30)
+}
+
+// =============================================================================
+// 2. K9-1B: Generalized CSR Shrink-Wrapping with Deferred Entry-Arg Copies
+// =============================================================================
+@test
+fn test_k9_1b_generalized_csw_deferred_entry_csr_copies() {
+    // Formal guard positive & negative controls
+    assert a64.a64_csw_defer_copy_safe(false, 1, 2, false, false)
+    assert a64.a64_csw_defer_copy_safe(false, 2, 8, false, false)
+    assert !a64.a64_csw_defer_copy_safe(true, 1, 2, false, false)  // bb0 has incoming backedge
+    assert !a64.a64_csw_defer_copy_safe(false, 3, 2, false, false) // >2 cold entries
+    assert !a64.a64_csw_defer_copy_safe(false, 1, 9, false, false) // >8 deferred copies
+    assert !a64.a64_csw_defer_copy_safe(false, 1, 2, true, false)  // src clobbered on cold-reaching path
+    assert !a64.a64_csw_defer_copy_safe(false, 1, 2, false, true)  // hot read of clobbered/undef CSR
+
+    // Positive: fast leaf early return (`%n == 0 -> %a + %b`) before cold path that makes 2 calls
+    // (forces `%a`, `%b` into callee-saved `x19`, `x20` at entry!).
+    let src = """
+module "k9_csw_defer"
+fn @slow_work(i64, i64) -> (i64) cc(c) {
+entry(i64 %u, i64 %v):
+    %s = add.i64 %u, %v
+    %k = const.i64 7
+    %r = mul.i64 %s, %k
+    ret %r
+}
+fn @early_leaf_fast_path(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %a, i64 %b):
+    %zero = const.i64 0
+    %is_fast = icmp.eq.i1 %n, %zero
+    br.hot %is_fast, fast_ret(), slow_path()
+fast_ret():
+    %s0 = add.i64 %a, %b
+    ret %s0
+slow_path():
+    %t1 = call.i64 @slow_work(%a, %n)
+    %t2 = call.i64 @slow_work(%b, %t1)
+    %res = add.i64 %t2, %a
+    %res2 = add.i64 %res, %b
+    ret %res2
+}
+// Negative control: overwrites %a on a hot path before branching to slow_path -> must stay exact!
+fn @csw_clobber_neg_ctrl(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %a, i64 %b):
+    %one = const.i64 1
+    %a1 = add.i64 %a, %one
+    %zero = const.i64 0
+    %is_fast = icmp.eq.i1 %n, %zero
+    br %is_fast, fast_ret(), slow_path()
+fast_ret():
+    ret %a1
+slow_path():
+    %t1 = call.i64 @slow_work(%a, %a1)
+    %t2 = call.i64 @slow_work(%b, %t1)
+    %out = add.i64 %t2, %a
+    ret %out
+}
+"""
+    let m0 = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let p = aarch64.build_aarch64_pack()
+    let (m_opt, _, em) = k9_compile_o3(m0, p, false)
+    let words = k9_fn_words(em, "early_leaf_fast_path")
+    assert len(words) > 0
+    // Entry instruction of `early_leaf_fast_path` MUST NOT emit a stack prologue (`stp/sub sp`)!
+    assert !k9_a64_is_prologue_frame_op(words[0])
+    // Fast path: n=0 -> 10 + 25 = 35
+    k9_jit_assert_eq(m_opt, "early_leaf_fast_path", [0, 10, 25], 35)
+    // Slow path: t1=(10+3)*7=91, t2=(25+91)*7=812, res=812+10+25=847
+    k9_jit_assert_eq(m_opt, "early_leaf_fast_path", [3, 10, 25], 847)
+    // Negative control: both fast and slow paths match oracle bit-for-bit!
+    k9_jit_assert_eq(m_opt, "csw_clobber_neg_ctrl", [0, 10, 25], 11)
+    // t1=(10+11)*7=147, t2=(25+147)*7=1204, out=1204+10=1214
+    k9_jit_assert_eq(m_opt, "csw_clobber_neg_ctrl", [2, 10, 25], 1214)
+
+    // Codex R1 #11 FTDD regression: 13-block reverse-ordered hot chain (`bb0 -> bb13 -> bb12 -> ... -> bb1`)
+    // where `bb13` overwrites `x0` (deferred source of `x19 <- x0`) and `bb1` reads `x19`!
+    // Old 10-sweep cap failed to propagate `clob_in` from `bb13` to `bb1`; fixed `a64_csw_verify_defer`
+    // MUST converge & reject deferring `x19 <- x0` (keeping frame prologue at entry), while an
+    // identical positive-control twin writing `x2` instead of `x0` DOES shrink-wrap!
+    var mm = mir.MirModule.new("k9_csw_rev13")
+    var sf = mir.MirFunc.new_extern("ext_slow", ir.CC_C, 1, 1)
+    discard mm.add_func(sf)
+    var variant = 0
+    while variant < 2 {
+        let is_clob = variant == 0
+        var mf = mir.MirFunc.new(if is_clob { "rev13_clobber" } else { "rev13_safe" }, ir.CC_C, 2, 1)
+        mf.is_allocated = true
+        mf.frame_size = 32
+        mf.used_callee_regs = [mir.PhysReg.from_int(19)]
+        mf.imms = [999]
+        // bb0: x19 = x0; br_nz x1, bb13, bb14 (cold)
+        discard mf.add_block()
+        mf.emit6(target.M_COPY, 19, 0, -1, 0, 0)
+        mf.emit6(target.M_BR_NZ, -1, 1, -1, 13, 14)
+        // bb1: x0 = x19; ret (reads x19 at end of 13-hop reverse chain!)
+        discard mf.add_block()
+        mf.emit6(target.M_COPY, 0, 19, -1, 0, 0)
+        mf.emit6(target.M_RET, -1, 0, -1, 0, 1)
+        // bb2..bb12: jump down to b - 1
+        var bi = 2
+        while bi <= 12 {
+            discard mf.add_block()
+            mf.emit6(target.M_JMP, -1, -1, -1, bi - 1, 0)
+            bi += 1
+        }
+        // bb13: clobber variant overwrites `x0 = 999`; safe twin writes `x2 = 999`
+        discard mf.add_block()
+        mf.emit6(target.M_MOV_IMM, if is_clob { 0 } else { 2 }, -1, -1, 0, 0)
+        mf.emit6(target.M_JMP, -1, -1, -1, 12, 0)
+        // bb14 (cold): calls @ext_slow(x19), returns x0
+        discard mf.add_block()
+        mf.emit6(target.M_COPY, 0, 19, -1, 0, 0)
+        mf.emit6(target.M_CALL, -1, 1, 1, 0, 0)
+        mf.emit6(target.M_RET, -1, 0, -1, 0, 1)
+        discard mm.add_func(mf)
+        variant += 1
+    }
+    let em_rev = match a64.emit_aarch64_module(mm, p) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let w_rev = k9_fn_words(em_rev, "rev13_clobber")
+    let w_safe = k9_fn_words(em_rev, "rev13_safe")
+    assert len(w_rev) > 0 && len(w_safe) > 0
+    // Clobbered variant MUST keep entry prologue; safe twin MUST shrink-wrap entry!
+    assert k9_a64_is_prologue_frame_op(w_rev[0])
+    assert !k9_a64_is_prologue_frame_op(w_safe[0])
+}
+
+// =============================================================================
+// 3. K9-2A: General LICM Static `Data`/`Bss` Bounds + Alias Safety Neg-Ctrls
+// =============================================================================
+@test
+fn test_k9_2a_licm_static_data_bounds_and_alias_neg_ctrl() {
+    // Formal predicate positive & negative controls
+    assert opt.licm_static_data_bounds_safe(16, 0, 8)
+    assert opt.licm_static_data_bounds_safe(16, 8, 8)
+    assert opt.licm_static_data_bounds_safe(-18, 0, 8)  // Data/Bss len = 16 -> encoded -(16+2) = -18
+    assert opt.licm_static_data_bounds_safe(-18, 8, 8)
+    assert !opt.licm_static_data_bounds_safe(-1, 0, 8)  // weak/common/TLS/empty -> fail closed!
+    assert !opt.licm_static_data_bounds_safe(-2, 0, 1)  // invalid encoding -> fail closed!
+    assert !opt.licm_static_data_bounds_safe(-18, 12, 8) // out of bounds -> fail closed!
+    assert !opt.licm_static_data_bounds_safe(-18, 4, 8)  // unaligned 8B load -> fail closed!
+    assert !opt.licm_static_data_bounds_safe(-18, 0, 16) // >8B load exceeds guaranteed 8B align -> fail closed!
+    assert !opt.licm_static_data_bounds_safe(-18, 9223372036854775800, 8) // 8B-aligned i64-overflowing offset -> fail closed!
+    assert !opt.licm_rodata_bounds_safe(-18, 0, 8)       // mutable Data/Bss MUST NEVER pass rodata check!
+    assert !opt.licm_rodata_bounds_safe(16, 9223372036854775800, 8) // 8B-aligned i64-overflowing offset -> fail closed!
+    assert !opt.licm_rodata_bounds_safe(16, 0, 16)       // >8B rodata load exceeds guaranteed 8B align -> fail closed!
+    // Direct preheader formal predicate positive & negative controls
+    assert opt.licm_direct_preheader_safe(1, 0, 0, true)
+    assert !opt.licm_direct_preheader_safe(2, 0, 0, true)  // multiple outside preds (diamond)!
+    assert !opt.licm_direct_preheader_safe(1, 2, 0, true)  // unique outside pred != idom!
+    assert !opt.licm_direct_preheader_safe(1, 0, 0, false) // conditional OP_BR/OP_SWITCH/OP_INVOKE -> fail closed!
+
+    // Positive: loop with `OP_JMP` preheader (or `OP_BR` split by `insert_br_load_preheaders_func`)
+    // reading non-weak `align 8` `Data` global with no aliasing stores.
+    // Negative control 1: `Data` global WITH an aliasing store inside the loop (EVEN with `load.invariant`!) MUST NOT hoist!
+    // Negative control 2: unsplit `OP_BR` preheader MUST NOT speculatively hoist mutable `Data` load across `OP_BR`!
+    // Negative control 3: `align 4` mutable `Data` global MUST encode as `-1` (excluded from 8B static bounds!).
+    // Negative control 4 (FTDD regression from compress/flate): diamond if/else storing 2 vs 7 into a stack slot
+    // between `idom[loop]` and `loop` MUST NOT hoist the loop's stack-slot load into `idom[loop]`!
+    let src = """
+module "k9_licm_data"
+data.mut @g_cfg = "\x07\x00\x00\x00\x00\x00\x00\x00", align 8
+data.mut @g_mut = "\x01\x00\x00\x00\x00\x00\x00\x00", align 8
+data.mut @g_unaligned = "\x03\x00\x00\x00\x00\x00\x00\x00", align 4
+
+fn @sum_with_static_data(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %z = const.i64 0
+    %go = icmp.sgt.i1 %n, %z
+    br %go, pre(), exit(%z)
+pre():
+    jmp loop(%z, %z)
+loop(i64 %i, i64 %acc):
+    %gp = sym_addr.ptr<as0> @g_cfg
+    %cfg = load.i64 %gp, align 8
+    %acc2 = add.i64 %acc, %cfg
+    %one = const.i64 1
+    %i2 = add.i64 %i, %one
+    %cont = icmp.slt.i1 %i2, %n
+    br %cont, loop(%i2, %acc2), exit(%acc2)
+exit(i64 %res):
+    ret %res
+}
+
+fn @sum_with_mutated_data_neg_ctrl(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %z = const.i64 0
+    %one0 = const.i64 1
+    %gp0 = sym_addr.ptr<as0> @g_mut
+    store %gp0, %one0, align 8
+    %go = icmp.sgt.i1 %n, %z
+    br %go, pre(), exit(%z)
+pre():
+    jmp loop(%z, %z)
+loop(i64 %i, i64 %acc):
+    %gp = sym_addr.ptr<as0> @g_mut
+    %v = load.invariant.i64 %gp, align 8
+    %acc2 = add.i64 %acc, %v
+    %one = const.i64 1
+    %nv = add.i64 %v, %one
+    store %gp, %nv, align 8
+    %i2 = add.i64 %i, %one
+    %cont = icmp.slt.i1 %i2, %n
+    br %cont, loop(%i2, %acc2), exit(%acc2)
+exit(i64 %res):
+    ret %res
+}
+
+fn @diamond_store_before_loop_neg_ctrl(i64, i64) -> (i64) cc(c) {
+entry(i64 %sel, i64 %n):
+    %slot = stack_slot.ptr<as0> 8, align 8
+    %z = const.i64 0
+    store %slot, %z, align 8
+    %is_a = icmp.eq.i1 %sel, %z
+    br %is_a, arm_a(), arm_b()
+arm_a():
+    %two = const.i64 2
+    store %slot, %two, align 8
+    jmp loop(%z, %z)
+arm_b():
+    %seven = const.i64 7
+    store %slot, %seven, align 8
+    jmp loop(%z, %z)
+loop(i64 %i, i64 %acc):
+    %v = load.i64 %slot, align 8
+    %acc2 = add.i64 %acc, %v
+    %one = const.i64 1
+    %i2 = add.i64 %i, %one
+    %cont = icmp.slt.i1 %i2, %n
+    br %cont, loop(%i2, %acc2), exit(%acc2)
+exit(i64 %res):
+    ret %res
+}
+
+fn @br_preheader_no_spec_neg_ctrl(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %z = const.i64 0
+    %go = icmp.sgt.i1 %n, %z
+    br %go, loop(%z, %z), exit(%z)
+loop(i64 %i, i64 %acc):
+    %gp = sym_addr.ptr<as0> @g_cfg
+    %cfg = load.i64 %gp, align 8
+    %acc2 = add.i64 %acc, %cfg
+    %one = const.i64 1
+    %i2 = add.i64 %i, %one
+    %cont = icmp.slt.i1 %i2, %n
+    br %cont, loop(%i2, %acc2), exit(%acc2)
+exit(i64 %res):
+    ret %res
+}
+"""
+    let m0 = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let rl = opt.build_static_data_lens(m0)
+    assert len(rl) == 3
+    assert (rl[0].as(Int)) == -10 // align 8 Data len 8 -> -(8+2) = -10
+    assert (rl[2].as(Int)) == -1  // align 4 Data excluded!
+    let f_hoisted = opt.hoist_loop_constants_func_with_rodata(m0.funcs[0], 8, rl)
+    // In `sum_with_static_data` (OP_JMP preheader `pre`), the `load.i64` must be hoisted OUT of `loop` (bb2)!
+    var loop_loads = 0
+    let lb = f_hoisted.blocks[2]
+    var k = 0
+    while k < (lb.inst_count.as(Int)) {
+        if f_hoisted.insts[(lb.inst_start.as(Int)) + k].op() == ir.OP_LOAD {
+            loop_loads += 1
+        }
+        k += 1
+    }
+    assert loop_loads == 0
+
+    // Negative control 1: `sum_with_mutated_data_neg_ctrl` (even with `load.invariant`!) MUST keep `load` in `loop` (bb2)!
+    let f_neg = opt.hoist_loop_constants_func_with_rodata(m0.funcs[1], 8, rl)
+    var neg_loop_loads = 0
+    let nlb = f_neg.blocks[2]
+    k = 0
+    while k < (nlb.inst_count.as(Int)) {
+        if f_neg.insts[(nlb.inst_start.as(Int)) + k].op() == ir.OP_LOAD {
+            neg_loop_loads += 1
+        }
+        k += 1
+    }
+    assert neg_loop_loads == 1
+
+    // Negative control 2: `diamond_store_before_loop_neg_ctrl` MUST NOT hoist `load %slot` into `entry`!
+    let f_dia = opt.hoist_loop_constants_func_with_rodata(m0.funcs[2], 8, rl)
+    var entry_loads = 0
+    let eb = f_dia.blocks[0]
+    k = 0
+    while k < (eb.inst_count.as(Int)) {
+        if f_dia.insts[(eb.inst_start.as(Int)) + k].op() == ir.OP_LOAD {
+            entry_loads += 1
+        }
+        k += 1
+    }
+    assert entry_loads == 0
+
+    // Negative control 3 (Codex R1 #1): direct `OP_BR` preheader MUST NOT speculatively hoist mutable `Data` load!
+    let f_br = opt.hoist_loop_constants_func_with_rodata(m0.funcs[3], 8, rl)
+    var br_loop_loads = 0
+    let blb = f_br.blocks[1]
+    k = 0
+    while k < (blb.inst_count.as(Int)) {
+        if f_br.insts[(blb.inst_start.as(Int)) + k].op() == ir.OP_LOAD {
+            br_loop_loads += 1
+        }
+        k += 1
+    }
+    assert br_loop_loads == 1
+    // Splitting the `OP_BR` entry via `insert_br_load_preheaders_func` enables safe hoisting into the new `OP_JMP` preheader!
+    let f_br_split = opt.hoist_loop_constants_func_with_rodata(
+        opt.insert_br_load_preheaders_func(m0.funcs[3]), 8, rl
+    )
+    var br_split_loads = 0
+    let bslb = f_br_split.blocks[2]
+    k = 0
+    while k < (bslb.inst_count.as(Int)) {
+        if f_br_split.insts[(bslb.inst_start.as(Int)) + k].op() == ir.OP_LOAD {
+            br_split_loads += 1
+        }
+        k += 1
+    }
+    assert br_split_loads == 0
+
+    let p = aarch64.build_aarch64_pack()
+    let (m_opt, _, _) = k9_compile_o3(m0, p, false)
+    k9_jit_assert_eq(m_opt, "sum_with_static_data", [5], 35)
+    // 1 + 2 + 3 + 4 + 5 = 15 (if hoisted unsoundly, would have returned 5!)
+    // Use Golden Oracle for `data.mut` writes (Apple Silicon MAP_JIT write-protects rwdata pages).
+    match ir.eval_func(m_opt, "sum_with_mutated_data_neg_ctrl", [5], 5000) {
+        Returned(v) => { assert v[0].bits == 15 }
+        Trapped(e) => { panic(e) }
+    }
+    // Must observe updated slot values 2*5=10 and 7*5=35 (NOT stale 0 from entry!)
+    k9_jit_assert_eq(m_opt, "diamond_store_before_loop_neg_ctrl", [0, 5], 10)
+    k9_jit_assert_eq(m_opt, "diamond_store_before_loop_neg_ctrl", [1, 5], 35)
+}
+
+// =============================================================================
+// 4. K9-2B: AArch64 Mod-Width Shift Folding (+ Negative Controls!)
+// =============================================================================
+@test
+fn test_k9_2b_a64_mod_width_shift_folding() {
+    // Formal predicates positive & negative controls
+    assert codegen.a64_shift_mask_redundant(63, 64)
+    assert codegen.a64_shift_mask_redundant(255, 64)
+    assert codegen.a64_shift_mask_redundant(65535, 64)
+    assert codegen.a64_shift_mask_redundant(31, 32)
+    assert codegen.a64_shift_mask_redundant(63, 32)
+    assert codegen.a64_shift_mask_redundant(255, 32)
+    assert !codegen.a64_shift_mask_redundant(62, 64) // drops bit 0!
+    assert !codegen.a64_shift_mask_redundant(31, 64) // drops bit 5!
+    assert !codegen.a64_shift_mask_redundant(15, 32) // drops bit 4!
+    assert !codegen.a64_shift_mask_redundant(63, 16) // unsupported width!
+
+    assert codegen.a64_shift_ext_redundant(8, 64, 64)
+    assert codegen.a64_shift_ext_redundant(16, 64, 64)
+    assert codegen.a64_shift_ext_redundant(32, 64, 64)
+    assert codegen.a64_shift_ext_redundant(8, 32, 32)
+    assert !codegen.a64_shift_ext_redundant(1, 64, 64) // i1 sext maps 1 -> -1 (63 != 1)!
+    assert !codegen.a64_shift_ext_redundant(8, 64, 16)
+
+    let src = """
+module "k9_shift_fold"
+fn @shl64_masked_uxtb(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %c):
+    %c8 = trunc.i8 %c
+    %z = zext.i64 %c8
+    %m = const.i64 63
+    %cnt = and.i64 %z, %m
+    %r = shl.i64 %x, %cnt
+    ret %r
+}
+fn @shl64_mask62_neg_ctrl(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %c):
+    %m = const.i64 62
+    %cnt = and.i64 %c, %m
+    %r = shl.i64 %x, %cnt
+    ret %r
+}
+fn @shl64_mask31_neg_ctrl(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %c):
+    %m = const.i64 31
+    %cnt = and.i64 %c, %m
+    %r = shl.i64 %x, %cnt
+    ret %r
+}
+// Codex R1 #8 FTDD regression: `k = n & 127` is used by BOTH loop branch (`k < 3`) and exit (`1 << k`)!
+// Peeling `1 << k` to `1 << n` MUST mark `n` live on the exit edge so backedge copy `n := n + 1`
+// never overwrites `n` before exiting (must return `1 << 3 = 8`, NOT `16`!).
+fn @shl64_loop_exit_liveness_neg_ctrl(i64) -> (i64) cc(c) {
+entry(i64 %n0):
+    jmp loop(%n0)
+loop(i64 %n):
+    %m = const.i64 127
+    %k = and.i64 %n, %m
+    %three = const.i64 3
+    %cont = icmp.slt.i1 %k, %three
+    %one = const.i64 1
+    %n1 = add.i64 %n, %one
+    br %cont, loop(%n1), exit()
+exit():
+    %r = shl.i64 %one, %k
+    ret %r
+}
+// Codex R1 #9 FTDD regression: dual-constant `and.i64(127, 1)` MUST NOT double-credit folded consts!
+fn @shl64_dual_const_and(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 127
+    %c2 = const.i64 1
+    %k = and.i64 %c1, %c2
+    %r = shl.i64 %x, %k
+    ret %r
+}
+"""
+    let m0 = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let p = aarch64.build_aarch64_pack()
+    let (m_opt, _, em) = k9_compile_o3(m0, p, false)
+    // `shl64_masked_uxtb` must fold away BOTH `trunc/zext` (`uxtb`) AND `and #63` -> 0 AND/UBFM words!
+    let w_pos = k9_fn_words(em, "shl64_masked_uxtb")
+    var bad_mask_ops = 0
+    var wi = 0
+    while wi < len(w_pos) {
+        if k9_a64_is_and_imm_or_uxtb(w_pos[wi]) {
+            bad_mask_ops += 1
+        }
+        wi += 1
+    }
+    assert bad_mask_ops == 0
+    // `shl64_mask62_neg_ctrl` MUST retain its `AND #62` instruction!
+    let w_neg = k9_fn_words(em, "shl64_mask62_neg_ctrl")
+    var neg_mask_ops = 0
+    wi = 0
+    while wi < len(w_neg) {
+        if k9_a64_is_and_imm_or_uxtb(w_neg[wi]) {
+            neg_mask_ops += 1
+        }
+        wi += 1
+    }
+    assert neg_mask_ops >= 1
+
+    // 1 << (67 & 63) = 1 << 3 = 8
+    k9_jit_assert_eq(m_opt, "shl64_masked_uxtb", [1, 67], 8)
+    // 1 << (3 & 62) = 1 << 2 = 4 (NOT 8!)
+    k9_jit_assert_eq(m_opt, "shl64_mask62_neg_ctrl", [1, 3], 4)
+    // 1 << (35 & 31) = 1 << 3 = 8 (NOT 1 << 35! mask 31 MUST NOT fold away on 64-bit shift!)
+    k9_jit_assert_eq(m_opt, "shl64_mask31_neg_ctrl", [1, 35], 8)
+    // Codex R1 #8: n starts at 0, exits when n == 3 -> 1 << 3 = 8 (NOT 16!)
+    // Also test unoptimized `m0` directly so ISel sees the raw `and %n, 127` + `br` + `shl`!
+    k9_jit_assert_eq(m0, "shl64_loop_exit_liveness_neg_ctrl", [0], 8)
+    k9_jit_assert_eq(m_opt, "shl64_loop_exit_liveness_neg_ctrl", [0], 8)
+    // Codex R1 #9: dual-constant `and(127, 1)` compiles cleanly in BOTH raw ISel (`m0`) and `-O3` (`m_opt`)!
+    k9_jit_assert_eq(m0, "shl64_dual_const_and", [7], 14)
+    k9_jit_assert_eq(m_opt, "shl64_dual_const_and", [7], 14)
+}
+
+// =============================================================================
+// 5. K9-3A: General Adjacent 64-Bit Store Pairing (`stp`) + Load-Barrier Neg-Ctrl
+// =============================================================================
+@test
+fn test_k9_3a_a64_store_pair_clustering_and_stp() {
+    // Formal predicate positive & negative controls
+    assert a64.a64_stp_regs_sound(1, 2, 0, false, false)
+    assert a64.a64_stp_regs_sound(31, 31, 31, false, false) // `stp xzr, xzr, [sp, #off]` legal!
+    assert a64.a64_stp_regs_sound(1, 2, 0, false, true)
+    assert a64.a64_stp_regs_sound(0, 1, 0, true, true)      // FP `stp d0, d1, [x0], #16` legal!
+    assert !a64.a64_stp_regs_sound(0, 1, 0, false, true)    // GPR `rt1 == rn` post-idx UNPREDICTABLE!
+    assert !a64.a64_stp_regs_sound(1, 0, 0, false, true)    // GPR `rt2 == rn` post-idx UNPREDICTABLE!
+    assert !a64.a64_stp_regs_sound(1, 2, 31, false, true)   // `rn == sp` post-idx forbidden!
+
+    let src = """
+module "k9_stp_pair"
+// Interleaved pure ALU between two stores to [p+0] and [p+8] -> clustered & emitted as 1 `STP`!
+fn @store_pair_interleaved(ptr<as0>, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %a, i64 %b):
+    %k1 = const.i64 3
+    %v1 = add.i64 %a, %k1
+    store %p, %v1, align 8
+    %k2 = const.i64 5
+    %v2 = mul.i64 %b, %k2
+    %off8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %p, %off8
+    store %p8, %v2, align 8
+    %sum = add.i64 %v1, %v2
+    ret %sum
+}
+// Negative control 1: potentially-aliasing load between [p+0] and [p+8] stores MUST NOT reorder!
+fn @store_load_alias_neg_ctrl(ptr<as0>, ptr<as0>, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, ptr<as0> %q, i64 %v1, i64 %v2):
+    store %p, %v1, align 8
+    %obs = load.i64 %q, align 8
+    %off8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %p, %off8
+    store %p8, %v2, align 8
+    ret %obs
+}
+// Negative control 2 (Codex R1 #13): non-`sp` stores `[p+0]; [p+24]; [p+8]` MUST NOT reorder across `[p+24]`
+// so precise fault ordering on a page boundary is preserved (0 `stp` emitted)!
+fn @store_non_sp_fault_order_neg_ctrl(ptr<as0>, i64, i64, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %a, i64 %b, i64 %c):
+    store %p, %a, align 8
+    %o24 = const.i64 24
+    %p24 = ptr_add.ptr<as0> %p, %o24
+    store %p24, %b, align 8
+    %o8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %p, %o8
+    store %p8, %c, align 8
+    %s = add.i64 %a, %b
+    ret %s
+}
+fn @run_stp_checks(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %buf = stack_slot.ptr<as0> 16, align 8
+    %s1 = call.i64 @store_pair_interleaved(%buf, %a, %b)
+    %l0 = load.i64 %buf, align 8
+    %o8 = const.i64 8
+    %b8 = ptr_add.ptr<as0> %buf, %o8
+    %l1 = load.i64 %b8, align 8
+    // Test BOTH q == buf + 8 (must observe OLD l1=30, NOT new 999) AND q == buf (must observe NEW 100)!
+    %k100 = const.i64 100
+    %k999 = const.i64 999
+    %obs8 = call.i64 @store_load_alias_neg_ctrl(%buf, %b8, %k100, %k999)
+    %k200 = const.i64 200
+    %k888 = const.i64 888
+    %obs0 = call.i64 @store_load_alias_neg_ctrl(%buf, %buf, %k200, %k888)
+    %r0 = add.i64 %s1, %l0
+    %r1 = add.i64 %r0, %l1
+    %r2 = add.i64 %r1, %obs8
+    %r3 = add.i64 %r2, %obs0
+    ret %r3
+}
+"""
+    let m0 = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let p = aarch64.build_aarch64_pack()
+    let (m_opt, _, em) = k9_compile_o3(m0, p, false)
+    let words = k9_fn_words(em, "store_pair_interleaved")
+    var stp_cnt = 0
+    var wi = 0
+    while wi < len(words) {
+        if k9_a64_is_stp_signed_x(words[wi]) {
+            stp_cnt += 1
+        }
+        wi += 1
+    }
+    assert stp_cnt >= 1
+
+    // Both negative controls MUST emit ZERO fused `stp` instructions!
+    let w_alias = k9_fn_words(em, "store_load_alias_neg_ctrl")
+    wi = 0
+    while wi < len(w_alias) {
+        assert !k9_a64_is_stp_signed_x(w_alias[wi])
+        wi += 1
+    }
+    let w_fault = k9_fn_words(em, "store_non_sp_fault_order_neg_ctrl")
+    wi = 0
+    while wi < len(w_fault) {
+        assert !k9_a64_is_stp_signed_x(w_fault[wi])
+        wi += 1
+    }
+
+    // a=4, b=6 -> v1=7, v2=30, s1=37, l0=7, l1=30, obs8=30, obs0=200 -> 37+7+30+30+200 = 304
+    k9_jit_assert_eq(m_opt, "run_stp_checks", [4, 6], 304)
+}
+
+// =============================================================================
+// 6. K9-3B: Compact Large Constant `memset` (>256B) Delegation + Neg-Ctrls
+// =============================================================================
+@test
+fn test_k9_3b_large_memset_libc_delegation_and_mapjit_safety() {
+    // Formal guard positive & negative controls
+    assert codegen.legalize_large_memset_use_libc(target.OS_ABI_MACOS, 8, true, false, 512, false)
+    assert codegen.legalize_large_memset_use_libc(target.OS_ABI_LINUX, 8, false, true, 1024, false)
+    assert codegen.legalize_large_memset_use_libc(target.OS_ABI_WINDOWS, 8, true, true, 257, false)
+    assert !codegen.legalize_large_memset_use_libc(target.OS_ABI_MACOS, 8, true, true, 256, false)  // <=256 inline!
+    assert !codegen.legalize_large_memset_use_libc(target.OS_ABI_NONE, 8, true, true, 512, false)   // bare-metal!
+    assert !codegen.legalize_large_memset_use_libc(target.OS_ABI_MACOS, 4, true, true, 512, false)  // 32-bit!
+    assert !codegen.legalize_large_memset_use_libc(target.OS_ABI_MACOS, 8, false, false, 512, false) // MAP_JIT zero-extern!
+    assert !codegen.legalize_large_memset_use_libc(target.OS_ABI_MACOS, 8, true, true, 512, true)   // restricted fn!
+
+    // Positive: hosted module with externs lowers `intrin.memset(..., 512)` to compact `call @memset`!
+    let src_hosted = """
+module "k9_memset_hosted"
+extern fn @ext_sink(ptr<as0>) -> () cc(c)
+fn @zero_512(ptr<as0>) -> () cc(c) {
+entry(ptr<as0> %p):
+    %z = const.i8 0
+    %n = const.i64 512
+    intrin.memset %p, %z, %n
+    call.void @ext_sink(%p)
+    ret
+}
+"""
+    let mh = match ir.KirModule.parse(src_hosted) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let p_a64 = aarch64.build_aarch64_pack()
+    let (_, _, em_h) = k9_compile_o3(mh, p_a64, false)
+    let w_h = k9_fn_words(em_h, "zero_512")
+    // Compact libc call sequence (`<= 16` instructions vs 35+ inline NEON loop!)
+    assert len(w_h) <= 16
+    var saw_memset_ext = false
+    var ei = 0
+    while ei < len(em_h.extern_syms) {
+        if em_h.extern_syms[ei] == "memset" {
+            saw_memset_ext = true
+            break
+        }
+        ei += 1
+    }
+    assert saw_memset_ext
+
+    // Negative control 1: zero-extern self-contained module stays inline (0 relocs) and executes live in MAP_JIT!
+    let src_jit = """
+module "k9_memset_jit"
+fn @fill_512_sum() -> (i64) cc(c) {
+entry():
+    %buf = stack_slot.ptr<as0> 512, align 16
+    %val = const.i8 3
+    %n = const.i64 512
+    intrin.memset %buf, %val, %n
+    %b0 = load.i8 %buf, align 1
+    %o511 = const.i64 511
+    %p511 = ptr_add.ptr<as0> %buf, %o511
+    %b511 = load.i8 %p511, align 1
+    %z0 = zext.i64 %b0
+    %z1 = zext.i64 %b511
+    %sum = add.i64 %z0, %z1
+    ret %sum
+}
+"""
+    let mj = match ir.KirModule.parse(src_jit) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let (mj_opt, _, em_j) = k9_compile_o3(mj, p_a64, false)
+    assert len(em_j.relocs) == 0
+    k9_jit_assert_eq(mj_opt, "fill_512_sum", [], 6)
+
+    // Negative control 2 (Codex R1 #5): volatile `INTRIN_MEMSET` (512B) MUST NEVER delegate to `@memset`!
+    var mh_vol = mh
+    var fi_v = 0
+    while fi_v < len(mh_vol.funcs) {
+        if mh_vol.funcs[fi_v].name == "zero_512" {
+            var ii = 0
+            while ii < len(mh_vol.funcs[fi_v].insts) {
+                let ins_v = mh_vol.funcs[fi_v].insts[ii]
+                if ins_v.op() == ir.OP_INTRIN {
+                    mh_vol.funcs[fi_v].insts[ii].op_flags = (
+                        (ins_v.op_flags.as(Int)) | (ir.FLAG_VOLATILE << 16)
+                    ).as!(Int32)
+                }
+                ii += 1
+            }
+        }
+        fi_v += 1
+    }
+    let (_, _, em_vol) = k9_compile_o3(mh_vol, p_a64, false)
+    var saw_vol_memset = false
+    ei = 0
+    while ei < len(em_vol.extern_syms) {
+        if em_vol.extern_syms[ei] == "memset" {
+            saw_vol_memset = true
+            break
+        }
+        ei += 1
+    }
+    assert !saw_vol_memset
+
+    // Negative control 3 (Codex R1 #6): cast-wrapped length `zext.i64(trunc.i16(65537))` == 1 (NOT 65537!)
+    // MUST NOT peel casts or delegate to `@memset`; live JIT writes ONLY byte 0 (leaving byte 1 == 9)!
+    let src_cast_len = """
+module "k9_memset_cast_len"
+extern fn @ext_keep(ptr<as0>) -> () cc(c)
+fn @memset_trunc_len_hosted(ptr<as0>) -> () cc(c) {
+entry(ptr<as0> %p):
+    %z = const.i8 0
+    %big = const.i64 65537
+    %t16 = trunc.i16 %big
+    %n1 = zext.i64 %t16
+    intrin.memset %p, %z, %n1
+    call.void @ext_keep(%p)
+    ret
+}
+fn @memset_trunc_len_jit() -> (i64) cc(c) {
+entry():
+    %buf = stack_slot.ptr<as0> 16, align 8
+    %nine = const.i8 9
+    %o1 = const.i64 1
+    %p1 = ptr_add.ptr<as0> %buf, %o1
+    store %buf, %nine, align 1
+    store %p1, %nine, align 1
+    %five = const.i8 5
+    %big = const.i64 65537
+    %t16 = trunc.i16 %big
+    %n1 = zext.i64 %t16
+    intrin.memset %buf, %five, %n1
+    %b0 = load.i8 %buf, align 1
+    %b1 = load.i8 %p1, align 1
+    %z0 = zext.i64 %b0
+    %z1 = zext.i64 %b1
+    %ten = const.i64 10
+    %hi = mul.i64 %z0, %ten
+    %res = add.i64 %hi, %z1
+    ret %res
+}
+"""
+    let mc = match ir.KirModule.parse(src_cast_len) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    // Check direct legalization on unoptimized `mc` (before AEGraph folds `trunc(65537) -> 1`)!
+    let lm_c = match codegen.legalize_module(mc, p_a64) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert lm_c.find_func("memset") < 0
+    // Live JIT on self-contained function (must write byte0=5, leave byte1=9 -> 59!)
+    var mc_jit = ir.KirModule.new("k9_memset_cast_jit")
+    discard mc_jit.add_func(mc.funcs[2])
+    k9_jit_assert_eq(mc_jit, "memset_trunc_len_jit", [], 59)
+
+    // Codex R1 #7 determinism: sequential streaming (`jobs=1`) vs fused parallel `par_opt` (`jobs=2`,
+    // triggered at `nf >= 16`) MUST agree bit-for-bit even when `memset` length `256 + 256` only
+    // becomes constant `512` AFTER Stage 2+3 optimization!
+    let src_fold_len = """
+module "k9_memset_fold_det"
+extern fn @ext_sink(ptr<as0>) -> () cc(c)
+fn @zero_fold_512(ptr<as0>) -> () cc(c) {
+entry(ptr<as0> %p):
+    %z = const.i8 0
+    %a = const.i64 256
+    %b = const.i64 256
+    %n = add.i64 %a, %b
+    intrin.memset %p, %z, %n
+    call.void @ext_sink(%p)
+    ret
+}
+"""
+    var mfld = match ir.KirModule.parse(src_fold_len) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    var fk = 0
+    while fk < 15 {
+        var f_dup = mfld.funcs[1]
+        f_dup.name = f"zero_fold_512_{fk}"
+        discard mfld.add_func(f_dup)
+        fk += 1
+    }
+    assert codegen.should_use_parallel_codegen(mfld, 2)
+    let eff_t = pipeline.effective_tuning_for_pack(opt.OptTuning.new(false, true), p_a64)
+    let em_seq = match pipeline.compile_module_with_pack_tuned(mfld, p_a64, true, eff_t, opt.PgoProfile.empty(), 1) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let em_par = match pipeline.compile_module_with_pack_tuned(mfld, p_a64, true, eff_t, opt.PgoProfile.empty(), 2) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert em_seq.code == em_par.code
+    assert em_seq.extern_syms == em_par.extern_syms
+    assert em_seq.fn_offsets == em_par.fn_offsets
+    assert em_seq.reloc_addends == em_par.reloc_addends
+    assert len(em_seq.relocs) == len(em_par.relocs) && len(em_seq.relocs) >= 32
+    var ri = 0
+    while ri < len(em_seq.relocs) {
+        assert em_seq.relocs[ri].byte_off.as_int() == em_par.relocs[ri].byte_off.as_int()
+        assert em_seq.relocs[ri].sym_idx.as_int() == em_par.relocs[ri].sym_idx.as_int()
+        assert em_seq.relocs[ri].kind == em_par.relocs[ri].kind
+        ri += 1
+    }
+    assert len(em_seq.data_relocs) == len(em_par.data_relocs)
+    ri = 0
+    while ri < len(em_seq.data_relocs) {
+        assert em_seq.data_relocs[ri].byte_off.as_int() == em_par.data_relocs[ri].byte_off.as_int()
+        assert em_seq.data_relocs[ri].sym_idx.as_int() == em_par.data_relocs[ri].sym_idx.as_int()
+        assert em_seq.data_relocs[ri].kind == em_par.data_relocs[ri].kind
+        ri += 1
+    }
+    assert len(em_seq.local_relocs) == len(em_par.local_relocs)
+    ri = 0
+    while ri < len(em_seq.local_relocs) {
+        assert em_seq.local_relocs[ri].byte_off.as_int() == em_par.local_relocs[ri].byte_off.as_int()
+        assert em_seq.local_relocs[ri].sym_idx.as_int() == em_par.local_relocs[ri].sym_idx.as_int()
+        assert em_seq.local_relocs[ri].kind == em_par.local_relocs[ri].kind
+        ri += 1
+    }
+    var saw_fold_ms = false
+    ei = 0
+    while ei < len(em_seq.extern_syms) {
+        if em_seq.extern_syms[ei] == "memset" { saw_fold_ms = true }
+        ei += 1
+    }
+    assert saw_fold_ms
+
+    // Cross-arch parity: x86-64 & RV64GC compile hosted large-memset module cleanly!
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let (_, _, em_x64) = k9_compile_o3(mh, p_x64, false)
+    assert em_x64.code.len() > 0
+    let p_rv = riscv64.build_riscv64gc_pack()
+    let (_, _, em_rv) = k9_compile_o3(mh, p_rv, false)
+    assert em_rv.code.len() > 0
+}
