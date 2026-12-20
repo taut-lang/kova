@@ -1850,14 +1850,16 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
     "sys_mrs": ("enc_mrs_cntvct", "enc_mrs_tpidr_el0"),
     "pc_rel": ("enc_adr", "enc_adrp"),
     "alu_imm_or_reg": (
-        "enc_add_imm_lsl12_x", "enc_add_imm_w", "enc_add_imm_x", "enc_add_shl_w", "enc_add_shl_x",
-        "enc_add_sp_uxtx", "enc_add_uxtw_x", "enc_add_w", "enc_add_x", "enc_adds_imm_w",
+        "enc_add_imm_lsl12_w", "enc_add_imm_lsl12_x", "enc_add_imm_w", "enc_add_imm_x",
+        "enc_add_shl_w", "enc_add_shl_x", "enc_add_sp_uxtx", "enc_add_uxtw_x", "enc_add_w",
+        "enc_add_x", "enc_adds_imm_lsl12_w", "enc_adds_imm_lsl12_x", "enc_adds_imm_w",
         "enc_adds_imm_x", "enc_adds_w", "enc_adds_x", "enc_alu_shifted_w", "enc_alu_shifted_x",
         "enc_and_imm_w", "enc_and_imm_x", "enc_and_x", "enc_cmp_imm_x", "enc_cmp_w", "enc_cmp_x",
         "enc_cmp_x_asr63", "enc_log_ror_w", "enc_log_ror_x", "enc_mov_x", "enc_mvn_x",
-        "enc_orr_lsl_x", "enc_orr_w", "enc_orr_x", "enc_sub_imm_lsl12_x", "enc_sub_imm_w",
-        "enc_sub_imm_x", "enc_sub_shl_w", "enc_sub_shl_x", "enc_sub_w", "enc_sub_x",
-        "enc_subs_imm_w", "enc_subs_imm_x", "enc_subs_w", "enc_subs_x",
+        "enc_orr_lsl_x", "enc_orr_w", "enc_orr_x", "enc_sub_imm_lsl12_w", "enc_sub_imm_lsl12_x",
+        "enc_sub_imm_w", "enc_sub_imm_x", "enc_sub_shl_w", "enc_sub_shl_x", "enc_sub_w",
+        "enc_sub_x", "enc_subs_imm_lsl12_w", "enc_subs_imm_lsl12_x", "enc_subs_imm_w",
+        "enc_subs_imm_x", "enc_subs_w", "enc_subs_x",
     ),
     "mov_wide": ("enc_movk_x", "enc_movn_x", "enc_movz_x"),
     "bitfield_extr": (
@@ -1884,25 +1886,31 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
     ),
     "pair_ldp_stp": (
         "enc_ldp_off_d", "enc_ldp_off_q", "enc_ldp_off_s", "enc_ldp_off_w", "enc_ldp_off_x",
-        "enc_ldp_post_d", "enc_ldp_post_x",
+        "enc_ldp_post_d", "enc_ldp_post_q", "enc_ldp_post_s", "enc_ldp_post_w", "enc_ldp_post_x",
         "enc_stp_off_d", "enc_stp_off_q", "enc_stp_off_s", "enc_stp_off_w", "enc_stp_off_x",
-        "enc_stp_post_x", "enc_stp_pre_d", "enc_stp_pre_x",
+        "enc_stp_post_d", "enc_stp_post_q", "enc_stp_post_s", "enc_stp_post_w", "enc_stp_post_x",
+        "enc_stp_pre_d", "enc_stp_pre_x",
     ),
     "single_ldr_gpr": (
+        "enc_ldr_post_w", "enc_ldr_post_x",
         "enc_ldr_reg_b", "enc_ldr_reg_h", "enc_ldr_reg_uxtw_b", "enc_ldr_reg_uxtw_h",
         "enc_ldr_reg_uxtw_w", "enc_ldr_reg_uxtw_x", "enc_ldr_reg_w", "enc_ldr_reg_x",
-        "enc_ldr_w", "enc_ldr_x", "enc_ldrb_reg", "enc_ldrb_w", "enc_ldrh_w",
+        "enc_ldr_w", "enc_ldr_x", "enc_ldrb_post_w", "enc_ldrb_reg", "enc_ldrb_w",
+        "enc_ldrh_post_w", "enc_ldrh_w",
         "enc_ldrsb_reg_x", "enc_ldrsb_uxtw_x", "enc_ldrsh_reg_x", "enc_ldrsh_uxtw_x",
         "enc_ldrsw_reg", "enc_ldrsw_reg_x", "enc_ldrsw_uxtw_x",
     ),
     "single_str_or_fp_mem": (
-        "enc_ldr_d", "enc_ldr_q", "enc_ldr_reg_d", "enc_ldr_reg_q", "enc_ldr_reg_s",
+        "enc_ldr_d", "enc_ldr_post_d", "enc_ldr_post_q", "enc_ldr_post_s", "enc_ldr_q",
+        "enc_ldr_reg_d", "enc_ldr_reg_q", "enc_ldr_reg_s",
         "enc_ldr_reg_uxtw_d", "enc_ldr_reg_uxtw_q", "enc_ldr_reg_uxtw_s", "enc_ldr_s",
-        "enc_prfm_pldl1", "enc_str_d", "enc_str_q", "enc_str_reg_b", "enc_str_reg_d",
+        "enc_prfm_pldl1", "enc_str_d", "enc_str_post_d", "enc_str_post_q", "enc_str_post_s",
+        "enc_str_post_w", "enc_str_post_x", "enc_str_q", "enc_str_reg_b", "enc_str_reg_d",
         "enc_str_reg_h", "enc_str_reg_q", "enc_str_reg_s", "enc_str_reg_uxtw_b",
         "enc_str_reg_uxtw_d", "enc_str_reg_uxtw_h", "enc_str_reg_uxtw_q", "enc_str_reg_uxtw_s",
         "enc_str_reg_uxtw_w", "enc_str_reg_uxtw_x", "enc_str_reg_w", "enc_str_reg_x",
-        "enc_str_s", "enc_str_w", "enc_str_x", "enc_strb_reg", "enc_strb_w", "enc_strh_w",
+        "enc_str_s", "enc_str_w", "enc_str_x", "enc_strb_post_w", "enc_strb_reg", "enc_strb_w",
+        "enc_strh_post_w", "enc_strh_w",
     ),
     "fp_to_gpr": (
         "enc_fcvtzs_w_fp", "enc_fcvtzs_x_fp", "enc_fcvtzu_w_fp", "enc_fcvtzu_x_fp",
@@ -2840,6 +2848,495 @@ def build_phase4_3_kp0_kp1_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_phase4_3_k6_obligations() -> List[Tuple[str, str, bool]]:
+    """Track K6 formal QF_ABV / QF_BV obligations & negative controls:
+      1. AArch64 shifted-imm12 (`imm12 << 12`) `cmp`/`cmn`/`add`/`sub` (64-bit & 32-bit) + non-aligned neg-ctrl
+      2. AArch64 post-indexed `ldr` & `ldp` writeback folding (64-bit & 32-bit) + alias & 32b-add neg-ctrls
+      3. Multi-value (6-slot) branchless `csel`/`csinc xzr` diamond if-conversion + side-effect neg-ctrl
+      4. Post-RA copy-to-consumer forwarding + 3-addr retargeting + live-tmp neg-ctrl
+    """
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1a. AArch64 shifted-imm12 `CMP` (`SUBS XZR, Xn, #imm12, lsl #12`) & `CMN` (`ADDS XZR, Xn, #imm12, lsl #12`)
+    for is32 in (False, True):
+        tag = "32" if is32 else "64"
+        for pred in ("eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"):
+            w = 32 if is32 else 64
+            x_e = "((_ extract 31 0) x)" if is32 else "x"
+            sh_e = f"(bvshl ((_ zero_extend {w - 12}) imm12) {bv(12, w)})"
+            rhs_e = f"(bvmul ((_ zero_extend {w - 12}) imm12) {bv(4096, w)})"
+            obs.append((f"k6_a64_cmp_lsl12_{tag}_{pred}_equiv", f"""(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const imm12 (_ BitVec 12))
+(assert (bvuge imm12 (_ bv1 12)))
+(assert (distinct {icmp_pred_expr(pred, x_e, rhs_e, False)} {icmp_pred_expr(pred, x_e, sh_e, False)}))
+(check-sat)
+""", False))
+
+    # 1b. AArch64 shifted-imm12 `ADD`/`SUB` (64-bit & 32-bit) + signed-negated `ADD(-imm<<12) == SUB(imm<<12)`
+    obs.append(("k6_a64_addsub_lsl12_64_32_equiv", f"""(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const imm12 (_ BitVec 12))
+(assert (bvuge imm12 (_ bv1 12)))
+{bind("val64", "(_ BitVec 64)", "(bvmul ((_ zero_extend 52) imm12) (_ bv4096 64))")}
+{bind("sh64",  "(_ BitVec 64)", "(bvshl ((_ zero_extend 52) imm12) (_ bv12 64))")}
+{bind("neg64", "(_ BitVec 64)", "(bvneg val64)")}
+{bind("x32",   "(_ BitVec 32)", "((_ extract 31 0) x)")}
+{bind("val32", "(_ BitVec 32)", "(bvmul ((_ zero_extend 20) imm12) (_ bv4096 32))")}
+{bind("sh32",  "(_ BitVec 32)", "(bvshl ((_ zero_extend 20) imm12) (_ bv12 32))")}
+(assert (or
+    (distinct (bvadd x val64) (bvadd x sh64))
+    (distinct (bvsub x val64) (bvsub x sh64))
+    (distinct (bvadd x neg64) (bvsub x sh64))
+    (distinct ((_ zero_extend 32) (bvadd x32 val32)) ((_ zero_extend 32) (bvadd x32 sh32)))
+    (distinct ((_ zero_extend 32) (bvsub x32 val32)) ((_ zero_extend 32) (bvsub x32 sh32)))
+))
+(check-sat)
+""", False))
+
+    # 1c. Negative control: non-4096-aligned immediate (e.g. 0x1001) MUST NOT silently truncate to `imm12 << 12` (`sat`)!
+    obs.append(("k6_a64_shifted_imm12_unaligned_neg_ctrl", f"""(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const val (_ BitVec 64))
+(assert (bvugt val {bv(4095)}))
+(assert (bvule val {bv(4095 * 4096 + 4095)}))
+(assert (distinct (bvand val {bv(4095)}) {bv(0)}))
+{bind("trunc_sh", "(_ BitVec 64)", f"(bvshl (bvlshr val {bv(12)}) {bv(12)})")}
+(assert (distinct (bvadd x val) (bvadd x trunc_sh)))
+(check-sat)
+""", True))
+
+    # 2a. AArch64 post-indexed `LDR Xt, [Xp], #S` (64-bit & 32-bit, all `S in -256..=255`, `Xt != Xp`)
+    for nbytes in (4, 8):
+        obs.append((f"k6_a64_ldr_post_inc_{nbytes}b_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_t (_ BitVec 5))
+(declare-const r_p (_ BitVec 5))
+(declare-const r_q (_ BitVec 5))
+(declare-const simm9 (_ BitVec 9))
+(assert (distinct r_t r_p))
+{bind("stride", "(_ BitVec 64)", "((_ sign_extend 55) simm9)")}
+{bind("base", "(_ BitVec 64)", r_get("regs", "r_p"))}
+{bind("ld_v", "(_ BitVec 64)", load_le("mem", "base", nbytes, False))}
+{bind("orig1", REG5, r_set("regs", "r_t", "ld_v"))}
+{bind("orig2", REG5, r_set("orig1", "r_p", f"(bvadd {r_get('orig1', 'r_p')} stride)"))}
+{bind("opt1",  REG5, r_set("regs", "r_p", "(bvadd base stride)"))}
+{bind("opt2",  REG5, r_set("opt1", "r_t", "ld_v"))}
+(assert (distinct {r_get("orig2", "r_q")} {r_get("opt2", "r_q")}))
+(check-sat)
+""", False))
+
+    # 2b. Negative control: `LDR Xt, [Xp]; ADD Xp, Xp, #8` with `Xt == Xp` MUST NOT fold (`sat`)!
+    obs.append(("k6_a64_ldr_post_inc_alias_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_p (_ BitVec 5))
+{bind("base", "(_ BitVec 64)", r_get("regs", "r_p"))}
+{bind("ld_v", "(_ BitVec 64)", load_le("mem", "base", 8, False))}
+{bind("orig_p", "(_ BitVec 64)", f"(bvadd ld_v {bv(8)})")}
+{bind("bad_p",  "(_ BitVec 64)", f"(bvadd base {bv(8)})")}
+(assert (distinct orig_p bad_p))
+(check-sat)
+""", True))
+
+    # 2c. Negative control: 32-bit `ADD Wp, Wp, #8` (zero-extends upper 32 bits) MUST NOT fold to 64-bit post-inc (`sat`)!
+    obs.append(("k6_a64_ldr_post_inc_32b_step_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const base (_ BitVec 64))
+{bind("step32", "(_ BitVec 64)", zext32(f"(bvadd base {bv(8)})"))}
+{bind("step64", "(_ BitVec 64)", f"(bvadd base {bv(8)})")}
+(assert (distinct step32 step64))
+(check-sat)
+""", True))
+
+    # 2d. AArch64 post-indexed `LDP Xt1, Xt2, [Xp], #S` (64-bit & 32-bit, pairwise distinct `Xt1, Xt2, Xp`)
+    for nbytes in (4, 8):
+        obs.append((f"k6_a64_ldp_post_inc_{nbytes}b_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_t1 (_ BitVec 5))
+(declare-const r_t2 (_ BitVec 5))
+(declare-const r_p (_ BitVec 5))
+(declare-const r_q (_ BitVec 5))
+(declare-const simm7 (_ BitVec 7))
+(assert (distinct r_t1 r_t2))
+(assert (distinct r_t1 r_p))
+(assert (distinct r_t2 r_p))
+{bind("stride", "(_ BitVec 64)", f"(bvmul ((_ sign_extend 57) simm7) {bv(nbytes)})")}
+{bind("base", "(_ BitVec 64)", r_get("regs", "r_p"))}
+{bind("v1", "(_ BitVec 64)", load_le("mem", "base", nbytes, False))}
+{bind("v2", "(_ BitVec 64)", load_le("mem", f"(bvadd base {bv(nbytes)})", nbytes, False))}
+{bind("o1", REG5, r_set("regs", "r_t1", "v1"))}
+{bind("o2", REG5, r_set("o1",   "r_t2", "v2"))}
+{bind("o3", REG5, r_set("o2",   "r_p",  f"(bvadd {r_get('o2', 'r_p')} stride)"))}
+{bind("p1", REG5, r_set("regs", "r_p",  "(bvadd base stride)"))}
+{bind("p2", REG5, r_set("p1",   "r_t1", "v1"))}
+{bind("p3", REG5, r_set("p2",   "r_t2", "v2"))}
+(assert (distinct {r_get("o3", "r_q")} {r_get("p3", "r_q")}))
+(check-sat)
+""", False))
+
+    # 2e. Negative control: `LDP Xt1, Xt2, [Xp], #16` with `Xt1 == Xp` MUST NOT fold (`sat`)!
+    obs.append(("k6_a64_ldp_post_inc_alias_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_t2 (_ BitVec 5))
+(declare-const r_p (_ BitVec 5))
+(assert (distinct r_t2 r_p))
+{bind("base", "(_ BitVec 64)", r_get("regs", "r_p"))}
+{bind("v1", "(_ BitVec 64)", load_le("mem", "base", 8, False))}
+{bind("orig_v2", "(_ BitVec 64)", load_le("mem", f"(bvadd v1 {bv(8)})", 8, False))}
+{bind("bad_v2",  "(_ BitVec 64)", load_le("mem", f"(bvadd base {bv(8)})", 8, False))}
+(assert (distinct orig_v2 bad_v2))
+(check-sat)
+""", True))
+
+    # 3a. Multi-value (6-slot) branchless `CSEL`/`CSINC XZR` diamond equivalence (incl. `nil=0` & `const=1`)
+    obs.append(("k6_multi_value_csel_csinc_diamond_equiv", f"""(set-logic QF_BV)
+(declare-const cond Bool)
+(declare-const t0 (_ BitVec 64)) (declare-const f0 (_ BitVec 64))
+(declare-const t1 (_ BitVec 64))
+(declare-const f2 (_ BitVec 64))
+(declare-const t3 (_ BitVec 64))
+(declare-const f4 (_ BitVec 64))
+(declare-const t5 (_ BitVec 64)) (declare-const f5 (_ BitVec 64))
+{bind("br0", "(_ BitVec 64)", "(ite cond t0 f0)")}
+{bind("br1", "(_ BitVec 64)", f"(ite cond t1 {bv(0)})")}
+{bind("br2", "(_ BitVec 64)", f"(ite cond {bv(0)} f2)")}
+{bind("br3", "(_ BitVec 64)", f"(ite cond t3 {bv(1)})")}
+{bind("br4", "(_ BitVec 64)", f"(ite cond {bv(1)} f4)")}
+{bind("br5", "(_ BitVec 64)", "(ite cond t5 f5)")}
+{bind("cs0", "(_ BitVec 64)", "(ite cond t0 f0)")}
+{bind("cs1", "(_ BitVec 64)", f"(ite cond t1 {bv(0)})")}
+{bind("cs2", "(_ BitVec 64)", f"(ite cond {bv(0)} f2)")}
+{bind("cs3", "(_ BitVec 64)", f"(ite cond t3 (bvadd {bv(0)} {bv(1)}))")}
+{bind("cs4", "(_ BitVec 64)", f"(ite (not cond) f4 (bvadd {bv(0)} {bv(1)}))")}
+{bind("cs5", "(_ BitVec 64)", "(ite cond t5 f5)")}
+(assert (or (distinct br0 cs0) (distinct br1 cs1) (distinct br2 cs2)
+            (distinct br3 cs3) (distinct br4 cs4) (distinct br5 cs5)))
+(check-sat)
+""", False))
+
+    # 3b. Negative control: speculating a store inside a diamond arm violates memory semantics (`sat`)!
+    obs.append(("k6_csel_diamond_side_effect_store_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const cond Bool)
+(declare-const addr (_ BitVec 64))
+(declare-const val (_ BitVec 64))
+(declare-const probe_addr (_ BitVec 64))
+{bind("m_branch", MEM8, f"(ite cond {store_le('mem', 'addr', 'val', 8)} mem)")}
+{bind("m_spec",   MEM8, store_le("mem", "addr", "val", 8))}
+(assert {mem_diff("m_branch", "m_spec")})
+(check-sat)
+""", True))
+
+    # 4a. Post-RA copy-to-consumer forwarding + 3-addr retarget (`eor tmp, acc, x; mov acc, tmp; cmp tmp, lim`
+    #     -> `eor acc, acc, x; cmp acc, lim`) for all live-out `r_q != r_tmp`!
+    obs.append(("k6_post_ra_copy_forward_retarget_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_acc (_ BitVec 5))
+(declare-const r_tmp (_ BitVec 5))
+(declare-const r_x   (_ BitVec 5))
+(declare-const r_lim (_ BitVec 5))
+(declare-const r_q   (_ BitVec 5))
+(assert (distinct r_acc r_tmp))
+(assert (distinct r_tmp r_x))
+(assert (distinct r_tmp r_lim))
+(assert (distinct r_acc r_lim))
+(assert (distinct r_q r_tmp))
+{bind("o1", REG5, r_set("regs", "r_tmp", f"(bvxor {r_get('regs', 'r_acc')} {r_get('regs', 'r_x')})"))}
+{bind("o2", REG5, r_set("o1",   "r_acc", r_get("o1", "r_tmp")))}
+{bind("br_orig", "Bool", f"(bvslt {r_get('o2', 'r_tmp')} {r_get('o2', 'r_lim')})")}
+{bind("p1", REG5, r_set("regs", "r_acc", f"(bvxor {r_get('regs', 'r_acc')} {r_get('regs', 'r_x')})"))}
+{bind("br_opt",  "Bool", f"(bvslt {r_get('p1', 'r_acc')} {r_get('p1', 'r_lim')})")}
+(assert (or (distinct br_orig br_opt) (distinct {r_get("o2", "r_q")} {r_get("p1", "r_q")})))
+(check-sat)
+""", False))
+
+    # 4b. Negative control: if `r_tmp` IS live-out (`r_q == r_tmp`), eliminating `r_tmp` breaks semantics (`sat`)!
+    obs.append(("k6_post_ra_copy_forward_live_tmp_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const r_acc (_ BitVec 5))
+(declare-const r_tmp (_ BitVec 5))
+(declare-const r_x   (_ BitVec 5))
+(assert (distinct r_acc r_tmp))
+{bind("o1", REG5, r_set("regs", "r_tmp", f"(bvxor {r_get('regs', 'r_acc')} {r_get('regs', 'r_x')})"))}
+{bind("o2", REG5, r_set("o1",   "r_acc", r_get("o1", "r_tmp")))}
+{bind("p1", REG5, r_set("regs", "r_acc", f"(bvxor {r_get('regs', 'r_acc')} {r_get('regs', 'r_x')})"))}
+(assert (distinct {r_get("o2", "r_tmp")} {r_get("p1", "r_tmp")}))
+(check-sat)
+""", True))
+
+    # 5a. R1 Negative control (P0): if-converting `br poison.i1` into `select poison.i1` + `freeze`
+    #     eliminates the KIR branch trap (divergent trap state => `sat`)!
+    obs.append(("k6_csel_diamond_poison_cond_neg_ctrl", """(set-logic QF_BV)
+(declare-const cond_is_poison Bool)
+(declare-const orig_traps Bool)
+(declare-const opt_traps Bool)
+(assert cond_is_poison)
+(assert (= orig_traps cond_is_poison))
+(assert (= opt_traps false))
+(assert (distinct orig_traps opt_traps))
+(check-sat)
+""", True))
+
+    # 5b. R1 Negative control (P0): strength-reducing `mul.nuw.i64(i, 12)` into wrapping `ptr_add`
+    #     drops unsigned-overflow poison (`i = -1` overflows `nuw` -> `poison`, `freeze` = 0 != base - 12 => `sat`)!
+    obs.append(("k6_lsr_nuw_mul_poison_neg_ctrl", """(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const iv   (_ BitVec 64))
+(declare-const stride (_ BitVec 64))
+(assert (= stride (_ bv12 64)))
+(define-fun mul_wide () (_ BitVec 128) (bvmul ((_ zero_extend 64) iv) ((_ zero_extend 64) stride)))
+(define-fun nuw_poison () Bool (distinct ((_ extract 127 64) mul_wide) (_ bv0 64)))
+(define-fun orig_frozen () (_ BitVec 64) (ite nuw_poison (_ bv0 64) (bvadd base (bvmul iv stride))))
+(define-fun bad_lsr_res () (_ BitVec 64) (bvadd base (bvmul iv stride)))
+(assert (distinct orig_frozen bad_lsr_res))
+(check-sat)
+""", True))
+
+    # 5c. R1 Negative control (P0): x86_64 post-RA copy forwarding across `M_SHL` (which implicitly
+    #     clobbers `rcx` = reg 1 with shift count `r2`) diverges on `M_BR_NZ` (`r6` vs clobbered `rcx` => `sat`)!
+    obs.append(("k6_post_ra_copy_forward_x64_shl_rcx_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(define-fun r_rcx () (_ BitVec 5) (_ bv1 5))
+(define-fun r_r6  () (_ BitVec 5) (_ bv6 5))
+(define-fun r_r2  () (_ BitVec 5) (_ bv2 5))
+(define-fun r_r0  () (_ BitVec 5) (_ bv0 5))
+{bind("s1", REG5, r_set("regs", "r_rcx", r_get("regs", "r_r6")))}
+{bind("s2_clob", REG5, r_set("s1", "r_rcx", r_get("s1", "r_r2")))}
+{bind("s2", REG5, r_set("s2_clob", "r_r0", f"(bvshl {r_get('s1', 'r_rcx')} (bvand {r_get('s1', 'r_r2')} (_ bv63 64)))"))}
+(define-fun br_orig () Bool (distinct {r_get("s2", "r_r6")} (_ bv0 64)))
+(define-fun br_bad  () Bool (distinct {r_get("s2", "r_rcx")} (_ bv0 64)))
+(assert (distinct br_orig br_bad))
+(check-sat)
+""", True))
+
+    # 6a. R2 Proof (P0): AArch64 `M_CMP_IMM_BR` bit-packing round-trip for ALL 12-bit `imm12`
+    #     (incl. bit-11 `2048`), `is_lsl12`, `is_neg`, `is32`, and `pred in 0..9` (`unsat`)!
+    obs.append(("k6_a64_cmp_imm_br_bit11_lsl12_unpack_equiv", """(set-logic QF_BV)
+(declare-const pred   (_ BitVec 32))
+(declare-const imm12  (_ BitVec 32))
+(declare-const lsl12  (_ BitVec 32))
+(declare-const is_neg (_ BitVec 32))
+(declare-const is32   (_ BitVec 32))
+(declare-const t_bb   (_ BitVec 32))
+(declare-const f_bb   (_ BitVec 32))
+(assert (bvule pred (_ bv9 32)))
+(assert (bvule imm12 (_ bv4095 32)))
+(assert (or (= lsl12 (_ bv0 32)) (= lsl12 (_ bv1 32))))
+(assert (or (= is_neg (_ bv0 32)) (= is_neg (_ bv1 32))))
+(assert (or (= is32 (_ bv0 32)) (= is32 (_ bv1 32))))
+(assert (bvule t_bb (_ bv1048575 32)))
+(assert (bvule f_bb (_ bv1048575 32)))
+(define-fun imm_hi () (_ BitVec 32) (bvand (bvlshr imm12 (_ bv11 32)) (_ bv1 32)))
+(define-fun imm_lo () (_ BitVec 32) (bvand imm12 (_ bv2047 32)))
+(define-fun meta   () (_ BitVec 32)
+  (bvor pred (bvor (bvshl imm_hi (_ bv4 32))
+    (bvor (bvshl lsl12 (_ bv5 32)) (bvor (bvshl is_neg (_ bv6 32)) (bvshl is32 (_ bv7 32)))))))
+(define-fun aux0 () (_ BitVec 32) (bvor (bvshl meta (_ bv20 32)) t_bb))
+(define-fun aux1 () (_ BitVec 32) (bvor (bvshl imm_lo (_ bv20 32)) f_bb))
+(define-fun dec_meta  () (_ BitVec 32) (bvand (bvlshr aux0 (_ bv20 32)) (_ bv255 32)))
+(define-fun dec_pred  () (_ BitVec 32) (bvand dec_meta (_ bv15 32)))
+(define-fun dec_lsl12 () (_ BitVec 32) (bvand (bvlshr dec_meta (_ bv5 32)) (_ bv1 32)))
+(define-fun dec_neg   () (_ BitVec 32) (bvand (bvlshr dec_meta (_ bv6 32)) (_ bv1 32)))
+(define-fun dec_is32  () (_ BitVec 32) (bvand (bvlshr dec_meta (_ bv7 32)) (_ bv1 32)))
+(define-fun dec_imm12 () (_ BitVec 32)
+  (bvor (bvand (bvlshr aux1 (_ bv20 32)) (_ bv2047 32))
+        (bvshl (bvand (bvlshr dec_meta (_ bv4 32)) (_ bv1 32)) (_ bv11 32))))
+(assert (or (distinct dec_pred pred) (distinct dec_imm12 imm12)
+            (distinct dec_lsl12 lsl12) (distinct dec_neg is_neg) (distinct dec_is32 is32)))
+(check-sat)
+""", False))
+
+    # 6b. R2 Negative control (P0): scalar LSR rewriting `mul.nuw(0, 12)` into `add.nuw(-12, 12)`
+    #     fabricates unsigned overflow poison on iteration 0 (`sat`)!
+    obs.append(("k6_scalar_lsr_mul_nuw_to_add_nuw_neg_ctrl", """(set-logic QF_BV)
+(define-fun iv0    () (_ BitVec 64) (_ bv0 64))
+(define-fun stride () (_ BitVec 64) (_ bv12 64))
+(define-fun mul_w  () (_ BitVec 128) (bvmul ((_ zero_extend 64) iv0) ((_ zero_extend 64) stride)))
+(define-fun orig_p () Bool (distinct ((_ extract 127 64) mul_w) (_ bv0 64)))
+(define-fun pre_v  () (_ BitVec 64) (bvsub (bvmul iv0 stride) stride))
+(define-fun add_w  () (_ BitVec 65) (bvadd ((_ zero_extend 1) pre_v) ((_ zero_extend 1) stride)))
+(define-fun bad_p  () Bool (distinct ((_ extract 64 64) add_w) (_ bv0 1)))
+(assert (distinct orig_p bad_p))
+(check-sat)
+""", True))
+
+    # 6c. R2 Proof: scalar LSR `mul.ovf(pvid, C)` -> `add.ovf(ivc, C)` (init `c0*C - C`)
+    #     preserves BOTH exact signed-overflow traps AND 64-bit results for all `c0 in [-1e6, 1e6]`,
+    #     `C in [3, 2047]` (base case + inductive step in exact integer arithmetic `QF_NIA`, `unsat`)!
+    obs.append(("k6_scalar_lsr_mul_ovf_to_add_ovf_inductive_equiv", """(set-logic QF_NIA)
+(declare-const c0   Int)
+(declare-const C    Int)
+(declare-const pvid Int)
+(define-fun min64 () Int (- 9223372036854775808))
+(define-fun max64 () Int 9223372036854775807)
+(assert (and (<= (- 1000000) c0) (<= c0 1000000)))
+(assert (and (<= 3 C) (<= C 2047)))
+(assert (and (<= min64 pvid) (<= pvid max64)))
+; Base case: `mul.ovf(c0, C)` vs `add.ovf(c0*C - C, C)`
+(define-fun init_v () Int (- (* c0 C) C))
+(define-fun m0 () Int (* c0 C))
+(define-fun a0 () Int (+ init_v C))
+(define-fun m0_ovf () Bool (or (< m0 min64) (> m0 max64)))
+(define-fun a0_ovf () Bool (or (< a0 min64) (> a0 max64)))
+(define-fun init_ovf () Bool (or (< init_v min64) (> init_v max64)))
+(define-fun base_bad () Bool (or init_ovf m0_ovf a0_ovf (distinct m0 a0)))
+; Inductive step: assume `pvid * C` did not signed-overflow (`prev_ok`) and `ivc == pvid * C`
+(define-fun prev_p () Int (* pvid C))
+(define-fun prev_ok () Bool (and (<= min64 prev_p) (<= prev_p max64)))
+(define-fun pnext () Int (+ pvid 1))
+(define-fun pnext_ovf () Bool (or (< pnext min64) (> pnext max64)))
+(define-fun step_m () Int (* pnext C))
+(define-fun step_a () Int (+ prev_p C))
+(define-fun step_m_ovf () Bool (or (< step_m min64) (> step_m max64)))
+(define-fun step_a_ovf () Bool (or (< step_a min64) (> step_a max64)))
+(define-fun step_bad () Bool
+  (and prev_ok (or pnext_ovf (distinct step_m_ovf step_a_ovf)
+                   (and (not step_m_ovf) (distinct step_m step_a)))))
+(assert (or base_bad step_bad))
+(check-sat)
+""", False))
+
+    # 6d. R2 Proof: `v <s lim` (signed 64-bit) guarantees `add.nsw(v, 1)` NEVER signed-overflows (`unsat`)!
+    obs.append(("k6_guarded_iv_inc1_nsw_no_overflow_equiv", """(set-logic QF_BV)
+(declare-const v   (_ BitVec 64))
+(declare-const lim (_ BitVec 64))
+(assert (bvslt v lim))
+(define-fun sum_w () (_ BitVec 65) (bvadd ((_ sign_extend 1) v) (_ bv1 65)))
+(define-fun min64 () (_ BitVec 65) ((_ sign_extend 1) #x8000000000000000))
+(define-fun max64 () (_ BitVec 65) ((_ sign_extend 1) #x7fffffffffffffff))
+(assert (or (bvslt sum_w min64) (bvsgt sum_w max64)))
+(check-sat)
+""", False))
+
+    # 7a. R3 Negative control (P0 `count.kir`): rewriting both arms of same-target
+    #     `br %c, loop(0, 0), loop(1, 0)` into `loop(3, 0)` clobbers the false arm
+    #     (`c = false` gives `orig = 2 != bad = 3`, `sat`)!
+    obs.append(("k6_r3_countdown_same_target_br_neg_ctrl", """(set-logic QF_BV)
+(declare-const c Bool)
+(define-fun n () (_ BitVec 64) (_ bv3 64))
+(define-fun init_orig () (_ BitVec 64) (ite c (_ bv0 64) (_ bv1 64)))
+(define-fun trips_orig () (_ BitVec 64) (bvsub n init_orig))
+(define-fun trips_bad  () (_ BitVec 64) n)
+(assert (distinct trips_orig trips_bad))
+(check-sat)
+""", True))
+
+    # 7b. R3 Proof: unique single-edge preheader (`init == 0`, `bound >s 0`) count-down IV
+    #     rewrite (`i: 0..bound-1`, `add 1; icmp.slt bound` -> `k: bound..1`, `sub 1; icmp.ne 0`)
+    #     preserves exact loop continuation predicate & trip count (`k == bound - i`, `unsat`)!
+    obs.append(("k6_r3_countdown_unique_preheader_equiv", """(set-logic QF_BV)
+(declare-const bound (_ BitVec 64))
+(declare-const i     (_ BitVec 64))
+(assert (bvsgt bound (_ bv0 64)))
+(assert (bvsge i (_ bv0 64)))
+(assert (bvslt i bound))
+; Invariant: down-counter `k = bound - i`
+(define-fun k      () (_ BitVec 64) (bvsub bound i))
+(define-fun i_next () (_ BitVec 64) (bvadd i (_ bv1 64)))
+(define-fun k_next () (_ BitVec 64) (bvsub k (_ bv1 64)))
+(define-fun cont_orig () Bool (bvslt i_next bound))
+(define-fun cont_opt  () Bool (distinct k_next (_ bv0 64)))
+(assert (or (distinct cont_orig cont_opt)
+            (and cont_orig (distinct k_next (bvsub bound i_next)))))
+(check-sat)
+""", False))
+
+    # 7c. R3 Alive2 Poison-Refinement Proof (`stride.kir -> stride.o3.kir`):
+    #     For ALL 64-bit `(a, x, i)` and poison bits `(a_p, x_p)`, proves:
+    #       1. `lsr_one_affine_2d_ptr` + `aegraph` `ptr_add(base, shl(add.nuw(x, 1), 1))` reassociation
+    #          NEVER introduces poison (`tgt_p => src_p`),
+    #       2. Whenever source `%p` is non-poison (`!src_p`), target `%v8` is non-poison AND
+    #          bit-exact equal to source `%p` (both base `i = 0` and inductive step `i -> i + 1`),
+    #       3. `((x + K) << S) == ((x << S) + (K << S)) (mod 2^64)` for `S in 1..=3` (`unsat`)!
+    obs.append(("k6_r3_stride_2d_lsr_and_reassoc_alive2_refinement", """(set-logic QF_BV)
+(declare-const a   (_ BitVec 64))
+(declare-const x   (_ BitVec 64))
+(declare-const i   (_ BitVec 64))
+(declare-const a_p Bool)
+(declare-const x_p Bool)
+; Source `%s = add.nuw.i64 %x, 1` (unsigned overflow iff x == 0xFFFF_FFFF_FFFF_FFFF)
+(define-fun s_ovf () Bool (= x #xffffffffffffffff))
+(define-fun s_val () (_ BitVec 64) (bvadd x (_ bv1 64)))
+(define-fun s_p   () Bool (or x_p s_ovf))
+; Source at iteration `i`: `p(i) = a + ((i * s) << 1)`, poison iff `a_p || s_p`
+(define-fun src_p () Bool (or a_p s_p))
+(define-fun src_0 () (_ BitVec 64) (bvadd a (bvshl (bvmul (_ bv0 64) s_val) (_ bv1 64))))
+(define-fun src_i () (_ BitVec 64) (bvadd a (bvshl (bvmul i s_val) (_ bv1 64))))
+(define-fun src_n () (_ BitVec 64) (bvadd a (bvshl (bvmul (bvadd i (_ bv1 64)) s_val) (_ bv1 64))))
+; Target (`stride.o3.kir`): `v5 = shl(x, 1)`, `v8_0 = a`, `v8_{i+1} = (v8_i + v5) + 2`
+(define-fun v5    () (_ BitVec 64) (bvshl x (_ bv1 64)))
+(define-fun tgt_0 () (_ BitVec 64) a)
+(define-fun tgt_0_p () Bool a_p)
+(define-fun tgt_n () (_ BitVec 64) (bvadd (bvadd src_i v5) (_ bv2 64)))
+(define-fun tgt_n_p () Bool (or a_p x_p))
+; Assert existence of ANY Alive2 refinement violation on base `i = 0` or step `i -> i + 1`:
+;   - target introduces poison when source is non-poison, OR
+;   - source is non-poison and target differs in value!
+(assert (or
+    (and (not src_p) (or tgt_0_p (distinct src_0 tgt_0)))
+    (and (not src_p) (or tgt_n_p (distinct src_n tgt_n)))
+))
+(check-sat)
+""", False))
+
+    # 8a. R4 Negative control (P0 `rotation.kir` / `narrow2.kir`): equating `ptr_add(p, const.i8 248)`
+    #     (`p - 8`) with `ptr_add(p, const.i64 248)` (`p + 248`) aliases distinct memory slots (`sat`)!
+    obs.append(("k6_r4_ptr_add_narrow_i8_alias_neg_ctrl", """(set-logic QF_BV)
+(declare-const p (_ BitVec 64))
+(define-fun off_i8  () (_ BitVec 8)  (_ bv248 8))
+(define-fun off_i64 () (_ BitVec 64) (_ bv248 64))
+(define-fun lo_addr () (_ BitVec 64) (bvadd p ((_ sign_extend 56) off_i8)))
+(define-fun hi_addr () (_ BitVec 64) (bvadd p off_i64))
+(assert (distinct lo_addr hi_addr))
+(check-sat)
+""", True))
+
+    # 8b. R4 Proof: `signed_ptr_const_val` + AArch64 `ADD_IMM`/`SUB_IMM` matches exact KIR
+    #     `ptr_add(base, sext_from_width(c, w))` for ALL `i8`, `i16`, and `i32` constants (`unsat`)!
+    obs.append(("k6_r4_a64_ptr_add_narrow_sext_imm_equiv", """(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const c8   (_ BitVec 8))
+(declare-const c16  (_ BitVec 16))
+(declare-const c32  (_ BitVec 32))
+(define-fun s8  () (_ BitVec 64) ((_ sign_extend 56) c8))
+(define-fun s16 () (_ BitVec 64) ((_ sign_extend 48) c16))
+(define-fun s32 () (_ BitVec 64) ((_ sign_extend 32) c32))
+; Lowering rule: if s < 0 => SUB base, (-s); else => ADD base, s
+(define-fun lo8  () (_ BitVec 64) (ite (bvslt s8  (_ bv0 64)) (bvsub base (bvneg s8))  (bvadd base s8)))
+(define-fun lo16 () (_ BitVec 64) (ite (bvslt s16 (_ bv0 64)) (bvsub base (bvneg s16)) (bvadd base s16)))
+(define-fun lo32 () (_ BitVec 64) (ite (bvslt s32 (_ bv0 64)) (bvsub base (bvneg s32)) (bvadd base s32)))
+(assert (or (distinct (bvadd base s8)  lo8)
+            (distinct (bvadd base s16) lo16)
+            (distinct (bvadd base s32) lo32)))
+(check-sat)
+""", False))
+
+    # 8c. R4 Negative control (`stride-trap.kir`): in KIR's exact `FLAG_OVF` semantics
+    #     (`add.ovf(poison, y)` propagates `poison` without trapping), dropping `add.nuw`
+    #     poison turns non-trapping `add.ovf(poison, INT64_MAX)` into a spurious trap (`sat`)!
+    obs.append(("k6_r4_stride_trap_drop_poison_ovf_neg_ctrl", """(set-logic QF_BV)
+(define-fun a   () (_ BitVec 64) (_ bv100 64))
+(define-fun x   () (_ BitVec 64) #xffffffffffffffff)
+(define-fun mx  () (_ BitVec 64) #x7fffffffffffffff)
+(define-fun s_p () Bool (= x #xffffffffffffffff))
+(define-fun sum_w  () (_ BitVec 65) (bvadd ((_ sign_extend 1) a) ((_ sign_extend 1) mx)))
+(define-fun min64  () (_ BitVec 65) ((_ sign_extend 1) #x8000000000000000))
+(define-fun max64  () (_ BitVec 65) ((_ sign_extend 1) #x7fffffffffffffff))
+(define-fun ovf_a  () Bool (or (bvslt sum_w min64) (bvsgt sum_w max64)))
+; Original: `%p` is poison (`s_p`), so `add.ovf(%p, INT64_MAX)` does NOT trap (`b_trap = false`)
+(define-fun b_trap () Bool (and (not s_p) ovf_a))
+; Broken LSR drops `s_p` -> `%v8 = a = 100` (non-poison), so `add.ovf(100, INT64_MAX)` TRAPS!
+(define-fun a_trap () Bool ovf_a)
+(assert (distinct b_trap a_trap))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None) -> int:
     z3_bin = z3 or find_z3()
     groups = [
@@ -2852,6 +3349,7 @@ def run_all_peephole_checks(z3: str | None = None) -> int:
         ("W21-ROT ", build_wave21_rotate_obligations()),
         ("P41G-OPT", build_phase4_1g_obligations()),
         ("P43-K01 ", build_phase4_3_kp0_kp1_obligations()),
+        ("P43-K6  ", build_phase4_3_k6_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     total = 0

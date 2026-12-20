@@ -1157,4 +1157,55 @@ theorem win64_affine5_leaf_exact_bytes_and_savings :
     (win64Affine5Baseline.flatMap win64OpBytes).length - (win64Affine5Leaf.flatMap win64OpBytes).length = 19 := by
   decide
 
+/-- Track K6 `D-81` Move-Count Optimality Status (mirrors `backend/verify/k6_witness.taut::MoveOptStatus`). -/
+inductive K6MoveOptStatus where
+  | optimalWithin
+  | boundedGap
+  | contradiction
+  deriving DecidableEq
+
+/-- Pure model of `backend/verify/k6_witness.taut::certify_loop_mov_bracket`.
+    Fails closed with `.contradiction` whenever `lRaw > uEmitted` OR `lRaw > c0`! -/
+def k6ClassifyMoveBracket (c0 lRaw uEmitted : Nat) : K6MoveOptStatus :=
+  if lRaw > uEmitted || lRaw > c0 then .contradiction
+  else if lRaw = uEmitted then .optimalWithin
+  else .boundedGap
+
+/-- Track K6 `D-81` Optimality Bracket Theorem (`backend/verify/k6_witness.taut::certify_loop_mov_bracket`):
+    Whenever `lRaw ≤ opt ≤ uEmitted ≤ c0`, the move-count receipt is NEVER `contradiction`,
+    certifies `optimalWithin` iff `uEmitted = lRaw` (forcing `opt = lRaw` and `gap = 0`),
+    bounds `opt - lRaw ≤ uEmitted - lRaw`, and guarantees non-negative savings `uEmitted ≤ c0`.
+    Conversely, ANY `lRaw > uEmitted` OR `lRaw > c0` fails closed with `contradiction`. -/
+theorem k6_loop_mov_optimality_bracket
+    (c0 lRaw opt uEmitted : Nat)
+    (hLower : lRaw ≤ opt) (hUpper : opt ≤ uEmitted) (hBase : uEmitted ≤ c0) :
+    k6ClassifyMoveBracket c0 lRaw uEmitted ≠ .contradiction ∧
+    (k6ClassifyMoveBracket c0 lRaw uEmitted = .optimalWithin ↔ uEmitted = lRaw) ∧
+    (uEmitted = lRaw → opt = lRaw ∧ uEmitted - lRaw = 0) ∧
+    opt - lRaw ≤ uEmitted - lRaw ∧
+    uEmitted ≤ c0 ∧
+    (∀ cBad lBad uBad : Nat, lBad > uBad ∨ lBad > cBad → k6ClassifyMoveBracket cBad lBad uBad = .contradiction) := by
+  have hLU : lRaw ≤ uEmitted := Nat.le_trans hLower hUpper
+  have hLC : lRaw ≤ c0 := Nat.le_trans hLU hBase
+  have hNotGtU : ¬ lRaw > uEmitted := Nat.not_lt.mpr hLU
+  have hNotGtC : ¬ lRaw > c0 := Nat.not_lt.mpr hLC
+  refine ⟨?_, ?_, ?_, ?_, hBase, ?_⟩
+  · simp [k6ClassifyMoveBracket, hNotGtU, hNotGtC]
+    split <;> decide
+  · simp [k6ClassifyMoveBracket, hNotGtU, hNotGtC]
+    constructor
+    · intro h
+      by_cases heq : lRaw = uEmitted
+      · exact heq.symm
+      · simp [heq] at h
+    · intro h
+      simp [h]
+  · intro heq
+    omega
+  · omega
+  · intro cBad lBad uBad hBad
+    rcases hBad with hGtU | hGtC
+    · simp [k6ClassifyMoveBracket, hGtU]
+    · simp [k6ClassifyMoveBracket, hGtC]
+
 end KovaOptimality

@@ -1,0 +1,453 @@
+// backend/codegen/isel_k6.taut — Track K6 ISel Helpers:
+//   1. AArch64 shifted-immediate (`imm12` / `imm12 << 12`) matching for `cmp`/`subs`/`adds`/`add`/`sub`
+//   2. Constant zero / `bitcast.ptr(0)` (`nil`) detection for branchless `csel xzr` & `csinc xzr`
+//   3. Explicit cold-block hint propagation (`FLAG_COLD` / `FLAG_HOT` / `SYM_PRESERVE_MOST`) KIR -> MIR
+
+import ir
+import target
+import backend.mir
+
+// Formally pinned AArch64 unsigned 12-bit (optionally `LSL #12`) immediate encoder.
+// Returns `(valid, imm12, is_lsl12)` representing `imm12` (`0..=4095`) or `imm12 << 12` (`0x1000..=0xFFF000`).
+pub pure fn a64_encode_shifted_imm12(val Int) (Bool, Int, Bool)
+    ensures !result.0 || (result.1 >= 0 && result.1 <= 4095 && (!result.2 || result.1 >= 1))
+{
+    if val >= 0 && val <= 4095 {
+        return (true, val, false)
+    }
+    if val > 4095 && (val & 4095) == 0 {
+        let hi = val >> 12
+        if hi >= 1 && hi <= 4095 {
+            return (true, hi, true)
+        }
+    }
+    (false, 0, false)
+}
+
+// Negative magnitude variant for AArch64 `CMN` (`ADDS`) and signed-negated `ADD`/`SUB` folding.
+pub pure fn a64_encode_neg_shifted_imm12(val Int, bw Int) (Bool, Int, Bool) {
+    let eff = if bw == 32 {
+        let u32v = val & 4294967295
+        if u32v >= 2147483648 { u32v - 4294967296 } else { u32v }
+    } else {
+        val
+    }
+    if eff >= 0 || eff < -16773120 {
+        return (false, 0, false)
+    }
+    let mag = 0 - eff
+    let (ok, imm12, is_lsl12) = a64_encode_shifted_imm12(mag)
+    if ok && imm12 >= 1 && imm12 <= 4095 {
+        return (true, imm12, is_lsl12)
+    }
+    (false, 0, false)
+}
+
+pure fn isel_k6_const_int(f ir.KirFunc, v Int) (Bool, Int) {
+    if v < 0 || v >= len(f.insts) {
+        return (false, 0)
+    }
+    let ins = f.insts[v]
+    if ((ins.op_flags.as(Int)) & 65535) != ir.OP_CONST_INT {
+        return (false, 0)
+    }
+    let ci = ins.arg0.as(Int)
+    if ci < 0 || ci >= len(f.consts) {
+        return (false, 0)
+    }
+    (true, f.consts[ci])
+}
+
+// Match an AArch64 `ADD`/`SUB` immediate (`0..=4095` or `(1..=4095) << 12`, positive or negative).
+// Returns `(matched, positive_eff_imm, is_neg)` where `positive_eff_imm` is the exact unsigned magnitude
+// (fits in `0..=16_773_120`, strictly non-negative `Int32`).
+pure fn isel_a64_addsub_imm(f ir.KirFunc, v Int, ty Int, allow_neg Bool) (Bool, Int, Bool) {
+    let (ok, raw) = isel_k6_const_int(f, v)
+    if !ok {
+        return (false, 0, false)
+    }
+    let bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
+    let pos_val = if bw == 32 { raw & 4294967295 } else { raw }
+    let (ok_p, imm_p, lsl_p) = a64_encode_shifted_imm12(pos_val)
+    if ok_p {
+        let eff = if lsl_p { imm_p << 12 } else { imm_p }
+        return (true, eff, false)
+    }
+    if allow_neg {
+        let (ok_n, imm_n, lsl_n) = a64_encode_neg_shifted_imm12(raw, bw)
+        if ok_n {
+            let eff = if lsl_n { imm_n << 12 } else { imm_n }
+            return (true, eff, true)
+        }
+    }
+    (false, 0, false)
+}
+
+// Match an AArch64 `OP_PTR_ADD` signed immediate (`i1`/`i8`/`i16`/`i32` sign-extended to 64-bit
+// matching `ir/interp.taut` & `signed_ptr_const_val`, e.g. `const.i8 248` -> `-8` -> `M_SUB_IMM #8`).
+pure fn isel_a64_ptr_add_imm(f ir.KirFunc, v Int) (Bool, Int, Bool) {
+    let (ok, pv) = signed_ptr_const_val(f, v)
+    if !ok {
+        return (false, 0, false)
+    }
+    let (ok_p, imm_p, lsl_p) = a64_encode_shifted_imm12(pv)
+    if ok_p {
+        let eff = if lsl_p { imm_p << 12 } else { imm_p }
+        return (true, eff, false)
+    }
+    let (ok_n, imm_n, lsl_n) = a64_encode_neg_shifted_imm12(pv, 64)
+    if ok_n {
+        let eff = if lsl_n { imm_n << 12 } else { imm_n }
+        return (true, eff, true)
+    }
+    (false, 0, false)
+}
+
+// Match an AArch64 `CMP`/`CMN` immediate (`0..=4095` or `(1..=4095) << 12`, positive or negative).
+// Returns `(matched, imm12, is_lsl12, is_neg)`.
+pure fn isel_a64_cmp_imm(f ir.KirFunc, v Int, bw Int) (Bool, Int, Bool, Bool) {
+    let (ok, raw) = isel_k6_const_int(f, v)
+    if !ok {
+        return (false, 0, false, false)
+    }
+    let pos_val = if bw == 32 { raw & 4294967295 } else { raw }
+    let (ok_p, imm_p, lsl_p) = a64_encode_shifted_imm12(pos_val)
+    if ok_p {
+        return (true, imm_p, lsl_p, false)
+    }
+    let (ok_n, imm_n, lsl_n) = a64_encode_neg_shifted_imm12(raw, bw)
+    if ok_n {
+        return (true, imm_n, lsl_n, true)
+    }
+    (false, 0, false, false)
+}
+
+// Pack AArch64 `M_CMP_IMM_BR` fusion slot: bits 0..11 = `imm12`, bit 12 (`4096`) = `is_neg`,
+// bit 13 (`8192`) = `is_lsl12`. Strictly compatible with `0..=2047` x86_64 slots!
+pub pure fn pack_fplan_br_cmp_imm(imm12 Int, is_lsl12 Bool, is_neg Bool) Int {
+    (imm12 & 4095) | (if is_neg { 4096 } else { 0 }) | (if is_lsl12 { 8192 } else { 0 })
+}
+
+// Decode `fplan.br_cmp_imm` + `(pred, bw)` into `(imm_lo11, pred_enc)` for `M_CMP_IMM_BR`.
+pub pure fn unpack_fplan_br_cmp_imm_pred(raw_imm Int, pred Int, bw Int) (Int, Int) {
+    let imm12 = raw_imm & 4095
+    let pred_enc = ((pred & 15)
+        | (if ((imm12 >> 11) & 1) != 0 { 16 } else { 0 })
+        | (if (raw_imm & 8192) != 0 { 32 } else { 0 })
+        | (if (raw_imm & 4096) != 0 { 64 } else { 0 })
+        | (if bw == 32 { 128 } else { 0 }))
+    (imm12 & 2047, pred_enc)
+}
+
+// Pack AArch64 `M_ICMP_SET` fusion slot: bits 0..11 = `imm12`, bit 12 (`4096`) = `is_lsl12`,
+// bit 13 (`8192`) = `is_neg`.
+pub pure fn pack_fplan_icmp_imm(imm12 Int, is_lsl12 Bool, is_neg Bool) Int {
+    (imm12 & 4095) | (if is_lsl12 { 4096 } else { 0 }) | (if is_neg { 8192 } else { 0 })
+}
+
+// Returns `(is_zero_or_nil, underlying_const_vid)` for `OP_CONST_INT 0` OR `OP_BITCAST(OP_CONST_INT 0)`
+// (e.g. Go `nil` pointers in `(val, err)` diamonds -> folds directly into AArch64 `CSEL ..., XZR`!).
+pure fn isel_match_zero_or_nil(f ir.KirFunc, v Int) (Bool, Int) {
+    if v < 0 || v >= len(f.insts) {
+        return (false, -1)
+    }
+    let ins = f.insts[v]
+    let op = (ins.op_flags.as(Int)) & 65535
+    if op == ir.OP_CONST_INT {
+        let ci = ins.arg0.as(Int)
+        if ci >= 0 && ci < len(f.consts) && f.consts[ci] == 0 {
+            return (true, -1)
+        }
+        return (false, -1)
+    }
+    if op == ir.OP_BITCAST {
+        let src = ins.arg0.as(Int)
+        let (ok, cv) = isel_k6_const_int(f, src)
+        if ok && cv == 0 {
+            return (true, src)
+        }
+    }
+    (false, -1)
+}
+
+// Propagate explicit cold-block hints from KIR into MIR (`MirFunc.cold_blocks`) so post-RA
+// `classify_cold_regions_post_ra` sinks cold blocks (e.g. Go `br.cold` safepoint / grow / panic
+// guards) out-of-line AFTER the loop latch EVEN when the hot sibling block contains a hot call!
+pure fn isel_collect_cold_blocks(m ir.KirModule, f ir.KirFunc, total_mir_blks Int) List[Bool] {
+    let nb = len(f.blocks)
+    if nb <= 2 || total_mir_blks < nb {
+        return []
+    }
+    var cold_edges = List.filled(nb, 0i32)
+    var total_edges = List.filled(nb, 0i32)
+    var has_pmost_call = List.filled(nb, false)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        var k = blk.param_count.as(Int)
+        while k < ic {
+            let ins = f.insts[st + k]
+            let op = (ins.op_flags.as(Int)) & 65535
+            let fl = ((ins.op_flags.as(Int)) >> 16) & 65535
+            if op == ir.OP_CALL {
+                let cid = ((ins.ty_extra.as(Int)) >> 16) & 65535
+                if cid >= 0 && cid < len(m.funcs) {
+                    if (m.funcs[cid].sym_flags & (ir.SYM_PRESERVE_MOST | ir.SYM_PRESERVE_ALL)) != 0 {
+                        has_pmost_call[b] = true
+                    }
+                }
+            } else if op == ir.OP_JMP {
+                let dst = ((ins.ty_extra.as(Int)) >> 16) & 65535
+                if dst >= 0 && dst < nb {
+                    total_edges[dst] = ((total_edges[dst].as(Int)) + 1).as!(Int32)
+                }
+            } else if op == ir.OP_BR {
+                let bp = ins.arg1.as(Int)
+                let tb = f.arg_pool[bp].as(Int)
+                let fb = f.arg_pool[bp + 3].as(Int)
+                if tb >= 0 && tb < nb {
+                    total_edges[tb] = ((total_edges[tb].as(Int)) + 1).as!(Int32)
+                    if (fl & ir.FLAG_COLD) != 0 {
+                        cold_edges[tb] = ((cold_edges[tb].as(Int)) + 1).as!(Int32)
+                    }
+                }
+                if fb >= 0 && fb < nb {
+                    total_edges[fb] = ((total_edges[fb].as(Int)) + 1).as!(Int32)
+                    if (fl & ir.FLAG_HOT) != 0 {
+                        cold_edges[fb] = ((cold_edges[fb].as(Int)) + 1).as!(Int32)
+                    }
+                }
+            } else if op == ir.OP_SWITCH {
+                let sp = ins.arg1.as(Int)
+                let nc = ((ins.ty_extra.as(Int)) >> 16) & 65535
+                let df = f.arg_pool[sp].as(Int)
+                if df >= 0 && df < nb {
+                    total_edges[df] = ((total_edges[df].as(Int)) + 1).as!(Int32)
+                }
+                var si = 0
+                while si < nc {
+                    let cb = f.arg_pool[sp + 2 + si * 2].as(Int)
+                    if cb >= 0 && cb < nb {
+                        total_edges[cb] = ((total_edges[cb].as(Int)) + 1).as!(Int32)
+                    }
+                    si += 1
+                }
+            } else if op == ir.OP_INVOKE || op == ir.OP_INVOKE_INDIRECT {
+                let ip = ins.arg1.as(Int)
+                let nb_i = f.arg_pool[ip].as(Int)
+                let lp_i = f.arg_pool[ip + 1].as(Int)
+                if nb_i >= 0 && nb_i < nb {
+                    total_edges[nb_i] = ((total_edges[nb_i].as(Int)) + 1).as!(Int32)
+                }
+                if lp_i >= 0 && lp_i < nb {
+                    total_edges[lp_i] = ((total_edges[lp_i].as(Int)) + 1).as!(Int32)
+                    cold_edges[lp_i] = ((cold_edges[lp_i].as(Int)) + 1).as!(Int32)
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    var any_cold = false
+    var out = List.filled(total_mir_blks, false)
+    b = 1
+    while b < nb {
+        let te = total_edges[b].as(Int)
+        let ce = cold_edges[b].as(Int)
+        if (te > 0 && ce == te) || has_pmost_call[b] {
+            out[b] = true
+            any_cold = true
+        }
+        b += 1
+    }
+    if !any_cold {
+        return []
+    }
+    out
+}
+
+// Pass 3 helper extracted from `isel_fusion.taut` to keep `isel_fusion.taut` modular (`<= 1,700 LOC`):
+// Fuses `OP_PTR_ADD`/`OP_ADD`/`OP_SUB` immediate operands (including AArch64 `imm12` and
+// `imm12 << 12`, plus overflow-checked immediates on AArch64/x86_64).
+pure fn isel_plan_alu_imm_pass(
+    f ir.KirFunc,
+    arch Int,
+    supports_ovf_imm Bool,
+    skip_inst List[Bool],
+    inout alu_imm_op List[Int32],
+    inout alu_imm_v List[Int32],
+    inout alu_imm_k List[Int32],
+    inout fused_uses List[Int32]
+) {
+    let ni = len(f.insts)
+    var i = 0
+    while i < ni {
+        if !skip_inst[i] {
+            let opf = f.insts[i].op_flags.as(Int)
+            let op = opf & 65535
+            let flags = (opf >> 16) & 65535
+            let ty = (f.insts[i].ty_extra.as(Int)) & 65535
+            let a0 = f.insts[i].arg0.as(Int)
+            let a1 = f.insts[i].arg1.as(Int)
+            let is_32_64 = ty == ir.TY_I32 || ty == ir.TY_I64 || ir.is_ptr_type(ty)
+            let is_ovf_32_64 = ty == ir.TY_I32 || ty == ir.TY_I64
+            let no_ovf = (flags & ir.FLAG_OVF) == 0
+            if no_ovf && is_32_64 && op == ir.OP_PTR_ADD {
+                if arch == target.ARCH_AARCH64 {
+                    let (ok_p, pv, is_neg_p) = isel_a64_ptr_add_imm(f, a1)
+                    if ok_p {
+                        alu_imm_op[i] = (if is_neg_p { target.M_SUB_IMM } else { target.M_ADD_IMM }).as(Int32)
+                        alu_imm_v[i] = a0.as!(Int32)
+                        alu_imm_k[i] = pv.as!(Int32)
+                        inc_use(fused_uses, a1)
+                    }
+                } else {
+                    let (ok_p, pv) = signed_ptr_const_val(f, a1)
+                    if ok_p && pv >= 0 && pv <= 2047 {
+                        alu_imm_op[i] = target.M_ADD_IMM.as(Int32)
+                        alu_imm_v[i] = a0.as!(Int32)
+                        alu_imm_k[i] = pv.as(Int32)
+                        inc_use(fused_uses, a1)
+                    } else if ok_p && pv >= -2047 && pv <= -1 {
+                        alu_imm_op[i] = target.M_SUB_IMM.as(Int32)
+                        alu_imm_v[i] = a0.as!(Int32)
+                        alu_imm_k[i] = (-pv).as(Int32)
+                        inc_use(fused_uses, a1)
+                    }
+                }
+            } else if no_ovf && is_32_64 && op == ir.OP_ADD {
+                if arch == target.ARCH_AARCH64 {
+                    let (ok1, k1, neg1) = isel_a64_addsub_imm(f, a1, ty, true)
+                    if ok1 {
+                        alu_imm_op[i] = (if neg1 { target.M_SUB_IMM } else { target.M_ADD_IMM }).as(Int32)
+                        alu_imm_v[i] = a0.as!(Int32)
+                        alu_imm_k[i] = k1.as!(Int32)
+                        inc_use(fused_uses, a1)
+                    } else {
+                        let (ok0, k0, neg0) = isel_a64_addsub_imm(f, a0, ty, true)
+                        if ok0 {
+                            alu_imm_op[i] = (if neg0 { target.M_SUB_IMM } else { target.M_ADD_IMM }).as(Int32)
+                            alu_imm_v[i] = a1.as!(Int32)
+                            alu_imm_k[i] = k0.as!(Int32)
+                            inc_use(fused_uses, a0)
+                        }
+                    }
+                } else {
+                    let (ok1, k1) = small_const_val(f, a1)
+                    if ok1 {
+                        alu_imm_op[i] = target.M_ADD_IMM.as(Int32)
+                        alu_imm_v[i] = a0.as!(Int32)
+                        alu_imm_k[i] = k1.as!(Int32)
+                        inc_use(fused_uses, a1)
+                    } else {
+                        let (ok_n1, nk1) = neg_small_const_val_for_ty(f, a1, ty)
+                        if ok_n1 {
+                            alu_imm_op[i] = target.M_SUB_IMM.as(Int32)
+                            alu_imm_v[i] = a0.as!(Int32)
+                            alu_imm_k[i] = nk1.as!(Int32)
+                            inc_use(fused_uses, a1)
+                        } else {
+                            let (ok0, k0) = small_const_val(f, a0)
+                            if ok0 {
+                                alu_imm_op[i] = target.M_ADD_IMM.as(Int32)
+                                alu_imm_v[i] = a1.as!(Int32)
+                                alu_imm_k[i] = k0.as!(Int32)
+                                inc_use(fused_uses, a0)
+                            } else {
+                                let (ok_n0, nk0) = neg_small_const_val_for_ty(f, a0, ty)
+                                if ok_n0 {
+                                    alu_imm_op[i] = target.M_SUB_IMM.as(Int32)
+                                    alu_imm_v[i] = a1.as!(Int32)
+                                    alu_imm_k[i] = nk0.as!(Int32)
+                                    inc_use(fused_uses, a0)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if no_ovf && is_32_64 && op == ir.OP_SUB {
+                if arch == target.ARCH_AARCH64 {
+                    let (ok1, k1, neg1) = isel_a64_addsub_imm(f, a1, ty, true)
+                    if ok1 {
+                        alu_imm_op[i] = (if neg1 { target.M_ADD_IMM } else { target.M_SUB_IMM }).as(Int32)
+                        alu_imm_v[i] = a0.as!(Int32)
+                        alu_imm_k[i] = k1.as!(Int32)
+                        inc_use(fused_uses, a1)
+                    }
+                } else {
+                    let (ok1, k1) = small_const_val(f, a1)
+                    if ok1 {
+                        alu_imm_op[i] = target.M_SUB_IMM.as(Int32)
+                        alu_imm_v[i] = a0.as!(Int32)
+                        alu_imm_k[i] = k1.as!(Int32)
+                        inc_use(fused_uses, a1)
+                    } else {
+                        let (ok_n1, nk1) = neg_small_const_val_for_ty(f, a1, ty)
+                        if ok_n1 {
+                            alu_imm_op[i] = target.M_ADD_IMM.as(Int32)
+                            alu_imm_v[i] = a0.as!(Int32)
+                            alu_imm_k[i] = nk1.as!(Int32)
+                            inc_use(fused_uses, a1)
+                        }
+                    }
+                }
+            } else if !no_ovf && supports_ovf_imm && is_ovf_32_64 && op == ir.OP_ADD {
+                if arch == target.ARCH_AARCH64 {
+                    let (ok1, k1, _) = isel_a64_addsub_imm(f, a1, ty, false)
+                    if ok1 {
+                        alu_imm_op[i] = target.M_ADD_OVF_IMM.as(Int32)
+                        alu_imm_v[i] = a0.as!(Int32)
+                        alu_imm_k[i] = k1.as!(Int32)
+                        inc_use(fused_uses, a1)
+                    } else {
+                        let (ok0, k0, _) = isel_a64_addsub_imm(f, a0, ty, false)
+                        if ok0 {
+                            alu_imm_op[i] = target.M_ADD_OVF_IMM.as(Int32)
+                            alu_imm_v[i] = a1.as!(Int32)
+                            alu_imm_k[i] = k0.as!(Int32)
+                            inc_use(fused_uses, a0)
+                        }
+                    }
+                } else {
+                    let (ok1, k1) = small_const_val(f, a1)
+                    if ok1 {
+                        alu_imm_op[i] = target.M_ADD_OVF_IMM.as(Int32)
+                        alu_imm_v[i] = a0.as!(Int32)
+                        alu_imm_k[i] = k1.as!(Int32)
+                        inc_use(fused_uses, a1)
+                    } else {
+                        let (ok0, k0) = small_const_val(f, a0)
+                        if ok0 {
+                            alu_imm_op[i] = target.M_ADD_OVF_IMM.as(Int32)
+                            alu_imm_v[i] = a1.as!(Int32)
+                            alu_imm_k[i] = k0.as!(Int32)
+                            inc_use(fused_uses, a0)
+                        }
+                    }
+                }
+            } else if !no_ovf && supports_ovf_imm && is_ovf_32_64 && op == ir.OP_SUB {
+                if arch == target.ARCH_AARCH64 {
+                    let (ok1, k1, _) = isel_a64_addsub_imm(f, a1, ty, false)
+                    if ok1 {
+                        alu_imm_op[i] = target.M_SUB_OVF_IMM.as(Int32)
+                        alu_imm_v[i] = a0.as!(Int32)
+                        alu_imm_k[i] = k1.as!(Int32)
+                        inc_use(fused_uses, a1)
+                    }
+                } else {
+                    let (ok1, k1) = small_const_val(f, a1)
+                    if ok1 {
+                        alu_imm_op[i] = target.M_SUB_OVF_IMM.as(Int32)
+                        alu_imm_v[i] = a0.as!(Int32)
+                        alu_imm_k[i] = k1.as!(Int32)
+                        inc_use(fused_uses, a1)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}

@@ -335,6 +335,9 @@ pure fn ra_alloc_and_rewrite_func(
     let fixed_idx = FixedOccIndex.build_with_ctx(
         fixed_occ_reg, fixed_occ_s, fixed_occ_e, ctx_call_reg, ctx_call_pos, ctx_call_arg
     )
+    // Track K6 Pass 3: Propagate loop-depth-weighted ABI hints from all call arguments
+    // (`acc = f(acc, elem)` keeps `acc` in `x0` and loads `elem` straight into `x1`, 0 `mov`s!).
+    ra_apply_call_arg_hints(mod_funcs, mf, p, nv, has_fp, call_mask, li, abi_hint)
 
     // Build Call-Boundary Partitioned physical register pools for GPR and FPR/VEC banks (ALL alloc_regs unlocked!):
     // Phase 4.1g: Respect `fn_must_preserve_reg` so `preserve(most|all)` leaf callees pick truly
@@ -504,78 +507,13 @@ pure fn ra_alloc_and_rewrite_func(
             }
         }
 
-        // W2-1: x86_64 2-Address Dying-Operand Coalescing (`op dst, src` reuses dying `s0` or commutative `s1`!):
-        // Eliminates redundant reg-reg shuffles on leaf & ALU chains (e.g. `affine(x, y) = 5*x + y`:
-        // `M_ADD v3, y(rdx), 5x(rax)` reuses dying `5x`'s `rax` -> `add rax, rdx; ret` with 0 moves!).
-        if coalesced_reg < 0 && is_x64 && !is_fp && cs >= 0 && cs < len(mf.insts) {
-            let def_ins = mf.insts[cs]
-            if (def_ins.dst.as(Int)) == cv {
-                let dop = def_ins.op.as(Int)
-                let is_2addr_comm = dop == target.M_ADD || dop == target.M_ADD_OVF
-                    || dop == target.M_AND || dop == target.M_OR || dop == target.M_XOR
-                    || dop == target.M_MUL || dop == target.M_MUL_OVF
-                let is_2addr_s0 = is_2addr_comm
-                    || dop == target.M_SUB || dop == target.M_SUB_OVF
-                    || dop == target.M_ADD_IMM || dop == target.M_SUB_IMM
-                    || dop == target.M_ADD_OVF_IMM || dop == target.M_SUB_OVF_IMM
-                    || dop == target.M_SHL_IMM || dop == target.M_LSHR_IMM || dop == target.M_ASHR_IMM
-                    || dop == target.M_AND_IMM || dop == target.M_NEG || dop == target.M_NEG_OVF
-                if is_2addr_s0 {
-                    let want_h = abi_hint[cv].as(Int)
-                    let op_s0 = def_ins.src0.as(Int)
-                    let op_s1 = if is_2addr_comm { def_ins.src1.as(Int) } else { -1 }
-                    var best_op = -1
-                    var best_r = -1
-                    var best_match_hint = false
-                    var cpass = 0
-                    while cpass < 2 {
-                        let cand_v = if cpass == 0 { op_s0 } else { op_s1 }
-                        if cand_v >= 0 && cand_v < nv && cand_v != cv && !vreg_borrowed_hole[cand_v]
-                            && (iv_end[cand_v].as(Int)) == cs
-                        {
-                            let preg = vreg_reg[cand_v].as(Int)
-                            let preg_pr = mir.PhysReg.from_int(preg)
-                            let matches_h = want_h >= 0 && preg == want_h
-                            // Never defeat an explicit ABI hint (e.g. `M_RET -> rax`) with a mismatched reg
-                            if preg >= 0 && preg < target.FPR_REG_BASE
-                                && (want_h < 0 || matches_h)
-                                && !contains_i32(p.abi.pinned_regs, preg)
-                                && !reg_has_multiple_active(active_vregs, vreg_reg, preg_pr)
-                                && is_reg_safe_for_call_mask(p.abi, preg_pr, vcls, cm)
-                                && !fixed_idx.conflicts_for(preg, cs, ce, cv)
-                            {
-                                if best_op < 0 || (matches_h && !best_match_hint) {
-                                    best_op = cand_v
-                                    best_r = preg
-                                    best_match_hint = matches_h
-                                }
-                            }
-                        }
-                        cpass += 1
-                    }
-                    if best_op >= 0 {
-                        var found_idx = -1
-                        var pi = 0
-                        while pi < len(active_vregs) {
-                            if (active_vregs[pi].as(Int)) == best_op {
-                                found_idx = pi
-                                pi = len(active_vregs)
-                            } else {
-                                pi += 1
-                            }
-                        }
-                        if found_idx >= 0 {
-                            var sh = found_idx
-                            while sh + 1 < len(active_vregs) {
-                                active_vregs[sh] = active_vregs[sh + 1]
-                                sh += 1
-                            }
-                            discard active_vregs.pop()
-                            coalesced_reg = best_r
-                        }
-                    }
-                }
-            }
+        // Track K6 Pass 3 (generalizes W2-1): Cross-arch 2-Address Dying-Operand Coalescing
+        if coalesced_reg < 0 && !is_fp && cs >= 0 && cs < len(mf.insts) {
+            coalesced_reg = ra_try_2addr_dying_coalesce(
+                mf, p, is_x64, (p.arch_id.as(Int)) == target.ARCH_AARCH64,
+                cv, cs, ce, cm, vcls, nv, partner, abi_hint, vreg_reg, vreg_borrowed_hole,
+                iv_end, fixed_idx, active_vregs
+            )
         }
 
         if coalesced_reg >= 0 {
@@ -681,7 +619,9 @@ pure fn ra_alloc_and_rewrite_func(
                             let av = active_vregs[nci].as(Int)
                             let areg = vreg_reg[av].as(Int)
                             let av_imm_i = imm_def_idx[av].as(Int)
-                            let av_is_addr = av_imm_i >= 0 && (imm_def_bw[av].as(Int)) < 0
+                            let av_is_addr = av_imm_i >= 0
+                                && ((imm_def_bw[av].as(Int)) == -2
+                                || ((imm_def_bw[av].as(Int)) <= -10 && (use_weight[av].as(Int)) < 8))
                             let av_in_range = av_is_addr
                                 || (av_imm_i >= 0
                                 && (imm_def_bw[av].as(Int)) >= 0
@@ -837,7 +777,7 @@ pure fn ra_alloc_and_rewrite_func(
                         let av_wide = (!av_is_addr_e && (av_imm_v < -65536 || av_imm_v > 65535)) || av_is_sym_e
                         let av_w = use_weight[av].as(Int)
                         let av_end = iv_end[av].as(Int)
-                        let av_protected = av_wide && av_w >= cv_w1 * 4 && av_w >= 32
+                        let av_protected = av_wide && av_w >= cv_w1 * 4 && av_w >= 8
                         if !av_protected {
                             let better = if evict_idx < 0 {
                                 true
@@ -960,7 +900,7 @@ pure fn ra_alloc_and_rewrite_func(
         var rsv = 0
         while rsv < nv {
             if (vreg_reg[rsv].as(Int)) < 0 && (vreg_remat_imm[rsv].as(Int)) >= 0
-                && (use_weight[rsv].as(Int)) >= 32
+                && (use_weight[rsv].as(Int)) >= 8
             {
                 let rbw = vreg_remat_bw[rsv].as(Int)
                 let rim = vreg_remat_imm[rsv].as(Int)
@@ -1023,6 +963,11 @@ pure fn ra_alloc_and_rewrite_func(
             )
         }
     }
+    // Track K6 Pass 3: Post-coalescing caller-saved ABI-hint group recoloring (`x9 -> x0`)
+    discard ra_recolor_hot_abi_hints(
+        mf, p, has_fp, nv, abi_hint, call_mask, vreg_cold_split, vreg_remat_imm,
+        li, fixed_idx, tidx, vreg_reg, holders
+    )
 
     // Phase 4.1 (Win 3A): Resolve 3-op fallback scratch regs ONLY for instructions where all 3
     // distinct same-bank operands are unallocated (zero unconditional `x0`/`d0` blocking in leaf fns!).
