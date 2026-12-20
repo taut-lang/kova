@@ -3484,6 +3484,57 @@ def build_phase4_3_k7_obligations() -> list[tuple[str, str, bool]]:
 (check-sat)
 """, True))
 
+    # 7a. Track K7 R1 P0 Negative control: unsigned `uge(x, -1) && ule(x, 10)` using SIGNED `lo <= hi`!
+    obs.append(("k7_r1_unsigned_range_signed_cmp_neg_ctrl", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun lo () (_ BitVec 64) #xffffffffffffffff)
+(define-fun hi () (_ BitVec 64) (_ bv10 64))
+(define-fun orig () Bool (and (bvuge x lo) (bvule x hi)))
+; Buggy signed-check fusion computes span = 10 - (-1) = 11 -> (x + 1) <=u 11 (TRUE for x = 0..10!)
+(define-fun bad  () Bool (bvule (bvsub x lo) (_ bv11 64)))
+(assert (distinct orig bad))
+(check-sat)
+""", True))
+
+    # 7b. Track K7 R1 P0 Proof: exact 64-bit unsigned `rng_conj_span_valid_typed` iff!
+    obs.append(("k7_r1_unsigned_range_u64_span_equiv", """(set-logic QF_BV)
+(declare-const x  (_ BitVec 64))
+(declare-const lo (_ BitVec 64))
+(declare-const hi (_ BitVec 64))
+(assert (bvule lo hi))
+(assert (bvult (bvsub hi lo) (_ bv2147483647 64)))
+(define-fun orig  () Bool (and (bvuge x lo) (bvule x hi)))
+(define-fun fused () Bool (bvule (bvsub x lo) (bvsub hi lo)))
+(assert (distinct orig fused))
+(check-sat)
+""", False))
+
+    # 7c. Track K7 R1 P0 Proof: exact 64-bit signed `rng_conj_span_valid_typed` iff!
+    obs.append(("k7_r1_signed_range_s64_span_equiv", """(set-logic QF_BV)
+(declare-const x  (_ BitVec 64))
+(declare-const lo (_ BitVec 64))
+(declare-const hi (_ BitVec 64))
+(assert (bvsle lo hi))
+(assert (bvult (bvsub hi lo) (_ bv2147483647 64)))
+(define-fun orig  () Bool (and (bvsge x lo) (bvsle x hi)))
+(define-fun fused () Bool (bvule (bvsub x lo) (bvsub hi lo)))
+(assert (distinct orig fused))
+(check-sat)
+""", False))
+
+    # 7d. Track K7 R1 P0 Negative control: deleting `b2` containing trapping `add.ovf.i64 x, 1` drops trap!
+    obs.append(("k7_r1_range_b2_trapping_ovf_drop_neg_ctrl", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun lo () (_ BitVec 64) (_ bv0 64))
+(define-fun c1 () Bool (bvsge x lo))
+(define-fun sum_w () (_ BitVec 65) (bvadd ((_ sign_extend 1) x) (_ bv1 65)))
+(define-fun max64 () (_ BitVec 65) ((_ sign_extend 1) #x7fffffffffffffff))
+(define-fun orig_traps  () Bool (and c1 (bvsgt sum_w max64)))
+(define-fun fused_traps () Bool false)
+(assert (distinct orig_traps fused_traps))
+(check-sat)
+""", True))
+
     return obs
 
 

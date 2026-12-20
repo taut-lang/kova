@@ -1003,6 +1003,114 @@ bb_m(i64 %r0, i64 %r1, i64 %r2, i64 %r3, i64 %r4):
 }
 """,
     ),
+    (
+        "tv_49_k7_r1_nonforward_ssa_5val_diamond",
+        "def_after_host",
+        "-O2",
+        """module "tv_k7_r1_nonfwd_diamond"
+fn @def_after_host(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %y):
+    %xf = freeze.i64 %x
+    jmp def()
+host():
+    %z0 = const.i64 0
+    %neg = icmp.slt.i1 %xf, %z0
+    br %neg, bb_t(), bb_f()
+def():
+    %d = add.wrap.i64 %y, %xf
+    jmp host()
+bb_t():
+    %v = xor.i64 %d, %y
+    %e0 = const.i64 0
+    %e1 = const.i64 0
+    %e2 = const.i64 0
+    %e3 = const.i64 0
+    jmp merge(%v, %e0, %e1, %e2, %e3)
+bb_f():
+    %k1 = const.i64 1
+    %a0 = add.wrap.i64 %d, %k1
+    %a1 = sub.wrap.i64 %d, %k1
+    %n0 = const.i64 0
+    %n1 = const.i64 0
+    %n2 = const.i64 0
+    jmp merge(%a0, %a1, %n0, %n1, %n2)
+merge(i64 %r0, i64 %r1, i64 %r2, i64 %r3, i64 %r4):
+    %s0 = add.wrap.i64 %r0, %r1
+    %s1 = add.wrap.i64 %r2, %r3
+    %s2 = add.wrap.i64 %s0, %s1
+    %out = add.wrap.i64 %s2, %r4
+    ret %out
+}
+""",
+    ),
+    (
+        "tv_50_k7_r1_nonforward_ssa_jump_thread",
+        "edge",
+        "-O2",
+        """module "tv_k7_r1_nonfwd_edge"
+fn @edge(i1, i64) -> (i64) cc(c) {
+entry(i1 %c, i64 %x):
+    jmp def()
+host():
+    br %c, pass(), out(%x)
+def():
+    %d = add.wrap.i64 %x, %x
+    jmp host()
+pass():
+    jmp out(%d)
+out(i64 %ans):
+    ret %ans
+}
+""",
+    ),
+    (
+        "tv_51_k7_r1_unsigned_range_neg1_to_10",
+        "bounded",
+        "-O2",
+        """module "tv_k7_r1_u64_neg1"
+fn @bounded(i64) -> (i32) cc(c) {
+entry(i64 %x):
+    %lo = const.i64 -1
+    %c1 = icmp.uge.i1 %x, %lo
+    br %c1, second(), fail()
+second():
+    %hi = const.i64 10
+    %c2 = icmp.ule.i1 %x, %hi
+    %t = const.i32 1
+    br %c2, merge(%t), fail()
+fail():
+    %z = const.i32 0
+    jmp merge(%z)
+merge(i32 %res):
+    ret %res
+}
+""",
+    ),
+    (
+        "tv_52_k7_r1_range_b2_trapping_ovf_preserve",
+        "bounded_ovf",
+        "-O2",
+        """module "tv_k7_r1_ovf_b2"
+fn @bounded_ovf(i64) -> (i32) cc(c) {
+entry(i64 %x):
+    %lo = const.i64 0
+    %c1 = icmp.sge.i1 %x, %lo
+    br %c1, second(), fail()
+second():
+    %one = const.i64 1
+    %unused = add.ovf.i64 %x, %one
+    %hi = const.i64 10
+    %c2 = icmp.sle.i1 %x, %hi
+    %t = const.i32 1
+    br %c2, merge(%t), fail()
+fail():
+    %z = const.i32 0
+    jmp merge(%z)
+merge(i32 %res):
+    ret %res
+}
+""",
+    ),
 ]
 
 # Pass-specific structural assertions proving the targeted Wave 20/21 transformation actually fired
@@ -1020,6 +1128,7 @@ LIVE_TV_IR_CHECKS = {
     "tv_46_k7_p0_short_circuit_range_const_edge": (["sub.wrap.i32", "icmp.ule.i1", "const.i1 1"], []),
     "tv_47_k7_p0_dual_range_const_edge": (["or.i32", "sub.wrap.i32", "icmp.ule.i1"], []),
     "tv_48_k7_5ret_diamond_csel": (["select.i64"], ["br %"]),
+    "tv_52_k7_r1_range_b2_trapping_ovf_preserve": (["add.ovf.i64"], []),
 }
 
 PAIR_TV_CASES = [

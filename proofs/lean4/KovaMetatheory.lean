@@ -1341,4 +1341,36 @@ theorem k7_inner_loop_cold_detour_tier_order
   intro tier bHot bDetour bTrap hHT hHD hDT hDD hTT
   simp [tier, hHT, hHD, hDT, hDD, hTT]
 
+/-- Track K7 R1 P0 (`opt/cfg_range_opt.taut::rng_conj_span_valid_typed`):
+    For exact unsigned 64-bit bounds `lo ≤u hi` with `hi - lo < 2^31 - 1`,
+    `(x ≥u lo ∧ x ≤u hi) ↔ ((x - lo) ≤u (hi - lo))` holds for EVERY `x : BitVec 64`,
+    and unsigned `lo = -1 (2^64-1), hi = 10` strictly violates `lo ≤u hi`! -/
+theorem k7_r1_unsigned_conj_span_sound (x lo hi : BitVec 64)
+    (hLoHi : lo.toNat ≤ hi.toNat) (_hSpan : hi.toNat - lo.toNat < 2147483647) :
+    ((lo.ule x && x.ule hi) = (x - lo).ule (hi - lo)) ∧
+    ((BitVec.ofInt 64 (-1)).ule (BitVec.ofNat 64 10) = false) := by
+  have hDiff : (hi - lo).toNat = hi.toNat - lo.toNat := by
+    rw [BitVec.toNat_sub]
+    omega
+  constructor
+  · simp only [BitVec.ule]
+    rw [BitVec.toNat_sub, hDiff, ← Bool.decide_and, decide_eq_decide]
+    by_cases hge : lo.toNat ≤ x.toNat
+    · have hSub : (2 ^ 64 - lo.toNat + x.toNat) % 2 ^ 64 = x.toNat - lo.toNat := by omega
+      rw [hSub]
+      constructor <;> intro h <;> omega
+    · have hSub : (2 ^ 64 - lo.toNat + x.toNat) % 2 ^ 64 = 2 ^ 64 - lo.toNat + x.toNat := by omega
+      rw [hSub]
+      constructor <;> intro h <;> omega
+  · decide
+
+/-- Track K7 R1 P0 (`opt/cfg_range_opt.taut::rng_blk_pure_local`):
+    Eliminating an absorbed range-check block `b2` preserves exact trap semantics
+    if and only if `b2` contains zero trapping instructions (`b2Traps = false`). -/
+theorem k7_r1_range_b2_pure_preserves_traps (c1 b2Traps : Bool) :
+    (c1 = true → ((c1 && b2Traps) = false ↔ b2Traps = false)) := by
+  intro hc1
+  subst hc1
+  simp
+
 end KovaMetatheory

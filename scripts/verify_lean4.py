@@ -133,6 +133,8 @@ STANDALONE_LEAN_MODULES = [
             "k7_phi_const_edge_copy_sound",
             "k7_recurrence_callee_saved_zero_copy",
             "k7_inner_loop_cold_detour_tier_order",
+            "k7_r1_unsigned_conj_span_sound",
+            "k7_r1_range_b2_pure_preserves_traps",
         ],
     ),
     (
