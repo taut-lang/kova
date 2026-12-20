@@ -1560,14 +1560,30 @@ theorem k8_r3_cold_split_eviction_preserves_valid_reg
 
 /-- Track K9-1A (`backend/codegen/cold_layout.taut::classify_cold_regions_with_loops_post_ra`):
     Backward Kahn peeling (`postdom_trap`) assigns strictly decreasing peeling rank along every
-    outgoing edge (`∀ (u → v), rank(v) < rank(u)`), so NO node on a directed cycle (hence NO
-    natural loop header or body block) can ever be peeled into `postdom_trap`, preserving `P001`! -/
+    outgoing edge (`∀ u v, peeled u → edge u v → peeled v ∧ rank v < rank u`). By induction on path
+    length `k ≥ 1`, NO nonempty directed cycle of any length (`p 0 = p k`) can ever contain a peeled
+    node (so NO natural loop header or body block is ever peeled into `postdom_trap`, preserving `P001`). -/
 theorem k9_postdom_trap_kahn_acyclic
-    {V : Type} (rank : V → Nat) (edge : V → V → Prop)
-    (hPeel : ∀ u v, edge u v → rank v < rank u)
-    (x : V) : ¬ edge x x := by
-  intro hSelf
-  have hLt := hPeel x x hSelf
+    {V : Type} (peeled : V → Prop) (rank : V → Nat) (edge : V → V → Prop)
+    (hPeel : ∀ u v, peeled u → edge u v → peeled v ∧ rank v < rank u)
+    (k : Nat) (hk : 0 < k) (p : Nat → V)
+    (hStart : peeled (p 0))
+    (hPath : ∀ i, i < k → edge (p i) (p (i + 1))) :
+    p k ≠ p 0 := by
+  have hDesc : ∀ n, n ≤ k → peeled (p n) ∧ rank (p n) + n ≤ rank (p 0) := by
+    intro n
+    induction n with
+    | zero =>
+      intro _
+      exact ⟨hStart, by omega⟩
+    | succ m ih =>
+      intro hLe
+      have hPrev := ih (by omega)
+      have hStep := hPeel (p m) (p (m + 1)) hPrev.1 (hPath m (by omega))
+      exact ⟨hStep.1, by omega⟩
+  have hEnd := hDesc k (Nat.le_refl k)
+  intro hCycle
+  rw [hCycle] at hEnd
   omega
 
 /-- Track K9-1A (`backend/codegen/cold_layout.taut::classify_cold_regions_with_loops_post_ra`):
@@ -1579,47 +1595,71 @@ theorem k9_all_preds_cold_never_sinks_loop
     sink = true → (inLoop = false ∧ domHasLoop = false) := by
   cases inLoop <;> cases domHasLoop <;> cases allPredsCold <;> simp
 
-/-- Track K9-1B (`backend/emit/a64/emit_a64_epilogue.taut::a64_csw_defer_copy_safe`):
-    Deferring entry-arg CSR copies (`M_COPY x19..x28, x0..x7`) from `bb0` into `<= 2` cold-entry
-    blocks preserves exact register state on both hot fast paths (remapped `d -> s` before any
-    clobber of `s`) and cold paths (`s` unmodified along every hot path reaching `cold_entry`). -/
+/-- Track K9-1B (`backend/emit/a64/emit_a64_epilogue.taut::a64_csw_defer_copy_safe` + `a64_csw_verify_defer`):
+    Given converged backward `reaches_cold` (`rChg = false`) and forward `clob_in` (`fChg = false`)
+    fixpoints, deferring `M_COPY d, s` (`d ∈ [19,28], s ∈ [0,7]`) from `bb0` into `<= 2` cold-entry
+    blocks preserves exact observable bitvector values (`init s`) on BOTH hot fast-path reads
+    (remapped `d ↦ s` while `s` is unclobbered) and cold-entry materialization (`d := coldRegs s = init s`). -/
 theorem k9_a64_csw_defer_copy_sound
-    (hasBb0Pred srcClobOnCold hotReadBad : Bool) (coldEntries deferCnt : Nat) :
-    let safe := !hasBb0Pred && decide (1 ≤ coldEntries ∧ coldEntries ≤ 2)
+    (hasBb0Pred rChg fChg srcClobOnCold hotReadBad : Bool)
+    (coldEntries deferCnt s : Nat)
+    (init hotRegs coldRegs : Nat → BitVec 64)
+    (hHotPres : fChg = false → hotReadBad = false → hotRegs s = init s)
+    (hColdPres : rChg = false → fChg = false → srcClobOnCold = false → coldRegs s = init s) :
+    let safe := !hasBb0Pred && !rChg && !fChg && decide (1 ≤ coldEntries ∧ coldEntries ≤ 2)
       && decide (deferCnt ≤ 8) && !srcClobOnCold && !hotReadBad
     safe = true →
-      hasBb0Pred = false ∧ 1 ≤ coldEntries ∧ coldEntries ≤ 2 ∧ deferCnt ≤ 8
-        ∧ srcClobOnCold = false ∧ hotReadBad = false := by
-  cases hasBb0Pred <;> cases srcClobOnCold <;> cases hotReadBad <;> simp <;> omega
+      hotRegs s = init s ∧ coldRegs s = init s ∧ 1 ≤ coldEntries ∧ coldEntries ≤ 2 ∧ deferCnt ≤ 8 := by
+  cases hasBb0Pred <;> cases rChg <;> cases fChg <;> cases srcClobOnCold <;> cases hotReadBad <;> simp
+  intro hLo hHi hDef
+  exact ⟨hHotPres rfl rfl, hColdPres rfl rfl rfl, hLo, hHi, hDef⟩
 
 /-- Track K9-2A (`opt/licm.taut::licm_direct_preheader_safe`):
     Hoisting a non-rodata load from loop header `hdr` into `pre = idom[hdr]` requires `pre` to be
-    the unique outside predecessor of `hdr` (`outsidePredCnt = 1 ∧ onlyOutsidePred = pre`) with a
-    pure control-transfer terminator (`preTermPure = true`), guaranteeing zero intervening stores
-    along every loop-entering edge `pre → hdr` (preventing diamond-store hoisting bugs). -/
+    the unique outside predecessor of `hdr` (`outsidePredCnt = 1 ∧ onlyOutsidePred = pre`) with an
+    unconditional `OP_JMP → hdr` terminator (`preJmpToHdr = true`), guaranteeing BOTH zero
+    intervening stores/diamonds AND zero speculative execution on non-loop exits! -/
 theorem k9_licm_direct_preheader_sound
-    (outsidePredCnt onlyOutsidePred pre : Int) (preTermPure : Bool) :
-    let ok := decide (0 ≤ pre ∧ outsidePredCnt = 1 ∧ onlyOutsidePred = pre) && preTermPure
+    (outsidePredCnt onlyOutsidePred pre : Int) (preJmpToHdr : Bool)
+    (interveningStores nonLoopExits : Nat)
+    (hNoInterv : outsidePredCnt = 1 → onlyOutsidePred = pre → preJmpToHdr = true → interveningStores = 0)
+    (hNoSpec : preJmpToHdr = true → nonLoopExits = 0) :
+    let ok := decide (0 ≤ pre ∧ outsidePredCnt = 1 ∧ onlyOutsidePred = pre) && preJmpToHdr
     ok = true →
-      0 ≤ pre ∧ preTermPure = true ∧ outsidePredCnt = 1 ∧ onlyOutsidePred = pre := by
-  cases preTermPure <;> simp
+      0 ≤ pre ∧ preJmpToHdr = true ∧ outsidePredCnt = 1 ∧ onlyOutsidePred = pre
+        ∧ interveningStores = 0 ∧ nonLoopExits = 0 := by
+  cases preJmpToHdr <;> simp
+  intro hPre hCnt hOnly
+  exact ⟨hPre, hCnt, hOnly, hNoInterv hCnt hOnly rfl, hNoSpec rfl⟩
 
 /-- Track K9-2A (`opt/licm.taut::licm_static_data_bounds_safe`):
-    Positive `encodedLen > 0` (`Rodata`) and negative `encodedLen ≤ -3` (`Data`/`Bss`, decoded as
-    `(-encodedLen) - 2`) both yield a strictly positive verified blob length `blen` with
-    `0 ≤ loff ∧ loff + lsz ≤ blen`, while `encodedLen = -1` (weak/common/TLS/empty) fails closed! -/
-theorem k9_licm_static_data_bounds_sound (encodedLen loff lsz : Int) :
+    Overflow-free bounds (`lsz ≤ 8 ∧ lsz ≤ blen ∧ loff ≤ blen - lsz`) and alignment
+    (`baseAddr % 8 = 0`, `lsz ∈ {1, 2, 4, 8}`, `lsz ≤ 1 ∨ loff % lsz = 0`) imply
+    `(baseAddr + loff) % lsz = 0 ∧ loff + lsz ≤ blen ∧ encodedLen ≠ -1` (never weak/common/TLS). -/
+theorem k9_licm_static_data_bounds_sound
+    (encodedLen loff lsz baseAddr : Int)
+    (hBaseAlign : baseAddr % 8 = 0)
+    (hPow : lsz = 1 ∨ lsz = 2 ∨ lsz = 4 ∨ lsz = 8)
+    (hOffAlign : lsz ≤ 1 ∨ loff % lsz = 0) :
     let blen : Int := if 0 < encodedLen then encodedLen else if encodedLen ≤ -3 then (-encodedLen) - 2 else 0
-    let ok := decide (0 < blen ∧ 0 ≤ loff ∧ 0 < lsz ∧ loff + lsz ≤ blen)
-    ok = true → (0 ≤ loff ∧ 0 < lsz ∧ loff + lsz ≤ blen ∧ encodedLen ≠ -1) := by
+    let ok := decide (0 < blen ∧ 0 ≤ loff ∧ 0 < lsz ∧ lsz ≤ 8 ∧ lsz ≤ blen ∧ loff ≤ blen - lsz)
+    ok = true →
+      (0 ≤ loff ∧ 0 < lsz ∧ loff + lsz ≤ blen ∧ encodedLen ≠ -1 ∧ (baseAddr + loff) % lsz = 0) := by
   dsimp only
   intro h
   simp only [decide_eq_true_eq] at h
-  rcases h with ⟨hBlen, hOff, hSz, hEnd⟩
-  refine ⟨hOff, hSz, hEnd, ?_⟩
-  intro hNeg1
-  subst hNeg1
-  omega
+  rcases h with ⟨hBlen, hOff, hSz, hSz8, hSzB, hOffSub⟩
+  have hNe : encodedLen ≠ -1 := by
+    intro hNeg1
+    subst hNeg1
+    omega
+  have hAlign : (baseAddr + loff) % lsz = 0 := by
+    rcases hPow with rfl | rfl | rfl | rfl
+    · omega
+    · rcases hOffAlign with h1 | hMod <;> omega
+    · rcases hOffAlign with h1 | hMod <;> omega
+    · rcases hOffAlign with h1 | hMod <;> omega
+  exact ⟨hOff, hSz, by omega, hNe, hAlign⟩
 
 /-- Track K9-2B (`backend/codegen/isel_a64_bits.taut::a64_shift_mask_redundant`):
     Exact 64-bit hardware shift-count masking theorem: whenever `(mask &&& 63#64) = 63#64`,

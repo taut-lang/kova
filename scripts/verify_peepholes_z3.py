@@ -3872,23 +3872,63 @@ def build_phase4_3_k9_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, True))
 
-    # K9-3A.1: Adjacent 64-bit stores `[rn, #off]` & `[rn, #off+8]` commute and equal `stp` (incl. v1==v2 & xzr).
-    obs.append(("k9_a64_stp_store_pair_mem_equiv", f"""(set-logic QF_ABV)
+    # K9-3A.1: Actual AArch64 signed-offset `STP Xt1, Xt2, [Xn, #simm7*8]` (all 32 regs incl.
+    # `rt=31 -> xzr=0`, `rn=31 -> sp`, `rt1==rt2` allowed, 8-byte aligned signed scaled `imm7`)
+    # equals two sequential `STR`s in either order for every memory byte and every register `r_q`!
+    obs.append(("k9_a64_stp_signed_off_full_reg_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
 (declare-const mem {MEM8})
-(declare-const rn  (_ BitVec 64))
-(declare-const v1  (_ BitVec 64))
-(declare-const v2  (_ BitVec 64))
-(declare-const off (_ BitVec 64))
+(declare-const r_t1 (_ BitVec 5))
+(declare-const r_t2 (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const simm7 (_ BitVec 7))
 (declare-const probe_addr (_ BitVec 64))
-(define-fun a0 () (_ BitVec 64) (bvadd rn off))
+(define-fun gpr_or_xzr ((r (_ BitVec 5))) (_ BitVec 64)
+  (ite (= r (_ bv31 5)) {bv(0)} (select regs r)))
+(define-fun off () (_ BitVec 64) (bvmul ((_ sign_extend 57) simm7) {bv(8)}))
+(define-fun a0 () (_ BitVec 64) (bvadd (select regs r_n) off))
 (define-fun a1 () (_ BitVec 64) (bvadd a0 {bv(8)}))
-; Forward order: str v1, [a0]; str v2, [a1]
+(define-fun v1 () (_ BitVec 64) (gpr_or_xzr r_t1))
+(define-fun v2 () (_ BitVec 64) (gpr_or_xzr r_t2))
+; Sequential forward: str v1, [a0]; str v2, [a1]
 {bind("mf1", MEM8, store_le("mem", "a0", "v1", 8))}
 {bind("m_fwd", MEM8, store_le("mf1", "a1", "v2", 8))}
-; Reversed order: str v2, [a1]; str v1, [a0]
+; Sequential reversed: str v2, [a1]; str v1, [a0] (proves STP ordering independence & alignment!)
 {bind("mr1", MEM8, store_le("mem", "a1", "v2", 8))}
 {bind("m_rev", MEM8, store_le("mr1", "a0", "v1", 8))}
-(assert {mem_diff("m_fwd", "m_rev")})
+(assert (or (distinct (bvand off {bv(7)}) {bv(0)}) {mem_diff("m_fwd", "m_rev")}))
+(check-sat)
+""", False))
+
+    # K9-3A.2: Actual AArch64 post-index `STP Xt1, Xt2, [Xn], #simm7*8` under `a64_stp_regs_sound`
+    # (`r_n != 31 ∧ r_t1 != r_n ∧ r_t2 != r_n`): proves bit-exact equivalence of memory AND all
+    # registers `r_q` between `[str v1, [rn]; str v2, [rn+8]; add rn, rn, stride]` and `stp` writeback!
+    obs.append(("k9_a64_stp_post_index_guarded_equiv", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
+(declare-const mem {MEM8})
+(declare-const r_t1 (_ BitVec 5))
+(declare-const r_t2 (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const r_q  (_ BitVec 5))
+(declare-const simm7 (_ BitVec 7))
+(declare-const probe_addr (_ BitVec 64))
+; Exact `a64_stp_regs_sound` post-index GPR guard:
+(assert (distinct r_n (_ bv31 5)))
+(assert (distinct r_t1 r_n))
+(assert (distinct r_t2 r_n))
+(define-fun gpr_or_xzr ((rs {REG5}) (r (_ BitVec 5))) (_ BitVec 64)
+  (ite (= r (_ bv31 5)) {bv(0)} (select rs r)))
+(define-fun stride () (_ BitVec 64) (bvmul ((_ sign_extend 57) simm7) {bv(8)}))
+(define-fun base () (_ BitVec 64) (select regs r_n))
+; Original: str v1, [base]; str v2, [base+8]; add rn, rn, stride
+{bind("o_m1", MEM8, store_le("mem", "base", "(gpr_or_xzr regs r_t1)", 8))}
+{bind("o_m2", MEM8, store_le("o_m1", f"(bvadd base {bv(8)})", "(gpr_or_xzr regs r_t2)", 8))}
+{bind("o_regs", REG5, r_set("regs", "r_n", "(bvadd base stride)"))}
+; Post-index STP with architectural writeback order hazard model (writeback before source read if aliased):
+{bind("p_regs", REG5, r_set("regs", "r_n", "(bvadd base stride)"))}
+{bind("p_m1", MEM8, store_le("mem", "base", "(gpr_or_xzr p_regs r_t1)", 8))}
+{bind("p_m2", MEM8, store_le("p_m1", f"(bvadd base {bv(8)})", "(gpr_or_xzr p_regs r_t2)", 8))}
+(assert (or {mem_diff("o_m2", "p_m2")} (distinct (select o_regs r_q) (select p_regs r_q))))
 (check-sat)
 """, False))
 
@@ -3909,14 +3949,29 @@ def build_phase4_3_k9_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, True))
 
-    # K9-3A Neg-Ctrl: Post-index `stp rn, v2, [rn], #16` with `rt1 == rn` if writeback alters stored value (sat!).
+    # K9-3A Neg-Ctrl: Relaxing ONLY `r_t1 != r_n` from `k9_a64_stp_post_index_guarded_equiv`
+    # immediately produces a concrete memory divergence counterexample (`sat`)!
     obs.append(("k9_a64_stp_post_base_eq_src_neg_ctrl", f"""(set-logic QF_ABV)
+(declare-const regs {REG5})
 (declare-const mem {MEM8})
-(declare-const rn  (_ BitVec 64))
+(declare-const r_t1 (_ BitVec 5))
+(declare-const r_t2 (_ BitVec 5))
+(declare-const r_n  (_ BitVec 5))
+(declare-const simm7 (_ BitVec 7))
 (declare-const probe_addr (_ BitVec 64))
-{bind("m_orig", MEM8, store_le("mem", "rn", "rn", 8))}
-{bind("m_bug",  MEM8, store_le("mem", "rn", f"(bvadd rn {bv(16)})", 8))}
-(assert {mem_diff("m_orig", "m_bug")})
+(assert (distinct r_n (_ bv31 5)))
+(assert (distinct r_t2 r_n))
+; Relaxed guard: `r_t1 != r_n` dropped (`r_t1 = r_n` permitted!)
+(define-fun gpr_or_xzr ((rs {REG5}) (r (_ BitVec 5))) (_ BitVec 64)
+  (ite (= r (_ bv31 5)) {bv(0)} (select rs r)))
+(define-fun stride () (_ BitVec 64) (bvmul ((_ sign_extend 57) simm7) {bv(8)}))
+(define-fun base () (_ BitVec 64) (select regs r_n))
+{bind("o_m1", MEM8, store_le("mem", "base", "(gpr_or_xzr regs r_t1)", 8))}
+{bind("o_m2", MEM8, store_le("o_m1", f"(bvadd base {bv(8)})", "(gpr_or_xzr regs r_t2)", 8))}
+{bind("p_regs", REG5, r_set("regs", "r_n", "(bvadd base stride)"))}
+{bind("p_m1", MEM8, store_le("mem", "base", "(gpr_or_xzr p_regs r_t1)", 8))}
+{bind("p_m2", MEM8, store_le("p_m1", f"(bvadd base {bv(8)})", "(gpr_or_xzr p_regs r_t2)", 8))}
+(assert {mem_diff("o_m2", "p_m2")})
 (check-sat)
 """, True))
 
