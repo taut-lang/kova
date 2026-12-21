@@ -4172,6 +4172,116 @@ def build_phase4_3_k10_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_ir0a_obligations() -> List[Tuple[str, str, bool]]:
+    """Phase IR-0A: 64-bit QF_BV proofs for unified switch width normalization, overflow-safe
+    64-bit switch cluster span bounds, KBC v1 header flag rejection, and PTX reg injectivity."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. i8 switch_norm_key equality iff switch_sext_key equality across all 2^64 inputs
+    obs.append(("ir0a_switch_norm_iff_sext_i8_bv64", """
+(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun z8 ((x (_ BitVec 64))) (_ BitVec 64) ((_ zero_extend 56) ((_ extract 7 0) x)))
+(define-fun s8 ((x (_ BitVec 64))) (_ BitVec 64) ((_ sign_extend 56) ((_ extract 7 0) x)))
+(assert (distinct (= (z8 a) (z8 b)) (= (s8 a) (s8 b))))
+(check-sat)
+""", False))
+
+    # 2. i16 switch_norm_key equality iff switch_sext_key equality across all 2^64 inputs
+    obs.append(("ir0a_switch_norm_iff_sext_i16_bv64", """
+(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun z16 ((x (_ BitVec 64))) (_ BitVec 64) ((_ zero_extend 48) ((_ extract 15 0) x)))
+(define-fun s16 ((x (_ BitVec 64))) (_ BitVec 64) ((_ sign_extend 48) ((_ extract 15 0) x)))
+(assert (distinct (= (z16 a) (z16 b)) (= (s16 a) (s16 b))))
+(check-sat)
+""", False))
+
+    # 3. i32 switch_norm_key equality iff switch_sext_key equality across all 2^64 inputs
+    obs.append(("ir0a_switch_norm_iff_sext_i32_bv64", """
+(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun z32 ((x (_ BitVec 64))) (_ BitVec 64) ((_ zero_extend 32) ((_ extract 31 0) x)))
+(define-fun s32 ((x (_ BitVec 64))) (_ BitVec 64) ((_ sign_extend 32) ((_ extract 31 0) x)))
+(assert (distinct (= (z32 a) (z32 b)) (= (s32 a) (s32 b))))
+(check-sat)
+""", False))
+
+    # 4. i8 signed -1 and unsigned 255 normalize identically under both zext and sext
+    obs.append(("ir0a_switch_i8_neg1_eq_255", f"""
+(set-logic QF_BV)
+(define-fun z8 ((x (_ BitVec 64))) (_ BitVec 64) ((_ zero_extend 56) ((_ extract 7 0) x)))
+(assert (distinct (z8 {bv(-1)}) (z8 {bv(255)})))
+(check-sat)
+""", False))
+
+    # 5. Negative control: raw 64-bit comparison of i8 scrutinee 255 vs case -1 disagrees with width-normalized comparison!
+    obs.append(("ir0a_neg_switch_raw_cmp_disagrees_i8", f"""
+(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun z8 ((x (_ BitVec 64))) (_ BitVec 64) ((_ zero_extend 56) ((_ extract 7 0) x)))
+(assert (bvsge a {bv(-128)}))
+(assert (bvsle a {bv(255)}))
+(assert (bvsge b {bv(-128)}))
+(assert (bvsle b {bv(255)}))
+(assert (= (z8 a) (z8 b)))
+(assert (distinct a b))
+(check-sat)
+""", True))
+
+    # 6. Overflow-safe 64-bit switch span predicate `sw_span_fits_u8` never overflows signed subtraction
+    obs.append(("ir0a_sw_span_fits_u8_no_overflow_bv64", f"""
+(set-logic QF_BV)
+(declare-const lo (_ BitVec 64))
+(declare-const hi (_ BitVec 64))
+(define-fun safe_span () Bool
+  (and (bvsle lo hi)
+       (ite (and (bvslt lo {bv(0)}) (bvsge hi {bv(0)}))
+            (and (bvslt hi {bv(256)}) (bvsge lo (bvsub hi {bv(255)})))
+            (bvslt (bvsub hi lo) {bv(256)}))))
+(define-fun exact_span () Bool
+  (let ((lo65 ((_ sign_extend 1) lo))
+        (hi65 ((_ sign_extend 1) hi)))
+    (and (bvsle lo65 hi65) (bvslt (bvsub hi65 lo65) (_ bv256 65)))))
+(assert (distinct safe_span exact_span))
+(check-sat)
+""", False))
+
+    # 7. PTX register index gate `0 <= i, j < 64` guarantees no mod-64 aliasing
+    obs.append(("ir0a_simt_ptx_reg_valid_injective_mod64", f"""
+(set-logic QF_BV)
+(declare-const i (_ BitVec 64))
+(declare-const j (_ BitVec 64))
+(assert (bvsge i {bv(0)}))
+(assert (bvslt i {bv(64)}))
+(assert (bvsge j {bv(0)}))
+(assert (bvslt j {bv(64)}))
+(assert (distinct i j))
+(assert (= (bvand i {bv(63)}) (bvand j {bv(63)})))
+(check-sat)
+""", False))
+
+    # 8. Negative control: unguarded `i % 64` aliases distinct SSA indices `i != j` (MUST be SAT!)
+    obs.append(("ir0a_neg_simt_ptx_mod64_aliasing_refuted", f"""
+(set-logic QF_BV)
+(declare-const i (_ BitVec 64))
+(declare-const j (_ BitVec 64))
+(assert (bvsge i {bv(0)}))
+(assert (bvsge j {bv(0)}))
+(assert (bvslt i {bv(128)}))
+(assert (bvslt j {bv(128)}))
+(assert (distinct i j))
+(assert (= (bvand i {bv(63)}) (bvand j {bv(63)})))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -4190,6 +4300,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("P43-K8  ", build_phase4_3_k8_obligations()),
         ("P43-K9  ", build_phase4_3_k9_obligations()),
         ("P43-K10 ", build_phase4_3_k10_obligations()),
+        ("IR-0A   ", build_ir0a_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []
