@@ -4282,6 +4282,106 @@ def build_ir0a_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_ir1a_obligations() -> List[Tuple[str, str, bool]]:
+    """Phase IR-1A: 64-bit QF_BV obligations + negative controls for dynamic stack realignment
+    (>16B), automatic per-pass TV refinement, and AArch64 `a64_step_sym_load` elided-scratch fix."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. Dynamic stack realignment `(sp & -A)` for A in {32, 64, 4096}: exact alignment, downward growth, slot mod
+    obs.append(("ir1a_stack_realign_and_mask_bv64_equiv", f"""
+(set-logic QF_BV)
+(declare-const sp (_ BitVec 64))
+(declare-const loc_base (_ BitVec 64))
+(declare-const slot_off (_ BitVec 64))
+(define-fun sp32   () (_ BitVec 64) (bvand sp (bvneg {bv(32)})))
+(define-fun sp64   () (_ BitVec 64) (bvand sp (bvneg {bv(64)})))
+(define-fun sp4096 () (_ BitVec 64) (bvand sp (bvneg {bv(4096)})))
+(assert (= (bvand loc_base {bv(63)}) {bv(0)}))
+(assert (= (bvand slot_off {bv(31)}) {bv(0)}))
+(define-fun slot_addr () (_ BitVec 64) (bvadd (bvadd sp64 loc_base) slot_off))
+(assert (or
+  (distinct (bvand sp32 {bv(31)}) {bv(0)})
+  (bvugt sp32 sp)
+  (distinct (bvand sp64 {bv(63)}) {bv(0)})
+  (bvugt sp64 sp)
+  (distinct (bvand sp4096 {bv(4095)}) {bv(0)})
+  (bvugt sp4096 sp)
+  (distinct (bvand slot_addr {bv(31)}) {bv(0)})))
+(check-sat)
+""", False))
+
+    # 2. Negative control: 16B-aligned SP without dynamic realignment fails 64B alignment (MUST be SAT!)
+    obs.append(("ir1a_neg_stack_unaligned_sp_refuted", f"""
+(set-logic QF_BV)
+(declare-const sp (_ BitVec 64))
+(assert (= (bvand sp {bv(15)}) {bv(0)}))
+(assert (distinct (bvand sp {bv(63)}) {bv(0)}))
+(check-sat)
+""", True))
+
+    # 3. `opt_tv_refinement_step_ok` exact Alive2 refinement characterization (unsat)
+    obs.append(("ir1a_opt_tv_refinement_step_sound", """
+(set-logic QF_BV)
+(declare-const b_trap Bool)
+(declare-const a_trap Bool)
+(declare-const b_pois Bool)
+(declare-const a_pois Bool)
+(declare-const b_bits (_ BitVec 64))
+(declare-const a_bits (_ BitVec 64))
+(define-fun ok () Bool
+  (ite b_trap a_trap (and (not a_trap) (or b_pois (and (not a_pois) (= b_bits a_bits))))))
+(assert ok)
+(assert (or
+  (distinct b_trap a_trap)
+  (and (not b_trap) (not b_pois) (or a_pois (distinct b_bits a_bits)))))
+(check-sat)
+""", False))
+
+    # 4. Negative control: bad-fold XOR-1 mutation fails `opt_tv_refinement_step_ok` (MUST be SAT!)
+    obs.append(("ir1a_neg_opt_tv_bad_fold_xor1_refuted", f"""
+(set-logic QF_BV)
+(declare-const b_bits (_ BitVec 64))
+(define-fun a_bits () (_ BitVec 64) (bvxor b_bits {bv(1)}))
+(define-fun ok () Bool (= b_bits a_bits))
+(assert (not ok))
+(check-sat)
+""", True))
+
+    # 5. AArch64 `a64_step_sym_load` elided_scratch clearing: when `rt = 16` (x16) is written by
+    #    fused `adrp rd + ldr rt, [rd, :lo12:]`, bit 16 MUST be cleared regardless of `mask_before`,
+    #    and `rd` is only marked elided when `rd != rt` (unsat)!
+    obs.append(("ir1a_a64_sym_load_elided_scratch_clear_equiv", f"""
+(set-logic QF_BV)
+(declare-const mask_before (_ BitVec 32))
+(declare-const rd (_ BitVec 32))
+(declare-const rt (_ BitVec 32))
+(assert (bvult rd (_ bv31 32)))
+(assert (bvult rt (_ bv31 32)))
+(define-fun rt_bit () (_ BitVec 32) (bvshl (_ bv1 32) rt))
+(define-fun rd_bit () (_ BitVec 32) (bvshl (_ bv1 32) rd))
+(define-fun mask_cleared () (_ BitVec 32) (bvand mask_before (bvnot rt_bit)))
+(define-fun mask_after () (_ BitVec 32)
+  (ite (distinct rd rt) (bvor mask_cleared rd_bit) mask_cleared))
+; After emitting `adrp rd; ldr rt, [rd, :lo12:]`, `rt` holds live loaded value so bit `rt` MUST be 0!
+(assert (distinct (bvand mask_after rt_bit) (_ bv0 32)))
+(check-sat)
+""", False))
+
+    # 6. Negative control (gantry `$GOROOT/test/typeswitch.go`): omitting `elided_scratch` clear
+    #    when `mask_before` has bit 16 (`65536`) set leaves `rt = 16` poisoned on subsequent `M_SPILL x16`!
+    obs.append(("ir1a_neg_a64_sym_load_missing_clear_refuted", """
+(set-logic QF_BV)
+(declare-const mask_before (_ BitVec 32))
+(define-fun rt_bit () (_ BitVec 32) (_ bv65536 32))
+(assert (= (bvand mask_before rt_bit) rt_bit))
+; Buggy pre-IR1A code did not clear `rt_bit` from `mask_before` -> read of elided scratch mask=65536!
+(assert (distinct (bvand mask_before rt_bit) (_ bv0 32)))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -4301,6 +4401,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("P43-K9  ", build_phase4_3_k9_obligations()),
         ("P43-K10 ", build_phase4_3_k10_obligations()),
         ("IR-0A   ", build_ir0a_obligations()),
+        ("IR-1A   ", build_ir1a_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

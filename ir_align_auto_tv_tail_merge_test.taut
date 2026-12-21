@@ -1,0 +1,747 @@
+// ir_align_auto_tv_tail_merge_test.taut — Phase IR-1A FTDD Verification & Regression Suite
+// Covers:
+//   1. Object section header alignment (`.rodata`, `.data`, `.tdata`, `.bss`) across ELF64, Mach-O 64, PE-COFF
+//   2. Dynamic stack realignment (`align > 16`: 32, 64, 256, 4096) with live AArch64 JIT + x86_64/RV64 ELF64
+//   3. Narrow Slice S-1: Automatic per-pass translation validation (`verify/opt_tv.taut`) + bad-fold neg-ctrl
+//   4. K-C: Post-RA identical cold-block & shared-suffix tail merging (`backend/codegen/tail_merge.taut`)
+//   5. Cross-repo `gantry#49` `$GOROOT/test/typeswitch.go` AArch64 `a64_step_sym_load` elided-scratch `x16` fix
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.obj
+import backend.verify as bverify
+
+pure fn ir1a_u16_le(b Bytes, off Int) Int {
+    (b[off].as(Int)) | ((b[off + 1].as(Int)) << 8)
+}
+
+pure fn ir1a_u32_le(b Bytes, off Int) Int {
+    let b0 = b[off].as(Int)
+    let b1 = (b[off + 1].as(Int)) << 8
+    let b2 = (b[off + 2].as(Int)) << 16
+    let b3 = (b[off + 3].as(Int)) << 24
+    b0 | b1 | b2 | b3
+}
+
+pure fn ir1a_u64_le(b Bytes, off Int) Int {
+    ir1a_u32_le(b, off) | (ir1a_u32_le(b, off + 4) << 32)
+}
+
+pure fn ir1a_cstr_eq(b Bytes, off Int, max_len Int, want Text) Bool {
+    let wb = want.to_bytes()
+    let wn = wb.len()
+    if wn > max_len {
+        return false
+    }
+    var i = 0
+    while i < wn {
+        if off + i >= b.len() || b[off + i] != wb[i] {
+            return false
+        }
+        i += 1
+    }
+    if wn == max_len {
+        return true
+    }
+    off + wn < b.len() && b[off + wn] == 0u8
+}
+
+pure fn ir1a_compile_obj(m ir.KirModule, target_name Text, opt_O2 Bool) Bytes {
+    let tp = match pipeline.build_named_target_pack(target_name) {
+        Ok(v) => v
+        Err(e) => { panic(f"build_named_target_pack({target_name}) failed: {e}") }
+    }
+    let (em, _) = match pipeline.compile_module_for_target(m, target_name, opt_O2, false) {
+        Ok(v) => v
+        Err(e) => { panic(f"compile_module_for_target({target_name}) failed: {e}") }
+    }
+    let (bs, _) = match pipeline.emit_object_for_pack(em, tp, "test.kir", m, false, false, false, "test.o", "") {
+        Ok(v) => v
+        Err(e) => { panic(f"emit_object_for_pack({target_name}) failed: {e}") }
+    }
+    bs
+}
+
+pure fn ir1a_find_elf64_sec(elf Bytes, want_name Text) (Bool, Int, Int) {
+    let e_shoff = ir1a_u64_le(elf, 40)
+    let e_shnum = ir1a_u16_le(elf, 60)
+    let e_shstrndx = ir1a_u16_le(elf, 62)
+    let str_sh = e_shoff + e_shstrndx * 64
+    let str_off = ir1a_u64_le(elf, str_sh + 24)
+    var i = 0
+    while i < e_shnum {
+        let sh = e_shoff + i * 64
+        let nm_off = ir1a_u32_le(elf, sh)
+        if ir1a_cstr_eq(elf, str_off + nm_off, 64, want_name) {
+            let sh_offset = ir1a_u64_le(elf, sh + 24)
+            let sh_addralign = ir1a_u64_le(elf, sh + 48)
+            return (true, sh_offset, sh_addralign)
+        }
+        i += 1
+    }
+    (false, 0, 0)
+}
+
+pure fn ir1a_find_macho64_sec(mo Bytes, want_sect Text) (Bool, Int, Int, Int) {
+    let ncmds = ir1a_u32_le(mo, 16)
+    var pos = 32
+    var ci = 0
+    while ci < ncmds && pos + 8 <= mo.len() {
+        let cmd = ir1a_u32_le(mo, pos)
+        let cmdsize = ir1a_u32_le(mo, pos + 4)
+        if cmd == 0x19 {
+            // LC_SEGMENT_64 (72-byte header followed by 80-byte section_64 entries)
+            let nsects = ir1a_u32_le(mo, pos + 64)
+            var si = 0
+            while si < nsects {
+                let s = pos + 72 + si * 80
+                if ir1a_cstr_eq(mo, s, 16, want_sect) {
+                    let addr = ir1a_u64_le(mo, s + 32)
+                    let off = ir1a_u32_le(mo, s + 48)
+                    let al_log2 = ir1a_u32_le(mo, s + 52)
+                    return (true, addr, off, al_log2)
+                }
+                si += 1
+            }
+        }
+        pos += cmdsize
+        ci += 1
+    }
+    (false, 0, 0, 0)
+}
+
+pure fn ir1a_find_coff_sec_chars(cf Bytes, want_name Text) (Bool, Int) {
+    let nsecs = ir1a_u16_le(cf, 2)
+    var i = 0
+    while i < nsecs {
+        let s = 20 + i * 40
+        if ir1a_cstr_eq(cf, s, 8, want_name) {
+            return (true, ir1a_u32_le(cf, s + 36))
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+pure fn ir1a_bytes_has_seq(b Bytes, pat List[Int]) Bool {
+    let plen = len(pat)
+    if plen == 0 || b.len() < plen {
+        return false
+    }
+    var i = 0
+    while i + plen <= b.len() {
+        var ok = true
+        var j = 0
+        while j < plen {
+            if (b[i + j].as(Int)) != pat[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn ir1a_jit_assert_eq(m ir.KirModule, fn_name Text, args List[Int], expected Int) {
+    match pipeline.jit_exec_aarch64(m, fn_name, args) {
+        Ok(vs) => {
+            assert len(vs) == 1
+            assert vs[0] == expected
+        }
+        Err(e) => {
+            if e != "jit_exec_aarch64 requires an aarch64 host CPU" {
+                panic(e)
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 1. Object Section Header Alignment Across ELF64, Mach-O 64, and PE-COFF
+// =============================================================================
+
+@test
+fn test_ir1a_obj_section_header_align_elf_macho_coff() {
+    // Unit checks on pinned formal helpers
+    assert obj.obj_align_up(0, 32) == 0
+    assert obj.obj_align_up(1, 32) == 32
+    assert obj.obj_align_up(32, 32) == 32
+    assert obj.obj_align_up(33, 64) == 64
+    assert ((obj.coff_sec_align_chars(0x40000040, 32) >> 20) & 15) == 6
+    assert ((obj.coff_sec_align_chars(0xc0000040, 64) >> 20) & 15) == 7
+    assert ((obj.coff_sec_align_chars(0xc0000040, 4096) >> 20) & 15) == 13
+
+    let src = """
+module "ir1a_sec_align"
+data @ro_pad = "\x01", align 1
+data @ro_al32 = "\x11\x22\x33\x44\x55\x66\x77\x88", align 32
+data.mut @rw_pad = "\x02", align 1
+data.mut @rw_al64 = "\xaa\xbb\xcc\xdd\xee\xff\x11\x22", align 64
+tls @tl_al32 = "\x07\x00\x00\x00\x00\x00\x00\x00", align 32
+bss @bs_al128 = 128, align 128
+
+fn @touch_all() -> (i64) cc(c) {
+entry():
+    %p0 = sym_addr.ptr<as0> @ro_al32
+    %p1 = sym_addr.ptr<as0> @rw_al64
+    %p2 = sym_addr.ptr<as0> @bs_al128
+    %v0 = load.i64 %p0, align 8
+    %v1 = load.i64 %p1, align 8
+    %v2 = load.i64 %p2, align 8
+    %s0 = add.wrap.i64 %v0, %v1
+    %s1 = add.wrap.i64 %s0, %v2
+    ret %s1
+}
+"""
+    let m = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(f"parse failed: {e}") }
+    }
+
+    // (a) ELF64 (aarch64-linux & x86_64-linux)
+    let elf_a64 = ir1a_compile_obj(m, "aarch64-linux", false)
+    match obj.verify_elf64_bytes(elf_a64) {
+        Ok(_) => {}
+        Err(e) => { panic(f"verify_elf64_bytes failed: {e}") }
+    }
+    let (ro_ok, ro_off, ro_al) = ir1a_find_elf64_sec(elf_a64, ".rodata")
+    assert ro_ok && ro_al == 32 && (ro_off % 32) == 0
+    let (rw_ok, rw_off, rw_al) = ir1a_find_elf64_sec(elf_a64, ".data")
+    assert rw_ok && rw_al == 64 && (rw_off % 64) == 0
+    let (tl_ok, tl_off, tl_al) = ir1a_find_elf64_sec(elf_a64, ".tdata")
+    assert tl_ok && tl_al == 32 && (tl_off % 32) == 0
+    let (bs_ok, _, bs_al) = ir1a_find_elf64_sec(elf_a64, ".bss")
+    assert bs_ok && bs_al == 128
+
+    let elf_x64 = ir1a_compile_obj(m, "x86_64-linux", false)
+    match obj.verify_elf64_bytes(elf_x64) {
+        Ok(_) => {}
+        Err(e) => { panic(f"verify_elf64_bytes x64 failed: {e}") }
+    }
+    let (xro_ok, xro_off, xro_al) = ir1a_find_elf64_sec(elf_x64, ".rodata")
+    assert xro_ok && xro_al == 32 && (xro_off % 32) == 0
+    let (xrw_ok, xrw_off, xrw_al) = ir1a_find_elf64_sec(elf_x64, ".data")
+    assert xrw_ok && xrw_al == 64 && (xrw_off % 64) == 0
+
+    // (b) Mach-O 64 (aarch64-macos)
+    let mo_a64 = ir1a_compile_obj(m, "aarch64-macos", false)
+    match obj.verify_macho64_bytes(mo_a64, obj.CPU_TYPE_ARM64) {
+        Ok(_) => {}
+        Err(e) => { panic(f"verify_macho64_bytes failed: {e}") }
+    }
+    let (mro_ok, mro_addr, mro_off, mro_log2) = ir1a_find_macho64_sec(mo_a64, "__const")
+    assert mro_ok && mro_log2 == 5 && (mro_addr % 32) == 0 && (mro_off % 32) == 0
+    let (mrw_ok, mrw_addr, mrw_off, mrw_log2) = ir1a_find_macho64_sec(mo_a64, "__data")
+    assert mrw_ok && mrw_log2 == 6 && (mrw_addr % 64) == 0 && (mrw_off % 64) == 0
+    let (mtl_ok, mtl_addr, mtl_off, mtl_log2) = ir1a_find_macho64_sec(mo_a64, "__thread_data")
+    assert mtl_ok && mtl_log2 == 5 && (mtl_addr % 32) == 0 && (mtl_off % 32) == 0
+    let (mbs_ok, mbs_addr, _, mbs_log2) = ir1a_find_macho64_sec(mo_a64, "__bss")
+    assert mbs_ok && mbs_log2 == 7 && (mbs_addr % 128) == 0
+
+    // (c) PE-COFF (x86_64-windows)
+    let coff_x64 = ir1a_compile_obj(m, "x86_64-windows", false)
+    let (cro_ok, cro_chars) = ir1a_find_coff_sec_chars(coff_x64, ".rdata")
+    assert cro_ok && ((cro_chars >> 20) & 15) == 6
+    let (crw_ok, crw_chars) = ir1a_find_coff_sec_chars(coff_x64, ".data")
+    assert crw_ok && ((crw_chars >> 20) & 15) == 7
+    let (cbs_ok, cbs_chars) = ir1a_find_coff_sec_chars(coff_x64, ".bss")
+    assert cbs_ok && ((cbs_chars >> 20) & 15) == 8
+}
+
+// =============================================================================
+// 2. Dynamic Stack Realignment (`align > 16`: 32, 64, 256, 4096) — A64 JIT + x64/RV64
+// =============================================================================
+
+@test
+fn test_ir1a_dynamic_stack_realign_a64_jit_x64_rv64() {
+    assert mir.mir_norm_slot_align(32) == 32
+    assert mir.mir_norm_slot_align(48) == 64
+    assert mir.mir_stack_realign_bytes(16) == 0
+    assert mir.mir_stack_realign_bytes(32) == 32
+    assert mir.mir_stack_realign_bytes(64) == 64
+    assert mir.mir_stack_realign_bytes(4096) == 4096
+
+    let src = """
+module "ir1a_realign"
+fn @callee_touch(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %v):
+    store %p, %v, align 8
+    %x = load.i64 %p, align 8
+    %k1 = const.i64 1
+    %r = add.wrap.i64 %x, %k1
+    ret %r
+}
+
+fn @check_align_many(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %a7, i64 %a8, i64 %a9):
+    %s32 = stack_slot.ptr<as0> 32, align 32
+    %s64 = stack_slot.ptr<as0> 64, align 64
+    %s256 = stack_slot.ptr<as0> 64, align 256
+    %i32 = bitcast.i64 %s32
+    %i64 = bitcast.i64 %s64
+    %i256 = bitcast.i64 %s256
+    %m31 = const.i64 31
+    %m63 = const.i64 63
+    %m255 = const.i64 255
+    %r32 = and.i64 %i32, %m31
+    %r64 = and.i64 %i64, %m63
+    %r256 = and.i64 %i256, %m255
+    %bad0 = or.i64 %r32, %r64
+    %bad = or.i64 %bad0, %r256
+    %c0 = const.i64 0
+    %is_aligned = icmp.eq.i1 %bad, %c0
+    br %is_aligned, ok_blk(), fail_blk()
+ok_blk():
+    %c1 = call.i64 @callee_touch(%s32, %a8)
+    %c2 = call.i64 @callee_touch(%s64, %a9)
+    %c3 = call.i64 @callee_touch(%s256, %a0)
+    %t0 = add.wrap.i64 %c1, %c2
+    %t1 = add.wrap.i64 %t0, %c3
+    %t2 = add.wrap.i64 %t1, %a7
+    ret %t2
+fail_blk():
+    %err = const.i64 -999
+    ret %err
+}
+
+fn @driver_realign() -> (i64) cc(c) {
+entry():
+    %k1 = const.i64 10
+    %k2 = const.i64 2
+    %k3 = const.i64 3
+    %k4 = const.i64 4
+    %k5 = const.i64 5
+    %k6 = const.i64 6
+    %k7 = const.i64 7
+    %k8 = const.i64 100
+    %k9 = const.i64 200
+    %k10 = const.i64 300
+    %res = call.i64 @check_align_many(%k1, %k2, %k3, %k4, %k5, %k6, %k7, %k8, %k9, %k10)
+    ret %res
+}
+
+fn @check_align_4096(i64) -> (i64) cc(c) {
+entry(i64 %v):
+    %s4k = stack_slot.ptr<as0> 64, align 4096
+    store %s4k, %v, align 8
+    %iv = bitcast.i64 %s4k
+    %m = const.i64 4095
+    %rem = and.i64 %iv, %m
+    %ld = load.i64 %s4k, align 8
+    %z = const.i64 0
+    %ok = icmp.eq.i1 %rem, %z
+    %bad = const.i64 -1
+    %ans = select.i64 %ok, %ld, %bad
+    ret %ans
+}
+"""
+    let m = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(f"parse realign failed: {e}") }
+    }
+    // Live Apple Silicon AArch64 JIT execution (proves actual runtime `(&s32)%32==0`,
+    // `(&s64)%64==0`, `(&s256)%256==0`, `(&s4096)%4096==0`, AND 9th/10th stack args intact!):
+    // Expected: (200+1) + (300+1) + (10+1) + 100 = 613
+    ir1a_jit_assert_eq(m, "driver_realign", [], 613)
+    ir1a_jit_assert_eq(m, "check_align_4096", [4242], 4242)
+
+    // Cross-target object verification: AArch64 Mach-O, x86_64 ELF64 (with `and rsp, -256`!), RV64 ELF64
+    let mo_a64 = ir1a_compile_obj(m, "aarch64-macos", false)
+    match obj.verify_macho64_bytes(mo_a64, obj.CPU_TYPE_ARM64) {
+        Ok(_) => {}
+        Err(e) => { panic(f"realign a64 macho verify failed: {e}") }
+    }
+
+    let elf_x64 = ir1a_compile_obj(m, "x86_64-linux", false)
+    match obj.verify_elf64_bytes(elf_x64) {
+        Ok(_) => {}
+        Err(e) => { panic(f"realign x64 elf verify failed: {e}") }
+    }
+    // Verify `and rsp, -256` (`48 81 E4 00 FF FF FF`) and `and rsp, -4096` (`48 81 E4 00 F0 FF FF`) emitted!
+    assert ir1a_bytes_has_seq(elf_x64, [0x48, 0x81, 0xe4, 0x00, 0xff, 0xff, 0xff])
+    assert ir1a_bytes_has_seq(elf_x64, [0x48, 0x81, 0xe4, 0x00, 0xf0, 0xff, 0xff])
+
+    let elf_rv = ir1a_compile_obj(m, "riscv64-linux", false)
+    match obj.verify_elf64_bytes(elf_rv) {
+        Ok(_) => {}
+        Err(e) => { panic(f"realign rv64 elf verify failed: {e}") }
+    }
+}
+
+// =============================================================================
+// 3. Narrow Slice S-1: Automatic Per-Pass Translation Validation + Negative Control
+// =============================================================================
+
+@test
+fn test_ir1a_auto_tv_passes_and_bad_fold_neg_ctrl() {
+    // Direct unit checks on pinned refinement oracle
+    assert bverify.opt_tv_refinement_step_ok(true, true, false, false, 0, 1)
+    assert !bverify.opt_tv_refinement_step_ok(true, false, false, false, 0, 0)
+    assert !bverify.opt_tv_refinement_step_ok(false, true, false, false, 0, 0)
+    assert bverify.opt_tv_refinement_step_ok(false, false, true, false, 0, 99)
+    assert !bverify.opt_tv_refinement_step_ok(false, false, false, true, 42, 42)
+    assert bverify.opt_tv_refinement_step_ok(false, false, false, false, 42, 42)
+    assert !bverify.opt_tv_refinement_step_ok(false, false, false, false, 42, 43)
+
+    let src = """
+module "ir1a_tv_unit"
+fn @m2r_and_ae(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %s = stack_slot.noescape.ptr<as0> 8, align 8
+    %z = const.i64 0
+    %a0 = add.wrap.i64 %a, %z
+    store %s, %a0, align 8
+    %v = load.i64 %s, align 8
+    %c3 = const.i64 3
+    %c4 = const.i64 4
+    %c7 = add.wrap.i64 %c3, %c4
+    %r0 = add.wrap.i64 %v, %c7
+    %r1 = add.wrap.i64 %r0, %b
+    ret %r1
+}
+fn @mem_fwd(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %x):
+    store %p, %x, align 8
+    %v = load.i64 %p, align 8
+    %r = add.wrap.i64 %v, %x
+    ret %r
+}
+fn @sw_dom(i8) -> (i64) cc(c) {
+entry(i8 %tag):
+    switch %tag, def(), [-1 => neg1(), 5 => c5()]
+neg1():
+    %c255 = const.i8 255
+    %eq = icmp.eq.i1 %tag, %c255
+    br %eq, hit(), miss()
+hit():
+    %r1 = const.i64 42
+    ret %r1
+miss():
+    %r2 = const.i64 99
+    ret %r2
+c5():
+    %r3 = const.i64 55
+    ret %r3
+def():
+    %r4 = const.i64 0
+    ret %r4
+}
+"""
+    let m = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(f"parse tv failed: {e}") }
+    }
+    let tuning = opt.OptTuning.new(false, false)
+    let cfg = bverify.OptTvConfig.standard(false)
+    let (opt_m, _, receipt0) = match bverify.run_opt_pipeline_with_tv(m, tuning, opt.PgoProfile.empty(), cfg) {
+        Ok(v) => v
+        Err(e) => { panic(f"auto-tv failed: {e}") }
+    }
+    assert receipt0.triggered_count >= 4
+    assert receipt0.smt_checked_count >= 4
+    assert receipt0.eval_checked_count >= 3
+    var saw_m2r = false
+    var saw_mem = false
+    var saw_sw = false
+    var saw_ae = false
+    var ri = 0
+    while ri < len(receipt0.records) {
+        let rec = receipt0.records[ri]
+        if rec.pass_name == "mem2reg" { saw_m2r = true }
+        if rec.pass_name == "mem_opt" { saw_mem = true }
+        if rec.pass_name == "cfg_switch_dom" { saw_sw = true }
+        if rec.pass_name == "aegraph" { saw_ae = true }
+        assert rec.input_kir_sha256.len() == 64
+        assert rec.output_kir_sha256.len() == 64
+        assert rec.input_kir_sha256 != rec.output_kir_sha256
+        if rec.smt2.len() > 0 {
+            assert rec.smt2_sha256.len() == 64
+        }
+        ri += 1
+    }
+    assert saw_m2r && saw_mem && saw_sw && saw_ae
+
+    // Bind emitted object bytes & verify receipt JSON contains bound artifact SHA-256
+    let obj_bytes = ir1a_compile_obj(opt_m, "aarch64-macos", false)
+    let bound = receipt0.bind_artifact(obj_bytes)
+    assert bound.artifact_sha256.len() == 64
+    let js = bound.to_json()
+    assert js.contains(bound.input_module_sha256)
+    assert js.contains(bound.output_module_sha256)
+    assert js.contains(bound.artifact_sha256)
+    assert js.contains("SmtAndEvalChecked")
+
+    // NEGATIVE CONTROL: deliberate bad-fold mutation MUST fail closed with Err!
+    var bad_cfg = bverify.OptTvConfig.standard(false)
+    bad_cfg.inject_bad_fold = true
+    match bverify.run_opt_pipeline_with_tv(m, tuning, opt.PgoProfile.empty(), bad_cfg) {
+        Ok(_) => { panic("FAIL: auto-tv negative control (inject_bad_fold) unexpectedly succeeded!") }
+        Err(msg) => {
+            assert msg.contains("FAILED refinement")
+        }
+    }
+}
+
+// =============================================================================
+// 4. K-C: Post-RA Identical Cold-Block & Shared-Suffix Tail Merging
+// =============================================================================
+
+@test
+fn test_ir1a_cold_tail_merge_shrinks_stubs_and_preserves_semantics() {
+    // Unit checks on pinned profitability & safety predicates
+    assert !codegen.cold_tail_merge_profitable(1, 4, true)
+    assert !codegen.cold_tail_merge_profitable(2, 1, true)
+    assert codegen.cold_tail_merge_profitable(2, 2, true)
+    assert !codegen.cold_tail_merge_profitable(2, 2, false)
+    assert codegen.cold_tail_merge_profitable(2, 3, false)
+    assert codegen.cold_tail_merge_profitable(3, 2, false)
+    assert !codegen.cold_tail_blk_merge_safe(true, false, false, false, true)
+    assert !codegen.cold_tail_blk_merge_safe(false, true, false, false, true)
+    assert !codegen.cold_tail_blk_merge_safe(false, false, true, false, true)
+    assert !codegen.cold_tail_blk_merge_safe(false, false, false, true, true)
+    assert !codegen.cold_tail_blk_merge_safe(false, false, false, false, false)
+    assert codegen.cold_tail_blk_merge_safe(false, false, false, false, true)
+
+    // Construct a post-RA MirFunc with 4 cold panic/error blocks sharing an identical 3-insn tail
+    // (`M_MOV_IMM x1=99; M_CALL @err_handler(x0, x1); M_TRAP`) preceded by distinct error codes.
+    var mf = mir.MirFunc.new("cold_stubs", ir.CC_C, 1, 1)
+    mf.is_allocated = true
+    mf.imms = [1, 2, 3, 4, 99, 10, 20, 30, 40]
+    mf.arg_pool = [0i32, 1i32, 0i32, 1i32, 0i32, 1i32, 0i32, 1i32]
+    // bb0: entry (ret x0)
+    mf.blocks.push(mir.MirBlock { inst_start = 0i32, inst_count = 1i32 })
+    mf.insts.push(mir.MirInst.new(target.M_RET, -1, 0, -1, 0, 0))
+    // bb1..bb4: distinct code setup + identical 3-insn cold tail (4 * 4 = 16 insns)
+    var bi = 0
+    while bi < 4 {
+        let st = len(mf.insts)
+        mf.insts.push(mir.MirInst.new(target.M_MOV_IMM, 0, 8, -1, 5 + bi, 0))
+        mf.insts.push(mir.MirInst.new(target.M_MOV_IMM, 1, 8, -1, 4, 0))
+        mf.insts.push(mir.MirInst.new(target.M_CALL, -1, 2, 0, 0, 0))
+        mf.insts.push(mir.MirInst.new(target.M_TRAP, -1, -1, -1, 0, 0))
+        mf.blocks.push(mir.MirBlock { inst_start = st.as!(Int32), inst_count = 4i32 })
+        bi += 1
+    }
+    mf.cold_blocks = [false, true, true, true, true]
+    let p_a64 = aarch64.build_aarch64_pack()
+    let before_insts = len(mf.insts)
+    let merged = codegen.merge_cold_tails_post_ra(mf, p_a64)
+    let after_insts = len(merged.insts)
+    // 1 + 4*4 = 17 insns -> 1 + 4*2 + 3 = 12 insns (strictly smaller by 5 insns!)
+    assert after_insts < before_insts
+    assert after_insts == 12
+
+    // Negative control (live gantry_rt regression): NEVER split a cold suffix across a live
+    // block-local scratch register (`x16 = scratch0`) read before definition inside the suffix!
+    var mf_scr = mir.MirFunc.new("cold_scratch_neg", ir.CC_C, 1, 1)
+    mf_scr.is_allocated = true
+    mf_scr.imms = [1, 2, 0]
+    mf_scr.blocks.push(mir.MirBlock { inst_start = 0i32, inst_count = 1i32 })
+    mf_scr.insts.push(mir.MirInst.new(target.M_RET, -1, 0, -1, 0, 0))
+    // bb1 & bb2: distinct def of scratch `x16`, then shared 3-insn tail starting with read of `x16`!
+    // Only the scratch-self-contained 2-insn sub-suffix (`M_CALL; M_TRAP`) may split (unprofitable for g=2, s=2, no host -> 0 splits!)
+    var si = 0
+    while si < 2 {
+        let st = len(mf_scr.insts)
+        mf_scr.insts.push(mir.MirInst.new(target.M_MOV_IMM, 16, 8, -1, si, 0))
+        mf_scr.insts.push(mir.MirInst.new(target.M_COPY, 0, 16, -1, 0, 0))
+        mf_scr.insts.push(mir.MirInst.new(target.M_CALL, -1, 1, 0, 0, 0))
+        mf_scr.insts.push(mir.MirInst.new(target.M_TRAP, -1, -1, -1, 0, 0))
+        mf_scr.blocks.push(mir.MirBlock { inst_start = st.as!(Int32), inst_count = 4i32 })
+        si += 1
+    }
+    mf_scr.cold_blocks = [false, true, true]
+    let scr_after = codegen.merge_cold_tails_post_ra(mf_scr, p_a64)
+    assert len(scr_after.insts) == len(mf_scr.insts)
+    match codegen.check_post_ra(scr_after, p_a64) {
+        Ok(_) => {}
+        Err(e) => { panic(f"cold_scratch_neg violated check_post_ra: {e}") }
+    }
+
+    // Full end-to-end KIR + live AArch64 JIT test with repeated cold call+ret tails
+    let kir_src = """
+module "ir1a_tail_e2e"
+fn @cold_err(i64, i64) -> (i64) cc(c) {
+entry(i64 %code, i64 %tag):
+    %k100 = const.i64 100
+    %p = mul.wrap.i64 %code, %k100
+    %r = add.wrap.i64 %p, %tag
+    ret %r
+}
+fn @dispatch_cold(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    switch %x, fast_ok(), [1 => e1(), 2 => e2(), 3 => e3(), 4 => e4()]
+e1():
+    %c1 = const.i64 1
+    %t1 = const.i64 77
+    %r1 = call.i64 @cold_err(%c1, %t1)
+    ret %r1
+e2():
+    %c2 = const.i64 2
+    %t2 = const.i64 77
+    %r2 = call.i64 @cold_err(%c2, %t2)
+    ret %r2
+e3():
+    %c3 = const.i64 3
+    %t3 = const.i64 77
+    %r3 = call.i64 @cold_err(%c3, %t3)
+    ret %r3
+e4():
+    %c4 = const.i64 4
+    %t4 = const.i64 77
+    %r4 = call.i64 @cold_err(%c4, %t4)
+    ret %r4
+fast_ok():
+    %k1 = const.i64 1
+    %res = add.wrap.i64 %x, %k1
+    ret %res
+}
+"""
+    let km = match ir.KirModule.parse(kir_src) {
+        Ok(v) => v
+        Err(e) => { panic(f"parse tail_e2e failed: {e}") }
+    }
+    var base = opt.OptTuning.new(false, false)
+    base.inline_budget = 0
+    base.inline_hot_budget = 0
+    let (om, _) = match opt.run_opt_pipeline_tuned(km, base, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"opt tail_e2e failed: {e}") }
+    }
+    ir1a_jit_assert_eq(om, "dispatch_cold", [0], 1)
+    ir1a_jit_assert_eq(om, "dispatch_cold", [1], 177)
+    ir1a_jit_assert_eq(om, "dispatch_cold", [2], 277)
+    ir1a_jit_assert_eq(om, "dispatch_cold", [3], 377)
+    ir1a_jit_assert_eq(om, "dispatch_cold", [4], 477)
+    ir1a_jit_assert_eq(om, "dispatch_cold", [9], 10)
+}
+
+// =============================================================================
+// 5. Cross-Repo `gantry#49` `$GOROOT/test/typeswitch.go` A64 `elided_scratch` Fix
+// =============================================================================
+
+@test
+fn test_ir1a_gantry_sym_load_elided_scratch_x16_regression() {
+    // Reproduces exact AArch64 sequence from `gantry` `$GOROOT/test/typeswitch.go`:
+    //   1. Zero-store into stack slot elides `M_MOV_IMM x16, #0` (marks bit 16 = 65536 in `elided_scratch`)
+    //   2. Immediately followed by `sym_addr @g_val; load.i64` fused by `a64_step_sym_load` into `x16`
+    //   3. Immediately followed by `M_SPILL x16` (high live pressure across call)
+    // Pre-IR1A tripped: `track-c peephole-verify (a64 @repro_main bb0): read of elided scratch mask=65536`.
+    let src = """
+module "ir1a_gantry_x16"
+data.mut @g_seed = "\x2a\x00\x00\x00\x00\x00\x00\x00", align 8
+data.mut @g_extra = "\x07\x00\x00\x00\x00\x00\x00\x00", align 8
+
+fn @mix2(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %r = add.wrap.i64 %a, %b
+    ret %r
+}
+
+fn @repro_gantry_x16(i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %a7):
+    %slot = stack_slot.ptr<as0> 16, align 8
+    %z = const.i64 0
+    store %slot, %z, align 8
+    %p0 = sym_addr.ptr<as0> @g_seed
+    %v0 = load.i64 %p0, align 8
+    %p1 = sym_addr.ptr<as0> @g_extra
+    %v1 = load.i64 %p1, align 8
+    %c0 = call.i64 @mix2(%a0, %a1)
+    %c1 = call.i64 @mix2(%a2, %a3)
+    %c2 = call.i64 @mix2(%a4, %a5)
+    %c3 = call.i64 @mix2(%a6, %a7)
+    %s0 = add.wrap.i64 %c0, %c1
+    %s1 = add.wrap.i64 %c2, %c3
+    %s2 = add.wrap.i64 %s0, %s1
+    %s3 = add.wrap.i64 %s2, %v0
+    %s4 = add.wrap.i64 %s3, %v1
+    %ld = load.i64 %slot, align 8
+    %out = add.wrap.i64 %s4, %ld
+    ret %out
+}
+
+fn @repro_driver() -> (i64) cc(c) {
+entry():
+    %c1 = const.i64 1
+    %c2 = const.i64 2
+    %c3 = const.i64 3
+    %c4 = const.i64 4
+    %c5 = const.i64 5
+    %c6 = const.i64 6
+    %c7 = const.i64 7
+    %c8 = const.i64 8
+    %r = call.i64 @repro_gantry_x16(%c1, %c2, %c3, %c4, %c5, %c6, %c7, %c8)
+    ret %r
+}
+"""
+    let m = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(f"parse gantry_x16 failed: {e}") }
+    }
+    let p = aarch64.build_aarch64_pack()
+    let obj_bytes = ir1a_compile_obj(m, "aarch64-macos", true)
+    match obj.verify_macho64_bytes(obj_bytes, obj.CPU_TYPE_ARM64) {
+        Ok(_) => {}
+        Err(e) => { panic(f"gantry_x16 macho verify failed: {e}") }
+    }
+    // Also exercise the exact synthetic post-RA MIR pattern directly through `emit_mir_module_for_pack`:
+    //   `M_MOV_IMM x16, #0; M_STORE [sp], x16` (sets `elided_scratch |= 1<<16`)
+    //   `M_SYM_ADDR x17, @g_seed; M_LOAD x16, [x17]` (`a64_step_sym_load` MUST clear bit 16!)
+    //   `M_SPILL x16, slot0; M_RELOAD x0, slot0; M_RET x0`
+    var mm = mir.MirModule.new("syn_gantry_x16")
+    var gbytes = Bytes.new(8)
+    var gi = 0
+    while gi < 8 {
+        gbytes.push(if gi == 0 { 42u8 } else { 0u8 })
+        gi += 1
+    }
+    mm.data_blobs.push(mir.MirDataBlob {
+            name = "g_seed",
+            bytes = gbytes,
+            align = 8,
+            kind = ir.DataKind.Data,
+            bss_size = 0,
+            relocs = [],
+            sym_flags = ir.SYM_NONE,
+            section_name = "",
+    })
+    var mf = mir.MirFunc.new("syn_x16", ir.CC_C, 0, 1)
+    mf.is_allocated = true
+    mf.imms = [0]
+    mf.local_stack_bytes = 16
+    mf.spill_slot_count = 1
+    mf.spill_slot_off = [0i32]
+    mf.spill_slot_bytes = [8i32]
+    mf.spill_bytes = 16
+    mf.frame_size = 48
+    mf.blocks.push(mir.MirBlock { inst_start = 0i32, inst_count = 8i32 })
+    mf.insts.push(mir.MirInst.new(target.M_SLOT_ADDR, 1, -1, -1, 0, 0))
+    mf.insts.push(mir.MirInst.new(target.M_MOV_IMM, 16, 8, -1, 0, 0))
+    mf.insts.push(mir.MirInst.new(target.M_STORE, -1, 1, 16, 0, 8))
+    mf.insts.push(mir.MirInst.new(target.M_SYM_ADDR, 17, -1, -1, 0, 0))
+    mf.insts.push(mir.MirInst.new(target.M_LOAD, 16, 17, -1, 0, 8))
+    mf.insts.push(mir.MirInst.new(target.M_SPILL, -1, 16, -1, 0, 8))
+    mf.insts.push(mir.MirInst.new(target.M_RELOAD, 0, -1, -1, 0, 8))
+    mf.insts.push(mir.MirInst.new(target.M_RET, -1, 0, -1, 0, 0))
+    mm.funcs.push(mf)
+    match pipeline.emit_mir_module_for_pack(mm, p) {
+        Ok(em) => { assert em.code.len() > 0 }
+        Err(e) => { panic(f"syn_gantry_x16 emit failed (Track-C regression!): {e}") }
+    }
+
+    // Live JIT check: 1+2+3+4+5+6+7+8 + 42 + 7 + 0 = 85
+    ir1a_jit_assert_eq(m, "repro_driver", [], 85)
+}
