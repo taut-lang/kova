@@ -11,6 +11,8 @@ Verifies two layers live with Z3:
      - Negative Control: corrupted caller pointer store MUST be refuted (`sat`)!
 """
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -1924,6 +1926,130 @@ entry(ptr<as0> %p, i64 %v):
             tag = "NEG-CTRL REFUTED (sat)" if neg else "PROVED 2^64 (unsat)"
             print(f"  [Z3 W15C  ] {eq_name:<40} -> {tag}")
             total += 1
+
+        # Part 6.5: Phase IR-1A (`S-1`): Automatic Per-Pass Translation Validation (`--verify-opt`)
+        # Runs `kova opt --verify-opt --verify-opt-out` across all 4 real passes (`mem2reg`,
+        # `mem_opt`, `cfg_switch_dom`, `aegraph`), replays EVERY emitted `.smt2` obligation in Z3
+        # (`unsat`), verifies `kova compile --verify-opt` binds exact SHA-256 of the emitted `.o`,
+        # and verifies `--verify-opt-inject-bad-fold` fails closed with non-zero exit!
+        ir1a_kir = os.path.join(tmp, "ir1a_auto_tv.kir")
+        ir1a_opt = os.path.join(tmp, "ir1a_auto_tv.opt.kir")
+        ir1a_obj = os.path.join(tmp, "ir1a_auto_tv.o")
+        ir1a_opt_dir = os.path.join(tmp, "ir1a_tv_opt")
+        ir1a_cmp_dir = os.path.join(tmp, "ir1a_tv_cmp")
+        with open(ir1a_kir, "w", encoding="utf-8") as f:
+            f.write(
+                """module "ir1a_auto_tv"
+fn @auto_tv_m2r_ae(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %s = stack_slot.noescape.ptr<as0> 8, align 8
+    %z = const.i64 0
+    %a0 = add.wrap.i64 %a, %z
+    store %s, %a0, align 8
+    %v = load.i64 %s, align 8
+    %k1 = const.i64 3
+    %k2 = const.i64 4
+    %k7 = add.wrap.i64 %k1, %k2
+    %sum = add.wrap.i64 %v, %k7
+    %out = add.wrap.i64 %sum, %b
+    ret %out
+}
+fn @auto_tv_mem_fwd(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %x):
+    store %p, %x, align 8
+    %ld = load.i64 %p, align 8
+    %r = add.wrap.i64 %ld, %x
+    ret %r
+}
+fn @auto_tv_switch_dom(i8) -> (i64) cc(c) {
+entry(i8 %tag):
+    switch %tag, def(), [-1 => neg1(), 7 => c7()]
+neg1():
+    %c255 = const.i8 255
+    %eq = icmp.eq.i1 %tag, %c255
+    br %eq, ok_n1(), bad_n1()
+ok_n1():
+    %r1 = const.i64 42
+    ret %r1
+bad_n1():
+    %r2 = const.i64 99
+    ret %r2
+c7():
+    %r3 = const.i64 77
+    ret %r3
+def():
+    %r4 = const.i64 0
+    ret %r4
+}
+"""
+            )
+        tv_opt_proc = subprocess.run(
+            [kova, "opt", ir1a_kir, ir1a_opt, "-O2", "--verify-opt", "--verify-opt-out", ir1a_opt_dir],
+            capture_output=True,
+            text=True,
+        )
+        if tv_opt_proc.returncode != 0:
+            print(f"FAIL IR-1A opt --verify-opt:\n{tv_opt_proc.stderr or tv_opt_proc.stdout}", file=sys.stderr)
+            return 2
+        receipt_path = os.path.join(ir1a_opt_dir, "tv_receipt.json")
+        if not os.path.isfile(receipt_path):
+            print("FAIL IR-1A: tv_receipt.json was not written", file=sys.stderr)
+            return 2
+        receipt = json.load(open(receipt_path, "r", encoding="utf-8"))
+        seen_passes = {rec["pass"] for rec in receipt.get("records", [])}
+        required_passes = {"mem2reg", "mem_opt", "cfg_switch_dom", "aegraph"}
+        if not required_passes.issubset(seen_passes):
+            print(f"FAIL IR-1A: expected passes {sorted(required_passes)}, got {sorted(seen_passes)}", file=sys.stderr)
+            return 2
+        if receipt.get("smt_checked_count", 0) < 4:
+            print(f"FAIL IR-1A: expected >= 4 SMT-checked records, got {receipt.get('smt_checked_count')}", file=sys.stderr)
+            return 2
+        smt_replayed = 0
+        for rec in receipt.get("records", []):
+            sf = rec.get("smt_file", "")
+            if sf:
+                sp = os.path.join(ir1a_opt_dir, sf)
+                if not os.path.isfile(sp):
+                    print(f"FAIL IR-1A: missing SMT2 file {sp}", file=sys.stderr)
+                    return 2
+                smt_bytes = open(sp, "rb").read()
+                if hashlib.sha256(smt_bytes).hexdigest() != rec.get("smt2_sha256", ""):
+                    print(f"FAIL IR-1A: smt2_sha256 mismatch for {sf}", file=sys.stderr)
+                    return 2
+                run_z3(z3, sp, expect_sat=False)
+                print(f"  [Auto-TV  ] {rec['pass'] + ':' + rec['fn']:<40} -> PROVED 2^64 (unsat)")
+                smt_replayed += 1
+                total += 1
+        if smt_replayed < 4:
+            print(f"FAIL IR-1A: replayed only {smt_replayed} SMT2 files", file=sys.stderr)
+            return 2
+
+        tv_cmp_proc = subprocess.run(
+            [kova, "compile", ir1a_kir, "aarch64-macos", ir1a_obj, "-O2", "--verify-opt", "--verify-opt-out", ir1a_cmp_dir],
+            capture_output=True,
+            text=True,
+        )
+        if tv_cmp_proc.returncode != 0:
+            print(f"FAIL IR-1A compile --verify-opt:\n{tv_cmp_proc.stderr or tv_cmp_proc.stdout}", file=sys.stderr)
+            return 2
+        cmp_receipt = json.load(open(os.path.join(ir1a_cmp_dir, "tv_receipt.json"), "r", encoding="utf-8"))
+        obj_sha = hashlib.sha256(open(ir1a_obj, "rb").read()).hexdigest()
+        if cmp_receipt.get("artifact_sha256") != obj_sha:
+            print(f"FAIL IR-1A: artifact_sha256 mismatch ({cmp_receipt.get('artifact_sha256')} != {obj_sha})", file=sys.stderr)
+            return 2
+        print(f"  [Auto-TV  ] {'ir1a_compile_artifact_sha256_bound':<40} -> PASS (bound {obj_sha[:12]}...)")
+        total += 1
+
+        tv_neg_proc = subprocess.run(
+            [kova, "opt", ir1a_kir, os.path.join(tmp, "ir1a_bad.kir"), "-O2", "--verify-opt", "--verify-opt-inject-bad-fold"],
+            capture_output=True,
+            text=True,
+        )
+        if tv_neg_proc.returncode == 0:
+            print("FAIL IR-1A neg ctrl: --verify-opt-inject-bad-fold unexpectedly exited 0!", file=sys.stderr)
+            return 2
+        print(f"  [Auto-TV  ] {'ir1a_neg_ctrl_bad_fold_fail_closed':<40} -> NEG-CTRL REFUTED (exit {tv_neg_proc.returncode})")
+        total += 1
 
         # Part 7: G1 64-bit QF_ABV/QF_BV Post-RA Emitter Peephole Equivalence (AArch64, x86_64, RV64)
         scripts_dir = os.path.dirname(os.path.abspath(__file__))

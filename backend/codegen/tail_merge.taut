@@ -1,0 +1,502 @@
+// backend/codegen/tail_merge.taut — K-C: Post-RA Identical Cold-Block & Suffix Tail Merging
+// General textbook CFG code-size & I-cache optimization running post-RA before 3-tier cold layout:
+//   Phase 1: Fixpoint identical full-block deduplication across non-entry, non-EH blocks terminating
+//            in `M_TRAP`, `M_RET`, `M_TAILCALL`, `M_TAILCALL_INDIRECT`, or `M_JMP` (zero extra jumps).
+//   Phase 2: Common suffix tail merging across `>= 2` cold/trap/call-exiting blocks sharing an
+//            identical suffix of `S >= 2` instructions whenever strictly net-instruction profitable
+//            (`cold_tail_merge_profitable`), collapsing repeated panic/GC/error stubs into one tail.
+
+import target
+import backend.mir
+import backend.verify as perf_verify
+
+// Pure formal predicate (pinned in `verify/pins.txt` & proved in `KovaMetatheory.lean`):
+// Strictly positive net instruction savings for merging a shared suffix of length `suffix_len`
+// across `group_size` blocks (0 extra jumps for an exact-length host block; 1 `M_JMP` per non-host).
+pub pure fn cold_tail_merge_profitable(group_size Int, suffix_len Int, has_exact_host Bool) Bool {
+    if group_size < 2 || suffix_len < 2 {
+        return false
+    }
+    if has_exact_host {
+        (group_size - 1) * (suffix_len - 1) > 0
+    } else {
+        (group_size - 1) * suffix_len > group_size
+    }
+}
+
+// Pure formal safety predicate (pinned in `verify/pins.txt` & proved in `KovaMetatheory.lean`):
+// Never touches entry blocks, EH landing pads, loop headers, or blocks with invoke/switch/dbg ops.
+pub pure fn cold_tail_blk_merge_safe(
+    is_entry Bool,
+    is_lpad Bool,
+    is_loop_hdr Bool,
+    has_forbidden_op Bool,
+    is_cold_or_exit Bool
+) Bool {
+    !is_entry && !is_lpad && !is_loop_hdr && !has_forbidden_op && is_cold_or_exit
+}
+
+pure fn tail_inst_hash(mf mir.MirFunc, h_in Int, ins mir.MirInst) Int {
+    let op = ins.op.as(Int)
+    var h = trap_hash_mix(h_in, op)
+    h = trap_hash_mix(h, ins.dst.as(Int))
+    h = trap_hash_mix(h, ins.src0.as(Int))
+    h = trap_hash_mix(h, ins.src1.as(Int))
+    h = trap_hash_mix(h, ins.aux1.as(Int))
+    if op == target.M_MOV_IMM {
+        let idx = ins.aux0.as(Int)
+        let v = if idx >= 0 && idx < len(mf.imms) { mf.imms[idx] } else { idx }
+        h = trap_hash_mix(h, v)
+    } else {
+        h = trap_hash_mix(h, ins.aux0.as(Int))
+    }
+    h
+}
+
+pure fn tail_insts_equal(mf mir.MirFunc, ia mir.MirInst, ib mir.MirInst) Bool {
+    if ia.op != ib.op || ia.dst != ib.dst || ia.src0 != ib.src0 || ia.src1 != ib.src1 || ia.aux1 != ib.aux1 {
+        return false
+    }
+    let op = ia.op.as(Int)
+    if op == target.M_MOV_IMM {
+        let a0 = ia.aux0.as(Int)
+        let b0 = ib.aux0.as(Int)
+        if a0 == b0 {
+            true
+        } else if a0 >= 0 && b0 >= 0 && a0 < len(mf.imms) && b0 < len(mf.imms) {
+            mf.imms[a0] == mf.imms[b0]
+        } else {
+            false
+        }
+    } else {
+        ia.aux0 == ib.aux0
+    }
+}
+
+// Verify suffix `[ic - suf_len .. ic)` of block `b` is strictly scratch-register self-contained
+// (mirrors `check_post_ra` in `post_ra_struct.taut`: zero reads of block-local scratch regs
+// `s0`/`s1`/`fs0`/`fs1` before definition inside the suffix, and never splits a select/flag consumer).
+pure fn tail_suffix_scratch_self_contained(mf mir.MirFunc, p target.TargetPack, b Int, suf_len Int) Bool {
+    let st = mf.blocks[b].inst_start.as(Int)
+    let ic = mf.blocks[b].inst_count.as(Int)
+    if suf_len <= 0 || suf_len > ic {
+        return false
+    }
+    let first_op = mf.insts[st + ic - suf_len].op.as(Int)
+    if first_op == target.M_SELECT {
+        return false
+    }
+    let s0 = p.abi.scratch0_reg.as(Int)
+    let s1 = p.abi.scratch1_reg.as(Int)
+    let has_fp = (p.abi.fp_phys_reg_count.as(Int)) > 0
+    let fs0 = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch0_reg.as(Int)) } else { -1 }
+    let fs1 = if has_fp { target.FPR_REG_BASE + (p.abi.fp_scratch1_reg.as(Int)) } else { -1 }
+    var s0_def = false
+    var s1_def = false
+    var fs0_def = false
+    var fs1_def = false
+    var k = ic - suf_len
+    while k < ic {
+        let ins = mf.insts[st + k]
+        let op = ins.op.as(Int)
+        let d = ins.dst.as(Int)
+        let r0 = ins.src0.as(Int)
+        let r1 = ins.src1.as(Int)
+        let a0 = ins.aux0.as(Int)
+        if !mir.mir_reads_no_vregs(op)
+            && !op.match(
+            target.M_CALL | target.M_CALL_INDIRECT | target.M_INVOKE
+            | target.M_TAILCALL | target.M_TAILCALL_INDIRECT | target.M_RET
+        )
+        {
+            if r0 >= 0 && ((r0 == s0 && !s0_def) || (r0 == s1 && !s1_def)
+                || (has_fp && ((r0 == fs0 && !fs0_def) || (r0 == fs1 && !fs1_def))))
+            {
+                return false
+            }
+            if r1 >= 0 && ((r1 == s0 && !s0_def) || (r1 == s1 && !s1_def)
+                || (has_fp && ((r1 == fs0 && !fs0_def) || (r1 == fs1 && !fs1_def))))
+            {
+                return false
+            }
+            if mir.mir_has_aux0_vreg(op) && ((a0 == s0 && !s0_def) || (a0 == s1 && !s1_def)
+                || (has_fp && ((a0 == fs0 && !fs0_def) || (a0 == fs1 && !fs1_def))))
+            {
+                return false
+            }
+        } else if op == target.M_CALL_INDIRECT || op == target.M_TAILCALL_INDIRECT {
+            if (r1 == s0 && !s0_def) || (r1 == s1 && !s1_def) {
+                return false
+            }
+        }
+        if d >= 0 {
+            if d >= target.FPR_REG_BASE {
+                if d == fs0 { fs0_def = true }
+                if d == fs1 { fs1_def = true }
+            } else {
+                if d == s0 { s0_def = true }
+                if d == s1 { s1_def = true }
+            }
+        }
+        if op.match(target.M_CALL | target.M_CALL_INDIRECT | target.M_INVOKE) {
+            s0_def = false
+            s1_def = false
+            fs0_def = false
+            fs1_def = false
+        }
+        k += 1
+    }
+    true
+}
+
+pure fn tail_collect_lpads(mf mir.MirFunc) List[Bool] {
+    let nb = len(mf.blocks)
+    var is_lpad = List.filled(nb, false)
+    var i = 0
+    while i < len(mf.insts) {
+        if (mf.insts[i].op.as(Int)) == target.M_INVOKE {
+            let lp = (mf.insts[i].src1.as(Int)) & 1048575
+            if lp >= 0 && lp < nb {
+                is_lpad[lp] = true
+            }
+        }
+        i += 1
+    }
+    var ehi = 0
+    while ehi + 2 <= len(mf.eh_clause_pool) {
+        let lp = mf.eh_clause_pool[ehi].as(Int)
+        let cnt = mf.eh_clause_pool[ehi + 1].as(Int)
+        if cnt < 0 || ehi + 2 + cnt > len(mf.eh_clause_pool) {
+            break
+        }
+        if lp >= 0 && lp < nb {
+            is_lpad[lp] = true
+        }
+        ehi += 2 + cnt
+    }
+    is_lpad
+}
+
+pure fn tail_blk_has_forbidden_op(mf mir.MirFunc, b Int) Bool {
+    let st = mf.blocks[b].inst_start.as(Int)
+    let ic = mf.blocks[b].inst_count.as(Int)
+    if ic <= 0 {
+        return true
+    }
+    var k = 0
+    while k < ic {
+        let op = mf.insts[st + k].op.as(Int)
+        if op.match(target.M_INVOKE | target.M_LANDINGPAD | target.M_SWITCH | target.M_EXT_OP) {
+            return true
+        }
+        k += 1
+    }
+    let term = mf.insts[st + ic - 1]
+    let top = term.op.as(Int)
+    if top == target.M_JMP && (term.aux0.as(Int)) == b {
+        return true
+    }
+    !top.match(target.M_TRAP | target.M_RET | target.M_TAILCALL | target.M_TAILCALL_INDIRECT | target.M_JMP)
+}
+
+pure fn tail_blks_full_equal(mf mir.MirFunc, a Int, b Int) Bool {
+    let sta = mf.blocks[a].inst_start.as(Int)
+    let ica = mf.blocks[a].inst_count.as(Int)
+    let stb = mf.blocks[b].inst_start.as(Int)
+    let icb = mf.blocks[b].inst_count.as(Int)
+    if ica != icb {
+        return false
+    }
+    var k = 0
+    while k < ica {
+        if !tail_insts_equal(mf, mf.insts[sta + k], mf.insts[stb + k]) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+pure fn dedup_identical_tail_blocks_once(mf mir.MirFunc) Option[mir.MirFunc] {
+    let nb = len(mf.blocks)
+    if mf.is_extern || nb <= 2 {
+        return None
+    }
+    let is_lpad = tail_collect_lpads(mf)
+    var canon = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        canon[b] = b.as!(Int32)
+        b += 1
+    }
+    var uniq_blks List[Int32] = []
+    var uniq_hashes List[Int] = []
+    var merged = 0
+    b = 1
+    while b < nb {
+        if !is_lpad[b] && !tail_blk_has_forbidden_op(mf, b) {
+            let st = mf.blocks[b].inst_start.as(Int)
+            let ic = mf.blocks[b].inst_count.as(Int)
+            var h = trap_hash_mix(19, ic)
+            var k = 0
+            while k < ic {
+                h = tail_inst_hash(mf, h, mf.insts[st + k])
+                k += 1
+            }
+            var found = -1
+            var ui = 0
+            while ui < len(uniq_blks) {
+                if uniq_hashes[ui] == h {
+                    let cand = uniq_blks[ui].as(Int)
+                    if tail_blks_full_equal(mf, cand, b) {
+                        found = cand
+                        break
+                    }
+                }
+                ui += 1
+            }
+            if found >= 0 {
+                canon[b] = found.as!(Int32)
+                merged += 1
+            } else {
+                uniq_blks.push(b.as!(Int32))
+                uniq_hashes.push(h)
+            }
+        }
+        b += 1
+    }
+    if merged == 0 {
+        return None
+    }
+    var order List[Int32] = []
+    var old_to_new = List.filled(nb, -1i32)
+    b = 0
+    while b < nb {
+        if (canon[b].as(Int)) == b {
+            old_to_new[b] = len(order).as!(Int32)
+            order.push(b.as!(Int32))
+        }
+        b += 1
+    }
+    b = 0
+    while b < nb {
+        let c = canon[b].as(Int)
+        if c != b {
+            old_to_new[b] = old_to_new[c]
+        }
+        b += 1
+    }
+    Some(remap_mir_blocks_with_map(mf, order, old_to_new))
+}
+
+pure fn tail_common_suffix_len(mf mir.MirFunc, a Int, b Int) Int {
+    let sta = mf.blocks[a].inst_start.as(Int)
+    let ica = mf.blocks[a].inst_count.as(Int)
+    let stb = mf.blocks[b].inst_start.as(Int)
+    let icb = mf.blocks[b].inst_count.as(Int)
+    let lim = if ica < icb { ica } else { icb }
+    var s = 0
+    while s < lim {
+        if !tail_insts_equal(mf, mf.insts[sta + ica - 1 - s], mf.insts[stb + icb - 1 - s]) {
+            break
+        }
+        s += 1
+    }
+    s
+}
+
+pure fn split_cold_tail_suffixes_once(mf mir.MirFunc, p target.TargetPack) Option[mir.MirFunc] {
+    let nb = len(mf.blocks)
+    if mf.is_extern || nb <= 2 || nb > 4096 {
+        return None
+    }
+    let is_lpad = tail_collect_lpads(mf)
+    let is_loop_hdr = mf.find_loop_headers()
+    let is_trap_only = perf_verify.compute_mir_trap_only_blocks(mf)
+
+    // Collect cold/trap/call-exiting eligible candidate blocks (`ic >= 2`) and hash their last 2 insns.
+    var cands List[Int32] = []
+    var tail2_hashes List[Int] = []
+    var b = 1
+    while b < nb {
+        let ic = mf.blocks[b].inst_count.as(Int)
+        if ic >= 2 {
+            let st = mf.blocks[b].inst_start.as(Int)
+            let top = mf.insts[st + ic - 1].op.as(Int)
+            let is_cold_or_exit = is_trap_only[b] || mf.is_block_cold(b)
+                || top == target.M_TRAP
+                || (top.match(target.M_RET | target.M_TAILCALL | target.M_TAILCALL_INDIRECT) && mir_blk_has_call(mf, b))
+                || (top == target.M_JMP && cold_blk_only_void_direct_calls(mf, b))
+            if cold_tail_blk_merge_safe(
+                false, is_lpad[b], is_loop_hdr[b], tail_blk_has_forbidden_op(mf, b), is_cold_or_exit
+            ) {
+                var h = tail_inst_hash(mf, 23, mf.insts[st + ic - 1])
+                h = tail_inst_hash(mf, h, mf.insts[st + ic - 2])
+                cands.push(b.as!(Int32))
+                tail2_hashes.push(h)
+            }
+        }
+        b += 1
+    }
+    let nc = len(cands)
+    if nc < 2 {
+        return None
+    }
+
+    var cut_len = List.filled(nb, 0i32)
+    var cut_target = List.filled(nb, -1i32)
+    var new_tail_src List[Int32] = []
+    var new_tail_len List[Int32] = []
+    var new_tail_cold List[Bool] = []
+    var used_cand = List.filled(nc, false)
+    var splits = 0
+
+    var ci = 0
+    while ci < nc {
+        if used_cand[ci] {
+            ci += 1
+            continue
+        }
+        let b0 = cands[ci].as(Int)
+        let h0 = tail2_hashes[ci]
+        var grp List[Int32] = [b0.as!(Int32)]
+        var grp_cidx List[Int32] = [ci.as!(Int32)]
+        var min_suf = mf.blocks[b0].inst_count.as(Int)
+        var cj = ci + 1
+        while cj < nc {
+            if !used_cand[cj] && tail2_hashes[cj] == h0 {
+                let bj = cands[cj].as(Int)
+                let sl = tail_common_suffix_len(mf, b0, bj)
+                if sl >= 2 {
+                    grp.push(bj.as!(Int32))
+                    grp_cidx.push(cj.as!(Int32))
+                    if sl < min_suf {
+                        min_suf = sl
+                    }
+                }
+            }
+            cj += 1
+        }
+        let gsz = len(grp)
+        while min_suf >= 2 && !tail_suffix_scratch_self_contained(mf, p, b0, min_suf) {
+            min_suf -= 1
+        }
+        if gsz >= 2 && min_suf >= 2 {
+            var exact_host = -1
+            var all_cold = true
+            var gi = 0
+            while gi < gsz {
+                let gb = grp[gi].as(Int)
+                if (mf.blocks[gb].inst_count.as(Int)) == min_suf && exact_host < 0 {
+                    exact_host = gb
+                }
+                if !is_trap_only[gb] && !mf.is_block_cold(gb) {
+                    all_cold = false
+                }
+                gi += 1
+            }
+            if cold_tail_merge_profitable(gsz, min_suf, exact_host >= 0) {
+                let tgt_bb = if exact_host >= 0 {
+                    exact_host
+                } else {
+                    let tid = nb + len(new_tail_src)
+                    new_tail_src.push(b0.as!(Int32))
+                    new_tail_len.push(min_suf.as!(Int32))
+                    new_tail_cold.push(all_cold)
+                    tid
+                }
+                gi = 0
+                while gi < gsz {
+                    used_cand[grp_cidx[gi].as(Int)] = true
+                    let gb = grp[gi].as(Int)
+                    if gb != exact_host {
+                        cut_len[gb] = min_suf.as!(Int32)
+                        cut_target[gb] = tgt_bb.as!(Int32)
+                        splits += 1
+                    }
+                    gi += 1
+                }
+            }
+        }
+        ci += 1
+    }
+    if splits == 0 {
+        return None
+    }
+
+    var out = mir.MirFunc.new_like(mf)
+    let has_cold = len(mf.cold_blocks) == nb
+    var out_cold List[Bool] = []
+    b = 0
+    while b < nb {
+        let st = mf.blocks[b].inst_start.as(Int)
+        let ic = mf.blocks[b].inst_count.as(Int)
+        let cl = cut_len[b].as(Int)
+        let ct = cut_target[b].as(Int)
+        let nst = len(out.insts)
+        if cl > 0 && ct >= 0 && cl < ic {
+            let keep = ic - cl
+            var k = 0
+            while k < keep {
+                out.insts.push(mf.insts[st + k])
+                k += 1
+            }
+            out.insts.push(mir.MirInst.new(target.M_JMP, -1, -1, -1, ct, 0))
+            out.blocks.push(mir.MirBlock { inst_start = nst.as!(Int32), inst_count = (keep + 1).as!(Int32) })
+        } else {
+            var k = 0
+            while k < ic {
+                out.insts.push(mf.insts[st + k])
+                k += 1
+            }
+            out.blocks.push(mir.MirBlock { inst_start = nst.as!(Int32), inst_count = ic.as!(Int32) })
+        }
+        if has_cold {
+            out_cold.push(mf.cold_blocks[b])
+        }
+        b += 1
+    }
+    var ni = 0
+    while ni < len(new_tail_src) {
+        let src_b = new_tail_src[ni].as(Int)
+        let sl = new_tail_len[ni].as(Int)
+        let sst = mf.blocks[src_b].inst_start.as(Int)
+        let sic = mf.blocks[src_b].inst_count.as(Int)
+        let nst = len(out.insts)
+        var k = sic - sl
+        while k < sic {
+            out.insts.push(mf.insts[sst + k])
+            k += 1
+        }
+        out.blocks.push(mir.MirBlock { inst_start = nst.as!(Int32), inst_count = sl.as!(Int32) })
+        if has_cold {
+            out_cold.push(new_tail_cold[ni])
+        }
+        ni += 1
+    }
+    if has_cold {
+        out.cold_blocks = out_cold
+    }
+    Some(out)
+}
+
+pub pure fn merge_cold_tails_post_ra(mf mir.MirFunc, p target.TargetPack) mir.MirFunc {
+    if mf.is_extern || len(mf.blocks) <= 2 {
+        return mf
+    }
+    var cur = mf
+    // Phase 1: Fixpoint identical full-block dedup (0 extra jumps, catches cascading chains!)
+    var round = 0
+    while round < 3 {
+        match dedup_identical_tail_blocks_once(cur) {
+            Some(next_f) => { cur = next_f }
+            None => break
+        }
+        round += 1
+    }
+    // Phase 2: Cold-block common tail suffix splitting + final full-block cleanup
+    match split_cold_tail_suffixes_once(cur, p) {
+        Some(split_f) => dedup_identical_tail_blocks_once(split_f) ?? split_f
+        None => cur
+    }
+}

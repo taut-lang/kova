@@ -165,6 +165,12 @@ STANDALONE_LEAN_MODULES = [
             "ir0a_kmir_cache_hit_requires_abi_parity",
             "ir0a_simt_ptx_reg_injective",
             "ir0a_simt_rejects_ptr_params",
+            "ir1a_obj_align_up_exact",
+            "ir1a_coff_sec_align_chars_exact",
+            "ir1a_stack_realign_and_mask_bv64",
+            "ir1a_opt_tv_refinement_sound",
+            "ir1a_cold_tail_merge_strictly_profitable",
+            "ir1a_cold_tail_blk_merge_safe_sound",
         ],
     ),
     (
