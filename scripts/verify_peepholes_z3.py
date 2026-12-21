@@ -4001,6 +4001,177 @@ def build_phase4_3_k9_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_phase4_3_k10_obligations() -> List[Tuple[str, str, bool]]:
+    """Track K10 64-bit QF_BV/QF_ABV obligations + negative fault-injection controls."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. dom_zext_eq_narrow + dom_sext_eq_narrow + dom_trunc_masked_eq_valid (exact BV64)
+    obs.append(("k10_dom_zext_sext_trunc_narrow_bv64", f"""
+(set-logic QF_BV)
+(declare-const x8 (_ BitVec 8))
+(declare-const c64 (_ BitVec 64))
+(declare-const y64 (_ BitVec 64))
+(declare-const m64 (_ BitVec 64))
+(declare-const c8 (_ BitVec 8))
+(define-fun zext_ok () Bool
+  (=> (= ((_ zero_extend 56) x8) c64)
+      (= x8 ((_ extract 7 0) c64))))
+(define-fun sext_ok () Bool
+  (=> (= ((_ sign_extend 56) x8) c64)
+      (= x8 ((_ extract 7 0) c64))))
+(define-fun trunc_mask_ok () Bool
+  (=> (and (= m64 ((_ zero_extend 56) ((_ extract 7 0) m64)))
+           (= ((_ extract 7 0) (bvand y64 m64)) c8))
+      (= (bvand y64 m64) ((_ zero_extend 56) c8))))
+(assert (not (and zext_ok sext_ok trunc_mask_ok)))
+(check-sat)
+""", False))
+
+    # 2. dom_shift_eq_invert (all 4 modular BV64 bijections)
+    obs.append(("k10_dom_shift_eq_invert_bv64", """
+(set-logic QF_BV)
+(declare-const y (_ BitVec 64))
+(declare-const k (_ BitVec 64))
+(declare-const c (_ BitVec 64))
+(assert (not (and
+  (= (= (bvsub y k) c) (= y (bvadd c k)))
+  (= (= (bvsub k y) c) (= y (bvsub k c)))
+  (= (= (bvadd y k) c) (= y (bvsub c k)))
+  (= (= (bvxor y k) c) (= y (bvxor c k))))))
+(check-sat)
+""", False))
+
+    # 3. ra_pack_add_remat_bw roundtrip & disjointness from -2 and [-12..-10]
+    obs.append(("k10_ra_pack_add_remat_bw_roundtrip", """
+(set-logic QF_BV)
+(declare-const base_r (_ BitVec 64))
+(declare-const is_sub (_ BitVec 64))
+(declare-const is32 (_ BitVec 64))
+(assert (and (bvuge base_r (_ bv0 64)) (bvult base_r (_ bv32 64))))
+(assert (or (= is_sub (_ bv0 64)) (= is_sub (_ bv1 64))))
+(assert (or (= is32 (_ bv0 64)) (= is32 (_ bv1 64))))
+(define-fun bits () (_ BitVec 64)
+  (bvor (bvshl base_r (_ bv2 64)) (bvor (bvshl is_sub (_ bv1 64)) is32)))
+(define-fun rbw () (_ BitVec 64) (bvsub (bvneg (_ bv100 64)) bits))
+(define-fun enc () (_ BitVec 64) (bvsub (bvneg (_ bv100 64)) rbw))
+(assert (not (and
+  (bvsle rbw (bvneg (_ bv100 64)))
+  (distinct rbw (bvneg (_ bv2 64)))
+  (bvslt rbw (bvneg (_ bv12 64)))
+  (= (bvlshr enc (_ bv2 64)) base_r)
+  (= (bvlshr (bvand enc (_ bv2 64)) (_ bv1 64)) is_sub)
+  (= (bvand enc (_ bv1 64)) is32))))
+(check-sat)
+""", False))
+
+    # 4. a64_sym_load_fusion_ok: ADRP + ADD lo12 + LDR [x, #0] == ADRP + LDR [x, :lo12:] for aligned 8B sym
+    obs.append(("k10_a64_sym_load_fusion_aligned_bv64", f"""
+(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const sym (_ BitVec 64))
+(assert (= (bvand sym {bv(7)}) {bv(0)}))
+(define-fun page_base () (_ BitVec 64) (bvand sym (bvnot {bv(4095)})))
+(define-fun page_off () (_ BitVec 64) (bvand sym {bv(4095)}))
+(define-fun orig_addr () (_ BitVec 64) (bvadd page_base page_off))
+(define-fun scaled_off () (_ BitVec 64) (bvshl (bvlshr page_off {bv(3)}) {bv(3)}))
+(define-fun fused_addr () (_ BitVec 64) (bvadd page_base scaled_off))
+(assert (distinct {load_le("mem", "orig_addr", 8)} {load_le("mem", "fused_addr", 8)}))
+(check-sat)
+""", False))
+
+    # 5. Negative control: unaligned 8B sym breaks ADRP+LDR scaled PAGEOFF12 (MUST be SAT!)
+    obs.append(("k10_neg_sym_load_unaligned_refuted", f"""
+(set-logic QF_BV)
+(declare-const sym (_ BitVec 64))
+(define-fun page_base () (_ BitVec 64) (bvand sym (bvnot {bv(4095)})))
+(define-fun page_off () (_ BitVec 64) (bvand sym {bv(4095)}))
+(define-fun orig_addr () (_ BitVec 64) (bvadd page_base page_off))
+(define-fun scaled_off () (_ BitVec 64) (bvshl (bvlshr page_off {bv(3)}) {bv(3)}))
+(define-fun fused_addr () (_ BitVec 64) (bvadd page_base scaled_off))
+(assert (distinct orig_addr fused_addr))
+(check-sat)
+""", True))
+
+    # 6. a64_dead_zero_store_fold_ok: MOV z, #0; STR z, [base, #off] == STR XZR, [base, #off]
+    obs.append(("k10_a64_dead_zero_store_fold_bv64", f"""
+(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const regs {REG5})
+(declare-const probe_addr (_ BitVec 64))
+(declare-const z_r (_ BitVec 5))
+(declare-const base_r (_ BitVec 5))
+(declare-const off (_ BitVec 64))
+(assert (distinct z_r base_r))
+(assert (distinct z_r (_ bv31 5)))
+(assert (distinct base_r (_ bv31 5)))
+{bind("o_regs", REG5, r_set("regs", "z_r", bv(0)))}
+{bind("o_mem", MEM8, store_le("mem", "(bvadd (select o_regs base_r) off)", "(select o_regs z_r)", 8))}
+{bind("p_mem", MEM8, store_le("mem", "(bvadd (select regs base_r) off)", bv(0), 8))}
+(assert {mem_diff("o_mem", "p_mem")})
+(check-sat)
+""", False))
+
+    # 7. Negative control: dropping `z_r != base_r` corrupts store address (MUST be SAT!)
+    obs.append(("k10_neg_dead_zero_store_alias_base_refuted", f"""
+(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const regs {REG5})
+(declare-const probe_addr (_ BitVec 64))
+(declare-const z_r (_ BitVec 5))
+(declare-const base_r (_ BitVec 5))
+(declare-const off (_ BitVec 64))
+(assert (= z_r base_r))
+(assert (distinct z_r (_ bv31 5)))
+{bind("o_regs", REG5, r_set("regs", "z_r", bv(0)))}
+{bind("o_mem", MEM8, store_le("mem", "(bvadd (select o_regs base_r) off)", "(select o_regs z_r)", 8))}
+{bind("p_mem", MEM8, store_le("mem", "(bvadd (select regs base_r) off)", bv(0), 8))}
+(assert {mem_diff("o_mem", "p_mem")})
+(check-sat)
+""", True))
+
+    # 8. a64_remat_add_mem_fold_ok: ADD s, rn, #d1; STR val, [s, #d2] == STR val, [rn, #(d1+d2)]
+    obs.append(("k10_a64_remat_add_mem_fold_bv64", f"""
+(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const regs {REG5})
+(declare-const probe_addr (_ BitVec 64))
+(declare-const s_r (_ BitVec 5))
+(declare-const rn_r (_ BitVec 5))
+(declare-const val_r (_ BitVec 5))
+(declare-const d1 (_ BitVec 64))
+(declare-const d2 (_ BitVec 64))
+(assert (distinct s_r rn_r))
+(assert (distinct s_r val_r))
+{bind("o_regs", REG5, r_set("regs", "s_r", "(bvadd (select regs rn_r) d1)"))}
+{bind("o_mem", MEM8, store_le("mem", "(bvadd (select o_regs s_r) d2)", "(select o_regs val_r)", 8))}
+{bind("p_mem", MEM8, store_le("mem", "(bvadd (select regs rn_r) (bvadd d1 d2))", "(select regs val_r)", 8))}
+(assert {mem_diff("o_mem", "p_mem")})
+(check-sat)
+""", False))
+
+    # 9. Negative control: dropping `val_r != s_r` on store corrupts stored value (MUST be SAT!)
+    obs.append(("k10_neg_remat_add_store_val_alias_refuted", f"""
+(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const regs {REG5})
+(declare-const probe_addr (_ BitVec 64))
+(declare-const s_r (_ BitVec 5))
+(declare-const rn_r (_ BitVec 5))
+(declare-const val_r (_ BitVec 5))
+(declare-const d1 (_ BitVec 64))
+(declare-const d2 (_ BitVec 64))
+(assert (distinct s_r rn_r))
+(assert (= s_r val_r))
+{bind("o_regs", REG5, r_set("regs", "s_r", "(bvadd (select regs rn_r) d1)"))}
+{bind("o_mem", MEM8, store_le("mem", "(bvadd (select o_regs s_r) d2)", "(select o_regs val_r)", 8))}
+{bind("p_mem", MEM8, store_le("mem", "(bvadd (select regs rn_r) (bvadd d1 d2))", "(select regs val_r)", 8))}
+(assert {mem_diff("o_mem", "p_mem")})
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -4018,6 +4189,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("P43-K7  ", build_phase4_3_k7_obligations()),
         ("P43-K8  ", build_phase4_3_k8_obligations()),
         ("P43-K9  ", build_phase4_3_k9_obligations()),
+        ("P43-K10 ", build_phase4_3_k10_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

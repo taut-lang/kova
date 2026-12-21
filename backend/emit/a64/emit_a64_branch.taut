@@ -1,0 +1,528 @@
+// backend/emit/a64/emit_a64_branch.taut — AArch64 Fallthrough Resolution, PC-Rel Load Fusion,
+// Dead-Reg Zero-Store Folding & Remat Base+Disp Memory Folding Peepholes
+
+import ir
+import target
+import target.aarch64
+import backend.mir
+import backend.codegen
+
+pub pure fn emit_aarch64_module(mm mir.MirModule, p target.TargetPack) Result[mir.EmittedModule, Text] {
+    emit_aarch64_module_opts(mm, p, true)
+}
+
+pub pure fn emit_aarch64_module_opts(
+    mm mir.MirModule,
+    p target.TargetPack,
+    cold_traps Bool
+) Result[mir.EmittedModule, Text] {
+    var st = a64_stream_new(mm.data_blobs, mm.target_op_names, len(mm.funcs), p, cold_traps)?
+    var efi = 0
+    while efi < len(mm.funcs) {
+        if mm.funcs[efi].is_extern {
+            a64_stream_preregister_extern(st, efi, mm.funcs[efi].name)
+        }
+        efi += 1
+    }
+    var fi = 0
+    while fi < len(mm.funcs) {
+        discard a64_stream_emit_func(st, fi, mm.funcs[fi])?
+        fi += 1
+    }
+    a64_stream_finish(st)
+}
+
+// Pure formal helper (pinned & Lean 4 verified): compute the physical fallthrough target block
+// immediately following block `b`, skipping shrink-wrap-skipped or 0-instruction non-CSW blocks.
+pub pure fn a64_compute_fallthrough_bb(
+    f mir.MirFunc,
+    sw_skip_fast_bb Bool,
+    sw_fast_bb Int,
+    csw_active Bool,
+    csw_is_cold_entry List[Bool]
+) List[Int32] {
+    let nb = len(f.blocks)
+    var next_bb = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        var j = b + 1
+        while j < nb {
+            let is_csw_entry = csw_active && j < len(csw_is_cold_entry) && csw_is_cold_entry[j]
+            let is_skipped = !is_csw_entry
+                && ((sw_skip_fast_bb && j == sw_fast_bb) || (f.blocks[j].inst_count.as(Int)) == 0)
+            if !is_skipped {
+                break
+            }
+            j += 1
+        }
+        next_bb[b] = j.as!(Int32)
+        b += 1
+    }
+    next_bb
+}
+
+// Pure formal helper (pinned & Lean 4 verified): safety & alignment gate for fusing
+// `ADRP rd, sym; ADD rd, rd, :lo12:sym; LDR rt, [rd, #0]` -> `ADRP rd, sym; LDR rt, [rd, :lo12:sym]`.
+pub pure fn a64_sym_load_fusion_ok(
+    is_darwin Bool,
+    is_tls Bool,
+    sym_flags Int,
+    blob_align Int,
+    blob_off Int,
+    nbytes Int,
+    disp Int,
+    is_vol Bool,
+    is_sext Bool,
+    rd_eq_rt Bool,
+    rd_dead_after Bool
+) Bool {
+    if is_tls || disp != 0 || is_sext {
+        return false
+    }
+    discard is_vol
+    if !nbytes.match(1 | 2 | 4 | 8) {
+        return false
+    }
+    if (sym_flags & (ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON)) != 0 {
+        return false
+    }
+    if !is_darwin && (sym_flags & ir.SYM_LINK_LOCAL) == 0 {
+        return false
+    }
+    if nbytes > 1 && (blob_align < nbytes || (blob_off % nbytes) != 0) {
+        return false
+    }
+    rd_eq_rt || rd_dead_after
+}
+
+// Fuse `M_SYM_ADDR rd, blob, 0` + `M_LOAD`/`M_ATOMIC_LOAD(ORD_RELAXED)` `[rd, #0]` ->
+// 2-instruction `ADRP rd, sym; LDR{B,H,W,X} rt, [rd, :lo12:sym]`.
+// Returns `(consumed, rt_raw, allow_mask)` where `consumed == 2` on match else `0`.
+pure fn try_emit_a64_sym_load_peephole(
+    inout code Bytes,
+    inout data_relocs List[mir.CodeReloc],
+    f mir.MirFunc,
+    phys_live_in List[Int],
+    p target.TargetPack,
+    ds mir.DataSections,
+    st Int,
+    ic Int,
+    eff_ic Int,
+    k Int,
+    raw_rd Int,
+    a0 Int
+) (Int, Int, Int) {
+    if k + 1 >= eff_ic || raw_rd < 0 || raw_rd >= 31 {
+        return (0, -1, 0)
+    }
+    if a0 < 0 || a0 >= len(ds.blob_is_rw) || a0 >= len(ds.blob_align) {
+        return (0, -1, 0)
+    }
+    let m1 = f.insts[st + k + 1]
+    let op1 = m1.op.as(Int)
+    if (m1.src0.as(Int)) != raw_rd {
+        return (0, -1, 0)
+    }
+    let raw_rt = m1.dst.as(Int)
+    if raw_rt < 0 || raw_rt >= 31 {
+        return (0, -1, 0)
+    }
+    var nbytes = 0
+    var disp = 0
+    var is_vol = false
+    var is_sext = false
+    if op1 == target.M_LOAD {
+        let ma0 = m1.aux0.as(Int)
+        nbytes = mir.mir_mem_bytes(ma0)
+        disp = m1.aux1.as(Int)
+        is_vol = mir.mir_mem_is_volatile(ma0)
+        is_sext = mir.mir_mem_is_sext(ma0)
+    } else if op1 == target.M_ATOMIC_LOAD {
+        let ma1 = m1.aux1.as(Int)
+        if (ma1 & 15) != ir.ORD_RELAXED {
+            return (0, -1, 0)
+        }
+        nbytes = m1.aux0.as(Int)
+        disp = ma1 >> 4
+    } else {
+        return (0, -1, 0)
+    }
+    let is_rw = ds.blob_is_rw[a0]
+    let sec_i = ds.blob_sec_idx[a0].as(Int)
+    let sym_flags = if is_rw {
+        mir.em_data_sym_flag(ds.rwdata_sym_flags, sec_i)
+    } else {
+        mir.em_data_sym_flag(ds.rodata_sym_flags, sec_i)
+    }
+    let blob_off = if is_rw {
+        if sec_i >= 0 && sec_i < len(ds.rwdata_offsets) { ds.rwdata_offsets[sec_i].as(Int) } else { 1 }
+    } else {
+        if sec_i >= 0 && sec_i < len(ds.rodata_offsets) { ds.rodata_offsets[sec_i].as(Int) } else { 1 }
+    }
+    let rd_dead = if raw_rd == 16 || raw_rd == 17 {
+        codegen.a64_scratch_dead_after(f, st, ic, k + 1, raw_rd)
+    } else {
+        a64_phys_gpr_dead_from(f, phys_live_in, st, ic, k + 2, raw_rd)
+    }
+    if !a64_sym_load_fusion_ok(
+        p.is_darwin(),
+        ds.blob_is_tls[a0],
+        sym_flags,
+        ds.blob_align[a0].as(Int),
+        blob_off,
+        nbytes,
+        disp,
+        is_vol,
+        is_sext,
+        raw_rd == raw_rt,
+        rd_dead
+    ) {
+        return (0, -1, 0)
+    }
+    let rkind = if is_rw { mir.RELOC_RWDATA_PC } else { mir.RELOC_DATA_PC }
+    let rd5 = clamp_reg5(raw_rd)
+    let rt5 = clamp_reg5(raw_rt)
+    data_relocs.push(mir.CodeReloc {
+            byte_off = ir.RelocOff.from_int(code.len()),
+            sym_idx = ir.SymId.from_int(sec_i),
+            kind = rkind.as(Int32),
+    })
+    emit_u32(code, aarch64.enc_adrp(rd5, 0))
+    emit_a64_mem_load(code, rt5, rd5, nbytes, 0, false, false)
+    (2, raw_rt, (1 << raw_rd) | (1 << raw_rt))
+}
+
+// Pure formal helper (pinned & Lean 4 verified): safety gate for folding dead-reg zero-store
+// `M_MOV_IMM z_reg, #0; M_STORE|M_ATOMIC_STORE(ORD_RELAXED) [base + disp], z_reg` -> `STR WZR/XZR, [base, #disp]`.
+pub pure fn a64_dead_zero_store_fold_ok(
+    z_reg Int,
+    base_reg Int,
+    imm_val Int,
+    nbytes Int,
+    z_dead_after Bool,
+    is_vol Bool
+) Bool {
+    z_reg >= 0 && z_reg < 31 && base_reg >= 0 && base_reg < 31 && base_reg != z_reg
+        && imm_val == 0 && !is_vol && z_dead_after
+        && nbytes.match(1 | 2 | 4 | 8)
+}
+
+// Fuse `M_MOV_IMM z_reg, #0` (ANY dead GPR, scratch or allocatable!) + `M_STORE`/`M_ATOMIC_STORE(ORD_RELAXED)`
+// into a single `STRB`/`STRH`/`STR WZR`/`STR XZR` instruction.
+pure fn try_emit_a64_dead_zero_store_peephole(
+    inout code Bytes,
+    f mir.MirFunc,
+    phys_live_in List[Int],
+    st Int,
+    ic Int,
+    eff_ic Int,
+    k Int
+) (Int, Int) {
+    if k + 1 >= eff_ic {
+        return (0, 0)
+    }
+    let m0 = f.insts[st + k]
+    let z_reg = m0.dst.as(Int)
+    if z_reg < 0 || z_reg >= 31 || f.imms[m0.aux0.as(Int)] != 0 {
+        return (0, 0)
+    }
+    let m1 = f.insts[st + k + 1]
+    let op1 = m1.op.as(Int)
+    if (m1.src1.as(Int)) != z_reg {
+        return (0, 0)
+    }
+    let base_r = m1.src0.as(Int)
+    var bw = 0
+    var disp = 0
+    var is_vol = false
+    if op1 == target.M_STORE {
+        let ma0 = m1.aux0.as(Int)
+        bw = mir.mir_mem_bytes(ma0)
+        disp = m1.aux1.as(Int)
+        is_vol = mir.mir_mem_is_volatile(ma0)
+    } else if op1 == target.M_ATOMIC_STORE {
+        let ma1 = m1.aux1.as(Int)
+        if (ma1 & 15) != ir.ORD_RELAXED {
+            return (0, 0)
+        }
+        bw = m1.aux0.as(Int)
+        disp = ma1 >> 4
+    } else {
+        return (0, 0)
+    }
+    let is_scratch = z_reg == 16 || z_reg == 17
+    let z_dead = if is_scratch {
+        codegen.a64_scratch_dead_after(f, st, ic, k + 1, z_reg)
+    } else {
+        a64_phys_gpr_dead_from(f, phys_live_in, st, ic, k + 2, z_reg)
+    }
+    if !a64_dead_zero_store_fold_ok(z_reg, base_r, 0, bw, z_dead, is_vol) {
+        return (0, 0)
+    }
+    if !a64_mem_off_fits(disp, bw) {
+        return (0, 0)
+    }
+    emit_a64_mem_store(code, 31, clamp_reg5(base_r), bw, disp, false)
+    (2, if is_scratch { 1 << z_reg } else { 0 })
+}
+
+// Pure formal helper (pinned & Lean 4 verified): fold rematerialized scratch base+imm into following load/store
+// (`M_ADD_IMM|M_SUB_IMM s, rn, #delta, 64; M_LOAD|M_STORE [s + disp]` -> `LDR|STR [rn, #delta + disp]`).
+pub pure fn a64_remat_add_mem_fold_ok(
+    s_reg Int,
+    rn_reg Int,
+    val_reg Int,
+    is_store Bool,
+    is_64_add Bool,
+    s_dead_after Bool,
+    is_vol Bool,
+    nbytes Int,
+    combined_disp Int
+) Bool {
+    (s_reg == 16 || s_reg == 17) && rn_reg >= 0 && rn_reg < 31 && rn_reg != s_reg
+        && is_64_add && s_dead_after && !is_vol
+        && (!is_store || val_reg != s_reg)
+        && nbytes.match(1 | 2 | 4 | 8 | 16)
+        && a64_mem_off_fits(combined_disp, nbytes)
+}
+
+// Fold dead-scratch `M_ADD_IMM`/`M_SUB_IMM` (emitted by Pillar 2 rematerialization!) directly into
+// an immediately following `M_LOAD`/`M_STORE`/`M_ATOMIC_LOAD(RELAXED)`/`M_ATOMIC_STORE(RELAXED)`.
+// Returns `(consumed, elided_scratch_mask, allow_mask, live_in_mask)`.
+pure fn try_emit_a64_remat_add_mem_peephole(
+    inout code Bytes,
+    f mir.MirFunc,
+    st Int,
+    ic Int,
+    eff_ic Int,
+    k Int,
+    raw_rd Int,
+    raw_rn Int,
+    delta Int,
+    is_64_add Bool,
+    zero_gpr_mask Int
+) (Int, Int, Int, Int) {
+    if !is_64_add || k + 1 >= eff_ic || (raw_rd != 16 && raw_rd != 17) || raw_rn < 0 || raw_rn >= 31 {
+        return (0, 0, 0, 0)
+    }
+    let m1 = f.insts[st + k + 1]
+    let op1 = m1.op.as(Int)
+    if (m1.src0.as(Int)) != raw_rd {
+        return (0, 0, 0, 0)
+    }
+    let s_dead = codegen.a64_scratch_dead_after(f, st, ic, k + 1, raw_rd)
+    if !s_dead {
+        return (0, 0, 0, 0)
+    }
+    if op1 == target.M_LOAD || op1 == target.M_ATOMIC_LOAD {
+        let is_at = op1 == target.M_ATOMIC_LOAD
+        if is_at && ((m1.aux1.as(Int)) & 15) != ir.ORD_RELAXED {
+            return (0, 0, 0, 0)
+        }
+        let bw = if is_at { m1.aux0.as(Int) } else { mir.mir_mem_bytes(m1.aux0.as(Int)) }
+        let disp = if is_at { (m1.aux1.as(Int)) >> 4 } else { m1.aux1.as(Int) }
+        let is_vol = !is_at && mir.mir_mem_is_volatile(m1.aux0.as(Int))
+        let is_sext = !is_at && mir.mir_mem_is_sext(m1.aux0.as(Int))
+        let comb = delta + disp
+        let raw_dst = m1.dst.as(Int)
+        let dst_fp = raw_dst >= target.FPR_REG_BASE
+        if is_at && dst_fp {
+            return (0, 0, 0, 0)
+        }
+        if !a64_remat_add_mem_fold_ok(raw_rd, raw_rn, -1, false, true, true, is_vol, bw, comb) {
+            return (0, 0, 0, 0)
+        }
+        let d5 = clamp_reg5(if dst_fp { raw_dst - target.FPR_REG_BASE } else { raw_dst })
+        emit_a64_mem_load(code, d5, clamp_reg5(raw_rn), bw, comb, dst_fp, is_sext)
+        let allow_m = if !dst_fp && raw_dst >= 0 && raw_dst < 31 { 1 << raw_dst } else { 0 }
+        return (2, 1 << raw_rd, allow_m, 1 << raw_rn)
+    }
+    if op1 == target.M_STORE || op1 == target.M_ATOMIC_STORE {
+        let is_at = op1 == target.M_ATOMIC_STORE
+        if is_at && ((m1.aux1.as(Int)) & 15) != ir.ORD_RELAXED {
+            return (0, 0, 0, 0)
+        }
+        let bw = if is_at { m1.aux0.as(Int) } else { mir.mir_mem_bytes(m1.aux0.as(Int)) }
+        let disp = if is_at { (m1.aux1.as(Int)) >> 4 } else { m1.aux1.as(Int) }
+        let is_vol = !is_at && mir.mir_mem_is_volatile(m1.aux0.as(Int))
+        let comb = delta + disp
+        let raw_val = m1.src1.as(Int)
+        let is_z_flag = !is_at && mir.mir_mem_is_zero(m1.aux0.as(Int))
+        let val_fp = !is_z_flag && raw_val >= target.FPR_REG_BASE
+        if is_at && val_fp {
+            return (0, 0, 0, 0)
+        }
+        if !a64_remat_add_mem_fold_ok(raw_rd, raw_rn, raw_val, true, true, true, is_vol, bw, comb) {
+            return (0, 0, 0, 0)
+        }
+        let is_zero = is_z_flag
+            || (!val_fp && raw_val >= 0 && raw_val < 31 && ((zero_gpr_mask >> raw_val) & 1) != 0)
+        let v5 = if is_zero {
+            31
+        } else {
+            clamp_reg5(if val_fp { raw_val - target.FPR_REG_BASE } else { raw_val })
+        }
+        emit_a64_mem_store(code, v5, clamp_reg5(raw_rn), bw, comb, val_fp)
+        let in_m = (1 << raw_rn) | (if !is_zero && !val_fp && raw_val >= 0 && raw_val < 31 { 1 << raw_val } else { 0 })
+        return (2, 1 << raw_rd, 0, in_m)
+    }
+    (0, 0, 0, 0)
+}
+
+pure fn a64_step_remat_add_mem(
+    inout code Bytes,
+    f mir.MirFunc,
+    p target.TargetPack,
+    b Int,
+    st Int,
+    ic Int,
+    eff_ic Int,
+    k Int,
+    inst_code_start Int,
+    raw_rd Int,
+    raw_rn Int,
+    delta Int,
+    inout nzcv_cset_reg Int,
+    inout nzcv_cmp0_reg Int,
+    inout elided_scratch Int,
+    inout sym_cache A64SymCache,
+    inout spill_cache A64SpillCache,
+    inout live_scratch Int,
+    inout zero_gpr_mask Int
+) Result[Int, Text] {
+    let (rc, rem, rallow, rin) = try_emit_a64_remat_add_mem_peephole(
+        code, f, st, ic, eff_ic, k, raw_rd, raw_rn, delta, true, zero_gpr_mask
+    )
+    if rc == 0 {
+        return Ok(0)
+    }
+    discard codegen.verify_emitted_slice_clobbers(
+        code, inst_code_start, code.len(), rallow, rin, true, f"a64 @{f.name} bb{b} remat-add"
+    )?
+    discard codegen.check_elided_scratch_range(
+        f, st + k + 1, rc - 1, p, true, elided_scratch, f"a64 @{f.name} bb{b} remat-add"
+    )?
+    if raw_rd == nzcv_cset_reg { nzcv_cset_reg = -1 }
+    if raw_rd == nzcv_cmp0_reg { nzcv_cmp0_reg = -1 }
+    elided_scratch = elided_scratch | rem
+    sym_cache.invalidate(rem | rallow)
+    spill_cache.invalidate_regs(rem | rallow)
+    live_scratch = codegen.advance_live_scratch_range(f, st + k, rc, p, true, live_scratch) & (~rem)
+    zero_gpr_mask = codegen.a64_step_zero_gpr_mask(code, inst_code_start, code.len(), zero_gpr_mask) & (~rem)
+    Ok(rc)
+}
+
+pure fn a64_step_sym_load(
+    inout code Bytes,
+    inout data_relocs List[mir.CodeReloc],
+    f mir.MirFunc,
+    phys_live_in List[Int],
+    p target.TargetPack,
+    ds mir.DataSections,
+    b Int,
+    st Int,
+    ic Int,
+    eff_ic Int,
+    k Int,
+    inst_code_start Int,
+    raw_rd Int,
+    a0 Int,
+    inout nzcv_cset_reg Int,
+    inout nzcv_cmp0_reg Int,
+    inout sym_cache A64SymCache,
+    inout spill_cache A64SpillCache,
+    inout last_sym_code_pos Int,
+    inout live_scratch Int,
+    inout zero_gpr_mask Int
+) Result[Int, Text] {
+    let (slc, sl_rt, sl_allow) = try_emit_a64_sym_load_peephole(
+        code, data_relocs, f, phys_live_in, p, ds, st, ic, eff_ic, k, raw_rd, a0
+    )
+    if slc == 0 {
+        return Ok(0)
+    }
+    discard codegen.verify_emitted_slice_clobbers(
+        code, inst_code_start, code.len(), sl_allow, 0, true, f"a64 @{f.name} bb{b} sym-ldr"
+    )?
+    if raw_rd == nzcv_cset_reg || sl_rt == nzcv_cset_reg { nzcv_cset_reg = -1 }
+    if raw_rd == nzcv_cmp0_reg || sl_rt == nzcv_cmp0_reg { nzcv_cmp0_reg = -1 }
+    sym_cache.invalidate(sl_allow)
+    spill_cache.invalidate_regs(sl_allow)
+    last_sym_code_pos = code.len()
+    live_scratch = codegen.advance_live_scratch_range(f, st + k, slc, p, true, live_scratch)
+    zero_gpr_mask = codegen.a64_step_zero_gpr_mask(code, inst_code_start, code.len(), zero_gpr_mask)
+    Ok(slc)
+}
+
+pure fn finalize_a64_func_pass(
+    f mir.MirFunc,
+    f_off Int,
+    nb_f Int,
+    has_ovf_trap Bool,
+    has_div0_trap Bool,
+    shared_epilog_off Int,
+    saved_inter_len Int,
+    saved_relocs_len Int,
+    saved_local_relocs_len Int,
+    saved_data_relocs_len Int,
+    prologue_len Int,
+    leaf Bool,
+    intra_fixups List[PatchSite],
+    fn_call_sites List[mir.CallSiteInfo],
+    fn_invoke_lpad_bbs List[Int32],
+    fn_epilog_offsets List[Int32],
+    inout code Bytes,
+    inout blk_offsets List[Int32],
+    inout inter_fixups List[PatchSite],
+    inout relocs List[mir.CodeReloc],
+    inout local_relocs List[mir.CodeReloc],
+    inout data_relocs List[mir.CodeReloc],
+    inout call_sites List[mir.CallSiteInfo],
+    inout fn_unwind List[mir.FuncUnwindInfo],
+    inout long_cond_br Bool,
+    inout long_tbz_all Bool,
+    inout long_tbz_bb List[Bool],
+    inout tbz_retries Int,
+    inout last_ret_bb Int
+) Result[Bool, Text] {
+    // Emit shared cold out-of-line trap pads at end of function (0 fetch bubbles on hot paths!)
+    let ovf_off = code.len()
+    if has_ovf_trap {
+        emit_u32(code, aarch64.enc_brk(1))
+    }
+    blk_offsets.push(ovf_off.as!(Int32))
+    let div0_off = code.len()
+    if has_div0_trap {
+        emit_u32(code, aarch64.enc_brk(2))
+    }
+    blk_offsets.push(div0_off.as!(Int32))
+    blk_offsets.push((if shared_epilog_off >= 0 { shared_epilog_off } else { code.len() }).as!(Int32))
+
+    // Post-Emit Intra-Function Branch Patcher + Split ±32 KiB TBZ / ±1 MiB Long-Branch Relaxation!
+    let retry_kind = patch_a64_intra_fixups(
+        code, f.name, intra_fixups, blk_offsets, nb_f, long_cond_br, long_tbz_all, long_tbz_bb
+    )?
+    if retry_kind > 0 {
+        code = truncate_a64_code(code, f_off)
+        while len(inter_fixups) > saved_inter_len { discard inter_fixups.pop() }
+        while len(relocs) > saved_relocs_len { discard relocs.pop() }
+        while len(local_relocs) > saved_local_relocs_len { discard local_relocs.pop() }
+        while len(data_relocs) > saved_data_relocs_len { discard data_relocs.pop() }
+        if retry_kind == 1 {
+            tbz_retries += 1
+            if tbz_retries >= 2 {
+                long_tbz_all = true
+            }
+        } else if retry_kind == 3 {
+            last_ret_bb = -1
+        } else {
+            long_cond_br = true
+        }
+        return Ok(false)
+    }
+    record_a64_func_eh_and_unwind(
+        f, blk_offsets, fn_call_sites, fn_invoke_lpad_bbs, fn_epilog_offsets,
+        prologue_len, leaf, call_sites, fn_unwind
+    )
+    Ok(true)
+}
