@@ -174,7 +174,7 @@ STANDALONE_LEAN_MODULES = [
             "ir1a_step2_cold_split_live_range_beneficial_sound",
             "ir1a_step2_cold_csr_demote_beneficial_sound",
             "ir1a_step2_cold_split_120bit_mask_sound",
-            "ir1a_step2_x64_tls_gottpoff_pic_safe",
+            "ir1a_step2_x64_tls_gd_dlopen_safe",
             "k2_k3_ra_copy_reuse_src_safe_sound",
             "k3_sroa_subrange_and_slice_sound",
             "k3_sdse_chunk_galois_sound",

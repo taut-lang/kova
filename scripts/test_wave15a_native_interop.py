@@ -358,6 +358,185 @@ int main(void) {
     print("  [K3+K4] Apple ld64 -dead_strip + SUBSECTIONS_VIA_SYMBOLS + __DATA_CONST,__const PASS")
 
 
+def test_linux_x64_dlopen_tlsgd(kova: str, tmp: str, tgt: str):
+    if platform.system() != "Linux" or tgt != "x86_64-linux":
+        print("  [TLSGD-dlopen] Skipped Linux x86_64 dlopen() .so TLSGD check on non-Linux-x86_64 host")
+        return
+
+    # 8,192-byte .tdata TLS buffer (>5x glibc's ~1,664B static TLS surplus!) + live GPR/XMM across TLSGD calls.
+    big_tls_payload = (
+        r"\x11\x00\x00\x00\x00\x00\x00\x00"
+        + ("A" * (8192 - 16))
+        + r"\x22\x00\x00\x00\x00\x00\x00\x00"
+    )
+    kir = f"""module "linux_x64_dlopen_tlsgd"
+tls @big_tls_buf = "{big_tls_payload}", align 16
+tls @tls_counter = "\\x2a\\x00\\x00\\x00\\x00\\x00\\x00\\x00", align 8
+
+fn @kova_tls_work(i64, i64, i64, f64, f64) -> (i64) cc(c) {{
+entry(i64 %tid, i64 %a, i64 %b, f64 %f0, f64 %f1):
+    %g0 = add.wrap.i64 %a, %b
+    %g1 = xor.i64 %tid, %a
+    %fs0 = fadd.f64 %f0, %f1
+    %pbuf = sym_addr.ptr<as0> @big_tls_buf
+    %head = load.i64 %pbuf, align 8
+    %off_end = const.i64 8184
+    %pend = ptr_add.ptr<as0> %pbuf, %off_end
+    %tail = load.i64 %pend, align 8
+    %nhead = add.wrap.i64 %head, %tid
+    %ntail = add.wrap.i64 %tail, %g0
+    store %pbuf, %nhead, align 8
+    store %pend, %ntail, align 8
+    %pcnt = sym_addr.ptr<as0> @tls_counter
+    %cnt = load.i64 %pcnt, align 8
+    %ncnt = add.wrap.i64 %cnt, %tid
+    store %pcnt, %ncnt, align 8
+    %fs1 = fadd.f64 %fs0, %f1
+    %fi = fptosi.i64 %fs1
+    %s0 = add.wrap.i64 %nhead, %ntail
+    %s1 = add.wrap.i64 %s0, %ncnt
+    %s2 = add.wrap.i64 %s1, %g1
+    %out = add.wrap.i64 %s2, %fi
+    ret %out
+}}
+"""
+    c_host = r"""#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+typedef int64_t (*tls_work_fn)(int64_t tid, int64_t a, int64_t b, double f0, double f1);
+
+typedef struct {
+    tls_work_fn fn;
+    int64_t tid;
+    int64_t a;
+    int64_t b;
+    double f0;
+    double f1;
+    int ok;
+} WorkerArg;
+
+static int64_t expected_step(int64_t step, int64_t tid, int64_t a, int64_t b, double f0, double f1) {
+    int64_t g0 = a + b;
+    int64_t g1 = tid ^ a;
+    int64_t head = 0x11 + step * tid;
+    int64_t tail = 0x22 + step * g0;
+    int64_t cnt = 0x2a + step * tid;
+    int64_t fi = (int64_t)((f0 + f1) + f1);
+    return head + tail + cnt + g1 + fi;
+}
+
+static void* worker(void* raw) {
+    WorkerArg* w = (WorkerArg*)raw;
+    w->ok = 0;
+    for (int64_t step = 1; step <= 4; step++) {
+        int64_t got = w->fn(w->tid, w->a, w->b, w->f0, w->f1);
+        int64_t exp = expected_step(step, w->tid, w->a, w->b, w->f0, w->f1);
+        if (got != exp) {
+            fprintf(stderr, "TLSGD tid=%lld step=%lld mismatch: got=%lld exp=%lld\n",
+                    (long long)w->tid, (long long)step, (long long)got, (long long)exp);
+            return NULL;
+        }
+        usleep(2000);
+    }
+    w->ok = 1;
+    return NULL;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) return 2;
+    void* handle = dlopen(argv[1], RTLD_NOW);
+    if (!handle) {
+        fprintf(stderr, "dlopen(%s) failed: %s\n", argv[1], dlerror());
+        return 3;
+    }
+    tls_work_fn fn = (tls_work_fn)dlsym(handle, "kova_tls_work");
+    if (!fn) {
+        fprintf(stderr, "dlsym(kova_tls_work) failed: %s\n", dlerror());
+        dlclose(handle);
+        return 4;
+    }
+    pthread_t t1, t2;
+    WorkerArg a1 = { fn, 100, 7, 13, 1.5, 2.25, 0 };
+    WorkerArg a2 = { fn, 700, 19, 31, 5.5, 3.25, 0 };
+    if (pthread_create(&t1, NULL, worker, &a1) != 0) return 5;
+    if (pthread_create(&t2, NULL, worker, &a2) != 0) return 6;
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    if (!a1.ok || !a2.ok) {
+        dlclose(handle);
+        return 7;
+    }
+    if (dlclose(handle) != 0) {
+        fprintf(stderr, "dlclose failed: %s\n", dlerror());
+        return 8;
+    }
+    printf("TLSGD DLOPEN 8KB 2-THREAD PASS!\n");
+    return 0;
+}
+"""
+    c_exe = r"""#include <stdint.h>
+#include <stdio.h>
+extern int64_t kova_tls_work(int64_t tid, int64_t a, int64_t b, double f0, double f1);
+int main(void) {
+    int64_t got = kova_tls_work(5, 11, 22, 3.0, 4.0);
+    int64_t exp = (0x11 + 5) + (0x22 + 33) + (0x2a + 5) + (5 ^ 11) + (int64_t)(3.0 + 4.0 + 4.0);
+    if (got != exp) {
+        fprintf(stderr, "TLSGD-LE exe mismatch: got=%lld exp=%lld\n", (long long)got, (long long)exp);
+        return 1;
+    }
+    printf("TLSGD-LE EXE RELAX PASS (%lld)\n", (long long)got);
+    return 0;
+}
+"""
+    kir_path = os.path.join(tmp, "tlsgd_8kb.kir")
+    c_host_path = os.path.join(tmp, "tlsgd_host.c")
+    c_exe_path = os.path.join(tmp, "tlsgd_exe.c")
+    with open(kir_path, "w", encoding="utf-8") as f:
+        f.write(kir)
+    with open(c_host_path, "w", encoding="utf-8") as f:
+        f.write(c_host)
+    with open(c_exe_path, "w", encoding="utf-8") as f:
+        f.write(c_exe)
+
+    cc = shutil.which("clang") or shutil.which("cc")
+    host_bin = os.path.join(tmp, "tlsgd_host")
+    run_cmd([cc, "-O2", c_host_path, "-ldl", "-lpthread", "-o", host_bin])
+
+    for opt_flag in ("-O0", "-O2"):
+        tag = opt_flag[1:]
+        obj_path = os.path.join(tmp, f"tlsgd_8kb_{tag}.o")
+        so_path = os.path.join(tmp, f"libkova_tlsgd_8kb_{tag}.so")
+        exe_path = os.path.join(tmp, f"tlsgd_le_exe_{tag}")
+        run_cmd([kova, "compile", kir_path, tgt, obj_path, opt_flag])
+
+        readelf = shutil.which("readelf")
+        if readelf:
+            rel_out = run_cmd([readelf, "-rW", obj_path]).stdout
+            assert "R_X86_64_TLSGD" in rel_out, f"Missing R_X86_64_TLSGD in {obj_path}:\n{rel_out}"
+            assert "__tls_get_addr" in rel_out, f"Missing __tls_get_addr PLT32 in {obj_path}:\n{rel_out}"
+            assert "R_X86_64_GOTTPOFF" not in rel_out, f"Forbidden R_X86_64_GOTTPOFF in {obj_path}:\n{rel_out}"
+            assert "R_X86_64_TPOFF32" not in rel_out, f"Forbidden R_X86_64_TPOFF32 in {obj_path}:\n{rel_out}"
+
+        run_cmd([cc, "-shared", obj_path, "-o", so_path])
+        if readelf:
+            dyn_out = run_cmd([readelf, "-d", so_path]).stdout
+            assert "STATIC_TLS" not in dyn_out, f"Shared library {so_path} MUST NOT set STATIC_TLS:\n{dyn_out}"
+
+        out = run_cmd([host_bin, so_path]).stdout.strip()
+        assert "TLSGD DLOPEN 8KB 2-THREAD PASS" in out, out
+
+        # Verify linker GD->LE relaxation into a regular executable also works cleanly!
+        run_cmd([cc, "-O2", c_exe_path, obj_path, "-o", exe_path])
+        exe_out = run_cmd([exe_path]).stdout.strip()
+        assert "TLSGD-LE EXE RELAX PASS" in exe_out, exe_out
+
+    print("  [TLSGD-dlopen] Linux x86_64 8KB .tdata .so (0 STATIC_TLS) dlopen() + 2 pthreads + GD->LE exe (-O0/-O2) PASS")
+
+
 def test_k9_libkova_rc3_error(libkova_path: str):
     lib = ctypes.CDLL(libkova_path)
     lib.kova_compile_kbc_mem.argtypes = [
@@ -408,6 +587,7 @@ def main():
         if args.kova:
             test_k11_clang_preserve_interop(args.kova, tmp, tgt)
             test_k5_k3_k4_macos(args.kova, tmp, tgt)
+            test_linux_x64_dlopen_tlsgd(args.kova, tmp, tgt)
         if args.libkova:
             test_k9_libkova_rc3_error(args.libkova)
     print("WAVE 15A NATIVE INTEROP SUITE PASS!")
