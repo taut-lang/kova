@@ -1,0 +1,548 @@
+// regalloc_cvp_layout_licm_test.taut — FTDD Formal & Differential Regression Suite:
+//   1. Pillar 1: Hot/Cold trace placement (`cold_layout_*`), fallthrough branch elision/inversion,
+//      and cold-block LICM isolation (`licm_cold_block_skip`) + inner-loop latch preservation
+//   2. Pillar 2: Trivial `M_ADD_IMM`/`M_SUB_IMM` rematerialization (`ra_pack_add_remat_bw`,
+//      `ra_add_imm_remat_safe`) + copy-aware spill-slot coalescing (`ra_spill_slot_coalesce_safe`)
+//      with 0-byte Track-C `M_NOP(slot, 1)` witness + chained affine & interference negative controls
+//   3. Pillar 3: Dominator-tree switch-case, narrowed (`zext`/`sext`/`trunc(and)`), and
+//      shifted-scrutinee (`sub`/`add`/`xor`) CVP + multi-case shared-target negative control
+//   4. Pillar 4: Read-only loop load LICM across `readonly` externs + fault-safety negative control,
+//      plus AArch64 `ADRP+LDR [x, #lo12]`, `STR WZR/XZR`, relaxed atomic disp & remat-add-mem folding
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.emit.a64
+
+pure fn rcl_compile_o3(
+    m0 ir.KirModule,
+    p target.TargetPack,
+    allow_inline Bool
+) (ir.KirModule, mir.MirModule, mir.EmittedModule) {
+    var base = opt.OptTuning.new(false, true)
+    base.verify_each = true
+    if !allow_inline {
+        base.inline_budget = 0
+        base.inline_hot_budget = 0
+    }
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    let (m, _) = match opt.run_opt_pipeline_tuned(m0, eff_t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"rcl -O3 opt failed: {e}") }
+    }
+    let eff_p = match codegen.effective_pack_for_mod(m, p) {
+        Ok(v) => v
+        Err(e) => { panic(f"rcl effective_pack failed: {e}") }
+    }
+    let lm = match codegen.legalize_module(m, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"rcl legalize_module failed: {e}") }
+    }
+    let sel_mod = match codegen.select_module(lm, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"rcl select_module failed: {e}") }
+    }
+    let alloc_mod = match codegen.allocate_module(sel_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"rcl allocate_module failed: {e}") }
+    }
+    let em = match pipeline.emit_mir_module_for_pack(alloc_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"rcl emit failed: {e}") }
+    }
+    (m, alloc_mod, em)
+}
+
+pure fn rcl_fn_words(em mir.EmittedModule, fn_name Text) List[Int] {
+    var idx = -1
+    var i = 0
+    while i < len(em.fn_names) {
+        if em.fn_names[i] == fn_name {
+            idx = i
+            break
+        }
+        i += 1
+    }
+    assert idx >= 0
+    let st = em.fn_offsets[idx].as(Int)
+    let en = if idx + 1 < len(em.fn_offsets) { em.fn_offsets[idx + 1].as(Int) } else { em.code.len() }
+    var out List[Int] = []
+    var off = st
+    while off + 4 <= en {
+        out.push(em.code.read_u32_le(off).as(Int))
+        off += 4
+    }
+    out
+}
+
+fn rcl_jit_assert_eq(m_opt ir.KirModule, fn_name Text, args List[Int], expected Int) {
+    match pipeline.jit_exec_aarch64(m_opt, fn_name, args) {
+        Ok(v) => {
+            assert len(v) == 1
+            assert v[0] == expected
+        }
+        Err(e) => {
+            if e != "jit_exec_aarch64 requires an aarch64 host CPU" {
+                panic(e)
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 1. Pillar 1: Hot/Cold Layout, Fallthrough Elision & Cold-Block LICM Isolation
+// =============================================================================
+@test
+fn test_cold_layout_and_licm_isolation_predicates_and_neg_controls() {
+    // Call-vs-clean-exit MUST reject any block that dominates a loop or loop latch
+    assert codegen.cold_layout_call_vs_clean_exit(true, false, false, true)
+    assert !codegen.cold_layout_call_vs_clean_exit(true, true, false, true)
+    assert !codegen.cold_layout_call_vs_clean_exit(true, false, true, true)
+    assert !codegen.cold_layout_call_vs_clean_exit(false, false, false, true)
+
+    // Multi-pred cold-call join sinking MUST reject in-loop or loop/latch-dominating blocks
+    assert codegen.cold_layout_multipred_call_sink_ok(false, false, false, 2, true)
+    assert codegen.cold_layout_multipred_call_sink_ok(false, false, false, 4, true)
+    assert !codegen.cold_layout_multipred_call_sink_ok(true, false, false, 2, true)
+    assert !codegen.cold_layout_multipred_call_sink_ok(false, true, false, 2, true)
+    assert !codegen.cold_layout_multipred_call_sink_ok(false, false, true, 2, true)
+    assert !codegen.cold_layout_multipred_call_sink_ok(false, false, false, 1, true)
+    assert !codegen.cold_layout_multipred_call_sink_ok(false, false, false, 5, true)
+    assert !codegen.cold_layout_multipred_call_sink_ok(false, false, false, 2, false)
+
+    // Empty JMP trampoline collapse MUST preserve entry block 0, landing pads, and reject self-loops
+    assert codegen.cold_layout_empty_jmp_collapsible(2, false, 1, target.M_JMP, 3, 5)
+    assert !codegen.cold_layout_empty_jmp_collapsible(0, false, 1, target.M_JMP, 1, 5)
+    assert !codegen.cold_layout_empty_jmp_collapsible(2, true, 1, target.M_JMP, 3, 5)
+    assert !codegen.cold_layout_empty_jmp_collapsible(2, false, 2, target.M_JMP, 3, 5)
+    assert !codegen.cold_layout_empty_jmp_collapsible(2, false, 1, target.M_JMP, 2, 5)
+    assert !codegen.cold_layout_empty_jmp_collapsible(2, false, 1, target.M_RET, 3, 5)
+
+    // Cold-block LICM isolation: only non-cold instructions with hot uses may hoist
+    assert !opt.licm_cold_block_skip(false, true)
+    assert opt.licm_cold_block_skip(true, true)
+    assert opt.licm_cold_block_skip(false, false)
+    assert opt.licm_cold_block_skip(true, false)
+}
+
+@test
+fn test_cold_layout_sinks_loop_slow_call_without_sinking_latch_and_no_next_jmp() {
+    let src = """
+module "cold_loop_layout"
+fn @slow_safepoint(i64) -> () cc(c) {
+entry(i64 %x):
+    ret
+}
+fn @hot_loop_with_cold_poll(i64, i64) -> (i64) cc(c) {
+entry(i64 %n, i64 %flag):
+    %z = const.i64 0
+    jmp hdr(%z, %z)
+hdr(i64 %i, i64 %acc):
+    %done = icmp.sge.i1 %i, %n
+    br %done, exit(%acc), poll()
+poll():
+    %nz = icmp.ne.i1 %flag, %z
+    br.cold %nz, slow(), body()
+slow():
+    call @slow_safepoint(%i)
+    jmp body()
+body():
+    %one = const.i64 1
+    %acc2 = add.wrap.i64 %acc, %i
+    %i2 = add.wrap.i64 %i, %one
+    jmp hdr(%i2, %acc2)
+exit(i64 %res):
+    ret %res
+}
+"""
+    let m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (m_opt, _, em) = rcl_compile_o3(m0, aarch64.build_aarch64_pack(), false)
+    let words = rcl_fn_words(em, "hot_loop_with_cold_poll")
+    // Verify ZERO empty jump-to-next-instruction `B +4` (`0x14000001`) anywhere in the function
+    var i = 0
+    while i < len(words) {
+        assert words[i] != 0x14000001
+        i += 1
+    }
+    // Verify differential parity (Oracle == Native AArch64 JIT) on both hot (`flag=0`) and cold (`flag=1`) paths
+    match ir.eval_func(m_opt, "hot_loop_with_cold_poll", [10, 0], 10000) {
+        Returned(vs) => {
+            assert vs[0].bits == 45
+            rcl_jit_assert_eq(m_opt, "hot_loop_with_cold_poll", [10, 0], 45)
+        }
+        Trapped(msg) => { panic(msg) }
+    }
+    match ir.eval_func(m_opt, "hot_loop_with_cold_poll", [10, 1], 10000) {
+        Returned(vs) => {
+            assert vs[0].bits == 45
+            rcl_jit_assert_eq(m_opt, "hot_loop_with_cold_poll", [10, 1], 45)
+        }
+        Trapped(msg) => { panic(msg) }
+    }
+}
+
+// =============================================================================
+// 2. Pillar 2: RA Trivial Rematerialization & Copy-Aware Spill-Slot Coalescing
+// =============================================================================
+@test
+fn test_ra_remat_pack_bijection_and_soundness_neg_controls() {
+    // Exhaustive roundtrip & disjointness check over all 32 GPRs x {ADD, SUB} x {32, 64}
+    var r = 0
+    while r < 32 {
+        var si = 0
+        while si < 2 {
+            let is_sub = si == 1
+            var bi = 0
+            while bi < 2 {
+                let is32 = bi == 1
+                let packed = codegen.ra_pack_add_remat_bw(r, is_sub, is32)
+                assert codegen.ra_is_add_remat_bw(packed)
+                assert packed <= -100
+                assert packed != -2 && packed != -10 && packed != -11 && packed != -12
+                let (ur, usub, ubw) = codegen.ra_unpack_add_remat(packed)
+                assert ur == r
+                assert usub == is_sub
+                assert ubw == (if is32 { 32 } else { 64 })
+                bi += 1
+            }
+            si += 1
+        }
+        r += 1
+    }
+
+    // Negative controls on `ra_add_imm_remat_safe`: toggling ANY single conjunct MUST fail closed!
+    assert codegen.ra_add_imm_remat_safe(true, true, true, true, true, true, true, true, true, true)
+    assert !codegen.ra_add_imm_remat_safe(false, true, true, true, true, true, true, true, true, true)
+    assert !codegen.ra_add_imm_remat_safe(true, false, true, true, true, true, true, true, true, true)
+    assert !codegen.ra_add_imm_remat_safe(true, true, false, true, true, true, true, true, true, true)
+    assert !codegen.ra_add_imm_remat_safe(true, true, true, false, true, true, true, true, true, true)
+    assert !codegen.ra_add_imm_remat_safe(true, true, true, true, false, true, true, true, true, true)
+    assert !codegen.ra_add_imm_remat_safe(true, true, true, true, true, false, true, true, true, true)
+    assert !codegen.ra_add_imm_remat_safe(true, true, true, true, true, true, false, true, true, true)
+    assert !codegen.ra_add_imm_remat_safe(true, true, true, true, true, true, true, false, true, true)
+    assert !codegen.ra_add_imm_remat_safe(true, true, true, true, true, true, true, true, false, true)
+    assert !codegen.ra_add_imm_remat_safe(true, true, true, true, true, true, true, true, true, false)
+
+    // Negative controls on `ra_spill_slot_coalesce_safe`
+    assert codegen.ra_spill_slot_coalesce_safe(true, true, false)
+    assert !codegen.ra_spill_slot_coalesce_safe(false, true, false)
+    assert !codegen.ra_spill_slot_coalesce_safe(true, false, false)
+    assert !codegen.ra_spill_slot_coalesce_safe(true, true, true)
+}
+
+@test
+fn test_ra_high_pressure_add_remat_and_spill_copy_cross_target_jit() {
+    // Exercises 14 live values + chained `base + #imm` offsets across a call boundary + PHI spill
+    // copies so both `ra_convert_spilled_add_imm_to_remat` and `ra_coalesce_spilled_copies_into_slots`
+    // (audited by Track-C `M_NOP(slot, 1)` & `ValClassAffTable`) execute end-to-end on A64/x64/RV64!
+    let src = """
+module "ra_remat_stress"
+fn @clobber_call(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 3
+    %r = add.wrap.i64 %x, %c1
+    ret %r
+}
+fn @high_pressure_remat(i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f):
+    %k1 = const.i64 8
+    %k2 = const.i64 16
+    %k3 = const.i64 24
+    %k4 = const.i64 32
+    %a1 = add.wrap.i64 %a, %k1
+    %a2 = add.wrap.i64 %a, %k2
+    %a3 = add.wrap.i64 %a, %k3
+    %b1 = add.wrap.i64 %b, %k1
+    %b2 = add.wrap.i64 %b, %k2
+    %c1 = add.wrap.i64 %c, %k3
+    %d1 = add.wrap.i64 %d, %k4
+    %e1 = add.wrap.i64 %e, %k1
+    %f1 = add.wrap.i64 %f, %k2
+    %z = const.i64 0
+    %cond = icmp.sgt.i1 %a, %z
+    br %cond, left(), right()
+left():
+    %r1 = call.i64 @clobber_call(%a1)
+    %s1 = add.wrap.i64 %r1, %b1
+    jmp join(%s1, %a2, %b2, %c1, %d1, %e1, %f1, %a3)
+right():
+    %r2 = call.i64 @clobber_call(%b1)
+    %s2 = add.wrap.i64 %r2, %a1
+    jmp join(%s2, %a3, %b1, %c1, %d1, %e1, %f1, %a2)
+join(i64 %p0, i64 %p1, i64 %p2, i64 %p3, i64 %p4, i64 %p5, i64 %p6, i64 %p7):
+    %r3 = call.i64 @clobber_call(%p0)
+    %t0 = add.wrap.i64 %r3, %p1
+    %t1 = add.wrap.i64 %t0, %p2
+    %t2 = add.wrap.i64 %t1, %p3
+    %t3 = add.wrap.i64 %t2, %p4
+    %t4 = add.wrap.i64 %t3, %p5
+    %t5 = add.wrap.i64 %t4, %p6
+    %t6 = add.wrap.i64 %t5, %p7
+    %t7 = add.wrap.i64 %t6, %a
+    %t8 = add.wrap.i64 %t7, %b
+    %t9 = add.wrap.i64 %t8, %c
+    %t10 = add.wrap.i64 %t9, %d
+    %t11 = add.wrap.i64 %t10, %e
+    %t12 = add.wrap.i64 %t11, %f
+    ret %t12
+}
+"""
+    let m0 = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    // Verify clean Track-C audited allocation & emit across AArch64, x86_64 SysV/Win64, and RV64GC!
+    let (m_a64, _, _) = rcl_compile_o3(m0, aarch64.build_aarch64_pack(), false)
+    discard rcl_compile_o3(m0, x86_64.build_x86_64_sysv_pack(), false)
+    discard rcl_compile_o3(m0, x86_64.build_x86_64_win64_pack(), false)
+    discard rcl_compile_o3(m0, riscv64.build_riscv64gc_pack(), false)
+
+    // Differential Oracle == Native AArch64 JIT on both branches (`a > 0` and `a <= 0`)
+    match ir.eval_func(m_a64, "high_pressure_remat", [10, 20, 30, 40, 50, 60], 10000) {
+        Returned(vs) => {
+            rcl_jit_assert_eq(m_a64, "high_pressure_remat", [10, 20, 30, 40, 50, 60], vs[0].bits)
+        }
+        Trapped(msg) => { panic(msg) }
+    }
+    match ir.eval_func(m_a64, "high_pressure_remat", [-5, 7, 11, 13, 17, 19], 10000) {
+        Returned(vs) => {
+            rcl_jit_assert_eq(m_a64, "high_pressure_remat", [-5, 7, 11, 13, 17, 19], vs[0].bits)
+        }
+        Trapped(msg) => { panic(msg) }
+    }
+}
+
+// =============================================================================
+// 3. Pillar 3: Dominator-Tree Switch-Case, Narrowed & Shifted-Scrutinee CVP
+// =============================================================================
+@test
+fn test_dom_prop_narrow_and_shift_predicates_and_neg_controls() {
+    // zext narrow: 25 fits in u8, 256 does NOT
+    let (z_ok, z_v) = opt.dom_zext_eq_narrow(8, 64, 25)
+    assert z_ok && z_v == 25
+    let (z_bad, _) = opt.dom_zext_eq_narrow(8, 64, 256)
+    assert !z_bad
+    let (z_neg, _) = opt.dom_zext_eq_narrow(8, 64, -1)
+    assert !z_neg
+
+    // sext narrow: -1 and 127 fit in i8, 128 and -129 do NOT
+    let (s_ok1, s_v1) = opt.dom_sext_eq_narrow(8, 64, -1)
+    assert s_ok1 && s_v1 == -1
+    let (s_ok2, s_v2) = opt.dom_sext_eq_narrow(8, 64, 127)
+    assert s_ok2 && s_v2 == 127
+    let (s_bad1, _) = opt.dom_sext_eq_narrow(8, 64, 128)
+    assert !s_bad1
+    let (s_bad2, _) = opt.dom_sext_eq_narrow(8, 64, -129)
+    assert !s_bad2
+
+    // trunc(and(y, mask)): 0x1f fits inside 8 bits, 0x1ff does NOT
+    assert opt.dom_trunc_masked_eq_valid(64, 8, 31)
+    assert !opt.dom_trunc_masked_eq_valid(64, 8, 511)
+
+    // Modular shift inversion (`sub`, swapped `sub`, `add`, `xor`)
+    let (i1_ok, i1_v) = opt.dom_shift_eq_invert(ir.OP_SUB, 24, 1, false, 64)
+    assert i1_ok && i1_v == 25
+    let (i2_ok, i2_v) = opt.dom_shift_eq_invert(ir.OP_SUB, 10, 30, true, 64)
+    assert i2_ok && i2_v == 20
+    let (i3_ok, i3_v) = opt.dom_shift_eq_invert(ir.OP_ADD, 25, 5, false, 64)
+    assert i3_ok && i3_v == 20
+    let (i4_ok, i4_v) = opt.dom_shift_eq_invert(ir.OP_XOR, 0x55, 0x0f, false, 64)
+    assert i4_ok && i4_v == 0x5a
+    let (i_bad, _) = opt.dom_shift_eq_invert(ir.OP_MUL, 24, 2, false, 64)
+    assert !i_bad
+}
+
+@test
+fn test_dom_prop_shifted_switch_folds_dead_panic_and_shared_target_neg_ctrl() {
+    // Positive test: shifted switch `sub(kind, 1)` case `24` proves `kind == 25` along unique-pred
+    // case block, folding `kind == 25` to `true` and deleting the dead `@panic_bad` block!
+    let pos_src = """
+module "dom_switch_cvp"
+fn @panic_bad() -> (i64) cc(c) {
+entry():
+    %m1 = const.i64 -999
+    ret %m1
+}
+fn @shifted_switch_fold(i64) -> (i64) cc(c) {
+entry(i64 %kind):
+    %one = const.i64 1
+    %sh = sub.wrap.i64 %kind, %one
+    switch %sh, def(), [0 => c1(), 24 => c25()]
+c1():
+    %r1 = const.i64 11
+    ret %r1
+c25():
+    %k25 = const.i64 25
+    %ok = icmp.eq.i1 %kind, %k25
+    br %ok, ok25(), bad25()
+ok25():
+    %r25 = const.i64 250
+    ret %r25
+bad25():
+    %p = call.i64 @panic_bad()
+    ret %p
+def():
+    %rd = const.i64 0
+    ret %rd
+}
+"""
+    let m_pos0 = match ir.KirModule.parse(pos_src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (m_pos, _, _) = rcl_compile_o3(m_pos0, aarch64.build_aarch64_pack(), false)
+    // Verify `@panic_bad` call was completely eliminated from `@shifted_switch_fold`!
+    let f_pos = m_pos.funcs[1]
+    var has_panic_call = false
+    var pi = 0
+    while pi < len(f_pos.insts) {
+        if f_pos.insts[pi].op() == ir.OP_CALL {
+            has_panic_call = true
+        }
+        pi += 1
+    }
+    assert !has_panic_call
+    rcl_jit_assert_eq(m_pos, "shifted_switch_fold", [1], 11)
+    rcl_jit_assert_eq(m_pos, "shifted_switch_fold", [25], 250)
+    rcl_jit_assert_eq(m_pos, "shifted_switch_fold", [99], 0)
+
+    // Negative control: TWO distinct switch cases (`2` and `3`) jump to the SAME target block `shared()`.
+    // CVP MUST fail closed and NEVER fold `x == 2` to `true` inside `shared()`!
+    let neg_src = """
+module "dom_switch_shared_neg"
+fn @shared_case_target(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    switch %x, def(), [2 => shared(), 3 => shared()]
+shared():
+    %k2 = const.i64 2
+    %is2 = icmp.eq.i1 %x, %k2
+    br %is2, ret2(), ret3()
+ret2():
+    %r2 = const.i64 200
+    ret %r2
+ret3():
+    %r3 = const.i64 300
+    ret %r3
+def():
+    %rd = const.i64 0
+    ret %rd
+}
+"""
+    let m_neg0 = match ir.KirModule.parse(neg_src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (m_neg, _, _) = rcl_compile_o3(m_neg0, aarch64.build_aarch64_pack(), false)
+    rcl_jit_assert_eq(m_neg, "shared_case_target", [2], 200)
+    rcl_jit_assert_eq(m_neg, "shared_case_target", [3], 300)
+    rcl_jit_assert_eq(m_neg, "shared_case_target", [7], 0)
+}
+
+// =============================================================================
+// 4. Pillar 4: Readonly Extern LICM + AArch64 ADRP+LDR, STR WZR/XZR & Relaxed Atomic
+// =============================================================================
+@test
+fn test_pillar4_readonly_licm_and_a64_folding_predicates_and_neg_controls() {
+    // Readonly extern libc allowlist (strictly pure-read C functions only)
+    assert opt.ia_extern_is_readonly_libc("memcmp")
+    assert opt.ia_extern_is_readonly_libc("strlen")
+    assert !opt.ia_extern_is_readonly_libc("memcpy")
+    assert !opt.ia_extern_is_readonly_libc("memset")
+    assert !opt.ia_extern_is_readonly_libc("malloc")
+
+    // Relaxed atomic disp packing: accepts ORD_RELAXED + aligned disp; rejects ACQUIRE/RELEASE/SEQCST/OOR
+    let p_ok = codegen.mir_atomic_relaxed_disp_pack(target.ARCH_AARCH64, ir.ORD_RELAXED, 16, 8)
+    assert p_ok == ((16 << 4) | ir.ORD_RELAXED)
+    assert codegen.mir_atomic_relaxed_disp_pack(target.ARCH_AARCH64, ir.ORD_ACQUIRE, 16, 8) == -1
+    assert codegen.mir_atomic_relaxed_disp_pack(target.ARCH_AARCH64, ir.ORD_RELEASE, 16, 8) == -1
+    assert codegen.mir_atomic_relaxed_disp_pack(target.ARCH_AARCH64, ir.ORD_SEQ_CST, 16, 8) == -1
+    assert codegen.mir_atomic_relaxed_disp_pack(target.ARCH_AARCH64, ir.ORD_RELAXED, 259, 8) == -1
+    assert codegen.mir_atomic_relaxed_disp_pack(target.ARCH_AARCH64, ir.ORD_RELAXED, 32768, 8) == -1
+    assert codegen.mir_atomic_relaxed_disp_pack(target.ARCH_X86_64, ir.ORD_RELAXED, 16, 8) == -1
+
+    // ADRP+LDR fusion predicate: allows aligned non-TLS non-weak/common dead-rd (including volatile);
+    // rejects TLS, weak/common, non-local ELF, unaligned, sign-extending, and live rd != rt
+    assert a64.a64_sym_load_fusion_ok(true, false, 0, 8, 8, 8, 0, false, false, true, false)
+    assert a64.a64_sym_load_fusion_ok(true, false, 0, 4, 4, 4, 0, true, false, false, true)
+    assert !a64.a64_sym_load_fusion_ok(true, true, 0, 8, 0, 8, 0, false, false, true, true)
+    assert !a64.a64_sym_load_fusion_ok(true, false, ir.SYM_LINK_WEAK, 8, 0, 8, 0, false, false, true, true)
+    assert !a64.a64_sym_load_fusion_ok(false, false, 0, 8, 0, 8, 0, false, false, true, true)
+    assert !a64.a64_sym_load_fusion_ok(true, false, 0, 8, 4, 8, 0, false, false, true, true)
+    assert !a64.a64_sym_load_fusion_ok(true, false, 0, 8, 0, 8, 0, false, true, true, true)
+    assert !a64.a64_sym_load_fusion_ok(true, false, 0, 8, 0, 8, 0, false, false, false, false)
+
+    // Dead zero-store (`STR WZR/XZR`) predicate: rejects live `z_reg`, `base == z_reg`, non-zero imm, volatile
+    assert a64.a64_dead_zero_store_fold_ok(1, 9, 0, 4, true, false)
+    assert !a64.a64_dead_zero_store_fold_ok(1, 9, 0, 4, false, false)
+    assert !a64.a64_dead_zero_store_fold_ok(9, 9, 0, 4, true, false)
+    assert !a64.a64_dead_zero_store_fold_ok(1, 9, 1, 4, true, false)
+    assert !a64.a64_dead_zero_store_fold_ok(1, 9, 0, 4, true, true)
+
+    // Remat `ADD + LDR/STR` folding predicate: rejects `val == s_reg` on store, `rn == s_reg`, volatile, OOR
+    assert a64.a64_remat_add_mem_fold_ok(16, 19, 1, true, true, true, false, 8, 24)
+    assert !a64.a64_remat_add_mem_fold_ok(16, 19, 16, true, true, true, false, 8, 24)
+    assert !a64.a64_remat_add_mem_fold_ok(16, 16, 1, false, true, true, false, 8, 24)
+    assert !a64.a64_remat_add_mem_fold_ok(16, 19, 1, true, true, false, false, 8, 24)
+    assert !a64.a64_remat_add_mem_fold_ok(16, 19, 1, false, true, true, true, 8, 24)
+    assert !a64.a64_remat_add_mem_fold_ok(16, 19, 1, false, true, true, false, 8, 259)
+}
+
+@test
+fn test_readonly_loop_load_fault_safety_neg_ctrl_and_zero_store_jit() {
+    // Fault-safety negative control: guarded load inside a loop where `p == null` when `n == 0`
+    // MUST NOT hoist above the `p != null` guard (executing with `p = 0, n = 0` MUST return 0, not trap!).
+    let fault_src = """
+module "licm_fault_neg"
+fn @guarded_loop_load(ptr, i64) -> (i64) cc(c) {
+entry(ptr %p, i64 %n):
+    %z = const.i64 0
+    jmp hdr(%z, %z)
+hdr(i64 %i, i64 %acc):
+    %done = icmp.sge.i1 %i, %n
+    br %done, exit(%acc), body()
+body():
+    %nullp = bitcast.ptr %z
+    %is_null = icmp.eq.i1 %p, %nullp
+    br %is_null, skip(), doload()
+doload():
+    %v = load.i64 %p, align 8
+    %a2 = add.wrap.i64 %acc, %v
+    jmp step(%a2)
+skip():
+    jmp step(%acc)
+step(i64 %acc_next):
+    %one = const.i64 1
+    %i2 = add.wrap.i64 %i, %one
+    jmp hdr(%i2, %acc_next)
+exit(i64 %res):
+    ret %res
+}
+"""
+    let mf0 = match ir.KirModule.parse(fault_src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (mf_opt, _, _) = rcl_compile_o3(mf0, aarch64.build_aarch64_pack(), false)
+    rcl_jit_assert_eq(mf_opt, "guarded_loop_load", [0, 5], 0)
+    rcl_jit_assert_eq(mf_opt, "guarded_loop_load", [0, 0], 0)
+
+    // Relaxed atomic struct-field store/load + zero-store `STR WZR/XZR` differential JIT test
+    let atom_src = """
+module "a64_atom_zero_jit"
+fn @relaxed_atomic_zero_roundtrip(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %s = stack_slot.noescape.ptr 24, align 8
+    %off8 = const.i64 8
+    %off16 = const.i64 16
+    %p8 = ptr_add.ptr %s, %off8
+    %p16 = ptr_add.ptr %s, %off16
+    %z = const.i64 0
+    store %s, %x, align 8
+    atomic_store.relaxed.i64 %p8, %z
+    atomic_store.relaxed.i64 %p16, %x
+    %v0 = load.i64 %s, align 8
+    %v1 = atomic_load.relaxed.i64 %p8
+    %v2 = atomic_load.relaxed.i64 %p16
+    %sum0 = add.wrap.i64 %v0, %v1
+    %sum1 = add.wrap.i64 %sum0, %v2
+    ret %sum1
+}
+"""
+    let ma0 = match ir.KirModule.parse(atom_src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let (ma_opt, _, _) = rcl_compile_o3(ma0, aarch64.build_aarch64_pack(), false)
+    rcl_jit_assert_eq(ma_opt, "relaxed_atomic_zero_roundtrip", [21], 42)
+}

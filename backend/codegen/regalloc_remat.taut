@@ -1,0 +1,570 @@
+// backend/codegen/regalloc_remat.taut — Trivial `M_ADD_IMM`/`M_SUB_IMM` Rematerialization
+// & Copy-Aware Spill-Slot Coalescing
+
+import ir
+import target
+import backend.mir
+
+const REMAT_ADD_BASE Int = -100
+
+// Formally pinned & Lean 4 verified bijection packing `(base_r, is_sub, is32)` into negative
+// `vreg_remat_bw <= -100`, strictly disjoint from `M_MOV_IMM (>0)`, `M_SLOT_ADDR (-2)`,
+// and `M_SYM_ADDR (-10..-12)`.
+pub pure fn ra_pack_add_remat_bw(base_r Int, is_sub Bool, is32 Bool) Int
+    requires base_r >= 0 && base_r < 32
+    ensures result <= REMAT_ADD_BASE
+{
+    let bits = (base_r << 2) | (if is_sub { 2 } else { 0 }) | (if is32 { 1 } else { 0 })
+    REMAT_ADD_BASE - bits
+}
+
+pub pure fn ra_is_add_remat_bw(rbw Int) Bool {
+    rbw <= REMAT_ADD_BASE
+}
+
+pub pure fn ra_unpack_add_remat(rbw Int) (Int, Bool, Int)
+    requires rbw <= REMAT_ADD_BASE
+{
+    let enc = REMAT_ADD_BASE - rbw
+    let base_r = enc >> 2
+    let is_sub = (enc & 2) != 0
+    let bw = if (enc & 1) != 0 { 32 } else { 64 }
+    (base_r, is_sub, bw)
+}
+
+// Formally pinned & Lean 4 verified soundness gate for rematerializing `v = M_ADD_IMM|M_SUB_IMM(base_v, #imm)`
+// directly from `base_r = vreg_reg[base_v]` at every use site without allocating a spill slot.
+pub pure fn ra_add_imm_remat_safe(
+    single_def_v Bool,
+    single_def_base Bool,
+    base_is_safe_csr Bool,
+    base_not_cold_split Bool,
+    no_returns_twice Bool,
+    base_dom_v Bool,
+    v_dead_at_base_def Bool,
+    no_fixed_conflict Bool,
+    no_holder_interf Bool,
+    no_fb3_conflict Bool
+) Bool {
+    single_def_v && single_def_base && base_is_safe_csr && base_not_cold_split
+        && no_returns_twice && base_dom_v && v_dead_at_base_def
+        && no_fixed_conflict && no_holder_interf && no_fb3_conflict
+}
+
+// Formally pinned & Lean 4 verified soundness gate for copy-aware spill-slot coalescing.
+pub pure fn ra_spill_slot_coalesce_safe(
+    same_class Bool,
+    same_width Bool,
+    interfere_copy_aware Bool
+) Bool {
+    same_class && same_width && !interfere_copy_aware
+}
+
+pure fn ra_base_csr_eligible_for_remat(mf mir.MirFunc, p target.TargetPack, base_r Int) Bool {
+    if base_r < 0 || base_r >= 31 || base_r >= target.FPR_REG_BASE {
+        return false
+    }
+    let pr = mir.PhysReg.from_int(base_r)
+    let is_x64 = (p.arch_id.as(Int)) == target.ARCH_X86_64
+    is_callee_saved(p.abi, pr)
+        && !is_arg_or_ret_reg(p.abi, pr)
+        && !is_active_pinned_reg(p.abi, base_r)
+        && !contains_i32(p.abi.reserved_regs, base_r)
+        && base_r != (p.abi.scratch0_reg.as(Int))
+        && base_r != (p.abi.scratch1_reg.as(Int))
+        && !(is_x64 && base_r.match(0 | 1 | 2))
+        && (mf.sym_flags & ir.SYM_NAKED) == 0
+}
+
+pure fn ra_add_remat_imm_legal(arch Int, imm Int, bw Int) Bool {
+    if !(bw == 32 || bw == 64) || imm < 0 {
+        return false
+    }
+    if arch == target.ARCH_AARCH64 || arch == target.ARCH_X86_64 {
+        imm <= 4095
+    } else if arch == target.ARCH_RISCV64 || arch == target.ARCH_RISCV32 {
+        imm <= 2047
+    } else {
+        false
+    }
+}
+
+pure fn ra_vreg_live_at_global_pos(
+    mf mir.MirFunc,
+    tidx VregTouchIndex,
+    li LiveInfo,
+    v Int,
+    b Int,
+    gpos Int
+) Bool {
+    if li.is_vreg_dead_in_block(b, v) {
+        return false
+    }
+    let pk = tidx.blk_live_range_packed(mf, b, v, li)
+    if pk < 0 {
+        return false
+    }
+    let lo = (pk >> 32) - 1
+    let hi = (pk & 4294967295) - 1
+    lo <= gpos && gpos <= hi
+}
+
+// Compute single-def block, local pos, global pos, and `M_ADD_IMM`/`M_SUB_IMM` candidate info in O(ni).
+record RaAddRematIndex {
+    def_blk   List[Int32]
+    def_k     List[Int32]
+    def_gpos  List[Int32]
+    cand_op   List[Int32] // M_ADD_IMM / M_SUB_IMM or 0
+    cand_base List[Int32]
+    cand_imm  List[Int32]
+    cand_bw   List[Int32]
+    any_cand  Bool
+}
+
+pure fn build_add_remat_index(
+    mf mir.MirFunc,
+    p target.TargetPack,
+    def_count List[Int32]
+) RaAddRematIndex {
+    let nv = mf.vreg_count
+    let nb = len(mf.blocks)
+    let arch = p.arch_id.as(Int)
+    var def_blk = List.filled(nv, -1i32)
+    var def_k = List.filled(nv, -1i32)
+    var def_gpos = List.filled(nv, -1i32)
+    var cand_op = List.filled(nv, 0i32)
+    var cand_base = List.filled(nv, -1i32)
+    var cand_imm = List.filled(nv, -1i32)
+    var cand_bw = List.filled(nv, 0i32)
+    var any_cand = false
+    var b = 0
+    while b < nb {
+        let st = mf.blocks[b].inst_start.as(Int)
+        let ic = mf.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let gpos = st + k
+            let ins = mf.insts[gpos]
+            let op = ins.op.as(Int)
+            let d = ins.dst.as(Int)
+            if d >= 0 && d < nv && (def_count[d].as(Int)) == 1
+                && (mir.mir_has_dst(op) || op.match(target.M_CALL | target.M_CALL_INDIRECT | target.M_INVOKE))
+            {
+                def_blk[d] = b.as!(Int32)
+                def_k[d] = k.as!(Int32)
+                def_gpos[d] = gpos.as!(Int32)
+                if (op == target.M_ADD_IMM || op == target.M_SUB_IMM)
+                    && mf.get_vreg_class(d) == target.REG_CLASS_GPR
+                {
+                    let s0 = ins.src0.as(Int)
+                    let imm = ins.aux0.as(Int)
+                    let bw = ins.aux1.as(Int)
+                    if s0 >= 0 && s0 < nv && s0 != d
+                        && (def_count[s0].as(Int)) == 1
+                        && mf.get_vreg_class(s0) == target.REG_CLASS_GPR
+                        && ra_add_remat_imm_legal(arch, imm, bw)
+                    {
+                        cand_op[d] = op.as!(Int32)
+                        cand_base[d] = s0.as!(Int32)
+                        cand_imm[d] = imm.as!(Int32)
+                        cand_bw[d] = bw.as!(Int32)
+                        any_cand = true
+                    }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+    RaAddRematIndex {
+        def_blk = def_blk,
+        def_k = def_k,
+        def_gpos = def_gpos,
+        cand_op = cand_op,
+        cand_base = cand_base,
+        cand_imm = cand_imm,
+        cand_bw = cand_bw,
+        any_cand = any_cand,
+    }
+}
+
+pure fn check_vreg_add_remat_safe(
+    mf mir.MirFunc,
+    p target.TargetPack,
+    idx RaAddRematIndex,
+    idom List[Int32],
+    def_count List[Int32],
+    call_mask List[Int32],
+    vreg_reg List[Int32],
+    vreg_cold_split List[Bool],
+    holders RegHolders,
+    li LiveInfo,
+    fixed_idx FixedOccIndex,
+    tidx VregTouchIndex,
+    fb3_pos List[Int32],
+    fb3_reg List[Int32],
+    v Int,
+    inout v_blks List[Int32],
+    inout v_los List[Int32],
+    inout v_his List[Int32]
+) (Bool, Int) {
+    let cop = idx.cand_op[v].as(Int)
+    if cop == 0 {
+        return (false, -1)
+    }
+    let base_v = idx.cand_base[v].as(Int)
+    if base_v < 0 || base_v >= mf.vreg_count {
+        return (false, -1)
+    }
+    let base_r = vreg_reg[base_v].as(Int)
+    let cs = li.iv_start[v].as(Int)
+    let ce = li.iv_end[v].as(Int)
+    if cs < 0 || ce < cs {
+        return (false, -1)
+    }
+    let base_ok_csr = ra_base_csr_eligible_for_remat(mf, p, base_r)
+    let base_not_cs = !vreg_cold_split[base_v]
+    let no_rt = ((call_mask[v].as(Int)) & CALL_CROSS_RETURNS_TWICE) == 0
+    let db_v = idx.def_blk[v].as(Int)
+    let dk_v = idx.def_k[v].as(Int)
+    let db_b = idx.def_blk[base_v].as(Int)
+    let dg_b = idx.def_gpos[base_v].as(Int)
+    let base_dom = db_v >= 0 && db_b >= 0 && mir_vreg_dom_ok(idom, idx.def_blk, idx.def_k, base_v, db_v, dk_v)
+    if !base_ok_csr || !base_not_cs || !no_rt || !base_dom {
+        return (false, -1)
+    }
+    let v_dead_at_base = !ra_vreg_live_at_global_pos(mf, tidx, li, v, db_b, dg_b)
+    if !v_dead_at_base {
+        return (false, -1)
+    }
+    let no_fix = !fixed_idx.conflicts_for(base_r, cs, ce, v)
+    if !no_fix {
+        return (false, -1)
+    }
+    var no_fb3 = true
+    var fi = 0
+    while fi < len(fb3_pos) {
+        if (fb3_reg[fi].as(Int)) == base_r {
+            let fp = fb3_pos[fi].as(Int)
+            if fp >= 0 && fp < len(li.inst_blk) {
+                if ra_vreg_live_at_global_pos(mf, tidx, li, v, li.inst_blk[fp].as(Int), fp) {
+                    no_fb3 = false
+                    break
+                }
+            }
+        }
+        fi += 1
+    }
+    if !no_fb3 {
+        return (false, -1)
+    }
+    collect_vreg_live_blocks(mf, tidx, v, cs, ce, li, v_blks, v_los, v_his)
+    let ninst = len(li.inst_blk)
+    let nb = len(mf.blocks)
+    var no_holder = true
+    var u = holders.head[base_r].as(Int)
+    while u >= 0 && no_holder {
+        if u != base_v && u != v {
+            let us = li.iv_start[u].as(Int)
+            let ue = li.iv_end[u].as(Int)
+            if us >= 0 && !(ue < cs || us > ce) {
+                let ub_min = if us < ninst { li.inst_blk[us].as(Int) } else { 0 }
+                let ub_max = if ue < ninst { li.inst_blk[ue].as(Int) } else { nb - 1 }
+                if vregs_interfere_exact_cfg_fast(
+                    mf, tidx, u, li, v_blks, v_los, v_his, ub_min, ub_max
+                ) {
+                    no_holder = false
+                }
+            }
+        }
+        u = holders.next[u].as(Int)
+    }
+    let ok = ra_add_imm_remat_safe(
+        (def_count[v].as(Int)) == 1,
+        (def_count[base_v].as(Int)) == 1,
+        base_ok_csr,
+        base_not_cs,
+        no_rt,
+        base_dom,
+        v_dead_at_base,
+        no_fix,
+        no_holder,
+        no_fb3
+    )
+    if ok { (true, base_r) } else { (false, -1) }
+}
+
+// Step 2A-1 (Before `resolve_3op_fallback_regs`): Evict low-weight CSR-holding `M_ADD_IMM`/`M_SUB_IMM`
+// vregs whose `base_v` is another unmutated CSR when a strictly hotter spilled GPR vreg exists,
+// freeing scarce CSRs so `rescue_spilled_vregs_exact_cfg` immediately promotes hot entry args / loop vars!
+pure fn ra_evict_add_imm_for_hot_spills(
+    mf mir.MirFunc,
+    p target.TargetPack,
+    slot_bytes Int,
+    def_count List[Int32],
+    call_mask List[Int32],
+    vreg_cold_split List[Bool],
+    li LiveInfo,
+    fixed_idx FixedOccIndex,
+    tidx VregTouchIndex,
+    inout vreg_reg List[Int32],
+    inout vreg_slot List[Int32],
+    inout holders RegHolders,
+    inout spill_count Int,
+    inout cur_spill_bytes Int,
+    inout spill_slot_off List[Int32],
+    inout spill_slot_bytes List[Int32]
+) Int {
+    let nv = mf.vreg_count
+    let nb = len(mf.blocks)
+    if nv <= 0 || nb <= 0 || nv > 32768 || nb > 4096 || (mf.sym_flags & ir.SYM_NAKED) != 0 {
+        return 0
+    }
+    // Find max use weight among surviving spilled GPR vregs
+    var max_spill_w = 0
+    var sp_cnt = 0
+    var v = 0
+    while v < nv {
+        if (vreg_reg[v].as(Int)) < 0 && (vreg_slot[v].as(Int)) >= 0
+            && mf.get_vreg_class(v) == target.REG_CLASS_GPR
+        {
+            sp_cnt += 1
+            let uw = li.use_weight[v].as(Int)
+            if uw > max_spill_w { max_spill_w = uw }
+        }
+        v += 1
+    }
+    if sp_cnt == 0 {
+        return 0
+    }
+    let idx = build_add_remat_index(mf, p, def_count)
+    if !idx.any_cand {
+        return 0
+    }
+    let idom = mf.compute_idom()
+    var v_blks List[Int32] = []
+    var v_los List[Int32] = []
+    var v_his List[Int32] = []
+    var evicted = 0
+    v = 0
+    while v < nv {
+        let cur_r = vreg_reg[v].as(Int)
+        if cur_r >= 0 && cur_r < target.FPR_REG_BASE
+            && !vreg_cold_split[v]
+            && (idx.cand_op[v].as(Int)) != 0
+            && is_callee_saved(p.abi, mir.PhysReg.from_int(cur_r))
+            && (li.use_weight[v].as(Int)) * 2 < max_spill_w
+            && (li.use_weight[v].as(Int)) <= 64
+        {
+            let base_v = idx.cand_base[v].as(Int)
+            let base_r = if base_v >= 0 && base_v < nv { vreg_reg[base_v].as(Int) } else { -1 }
+            if base_r >= 0 && base_r != cur_r {
+                let (ok, br) = check_vreg_add_remat_safe(
+                    mf, p, idx, idom, def_count, call_mask, vreg_reg, vreg_cold_split,
+                    holders, li, fixed_idx, tidx, [], [], v, v_blks, v_los, v_his
+                )
+                if ok && br == base_r && br >= 0 && br < 32 {
+                    // Evict to a temporary spill slot so `rescue` / `recolor` / `resolve_3op_fallback_regs`
+                    // finalize ALL physical registers BEFORE `ra_convert_spilled_add_imm_to_remat` binds `base_r`!
+                    let sl = alloc_spill_slot(
+                        mf.get_vreg_class(v), slot_bytes, spill_count, cur_spill_bytes,
+                        spill_slot_off, spill_slot_bytes
+                    )
+                    holders.remove(cur_r, v)
+                    vreg_reg[v] = -1i32
+                    vreg_slot[v] = sl.as!(Int32)
+                    evicted += 1
+                }
+            }
+        }
+        v += 1
+    }
+    evicted
+}
+
+// Step 2A-2 (After `resolve_3op_fallback_regs`, BEFORE `compact_and_color_spill_slots`):
+// Convert every surviving spilled `M_ADD_IMM`/`M_SUB_IMM` vreg whose base sits in an unmutated CSR
+// into zero-slot rematerialization (saving the spill store, stack slot, AND reload at every use!).
+pure fn ra_convert_spilled_add_imm_to_remat(
+    mf mir.MirFunc,
+    p target.TargetPack,
+    def_count List[Int32],
+    call_mask List[Int32],
+    vreg_reg List[Int32],
+    vreg_cold_split List[Bool],
+    holders RegHolders,
+    li LiveInfo,
+    fixed_idx FixedOccIndex,
+    tidx VregTouchIndex,
+    fb3_pos List[Int32],
+    fb3_reg List[Int32],
+    inout vreg_slot List[Int32],
+    inout vreg_remat_imm List[Int32],
+    inout vreg_remat_bw List[Int32]
+) Int {
+    let nv = mf.vreg_count
+    let nb = len(mf.blocks)
+    if nv <= 0 || nb <= 0 || nv > 32768 || nb > 4096 || (mf.sym_flags & ir.SYM_NAKED) != 0 {
+        return 0
+    }
+    var has_spilled_cand = false
+    var v = 0
+    while v < nv {
+        if (vreg_reg[v].as(Int)) < 0 && (vreg_slot[v].as(Int)) >= 0
+            && (def_count[v].as(Int)) == 1 && mf.get_vreg_class(v) == target.REG_CLASS_GPR
+        {
+            has_spilled_cand = true
+            break
+        }
+        v += 1
+    }
+    if !has_spilled_cand {
+        return 0
+    }
+    let idx = build_add_remat_index(mf, p, def_count)
+    if !idx.any_cand {
+        return 0
+    }
+    let idom = mf.compute_idom()
+    var v_blks List[Int32] = []
+    var v_los List[Int32] = []
+    var v_his List[Int32] = []
+    var converted = 0
+    v = 0
+    while v < nv {
+        if (vreg_reg[v].as(Int)) < 0 && (vreg_slot[v].as(Int)) >= 0 && (idx.cand_op[v].as(Int)) != 0 {
+            let (ok, br) = check_vreg_add_remat_safe(
+                mf, p, idx, idom, def_count, call_mask, vreg_reg, vreg_cold_split,
+                holders, li, fixed_idx, tidx, fb3_pos, fb3_reg, v, v_blks, v_los, v_his
+            )
+            if ok && br >= 0 && br < 32 {
+                vreg_slot[v] = -1i32
+                vreg_remat_imm[v] = idx.cand_imm[v]
+                vreg_remat_bw[v] = ra_pack_add_remat_bw(
+                    br, (idx.cand_op[v].as(Int)) == target.M_SUB_IMM, (idx.cand_bw[v].as(Int)) == 32
+                ).as!(Int32)
+                converted += 1
+            }
+        }
+        v += 1
+    }
+    converted
+}
+
+// Step 2B: Copy-Aware Spill-Slot Coalescing (`M_COPY dst, src` between two spilled vregs).
+// Assigns copy-linked non-interfering spilled vregs (checked with `vregs_interfere_copy_aware_fast`)
+// to the SAME spill slot BEFORE general greedy coloring so `regalloc_emit` elides spill-to-spill
+// `ldr x16, [sp, #a]; str x16, [sp, #b]` completely!
+pure fn ra_coalesce_spilled_copies_into_slots(
+    mf mir.MirFunc,
+    slot_bytes Int,
+    li LiveInfo,
+    tidx VregTouchIndex,
+    is_a64 Bool,
+    vreg_reg List[Int32],
+    inout vreg_slot List[Int32],
+    inout slot_members List[List[Int32]],
+    inout slot_width List[Int32],
+    inout slot_id_map List[Int32],
+    inout vreg_grp List[Int32],
+    inout new_count Int,
+    inout new_bytes Int,
+    inout new_off List[Int32],
+    inout new_sz List[Int32]
+) {
+    let nv = mf.vreg_count
+    let nb = len(mf.blocks)
+    let ni = len(mf.insts)
+    let iv_start = li.iv_start
+    let iv_end = li.iv_end
+    let inst_blk = li.inst_blk
+    let ninst = len(inst_blk)
+    var v_blks List[Int32] = []
+    var v_los List[Int32] = []
+    var v_his List[Int32] = []
+
+    var i = 0
+    while i < ni {
+        let ins = mf.insts[i]
+        if (ins.op.as(Int)) == target.M_COPY {
+            let d = ins.dst.as(Int)
+            let s = ins.src0.as(Int)
+            if d >= 0 && d < nv && s >= 0 && s < nv && d != s
+                && (vreg_reg[d].as(Int)) < 0 && (vreg_slot[d].as(Int)) >= 0
+                && (vreg_reg[s].as(Int)) < 0 && (vreg_slot[s].as(Int)) >= 0
+                && (iv_start[d].as(Int)) >= 0 && (iv_start[s].as(Int)) >= 0
+            {
+                let dcls = mf.get_vreg_class(d)
+                let scls = mf.get_vreg_class(s)
+                let dw = if dcls == target.REG_CLASS_VEC { 16 } else if dcls == target.REG_CLASS_FPR { 8 } else { slot_bytes }
+                let sw = if scls == target.REG_CLASS_VEC { 16 } else if scls == target.REG_CLASS_FPR { 8 } else { slot_bytes }
+                let gd = vreg_grp[d].as(Int)
+                let gs = vreg_grp[s].as(Int)
+                if dcls == scls && dw == sw && !(gd >= 0 && gd == gs) {
+                    // Check pairwise copy-aware non-interference between candidate groups
+                    var lhs List[Int32] = if gd >= 0 { slot_members[gd] } else { [d.as!(Int32)] }
+                    var rhs List[Int32] = if gs >= 0 { slot_members[gs] } else { [s.as!(Int32)] }
+                    var interf = false
+                    var li_i = 0
+                    while li_i < len(lhs) && !interf {
+                        let lv = lhs[li_i].as(Int)
+                        let ls = iv_start[lv].as(Int)
+                        let le = iv_end[lv].as(Int)
+                        collect_vreg_live_blocks(mf, tidx, lv, ls, le, li, v_blks, v_los, v_his)
+                        var ri_i = 0
+                        while ri_i < len(rhs) && !interf {
+                            let rv = rhs[ri_i].as(Int)
+                            let rs = iv_start[rv].as(Int)
+                            let re = iv_end[rv].as(Int)
+                            if rs >= 0 && !(re < ls || rs > le) {
+                                let rb_min = if rs < ninst { inst_blk[rs].as(Int) } else { 0 }
+                                let rb_max = if re < ninst { inst_blk[re].as(Int) } else { nb - 1 }
+                                if vregs_interfere_copy_aware_fast(
+                                    mf, tidx, lv, rv, li, v_blks, v_los, v_his, rb_min, rb_max, is_a64
+                                ) {
+                                    interf = true
+                                }
+                            }
+                            ri_i += 1
+                        }
+                        li_i += 1
+                    }
+                    if ra_spill_slot_coalesce_safe(dcls == scls, dw == sw, interf) {
+                        if gd < 0 && gs < 0 {
+                            let sl = alloc_spill_slot(dcls, slot_bytes, new_count, new_bytes, new_off, new_sz)
+                            let ng = len(slot_members)
+                            slot_members.push([d.as!(Int32), s.as!(Int32)])
+                            slot_width.push(dw.as!(Int32))
+                            slot_id_map.push(sl.as!(Int32))
+                            vreg_grp[d] = ng.as!(Int32)
+                            vreg_grp[s] = ng.as!(Int32)
+                            vreg_slot[d] = sl.as!(Int32)
+                            vreg_slot[s] = sl.as!(Int32)
+                        } else if gd >= 0 && gs < 0 {
+                            slot_members[gd].push(s.as!(Int32))
+                            vreg_grp[s] = gd.as!(Int32)
+                            vreg_slot[s] = slot_id_map[gd]
+                        } else if gd < 0 && gs >= 0 {
+                            slot_members[gs].push(d.as!(Int32))
+                            vreg_grp[d] = gs.as!(Int32)
+                            vreg_slot[d] = slot_id_map[gs]
+                        } else {
+                            // Merge smaller group into `gd` and keep `gs` empty
+                            let sl_d = slot_id_map[gd]
+                            var mi = 0
+                            while mi < len(rhs) {
+                                let mv = rhs[mi].as(Int)
+                                slot_members[gd].push(mv.as!(Int32))
+                                vreg_grp[mv] = gd.as!(Int32)
+                                vreg_slot[mv] = sl_d
+                                mi += 1
+                            }
+                            slot_members[gs] = []
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}

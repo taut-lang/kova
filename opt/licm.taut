@@ -878,6 +878,102 @@ pure fn licm_loop_mem_summary(f ir.KirFunc, lp NaturalLoop) (Bool, Bool, Bool, B
     (pinned_inv, has_barrier, has_mut_call, has_store, has_switch || blk_cnt > 12)
 }
 
+// Pure formal helper (pinned & Lean 4 verified): LICM cold-block isolation gate.
+// Never hoist instructions defined inside cold/trap blocks OR whose only uses reside in cold blocks,
+// preventing cold-only panic descriptors/constants from burning hot loop CSRs across every iteration!
+pub pure fn licm_cold_block_skip(blk_is_cold Bool, used_in_hot Bool) Bool {
+    blk_is_cold || !used_in_hot
+}
+
+pure fn licm_compute_cold_and_hot_uses(
+    f ir.KirFunc,
+    pred_start List[Int32],
+    pred_count List[Int32],
+    pred_pool List[Int32]
+) (List[Bool], List[Bool]) {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    var is_cold = List.filled(nb, false)
+    var rem_succ = List.filled(nb, 0i32)
+    var q List[Int32] = []
+    var succs List[Int32] = []
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count.as(Int)
+        succs.clear()
+        ir_push_block_succs(f, b, true, succs)
+        var seed = false
+        if b > 0 && ic > 0 {
+            let st_b = blk.inst_start.as(Int)
+            let top = f.insts[st_b + ic - 1].op()
+            if top == ir.OP_TRAP || top == ir.OP_UNREACHABLE {
+                seed = true
+            } else {
+                var ck = blk.param_count.as(Int)
+                while ck < ic - 1 {
+                    if (f.insts[st_b + ck].flags() & ir.FLAG_COLD) != 0 {
+                        seed = true
+                        break
+                    }
+                    ck += 1
+                }
+            }
+        }
+        rem_succ[b] = len(succs).as!(Int32)
+        if seed {
+            is_cold[b] = true
+            q.push(b.as!(Int32))
+        }
+        b += 1
+    }
+    // Backward Kahn propagation: if every successor of `pb > 0` is cold/trap, `pb` is cold/trap too!
+    var qi = 0
+    while qi < len(q) {
+        let cb = q[qi].as(Int)
+        qi += 1
+        let ps = pred_start[cb].as(Int)
+        let pc = pred_count[cb].as(Int)
+        var pi = 0
+        while pi < pc {
+            let pb = pred_pool[ps + pi].as(Int)
+            if pb > 0 && pb < nb && !is_cold[pb] {
+                let r = (rem_succ[pb].as(Int)) - 1
+                rem_succ[pb] = r.as!(Int32)
+                if r <= 0 {
+                    is_cold[pb] = true
+                    q.push(pb.as!(Int32))
+                }
+            }
+            pi += 1
+        }
+    }
+    var used_hot = List.filled(ni, false)
+    var ops List[Int32] = []
+    b = 0
+    while b < nb {
+        if !is_cold[b] {
+            let blk = f.blocks[b]
+            let st = blk.inst_start.as(Int)
+            let ic = blk.inst_count.as(Int)
+            var k = blk.param_count.as(Int)
+            while k < ic {
+                ops.clear()
+                ir_push_inst_uses(f, st + k, ops)
+                var oi = 0
+                while oi < len(ops) {
+                    let v = ops[oi].as(Int)
+                    if v >= 0 && v < ni { used_hot[v] = true }
+                    oi += 1
+                }
+                k += 1
+            }
+        }
+        b += 1
+    }
+    (is_cold, used_hot)
+}
+
 // Instruction remapping lives in `opt/ir_utils.taut` (`opt_clone_inst`, `ir_copy_block_params`).
 
 @guard.ring0_pass
@@ -908,6 +1004,7 @@ pub pure fn hoist_loop_constants_func_with_rodata(
     var loop_large_or_sw = List.filled(len(li.loops), false)
     var loop_direct_pre = List.filled(len(li.loops), false)
     let (pred_start, pred_count, pred_pool) = ir_collect_cfg_preds_csr(f)
+    let (is_cold_blk, used_in_hot) = licm_compute_cold_and_hot_uses(f, pred_start, pred_count, pred_pool)
     var lpi = 0
     while lpi < len(li.loops) {
         let lp0 = li.loops[lpi]
@@ -970,7 +1067,7 @@ pub pure fn hoist_loop_constants_func_with_rodata(
         b = 1
         while b < nb {
             let lidx = li.inner_loop[b].as(Int)
-            if lidx >= 0 {
+            if lidx >= 0 && !is_cold_blk[b] {
                 let lp = li.loops[lidx]
                 let pre = lp.preheader.as_int()
                 if pre >= 0 && pre != b {
@@ -980,7 +1077,7 @@ pub pure fn hoist_loop_constants_func_with_rodata(
                     var k = blk.param_count.as(Int)
                     while k < ic - 1 {
                         let vid = st + k
-                        if !is_hoisted[vid] {
+                        if !is_hoisted[vid] && !licm_cold_block_skip(is_cold_blk[b], used_in_hot[vid]) {
                             let ins = f.insts[vid]
                             let op = ((ins.op_flags.as(Int)) & 65535)
                             let fl = (((ins.op_flags.as(Int)) >> 16) & 65535)
@@ -1033,10 +1130,14 @@ pub pure fn hoist_loop_constants_func_with_rodata(
                                         }
                                     }
                                 }
+                                let ro_loop = !loop_has_barrier[lidx] && !loop_has_mut_call[lidx]
+                                    && !loop_has_store[lidx]
                                 let raw_cap_ld = if loop_pinned_inv[lidx] {
                                     if loop_large_or_sw[lidx] && max_nonconst > 4 { 4 } else { max_nonconst }
                                 } else {
-                                    let c_lim = if loop_large_or_sw[lidx] { 2 } else { 3 }
+                                    let c_lim = if ro_loop {
+                                        if loop_large_or_sw[lidx] { 4 } else { 6 }
+                                    } else if loop_large_or_sw[lidx] { 2 } else { 3 }
                                     if max_nonconst > c_lim { c_lim } else { max_nonconst }
                                 }
                                 let eff_max_nonconst = raw_cap_ld
@@ -1055,10 +1156,14 @@ pub pure fn hoist_loop_constants_func_with_rodata(
                                 }
                             }
                             if is_pure_hoist || is_load_hoist || is_ro_call_hoist {
+                                let ro_loop2 = !loop_has_barrier[lidx] && !loop_has_mut_call[lidx]
+                                    && !loop_has_store[lidx]
                                 let eff_max_nc2 = if loop_pinned_inv[lidx] {
                                     if loop_large_or_sw[lidx] && max_nonconst > 4 { 4 } else { max_nonconst }
                                 } else {
-                                    let c_lim2 = if loop_large_or_sw[lidx] { 2 } else { 3 }
+                                    let c_lim2 = if ro_loop2 {
+                                        if loop_large_or_sw[lidx] { 4 } else { 6 }
+                                    } else if loop_large_or_sw[lidx] { 2 } else { 3 }
                                     if max_nonconst > c_lim2 { c_lim2 } else { max_nonconst }
                                 }
                                 let is_stack_ptr_add = op != ir.OP_STACK_SLOT
