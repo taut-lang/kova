@@ -1,0 +1,823 @@
+// phase_b3_cfg_sink_test.taut — FTDD Regression & Negative-Control Suite for Phase B3:
+//   1. General Empty-Trampoline Forwarding for `OP_SWITCH` Targets (`opt/cfg_opt.taut`)
+//   2. General Escaping-Param Diamond Jump Threading Tier 1 & Tier 2 (`opt/cfg_switch_thread.taut` + `cfg_switch_promote.taut`)
+//   3. General Dominator-LCA Cold-Branch Alloca Zero-Init Sinking (`opt/slot_sink.taut`)
+//   4. Read-Only Natural-Loop `MemFact` Preservation (`opt/mem_opt_ext.taut`) & Pure-Intrinsic LICM BR-Preheaders
+
+import ir
+import opt
+import target
+import backend.pipeline
+import backend.verify as bverify
+
+pure fn b3_parse_ok(src Text) ir.KirModule {
+    let m = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(f"parse failed: {e}") }
+    }
+    match m.verify() {
+        Ok(_) => m
+        Err(e) => { panic(f"verify failed in @{e.fn_name}: {e.message}") }
+    }
+}
+
+pure fn b3_eval_i64(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 100000) {
+        ir.InterpOutcome.Returned(vals) => {
+            if len(vals) < 1 { panic(f"eval @{fn_name}: empty return") }
+            vals[0].bits
+        }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"eval @{fn_name} trapped: {msg}") }
+    }
+}
+
+pure fn b3_count_op_in_block(f ir.KirFunc, bb Int, want_op Int) Int {
+    let blk = f.blocks[bb]
+    let st = blk.inst_start.as(Int)
+    let ic = blk.inst_count.as(Int)
+    var cnt = 0
+    var k = blk.param_count.as(Int)
+    while k < ic {
+        if f.insts[st + k].op() == want_op {
+            cnt += 1
+        }
+        k += 1
+    }
+    cnt
+}
+
+pure fn b3_count_intrin_in_block(f ir.KirFunc, bb Int, want_intrin Int) Int {
+    let blk = f.blocks[bb]
+    let st = blk.inst_start.as(Int)
+    let ic = blk.inst_count.as(Int)
+    var cnt = 0
+    var k = blk.param_count.as(Int)
+    while k < ic {
+        let ins = f.insts[st + k]
+        if ins.op() == ir.OP_INTRIN && ins.extra() == want_intrin {
+            cnt += 1
+        }
+        k += 1
+    }
+    cnt
+}
+
+pure fn b3_count_op(f ir.KirFunc, want_op Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        if f.insts[i].op() == want_op { cnt += 1 }
+        i += 1
+    }
+    cnt
+}
+
+// ============================================================================
+// 1. General Empty-Trampoline Forwarding for `OP_SWITCH` Targets
+// ============================================================================
+
+@test
+fn test_b3_switch_trampoline_forwarding_and_negative_controls() {
+    // Formal predicate positive + negative controls
+    assert(opt.cfg_switch_trampoline_fwd_safe(1, 2, 5, 8, 0, 0))
+    assert(opt.cfg_switch_trampoline_fwd_safe(2, 2, 5, 8, 0, 0))
+    assert(!opt.cfg_switch_trampoline_fwd_safe(0, 2, 5, 8, 0, 0))
+    assert(!opt.cfg_switch_trampoline_fwd_safe(1, 2, 2, 8, 0, 0))
+    assert(!opt.cfg_switch_trampoline_fwd_safe(1, 2, 5, 8, 1, 0))
+    assert(!opt.cfg_switch_trampoline_fwd_safe(1, 2, 5, 8, 0, 1))
+
+    // Positive: Multi-hop case + default empty trampolines collapse directly into target blocks
+    // (including 64-bit `FLAG_SW_CONST_KEYS` keys!).
+    let src = "module \"b3_sw_tramp\"\n"
+        ++ "fn @sw_tramp(i64, i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %k, i64 %x):\n"
+        ++ "    switch %k, tdef(), [0 => t0(), 1 => t1(), 5000000000 => t2()]\n"
+        ++ "t0():\n"
+        ++ "    jmp b_a()\n"
+        ++ "t1():\n"
+        ++ "    jmp b_b()\n"
+        ++ "t2():\n"
+        ++ "    jmp t0()\n"
+        ++ "tdef():\n"
+        ++ "    jmp b_b()\n"
+        ++ "b_a():\n"
+        ++ "    %c11 = const.i64 11\n"
+        ++ "    %r0 = add.wrap.i64 %x, %c11\n"
+        ++ "    ret %r0\n"
+        ++ "b_b():\n"
+        ++ "    %c22 = const.i64 22\n"
+        ++ "    %r1 = add.wrap.i64 %x, %c22\n"
+        ++ "    ret %r1\n"
+        ++ "}\n"
+    let m = b3_parse_ok(src)
+    assert(len(m.funcs[0].blocks) == 7)
+    let (cf, _) = opt.cfg_opt_func(m.funcs[0])
+    // All 4 empty trampoline blocks (`t0`, `t1`, `t2`, `tdef`) MUST be pruned!
+    assert(len(cf.blocks) == 3)
+    var m_opt = ir.KirModule.new("b3_sw_tramp_opt")
+    discard m_opt.add_func(cf)
+    assert(m_opt.verify().is_ok())
+    let keys = [0, 1, 5000000000, 99]
+    var ki = 0
+    while ki < len(keys) {
+        let k = keys[ki]
+        assert(b3_eval_i64(m_opt, "sw_tramp", [k, 100]) == b3_eval_i64(m, "sw_tramp", [k, 100]))
+        ki += 1
+    }
+
+    // Negative control: trampoline forwarding to a block WITH block params (`join(i64 %v)`)
+    // MUST NOT forward `OP_SWITCH` directly onto `join` (which has param_count == 1)!
+    let neg_src = "module \"b3_sw_param_neg\"\n"
+        ++ "fn @sw_param_neg(i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %k):\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    switch %k, tdef(), [0 => t0()]\n"
+        ++ "t0():\n"
+        ++ "    jmp join(%c1)\n"
+        ++ "tdef():\n"
+        ++ "    jmp join(%c2)\n"
+        ++ "join(i64 %v):\n"
+        ++ "    ret %v\n"
+        ++ "}\n"
+    let m_neg = b3_parse_ok(neg_src)
+    let (cf_neg, _) = opt.cfg_opt_func(m_neg.funcs[0])
+    var m_neg_opt = ir.KirModule.new("b3_sw_param_neg_opt")
+    discard m_neg_opt.add_func(cf_neg)
+    assert(m_neg_opt.verify().is_ok())
+    assert(b3_eval_i64(m_neg_opt, "sw_param_neg", [0]) == 1)
+    assert(b3_eval_i64(m_neg_opt, "sw_param_neg", [7]) == 2)
+
+    // Positive 2 (VM switch-join forwarding): switch cases jumping to a multi-pred empty
+    // forwarding block `sw_join(i64 %acc_n): jmp hdr(%pc_next, %acc_n)` where `%pc_next` is
+    // defined in the dominating loop header (NOT bb0) MUST collapse `sw_join` completely!
+    let vm_join_src = "module \"b3_vm_sw_join\"\n"
+        ++ "fn @vm_loop(i64, i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %n, i64 %seed):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    jmp hdr(%z, %seed)\n"
+        ++ "hdr(i64 %pc, i64 %acc):\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %pc1 = add.wrap.i64 %pc, %c1\n"
+        ++ "    %c3 = const.i64 3\n"
+        ++ "    %op = and.i64 %pc, %c3\n"
+        ++ "    switch %op, cdef(), [0 => c0(), 1 => c1()]\n"
+        ++ "c0():\n"
+        ++ "    %k7 = const.i64 7\n"
+        ++ "    %a0 = add.wrap.i64 %acc, %k7\n"
+        ++ "    jmp sw_join(%a0)\n"
+        ++ "c1():\n"
+        ++ "    %k13 = const.i64 13\n"
+        ++ "    %a1 = xor.i64 %acc, %k13\n"
+        ++ "    jmp sw_join(%a1)\n"
+        ++ "cdef():\n"
+        ++ "    jmp sw_join(%acc)\n"
+        ++ "sw_join(i64 %na):\n"
+        ++ "    jmp latch(%pc1, %na)\n"
+        ++ "latch(i64 %npc, i64 %nacc):\n"
+        ++ "    %more = icmp.slt.i1 %npc, %n\n"
+        ++ "    br %more, hdr(%npc, %nacc), done(%nacc)\n"
+        ++ "done(i64 %out):\n"
+        ++ "    ret %out\n"
+        ++ "}\n"
+    let m_vm = b3_parse_ok(vm_join_src)
+    let (cf_vm, _) = opt.cfg_opt_func(m_vm.funcs[0])
+    // `sw_join` MUST be completely eliminated (`len(blocks)` drops from 8 to 7)!
+    assert(len(cf_vm.blocks) < len(m_vm.funcs[0].blocks))
+    var m_vm_opt = ir.KirModule.new("b3_vm_sw_join_opt")
+    discard m_vm_opt.add_func(cf_vm)
+    assert(m_vm_opt.verify().is_ok())
+    assert(b3_eval_i64(m_vm_opt, "vm_loop", [10, 5]) == b3_eval_i64(m_vm, "vm_loop", [10, 5]))
+}
+
+// ============================================================================
+// 2. General Escaping-Param Diamond Jump Threading (Tier 1 + Tier 2 + Neg Ctrl)
+// ============================================================================
+
+@test
+fn test_b3_escaping_param_diamond_threading_tier1_tier2_and_neg_controls() {
+    // Formal predicate positive + negative controls
+    assert(opt.cfg_escaping_thread_safe(false, 2, false, true, false, false))
+    assert(opt.cfg_escaping_thread_safe(true, 1, true, false, true, false))
+    assert(!opt.cfg_escaping_thread_safe(false, 1, true, false, true, true))
+    assert(!opt.cfg_escaping_thread_safe(true, 1, true, false, true, true))
+    assert(!opt.cfg_escaping_thread_safe(true, 2, true, false, true, false))
+    assert(!opt.cfg_escaping_thread_safe(true, 1, false, false, true, false))
+    assert(!opt.cfg_escaping_thread_safe(true, 1, true, true, true, false))
+    assert(!opt.cfg_escaping_thread_safe(true, 1, true, false, false, false))
+
+    // Positive A (Tier 1 + single-pred collapse): Classic Go `(val, ok)` type-assert diamond
+    // where `ok=true` uses `%val` in `use_val` and `ok=false` jumps to `try_next`!
+    let t1_src = "module \"b3_esc_t1\"\n"
+        ++ "fn @type_assert(i64, i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %tag, i64 %payload):\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %is1 = icmp.eq.i1 %tag, %c1\n"
+        ++ "    br %is1, got1(), not1()\n"
+        ++ "got1():\n"
+        ++ "    %ok1 = const.i8 1\n"
+        ++ "    jmp merge(%payload, %ok1)\n"
+        ++ "not1():\n"
+        ++ "    %z64 = const.i64 0\n"
+        ++ "    %ok0 = const.i8 0\n"
+        ++ "    jmp merge(%z64, %ok0)\n"
+        ++ "merge(i64 %val, i8 %ok):\n"
+        ++ "    %z8 = const.i8 0\n"
+        ++ "    %cond = icmp.ne.i1 %ok, %z8\n"
+        ++ "    br %cond, use_val(), try_next()\n"
+        ++ "use_val():\n"
+        ++ "    %c3 = const.i64 3\n"
+        ++ "    %r = mul.wrap.i64 %val, %c3\n"
+        ++ "    ret %r\n"
+        ++ "try_next():\n"
+        ++ "    %c99 = const.i64 99\n"
+        ++ "    ret %c99\n"
+        ++ "}\n"
+    let m1 = b3_parse_ok(t1_src)
+    let (cf1, _) = opt.cfg_opt_func(m1.funcs[0])
+    // Only 1 `OP_BR` remains (the initial tag check); the redundant `ok` merge branch is GONE!
+    assert(b3_count_op(cf1, ir.OP_BR) == 1)
+    var m1_opt = ir.KirModule.new("b3_esc_t1_opt")
+    discard m1_opt.add_func(cf1)
+    assert(m1_opt.verify().is_ok())
+    assert(b3_eval_i64(m1_opt, "type_assert", [1, 14]) == 42)
+    assert(b3_eval_i64(m1_opt, "type_assert", [2, 14]) == 99)
+
+    // Positive B (Tier 2 Param-Promotion): Multi-predecessor `(val, ok)` diamond where TWO
+    // `ok=1` predecessors (`p1`, `p2`) AND an `ok=0` predecessor (`p3`) feed `merge(val, ok)`,
+    // AND `use_val` consumes `%val` directly! Tier 2 promotes `%val` to `use_val` and eliminates `merge`!
+    let t2_src = "module \"b3_esc_t2\"\n"
+        ++ "fn @multi_ok(i64, i64, i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %tag, i64 %a, i64 %b):\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %e1 = icmp.eq.i1 %tag, %c1\n"
+        ++ "    br %e1, p1(), chk2()\n"
+        ++ "chk2():\n"
+        ++ "    %e2 = icmp.eq.i1 %tag, %c2\n"
+        ++ "    br %e2, p2(), p3()\n"
+        ++ "p1():\n"
+        ++ "    %ok1 = const.i8 1\n"
+        ++ "    jmp merge(%a, %ok1)\n"
+        ++ "p2():\n"
+        ++ "    %ok2 = const.i8 1\n"
+        ++ "    jmp merge(%b, %ok2)\n"
+        ++ "p3():\n"
+        ++ "    %z64 = const.i64 0\n"
+        ++ "    %ok0 = const.i8 0\n"
+        ++ "    jmp merge(%z64, %ok0)\n"
+        ++ "merge(i64 %val, i8 %ok):\n"
+        ++ "    %z8 = const.i8 0\n"
+        ++ "    %cond = icmp.ne.i1 %ok, %z8\n"
+        ++ "    br %cond, use_val(), err_arm()\n"
+        ++ "use_val():\n"
+        ++ "    %c7 = const.i64 7\n"
+        ++ "    %r = add.wrap.i64 %val, %c7\n"
+        ++ "    ret %r\n"
+        ++ "err_arm():\n"
+        ++ "    %neg = const.i64 -1\n"
+        ++ "    ret %neg\n"
+        ++ "}\n"
+    let m2 = b3_parse_ok(t2_src)
+    let (cf2, _) = opt.cfg_opt_func(m2.funcs[0])
+    // Only the 2 tag checks remain; `merge`'s `OP_BR` is completely eliminated!
+    assert(b3_count_op(cf2, ir.OP_BR) == 2)
+    var m2_opt = ir.KirModule.new("b3_esc_t2_opt")
+    discard m2_opt.add_func(cf2)
+    assert(m2_opt.verify().is_ok())
+    assert(b3_eval_i64(m2_opt, "multi_ok", [1, 10, 20]) == 17)
+    assert(b3_eval_i64(m2_opt, "multi_ok", [2, 10, 20]) == 27)
+    assert(b3_eval_i64(m2_opt, "multi_ok", [3, 10, 20]) == -1)
+
+    // Negative control: post-diamond join `after` uses `merge`'s `%val` directly (NOT dominated by
+    // either arm `left` or `right`). MUST remain 100% SSA-valid and bit-exact!
+    let neg_join_src = "module \"b3_esc_neg_join\"\n"
+        ++ "fn @post_join_use(i64, i64, i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %c, i64 %a, i64 %b):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %k = icmp.ne.i1 %c, %z\n"
+        ++ "    br %k, p1(), p2()\n"
+        ++ "p1():\n"
+        ++ "    %ok1 = const.i8 1\n"
+        ++ "    jmp merge(%a, %ok1)\n"
+        ++ "p2():\n"
+        ++ "    %ok0 = const.i8 0\n"
+        ++ "    jmp merge(%b, %ok0)\n"
+        ++ "merge(i64 %val, i8 %ok):\n"
+        ++ "    %z8 = const.i8 0\n"
+        ++ "    %cond = icmp.ne.i1 %ok, %z8\n"
+        ++ "    br %cond, left(), right()\n"
+        ++ "left():\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    jmp after(%c1)\n"
+        ++ "right():\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    jmp after(%c2)\n"
+        ++ "after(i64 %tag):\n"
+        ++ "    %res = add.wrap.i64 %val, %tag\n"
+        ++ "    ret %res\n"
+        ++ "}\n"
+    let mn = b3_parse_ok(neg_join_src)
+    let (cfn, _) = opt.cfg_opt_func(mn.funcs[0])
+    var mn_opt = ir.KirModule.new("b3_esc_neg_join_opt")
+    discard mn_opt.add_func(cfn)
+    assert(mn_opt.verify().is_ok())
+    assert(b3_eval_i64(mn_opt, "post_join_use", [1, 100, 200]) == 101)
+    assert(b3_eval_i64(mn_opt, "post_join_use", [0, 100, 200]) == 202)
+
+    // Negative control 2: canonical loop header `entry -> hdr(0) -> body -> hdr` MUST NOT be
+    // peeled into an irreducible 2-entry loop (`entry -> body <-> hdr`)!
+    let neg_loop_hdr = "module \"b3_esc_neg_loop_hdr\"\n"
+        ++ "fn @canon_loop(i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %x):\n"
+        ++ "    %c0 = const.i64 0\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %c8 = const.i64 8\n"
+        ++ "    jmp hdr(%c0, %x)\n"
+        ++ "hdr(i64 %i, i64 %acc):\n"
+        ++ "    %lt = icmp.slt.i1 %i, %c8\n"
+        ++ "    br %lt, body(), exit()\n"
+        ++ "body():\n"
+        ++ "    %na = add.wrap.i64 %acc, %i\n"
+        ++ "    %ni = add.wrap.i64 %i, %c1\n"
+        ++ "    jmp hdr(%ni, %na)\n"
+        ++ "exit():\n"
+        ++ "    ret %acc\n"
+        ++ "}\n"
+    let ml = b3_parse_ok(neg_loop_hdr)
+    let (cfl, _) = opt.cfg_opt_func(ml.funcs[0])
+    // Entry MUST still jump straight to `hdr` (4 blocks, NOT peeled into an irreducible loop)!
+    assert(len(cfl.blocks) == 4)
+    var ml_opt = ir.KirModule.new("b3_esc_neg_loop_hdr_opt")
+    discard ml_opt.add_func(cfl)
+    assert(ml_opt.verify().is_ok())
+    assert(b3_eval_i64(ml_opt, "canon_loop", [10]) == 38)
+
+    // Positive C (Inside an outer loop — real `switchAny` shape with non-speculable `load`!):
+    // `(val, ok)` diamond INSIDE a `for` loop where `got1` performs a `load` (cannot be
+    // speculatively if-converted!) MUST thread completely via Tier-1 + Tier-2 because `merge`
+    // is NOT a loop header (`merge` does not dominate outer loop header `lp`), leaving ONLY
+    // 2 `OP_BR`s (tag check + loop backedge)!
+    let loop_diamond_src = "module \"b3_esc_in_loop\"\n"
+        ++ "fn @loop_type_assert(i64, i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %n, i64 %payload):\n"
+        ++ "    %cell = stack_slot.ptr<as0> 8, align 8\n"
+        ++ "    store %cell, %payload, align 8\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    jmp lp(%z, %z)\n"
+        ++ "lp(i64 %i, i64 %sum):\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %odd = and.i64 %i, %c1\n"
+        ++ "    %is1 = icmp.eq.i1 %odd, %c1\n"
+        ++ "    br %is1, got1(), not1()\n"
+        ++ "got1():\n"
+        ++ "    %lv = load.i64 %cell, align 8\n"
+        ++ "    %v1 = add.wrap.i64 %lv, %i\n"
+        ++ "    %ok1 = const.i8 1\n"
+        ++ "    jmp merge(%v1, %ok1)\n"
+        ++ "not1():\n"
+        ++ "    %z64 = const.i64 0\n"
+        ++ "    %ok0 = const.i8 0\n"
+        ++ "    jmp merge(%z64, %ok0)\n"
+        ++ "merge(i64 %val, i8 %ok):\n"
+        ++ "    %z8 = const.i8 0\n"
+        ++ "    %cond = icmp.ne.i1 %ok, %z8\n"
+        ++ "    br %cond, use_val(), skip_arm()\n"
+        ++ "use_val():\n"
+        ++ "    %c3 = const.i64 3\n"
+        ++ "    %scaled = mul.wrap.i64 %val, %c3\n"
+        ++ "    %ns = add.wrap.i64 %sum, %scaled\n"
+        ++ "    store %cell, %ns, align 8\n"
+        ++ "    jmp latch(%ns)\n"
+        ++ "skip_arm():\n"
+        ++ "    jmp latch(%sum)\n"
+        ++ "latch(i64 %sum2):\n"
+        ++ "    %c1b = const.i64 1\n"
+        ++ "    %i2 = add.wrap.i64 %i, %c1b\n"
+        ++ "    %more = icmp.slt.i1 %i2, %n\n"
+        ++ "    br %more, lp(%i2, %sum2), exit(%sum2)\n"
+        ++ "exit(i64 %ans):\n"
+        ++ "    ret %ans\n"
+        ++ "}\n"
+    let mld = b3_parse_ok(loop_diamond_src)
+    let (cfld, _) = opt.cfg_opt_func(mld.funcs[0])
+    assert(b3_count_op(cfld, ir.OP_BR) == 2)
+    var mld_opt = ir.KirModule.new("b3_esc_in_loop_opt")
+    discard mld_opt.add_func(cfld)
+    assert(mld_opt.verify().is_ok())
+    assert(b3_eval_i64(mld_opt, "loop_type_assert", [8, 10]) == b3_eval_i64(mld, "loop_type_assert", [8, 10]))
+}
+
+// ============================================================================
+// 3. General Dominator-LCA Cold-Branch Alloca Zero-Init Sinking (+ Neg Ctrls)
+// ============================================================================
+
+@test
+fn test_b3_cold_slot_sink_positive_and_negative_controls() {
+    // Formal predicate positive + negative controls
+    assert(opt.slot_sink_target_safe(2, true, false, false, false, true))
+    assert(!opt.slot_sink_target_safe(0, true, false, false, false, true))
+    assert(!opt.slot_sink_target_safe(2, false, false, false, false, true))
+    assert(!opt.slot_sink_target_safe(2, true, true, false, false, true))
+    assert(!opt.slot_sink_target_safe(2, true, false, true, false, true))
+    assert(!opt.slot_sink_target_safe(2, true, false, false, true, true))
+
+    // Positive 1: 65B `INTRIN_MEMSET(0)` sinks out of `bb0` into `cold_parent` (LCA of `cold_a` & `cold_b`)!
+    let pos_ms = "module \"b3_sink_ms65\"\n"
+        ++ "fn @fmt_int(i64, i64, i8) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %n, i64 %mode, i8 %ch):\n"
+        ++ "    %buf = stack_slot.ptr<as0> 65, align 1\n"
+        ++ "    %z8 = const.i8 0\n"
+        ++ "    %l65 = const.i64 65\n"
+        ++ "    intrin.memset %buf, %z8, %l65\n"
+        ++ "    %c100 = const.i64 100\n"
+        ++ "    %is_small = icmp.slt.i1 %n, %c100\n"
+        ++ "    br %is_small, fast_ret(), cold_parent()\n"
+        ++ "fast_ret():\n"
+        ++ "    ret %n\n"
+        ++ "cold_parent():\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %cm = icmp.ne.i1 %mode, %z\n"
+        ++ "    br %cm, cold_a(), cold_b()\n"
+        ++ "cold_a():\n"
+        ++ "    %o10 = const.i64 10\n"
+        ++ "    %p10 = ptr_add.ptr<as0> %buf, %o10\n"
+        ++ "    store %p10, %ch, align 1\n"
+        ++ "    %v0 = load.i8 %buf, align 1\n"
+        ++ "    %v10 = load.i8 %p10, align 1\n"
+        ++ "    %e0 = zext.i64 %v0\n"
+        ++ "    %e10 = zext.i64 %v10\n"
+        ++ "    %r0 = add.wrap.i64 %e0, %e10\n"
+        ++ "    ret %r0\n"
+        ++ "cold_b():\n"
+        ++ "    %o64 = const.i64 64\n"
+        ++ "    %p64 = ptr_add.ptr<as0> %buf, %o64\n"
+        ++ "    store %p64, %ch, align 1\n"
+        ++ "    %w0 = load.i8 %buf, align 1\n"
+        ++ "    %w64 = load.i8 %p64, align 1\n"
+        ++ "    %f0 = zext.i64 %w0\n"
+        ++ "    %f64 = zext.i64 %w64\n"
+        ++ "    %r1 = add.wrap.i64 %f0, %f64\n"
+        ++ "    ret %r1\n"
+        ++ "}\n"
+    let m_ms = b3_parse_ok(pos_ms)
+    assert(b3_count_intrin_in_block(m_ms.funcs[0], 0, ir.INTRIN_MEMSET) == 1)
+    let f_sunk = opt.slot_sink_cold_init_func(m_ms.funcs[0])
+    assert(b3_count_intrin_in_block(f_sunk, 0, ir.INTRIN_MEMSET) == 0)
+    // `cold_parent` is block 2 -> MUST receive the sunk `INTRIN_MEMSET`!
+    assert(b3_count_intrin_in_block(f_sunk, 2, ir.INTRIN_MEMSET) == 1)
+    var m_ms_opt = ir.KirModule.new("b3_sink_ms65_opt")
+    discard m_ms_opt.add_func(f_sunk)
+    assert(m_ms_opt.verify().is_ok())
+    assert(b3_eval_i64(m_ms_opt, "fmt_int", [42, 1, 7]) == 42)
+    assert(b3_eval_i64(m_ms_opt, "fmt_int", [200, 1, 7]) == 7)
+    assert(b3_eval_i64(m_ms_opt, "fmt_int", [200, 0, 9]) == 9)
+
+    // Positive 2: Slot used inside loop with cold preheader sinks to `pre_loop` (OUTSIDE the loop)!
+    let pos_pre = "module \"b3_sink_preloop\"\n"
+        ++ "fn @cold_loop(i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %n):\n"
+        ++ "    %s = stack_slot.ptr<as0> 8, align 8\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    store %s, %z, align 8\n"
+        ++ "    %c0 = icmp.sle.i1 %n, %z\n"
+        ++ "    br %c0, fast(), pre_loop()\n"
+        ++ "fast():\n"
+        ++ "    ret %z\n"
+        ++ "pre_loop():\n"
+        ++ "    jmp lp(%z)\n"
+        ++ "lp(i64 %i):\n"
+        ++ "    %cur = load.i64 %s, align 8\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %nxt = add.wrap.i64 %cur, %c1\n"
+        ++ "    store %s, %nxt, align 8\n"
+        ++ "    %i2 = add.wrap.i64 %i, %c1\n"
+        ++ "    %go = icmp.slt.i1 %i2, %n\n"
+        ++ "    br %go, lp(%i2), done()\n"
+        ++ "done():\n"
+        ++ "    %ans = load.i64 %s, align 8\n"
+        ++ "    ret %ans\n"
+        ++ "}\n"
+    let m_pre = b3_parse_ok(pos_pre)
+    let f_pre = opt.slot_sink_cold_init_func(m_pre.funcs[0])
+    assert(b3_count_op_in_block(f_pre, 0, ir.OP_STORE) == 0)
+    // Sunk into `pre_loop` (block 2), NEVER into `lp` (block 3)!
+    assert(b3_count_op_in_block(f_pre, 2, ir.OP_STORE) == 1)
+    assert(b3_count_op_in_block(f_pre, 3, ir.OP_STORE) == 1)
+    var m_pre_opt = ir.KirModule.new("b3_sink_preloop_opt")
+    discard m_pre_opt.add_func(f_pre)
+    assert(m_pre_opt.verify().is_ok())
+    assert(b3_eval_i64(m_pre_opt, "cold_loop", [5]) == 5)
+    assert(b3_eval_i64(m_pre_opt, "cold_loop", [0]) == 0)
+
+    // Negative Control 1: Loop entered directly from `bb0` (NO non-cycle preheader) MUST NOT sink into loop!
+    let neg_loop = "module \"b3_neg_loop\"\n"
+        ++ "fn @direct_loop(i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %n):\n"
+        ++ "    %s = stack_slot.ptr<as0> 8, align 8\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    store %s, %z, align 8\n"
+        ++ "    %c0 = icmp.sle.i1 %n, %z\n"
+        ++ "    br %c0, fast(), lp(%z)\n"
+        ++ "fast():\n"
+        ++ "    ret %z\n"
+        ++ "lp(i64 %i):\n"
+        ++ "    %cur = load.i64 %s, align 8\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %nxt = add.wrap.i64 %cur, %c1\n"
+        ++ "    store %s, %nxt, align 8\n"
+        ++ "    %i2 = add.wrap.i64 %i, %c1\n"
+        ++ "    %go = icmp.slt.i1 %i2, %n\n"
+        ++ "    br %go, lp(%i2), done()\n"
+        ++ "done():\n"
+        ++ "    %ans = load.i64 %s, align 8\n"
+        ++ "    ret %ans\n"
+        ++ "}\n"
+    let m_nl = b3_parse_ok(neg_loop)
+    let f_nl = opt.slot_sink_cold_init_func(m_nl.funcs[0])
+    assert(b3_count_op_in_block(f_nl, 0, ir.OP_STORE) == 1)
+    assert(b3_count_op_in_block(f_nl, 2, ir.OP_STORE) == 1)
+    var m_nl_opt = ir.KirModule.new("b3_neg_loop_opt")
+    discard m_nl_opt.add_func(f_nl)
+    assert(b3_eval_i64(m_nl_opt, "direct_loop", [5]) == 5)
+
+    // Negative Control 2: Safepoint/call in `bb0` after zero-init MUST NOT sink past call!
+    let neg_call = "module \"b3_neg_call\"\n"
+        ++ "extern fn @gc_safepoint() -> (i64) cc(c)\n"
+        ++ "fn @call_guard(i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %k):\n"
+        ++ "    %buf = stack_slot.ptr<as0> 64, align 8\n"
+        ++ "    %z8 = const.i8 0\n"
+        ++ "    %l64 = const.i64 64\n"
+        ++ "    intrin.memset %buf, %z8, %l64\n"
+        ++ "    %t = call.i64 @gc_safepoint()\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %c = icmp.ne.i1 %k, %z\n"
+        ++ "    br %c, cold(), fast(%t)\n"
+        ++ "fast(i64 %rv):\n"
+        ++ "    ret %rv\n"
+        ++ "cold():\n"
+        ++ "    %v = load.i64 %buf, align 8\n"
+        ++ "    %r = add.wrap.i64 %v, %t\n"
+        ++ "    ret %r\n"
+        ++ "}\n"
+    let m_nc = b3_parse_ok(neg_call)
+    let f_nc = opt.slot_sink_cold_init_func(m_nc.funcs[1])
+    assert(b3_count_intrin_in_block(f_nc, 0, ir.INTRIN_MEMSET) == 1)
+
+    // Negative Control 3: Escaping pointer stored into external pointer in `bb0` MUST NOT sink!
+    let neg_esc = "module \"b3_neg_esc\"\n"
+        ++ "fn @esc_guard(ptr<as0>, i64) -> (i64) cc(c) {\n"
+        ++ "entry(ptr<as0> %gc_slot, i64 %k):\n"
+        ++ "    %buf = stack_slot.ptr<as0> 64, align 8\n"
+        ++ "    %z8 = const.i8 0\n"
+        ++ "    %l64 = const.i64 64\n"
+        ++ "    intrin.memset %buf, %z8, %l64\n"
+        ++ "    store %gc_slot, %buf, align 8\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %c = icmp.ne.i1 %k, %z\n"
+        ++ "    br %c, cold(), fast()\n"
+        ++ "fast():\n"
+        ++ "    ret %z\n"
+        ++ "cold():\n"
+        ++ "    %v = load.i64 %buf, align 8\n"
+        ++ "    ret %v\n"
+        ++ "}\n"
+    let m_ne = b3_parse_ok(neg_esc)
+    let f_ne = opt.slot_sink_cold_init_func(m_ne.funcs[0])
+    assert(b3_count_intrin_in_block(f_ne, 0, ir.INTRIN_MEMSET) == 1)
+
+    // Auto-TV check (`run_opt_pipeline_with_tv`): proves `slot_sink` via SMT2 + eval refinement!
+    let (_, _, rcpt) = match bverify.run_opt_pipeline_with_tv(
+        m_ms,
+        opt.OptTuning.default(),
+        opt.PgoProfile.empty(),
+        bverify.OptTvConfig.standard(false)
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(f"b3 auto-tv failed: {e}") }
+    }
+    var saw_sink = false
+    var ri = 0
+    while ri < len(rcpt.records) {
+        if rcpt.records[ri].pass_name == "slot_sink" {
+            assert(rcpt.records[ri].status == bverify.OptTvStatus.SmtAndEvalChecked)
+            saw_sink = true
+        }
+        ri += 1
+    }
+    assert(saw_sink)
+}
+
+// ============================================================================
+// 4. Read-Only Natural-Loop `MemFact` Preservation & Pure-Intrinsic LICM Preheader
+// ============================================================================
+
+@test
+fn test_b3_readonly_loop_memfact_and_ctz_br_preheader_licm() {
+    // Formal predicate positive + negative controls
+    assert(opt.mem_readonly_loop_facts_safe(true, false, false, false, true, true))
+    assert(!opt.mem_readonly_loop_facts_safe(false, false, false, false, true, true))
+    assert(!opt.mem_readonly_loop_facts_safe(true, true, false, false, true, true))
+    assert(!opt.mem_readonly_loop_facts_safe(true, false, true, false, true, true))
+    assert(!opt.mem_readonly_loop_facts_safe(true, false, false, true, true, true))
+    assert(opt.licm_prefix_inst_pure_safe(false, false, true))
+    assert(!opt.licm_prefix_inst_pure_safe(false, false, false))
+
+    // Positive: SwissMap-style inner loop entered via `OP_BR` with `INTRIN_CTZ` before header
+    // `OP_LOAD` + redundant post-inner-loop reload of `[%ctrl_p]`!
+    let ro_src = "module \"b3_ro_loop_ctz\"\n"
+        ++ "fn @probe_like(ptr<as0>, ptr<as0>, i64) -> (i64) cc(c) {\n"
+        ++ "entry(ptr<as0> %ctrl_p, ptr<as0> %meta_p, i64 %mask0):\n"
+        ++ "    %c0 = const.i64 0\n"
+        ++ "    %ctrl = load.i64 %ctrl_p, align 8\n"
+        ++ "    %has = icmp.ne.i1 %mask0, %c0\n"
+        ++ "    br %has, inner(%mask0, %c0), after(%c0)\n"
+        ++ "inner(i64 %m, i64 %acc):\n"
+        ++ "    %tz = intrin.ctz.i64 %m\n"
+        ++ "    %c8 = const.i64 8\n"
+        ++ "    %mp = ptr_add.ptr<as0> %meta_p, %c8\n"
+        ++ "    %koff = load.i64 %mp, align 8\n"
+        ++ "    %sum0 = add.wrap.i64 %acc, %tz\n"
+        ++ "    %sum1 = add.wrap.i64 %sum0, %koff\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %m1 = sub.wrap.i64 %m, %c1\n"
+        ++ "    %mn = and.i64 %m, %m1\n"
+        ++ "    %more = icmp.ne.i1 %mn, %c0\n"
+        ++ "    br %more, inner(%mn, %sum1), after(%sum1)\n"
+        ++ "after(i64 %res):\n"
+        ++ "    %ctrl2 = load.i64 %ctrl_p, align 8\n"
+        ++ "    %out = xor.i64 %res, %ctrl2\n"
+        ++ "    %out2 = add.wrap.i64 %out, %ctrl\n"
+        ++ "    ret %out2\n"
+        ++ "}\n"
+    let m_ro = b3_parse_ok(ro_src)
+    assert(b3_count_op(m_ro.funcs[0], ir.OP_LOAD) == 3)
+    // 1. `mem_opt` preserves `[%ctrl_p] == %ctrl` across the read-only inner loop, eliminating `%ctrl2`!
+    let f_mo = opt.optimize_mem_func(m_ro.funcs[0])
+    assert(b3_count_op(f_mo, ir.OP_LOAD) == 2)
+    // 2. `insert_br_load_preheaders_func` splits the `OP_BR -> inner` edge past `INTRIN_CTZ`!
+    let f_ph = opt.insert_br_load_preheaders_func(f_mo)
+    assert(len(f_ph.blocks) == len(f_mo.blocks) + 1)
+    // 3. Full O3 pipeline hoists `%koff = load [%meta_p + 8]` OUT of `inner` into the preheader!
+    let (m_o3, _) = match opt.run_opt_pipeline_tuned(
+        m_ro, opt.OptTuning.new(false, true), opt.PgoProfile.empty()
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert(b3_count_op(m_o3.funcs[0], ir.OP_LOAD) == 2)
+    // Verify the loop header (block with backedge to itself) has ZERO `OP_LOAD` instructions!
+    let fo3 = m_o3.funcs[0]
+    var b = 0
+    while b < len(fo3.blocks) {
+        let blk = fo3.blocks[b]
+        let ic = blk.inst_count.as(Int)
+        if ic > 0 {
+            let term = fo3.insts[(blk.inst_start.as(Int)) + ic - 1]
+            if term.op() == ir.OP_BR {
+                let bp = term.arg1.as(Int)
+                if (fo3.arg_pool[bp].as(Int)) == b || (fo3.arg_pool[bp + 3].as(Int)) == b {
+                    assert(b3_count_op_in_block(fo3, b, ir.OP_LOAD) == 0)
+                }
+            }
+        }
+        b += 1
+    }
+
+    // Negative control: mutating `OP_STORE` inside the inner loop MUST block read-only `MemFact`
+    // propagation so `%ctrl2` reload after the loop is preserved!
+    let mut_src = "module \"b3_mut_loop_neg\"\n"
+        ++ "fn @mut_loop(ptr<as0>, i64) -> (i64) cc(c) {\n"
+        ++ "entry(ptr<as0> %p, i64 %n):\n"
+        ++ "    %c0 = const.i64 0\n"
+        ++ "    %v0 = load.i64 %p, align 8\n"
+        ++ "    %has = icmp.sgt.i1 %n, %c0\n"
+        ++ "    br %has, lp(%n), after()\n"
+        ++ "lp(i64 %i):\n"
+        ++ "    store %p, %i, align 8\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %i2 = sub.wrap.i64 %i, %c1\n"
+        ++ "    %go = icmp.sgt.i1 %i2, %c0\n"
+        ++ "    br %go, lp(%i2), after()\n"
+        ++ "after():\n"
+        ++ "    %v1 = load.i64 %p, align 8\n"
+        ++ "    %r = add.wrap.i64 %v0, %v1\n"
+        ++ "    ret %r\n"
+        ++ "}\n"
+    let m_mut = b3_parse_ok(mut_src)
+    let f_mut_mo = opt.optimize_mem_func(m_mut.funcs[0])
+    assert(b3_count_op(f_mut_mo, ir.OP_LOAD) == 2)
+}
+
+// ============================================================================
+// 5. Schoolbook 32x32 -> Hardware `INTRIN_UMULH` Recognition (+ Neg Controls)
+// ============================================================================
+
+@test
+fn test_b3_schoolbook_umulh64_folding_and_negative_controls() {
+    assert(opt.ae_umulh64_const_halves_valid(0, 0))
+    assert(opt.ae_umulh64_const_halves_valid(4294967295, 4294967295))
+    assert(!opt.ae_umulh64_const_halves_valid(-1, 0))
+    assert(!opt.ae_umulh64_const_halves_valid(4294967296, 0))
+    assert(!opt.ae_umulh64_const_halves_valid(0, 4294967296))
+
+    // Positive A (var x var + narrowed xor `wyhash` form) + Positive B (var x const 0x1d8e4e27c47d1247)
+    // + Negative Control (wrong shift 31 MUST NOT fold to `INTRIN_UMULH`)!
+    let src = "module \"b3_umulh_suite\"\n"
+        ++ "fn @wyhash_mix(i64, i64, i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %a, i64 %b, i64 %s):\n"
+        ++ "    %x = xor.i64 %a, %s\n"
+        ++ "    %y = xor.i64 %b, %s\n"
+        ++ "    %m32 = const.i64 4294967295\n"
+        ++ "    %c32 = const.i64 32\n"
+        ++ "    %x0 = and.i64 %x, %m32\n"
+        ++ "    %x1 = lshr.i64 %x, %c32\n"
+        ++ "    %y0 = and.i64 %y, %m32\n"
+        ++ "    %y1 = lshr.i64 %y, %c32\n"
+        ++ "    %w0 = mul.wrap.i64 %x0, %y0\n"
+        ++ "    %w0h = lshr.i64 %w0, %c32\n"
+        ++ "    %p1 = mul.wrap.i64 %x1, %y0\n"
+        ++ "    %t = add.wrap.i64 %p1, %w0h\n"
+        ++ "    %t0 = and.i64 %t, %m32\n"
+        ++ "    %t1 = lshr.i64 %t, %c32\n"
+        ++ "    %p2 = mul.wrap.i64 %x0, %y1\n"
+        ++ "    %w1 = add.wrap.i64 %t0, %p2\n"
+        ++ "    %w1h = lshr.i64 %w1, %c32\n"
+        ++ "    %p3 = mul.wrap.i64 %x1, %y1\n"
+        ++ "    %hi0 = add.wrap.i64 %p3, %t1\n"
+        ++ "    %hi = add.wrap.i64 %hi0, %w1h\n"
+        ++ "    %lo = mul.wrap.i64 %x, %y\n"
+        ++ "    %out = xor.i64 %hi, %lo\n"
+        ++ "    ret %out\n"
+        ++ "}\n"
+        ++ "fn @wyhash_const(i64, i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %a, i64 %b):\n"
+        ++ "    %x = xor.i64 %a, %b\n"
+        ++ "    %m32 = const.i64 4294967295\n"
+        ++ "    %c32 = const.i64 32\n"
+        ++ "    %x0 = and.i64 %x, %m32\n"
+        ++ "    %x1 = lshr.i64 %x, %c32\n"
+        ++ "    %y0 = const.i64 3296531015\n"
+        ++ "    %y1 = const.i64 495865383\n"
+        ++ "    %w0 = mul.wrap.i64 %x0, %y0\n"
+        ++ "    %w0h = lshr.i64 %w0, %c32\n"
+        ++ "    %p1 = mul.wrap.i64 %x0, %y1\n"
+        ++ "    %t = add.wrap.i64 %p1, %w0h\n"
+        ++ "    %t0 = and.i64 %t, %m32\n"
+        ++ "    %t1 = lshr.i64 %t, %c32\n"
+        ++ "    %p2 = mul.wrap.i64 %x1, %y0\n"
+        ++ "    %w1 = add.wrap.i64 %t0, %p2\n"
+        ++ "    %w1h = lshr.i64 %w1, %c32\n"
+        ++ "    %p3 = mul.wrap.i64 %x1, %y1\n"
+        ++ "    %hi0 = add.wrap.i64 %p3, %t1\n"
+        ++ "    %hi = add.wrap.i64 %hi0, %w1h\n"
+        ++ "    ret %hi\n"
+        ++ "}\n"
+        ++ "fn @neg_bad_shift(i64, i64) -> (i64) cc(c) {\n"
+        ++ "entry(i64 %x, i64 %y):\n"
+        ++ "    %m32 = const.i64 4294967295\n"
+        ++ "    %c31 = const.i64 31\n"
+        ++ "    %c32 = const.i64 32\n"
+        ++ "    %x0 = and.i64 %x, %m32\n"
+        ++ "    %x1 = lshr.i64 %x, %c31\n"
+        ++ "    %y0 = and.i64 %y, %m32\n"
+        ++ "    %y1 = lshr.i64 %y, %c32\n"
+        ++ "    %w0 = mul.wrap.i64 %x0, %y0\n"
+        ++ "    %w0h = lshr.i64 %w0, %c32\n"
+        ++ "    %p1 = mul.wrap.i64 %x1, %y0\n"
+        ++ "    %t = add.wrap.i64 %p1, %w0h\n"
+        ++ "    %t0 = and.i64 %t, %m32\n"
+        ++ "    %t1 = lshr.i64 %t, %c32\n"
+        ++ "    %p2 = mul.wrap.i64 %x0, %y1\n"
+        ++ "    %w1 = add.wrap.i64 %t0, %p2\n"
+        ++ "    %w1h = lshr.i64 %w1, %c32\n"
+        ++ "    %p3 = mul.wrap.i64 %x1, %y1\n"
+        ++ "    %hi0 = add.wrap.i64 %p3, %t1\n"
+        ++ "    %hi = add.wrap.i64 %hi0, %w1h\n"
+        ++ "    ret %hi\n"
+        ++ "}\n"
+    let m0 = b3_parse_ok(src)
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(
+        m0, opt.OptTuning.new(false, true), opt.PgoProfile.empty()
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert(b3_count_intrin_in_block(m_opt.funcs[0], 0, ir.INTRIN_UMULH) == 1)
+    assert(b3_count_intrin_in_block(m_opt.funcs[1], 0, ir.INTRIN_UMULH) == 1)
+    assert(b3_count_intrin_in_block(m_opt.funcs[2], 0, ir.INTRIN_UMULH) == 0)
+
+    // Bit-exact differential parity across signed/unsigned edge values!
+    let vals = [0, 1, -1, 4294967295, 4294967296, -2147483648, 2129724096452760135]
+    var i = 0
+    while i < len(vals) {
+        let a = vals[i]
+        let b = vals[(i + 3) % len(vals)]
+        let s = vals[(i + 5) % len(vals)]
+        assert(b3_eval_i64(m_opt, "wyhash_mix", [a, b, s]) == b3_eval_i64(m0, "wyhash_mix", [a, b, s]))
+        assert(b3_eval_i64(m_opt, "wyhash_const", [a, b]) == b3_eval_i64(m0, "wyhash_const", [a, b]))
+        assert(b3_eval_i64(m_opt, "neg_bad_shift", [a, b]) == b3_eval_i64(m0, "neg_bad_shift", [a, b]))
+        i += 1
+    }
+}

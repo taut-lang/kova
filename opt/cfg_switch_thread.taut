@@ -208,6 +208,8 @@ pure fn thread_branch_on_param(f ir.KirFunc, inout stats CfgOptStats) ir.KirFunc
         return f
     }
 
+    let idom = ir.compute_idoms(f)
+    let dom_tt = ir.compute_dom_euler(idom)
     let reach = ir_reachable_blocks(f)
     var out = f
     b = 0
@@ -367,6 +369,66 @@ pure fn cfg_is_pure_const_thread_inst(f ir.KirFunc, idx Int) Bool {
     }
 }
 
+// Bounded 4-hop pure integer/null-pointer constant peel through trivial casts
+// (`OP_CONST_INT`, `OP_ZEXT`, `OP_TRUNC`, `OP_SEXT`, int<->int `OP_BITCAST`, and width-independent
+// null-pointer `bitcast.ptr(const 0)` / `bitcast.int(nil)`).
+pure fn cfg_eval_const_peel(f ir.KirFunc, v Int, depth Int) (Bool, Int) {
+    let ni = len(f.insts)
+    if depth > 4 || v < 0 || v >= ni {
+        return (false, 0)
+    }
+    let ins = f.insts[v]
+    let op = (ins.op_flags.as(Int)) & 65535
+    let ty = (ins.ty_extra.as(Int)) & 65535
+    let a0 = ins.arg0.as(Int)
+    if op == ir.OP_CONST_INT {
+        if a0 >= 0 && a0 < len(f.consts) && ir.is_int_type(ty) {
+            return (true, cfg_mask_int_ty(ty, f.consts[a0]))
+        }
+        return (false, 0)
+    }
+    if op == ir.OP_ZEXT || op == ir.OP_TRUNC {
+        if !ir.is_int_type(ty) {
+            return (false, 0)
+        }
+        let (ok0, v0) = cfg_eval_const_peel(f, a0, depth + 1)
+        if ok0 {
+            return (true, cfg_mask_int_ty(ty, v0))
+        }
+        return (false, 0)
+    }
+    if op == ir.OP_SEXT {
+        if !ir.is_int_type(ty) || a0 < 0 || a0 >= ni {
+            return (false, 0)
+        }
+        let sty = (f.insts[a0].ty_extra.as(Int)) & 65535
+        if !ir.is_int_type(sty) {
+            return (false, 0)
+        }
+        let (ok0, v0) = cfg_eval_const_peel(f, a0, depth + 1)
+        if ok0 {
+            return (true, cfg_mask_int_ty(ty, cfg_sext_int_ty(sty, v0)))
+        }
+        return (false, 0)
+    }
+    if op == ir.OP_BITCAST && a0 >= 0 && a0 < ni {
+        let sty = (f.insts[a0].ty_extra.as(Int)) & 65535
+        let (ok0, v0) = cfg_eval_const_peel(f, a0, depth + 1)
+        if ok0 {
+            if ir.is_int_type(ty) && ir.is_int_type(sty) {
+                return (true, cfg_mask_int_ty(ty, v0))
+            }
+            if v0 == 0 && ((ir.is_ptr_type(ty) && ir.is_int_type(sty))
+                || (ir.is_int_type(ty) && ir.is_ptr_type(sty))
+                || (ir.is_ptr_type(ty) && ir.is_ptr_type(sty)))
+            {
+                return (true, 0)
+            }
+        }
+    }
+    (false, 0)
+}
+
 pure fn cfg_lookup_sym_val(
     f ir.KirFunc,
     st Int,
@@ -378,16 +440,11 @@ pure fn cfg_lookup_sym_val(
     if v >= st && v < loc_end {
         return (known[v - st], vals[v - st])
     }
-    let (ck, cv) = ir_const_int(f, v)
-    if ck && v >= 0 && v < len(f.insts) {
-        let ty = (f.insts[v].ty_extra.as(Int)) & 65535
-        return (true, cfg_mask_int_ty(ty, cv))
-    }
-    (false, 0)
+    cfg_eval_const_peel(f, v, 0)
 }
 
 pure fn cfg_edge_arg_const(f ir.KirFunc, av Int, br_cond Int, br_val Int) (Bool, Int) {
-    let (ck, cv) = ir_const_int(f, av)
+    let (ck, cv) = cfg_eval_const_peel(f, av, 0)
     if ck {
         return (true, cv)
     }
@@ -602,9 +659,136 @@ pure fn cfg_eval_block_br_const(
     (false, false)
 }
 
+// Formally pinned & Lean 4 verified (`KovaMetatheory.b3_escaping_param_thread_sound`):
+// Redirecting `P -> M(in_args) -> S` when `M` defines externally-used SSA values preserves
+// exact SSA dominance & value semantics iff:
+//   - Tier 1 (`!s_in_bad`): NO block reachable from `S` in `G \ {M}` uses any definition of `M`; OR
+//   - Tier 2 (`promote_ok`): `S` has unique predecessor `M` (`s_pred_cnt == 1`), `M`'s branch arms
+//     are distinct (`arms_distinct`), ZERO body insts of `M` are used from `S`, and EVERY external
+//     user of every `S`-reachable escaping param of `M` is dominated by `S` (`all_s_uses_dom_by_s`).
+pub pure fn cfg_escaping_thread_safe(
+    s_in_bad Bool,
+    s_pred_cnt Int,
+    arms_distinct Bool,
+    body_used_from_s Bool,
+    all_s_uses_dom_by_s Bool,
+    s_reaches_m Bool
+) Bool
+    ensures !result
+    || (!s_reaches_m
+    && (!s_in_bad || (s_pred_cnt == 1 && arms_distinct && !body_used_from_s && all_s_uses_dom_by_s)))
+{
+    !s_reaches_m
+        && (!s_in_bad || (s_pred_cnt == 1 && arms_distinct && !body_used_from_s && all_s_uses_dom_by_s))
+}
+
+// Check whether `goal` is reachable from `start` via 1+ CFG edges STAYING INSIDE `Dom(goal)`:
+// returns `true` iff `goal -> start` enters a loop headed by `goal` (prevents peeling canonical
+// loop headers into irreducible 2-entry loops, while still threading diamonds inside outer loops!).
+pure fn cfg_block_reaches_within_dom(
+    f ir.KirFunc,
+    dom_tt List[Int32],
+    start Int,
+    goal Int
+) Bool {
+    let nb = len(f.blocks)
+    if start < 0 || start >= nb || goal < 0 || goal >= nb {
+        return false
+    }
+    if !ir.dominates_euler(dom_tt, goal, start) {
+        return false
+    }
+    var seen = List.filled(nb, false)
+    seen[start] = true
+    var q List[Int32] = [start.as!(Int32)]
+    var succs List[Int32] = []
+    var qh = 0
+    while qh < len(q) {
+        let cur = q[qh].as(Int)
+        qh += 1
+        succs.clear()
+        ir_push_block_succs(f, cur, true, succs)
+        var si = 0
+        while si < len(succs) {
+            let nxt = succs[si].as(Int)
+            if nxt == goal {
+                return true
+            }
+            if nxt >= 0 && nxt < nb && !seen[nxt] && ir.dominates_euler(dom_tt, goal, nxt) {
+                seen[nxt] = true
+                q.push(nxt.as!(Int32))
+            }
+            si += 1
+        }
+    }
+    false
+}
+
+// Compute backward-BFS reachability `Bad(m)` into `bad_flat[slot * nb .. (slot + 1) * nb)`:
+// `bad_flat[slot * nb + x] == true` iff there exists a path `x ->* u` in `G \ {m}` to some
+// external user block `u != m` of any value defined in `m`.
+pure fn cfg_ensure_bad_for_m(
+    nb Int,
+    m Int,
+    slot Int,
+    pred_start List[Int32],
+    pred_count List[Int32],
+    pred_pool List[Int32],
+    ext_u_start List[Int32],
+    ext_u_cnt List[Int32],
+    ext_u_pool List[Int32],
+    inout bad_done List[Bool],
+    inout bad_flat List[Bool]
+) {
+    if bad_done[slot] {
+        return
+    }
+    bad_done[slot] = true
+    let base = slot * nb
+    var wl List[Int32] = []
+    let ust = ext_u_start[slot].as(Int)
+    let ucn = ext_u_cnt[slot].as(Int)
+    var ui = 0
+    while ui < ucn {
+        let u = ext_u_pool[ust + ui].as(Int)
+        if u >= 0 && u < nb && u != m && !bad_flat[base + u] {
+            bad_flat[base + u] = true
+            wl.push(u.as!(Int32))
+        }
+        ui += 1
+    }
+    var head = 0
+    while head < len(wl) {
+        let cur = wl[head].as(Int)
+        head += 1
+        let ps = pred_start[cur].as(Int)
+        let pc = pred_count[cur].as(Int)
+        var pi = 0
+        while pi < pc {
+            let p = pred_pool[ps + pi].as(Int)
+            if p >= 0 && p < nb && p != m && !bad_flat[base + p] {
+                bad_flat[base + p] = true
+                wl.push(p.as!(Int32))
+            }
+            pi += 1
+        }
+    }
+}
+
 pure fn cfg_resolve_const_arg_edge(
     f ir.KirFunc,
+    dom_tt List[Int32],
     cand List[Bool],
+    has_escape List[Bool],
+    esc_slot List[Int32],
+    pred_start List[Int32],
+    pred_count List[Int32],
+    pred_pool List[Int32],
+    ext_u_start List[Int32],
+    ext_u_cnt List[Int32],
+    ext_u_pool List[Int32],
+    inout bad_done List[Bool],
+    inout bad_flat List[Bool],
     pred_bb Int,
     start_bb Int,
     start_args List[Int32],
@@ -614,7 +798,10 @@ pure fn cfg_resolve_const_arg_edge(
     let nb = len(f.blocks)
     var cur_bb = start_bb
     var cur_args = start_args
-    var changed = false
+    var best_bb = start_bb
+    var best_args = start_args
+    var best_changed = false
+    var bypassed List[Int32] = []
     var hops = 0
     while hops < 8 && cur_bb > 0 && cur_bb < nb && cur_bb != pred_bb && cand[cur_bb] {
         let blk = f.blocks[cur_bb]
@@ -630,10 +817,10 @@ pure fn cfg_resolve_const_arg_edge(
         }
         let term = f.insts[st + ic - 1]
         let bp = term.arg1.as(Int)
-        let next_bb = if take_t { f.arg_pool[bp].as(Int) } else { f.arg_pool[bp + 3].as(Int) }
+        var next_bb = if take_t { f.arg_pool[bp].as(Int) } else { f.arg_pool[bp + 3].as(Int) }
         let raw_st = if take_t { f.arg_pool[bp + 1].as(Int) } else { f.arg_pool[bp + 4].as(Int) }
         let raw_cn = if take_t { f.arg_pool[bp + 2].as(Int) } else { f.arg_pool[bp + 5].as(Int) }
-        if next_bb == cur_bb {
+        if next_bb < 0 || next_bb >= nb || next_bb == cur_bb {
             break
         }
         var next_args List[Int32] = []
@@ -654,19 +841,110 @@ pure fn cfg_resolve_const_arg_edge(
         if !ok_args {
             break
         }
+        // Also collapse pure 0-param empty forwarding trampolines along the threaded path.
+        var thops = 0
+        while thops < 4 && next_bb > 0 && next_bb < nb && next_bb != cur_bb && len(next_args) == 0 {
+            let tblk = f.blocks[next_bb]
+            let tpc = tblk.param_count.as(Int)
+            let tic = tblk.inst_count.as(Int)
+            if tpc != 0 || tic != 1 {
+                break
+            }
+            let tterm = f.insts[tblk.inst_start.as(Int)]
+            if ((tterm.op_flags.as(Int)) & 65535) != ir.OP_JMP {
+                break
+            }
+            let tdst = ((tterm.ty_extra.as(Int)) >> 16) & 65535
+            if tdst <= 0 || tdst >= nb || tdst == next_bb || tdst == cur_bb {
+                break
+            }
+            let tst = tterm.arg0.as(Int)
+            let tcn = tterm.arg1.as(Int)
+            var targs List[Int32] = []
+            var tok = true
+            var tai = 0
+            while tai < tcn {
+                let ov = f.arg_pool[tst + tai].as(Int)
+                if ov >= st && ov < st + pc {
+                    targs.push(cur_args[ov - st])
+                } else if ov >= st && ov < st + ic {
+                    tok = false
+                    break
+                } else {
+                    targs.push(ov.as!(Int32))
+                }
+                tai += 1
+            }
+            if !tok {
+                break
+            }
+            next_bb = tdst
+            next_args = targs
+            thops += 1
+        }
+        // Prevent cyclic trampoline/merge revisit.
+        var seen_cyc = false
+        var bi = 0
+        while bi < len(bypassed) {
+            if (bypassed[bi].as(Int)) == next_bb {
+                seen_cyc = true
+                break
+            }
+            bi += 1
+        }
+        if seen_cyc {
+            break
+        }
+        bypassed.push(cur_bb.as!(Int32))
         cur_bb = next_bb
         cur_args = next_args
-        changed = true
         hops += 1
+
+        // Tier-1 per-exit SSA dominance check: `cur_bb` MUST NOT belong to `Bad(m)` for any
+        // bypassed escaping merge block `m`!
+        var dom_safe = true
+        bi = 0
+        while bi < len(bypassed) && dom_safe {
+            let mb = bypassed[bi].as(Int)
+            if has_escape[mb] {
+                let sl = esc_slot[mb].as(Int)
+                if sl < 0 {
+                    dom_safe = false
+                } else {
+                    cfg_ensure_bad_for_m(
+                        nb, mb, sl, pred_start, pred_count, pred_pool,
+                        ext_u_start, ext_u_cnt, ext_u_pool, bad_done, bad_flat
+                    )
+                    let s_in_bad = bad_flat[sl * nb + cur_bb]
+                    let s_reaches_m = if s_in_bad {
+                        false
+                    } else {
+                        cfg_block_reaches_within_dom(f, dom_tt, cur_bb, mb)
+                    }
+                    if !cfg_escaping_thread_safe(s_in_bad, 0, false, false, false, s_reaches_m) {
+                        dom_safe = false
+                    }
+                }
+            } else if cfg_block_reaches_within_dom(f, dom_tt, cur_bb, mb) {
+                dom_safe = false
+            }
+            bi += 1
+        }
+        if dom_safe {
+            best_bb = cur_bb
+            best_args = cur_args
+            best_changed = true
+        }
     }
-    (cur_bb, cur_args, changed)
+    (best_bb, best_args, best_changed)
 }
 
-// FPD-008: General Constant-Argument Symbolic Jump Threading (`proofs/lean4/KovaMetatheory.lean`:
-// `const_arg_jump_thread_preserves_semantics` & `absorbing_and_select_false`).
-// Threads any `OP_JMP` / `OP_BR` edge passing constant argument(s) to a pure non-escaping
-// merge block `M(p0..pk)` whose `OP_BR` predicate statically evaluates to true/false under
-// exact width arithmetic + absorbing laws (`and(x,0)=0`, `or(x,-1)=-1`, `select(0,t,f)=f`)!
+// FPD-008 + Phase B3: General Constant-Argument Symbolic Jump Threading (both non-escaping AND
+// escaping-param `(val, ok)` / `Result` / `Option` diamonds!).
+//   - Tier 1: Per-exit backward-BFS dominance safety (`S not in Bad(M)`), zero-rewrite multi-hop
+//     threading including empty trampoline collapse along the path.
+//   - Tier 2: Escaping-param promotion into single-predecessor target `S` when `S`-dominated blocks
+//     consume `M`'s block param(s) directly, strictly verified via `verify_ssa_cfg()`.
 pure fn thread_const_arg_branches(f ir.KirFunc, inout stats CfgOptStats) ir.KirFunc {
     let nb = len(f.blocks)
     let ni = len(f.insts)
@@ -710,7 +988,9 @@ pure fn thread_const_arg_branches(f ir.KirFunc, inout stats CfgOptStats) ir.KirF
         return f
     }
     let used_out = ir_compute_used_outside(f)
-    cand_cnt = 0
+    var has_escape = List.filled(nb, false)
+    var esc_slot = List.filled(nb, -1i32)
+    var esc_cnt = 0
     b = 1
     while b < nb {
         if cand[b] {
@@ -727,21 +1007,117 @@ pure fn thread_const_arg_branches(f ir.KirFunc, inout stats CfgOptStats) ir.KirF
                 k += 1
             }
             if escapes {
-                cand[b] = false
-            } else {
-                cand_cnt += 1
+                has_escape[b] = true
+                if (esc_cnt + 1) * nb <= 524288 {
+                    esc_slot[b] = esc_cnt.as!(Int32)
+                    esc_cnt += 1
+                } else {
+                    cand[b] = false
+                }
             }
         }
         b += 1
     }
-    if cand_cnt == 0 {
-        return f
+
+    // Precompute CSR predecessors + per-escaping-candidate external user blocks in O(V + E + |I|).
+    var pred_start List[Int32] = []
+    var pred_count List[Int32] = []
+    var pred_pool List[Int32] = []
+    var ext_u_start List[Int32] = []
+    var ext_u_cnt List[Int32] = []
+    var ext_u_pool List[Int32] = []
+    var bad_done List[Bool] = []
+    var bad_flat List[Bool] = []
+    if esc_cnt > 0 {
+        let (ps, pc_arr, pp) = ir_collect_cfg_preds_csr(f)
+        pred_start = ps
+        pred_count = pc_arr
+        pred_pool = pp
+        let def_blk = ir_compute_def_blk(f)
+        var u_deg = List.filled(esc_cnt, 0i32)
+        var last_u = List.filled(esc_cnt, -1i32)
+        var ops List[Int32] = []
+        var u = 0
+        while u < nb {
+            let ublk = f.blocks[u]
+            let ust = ublk.inst_start.as(Int)
+            let uic = ublk.inst_count.as(Int)
+            var uk = ublk.param_count.as(Int)
+            while uk < uic {
+                ops.clear()
+                ir_push_inst_uses(f, ust + uk, ops)
+                var oi = 0
+                while oi < len(ops) {
+                    let v = ops[oi].as(Int)
+                    if v >= 0 && v < ni {
+                        let db = def_blk[v].as(Int)
+                        if db != u && db >= 0 && db < nb {
+                            let sl = esc_slot[db].as(Int)
+                            if sl >= 0 && (last_u[sl].as(Int)) != u {
+                                last_u[sl] = u.as!(Int32)
+                                u_deg[sl] = ((u_deg[sl].as(Int)) + 1).as!(Int32)
+                            }
+                        }
+                    }
+                    oi += 1
+                }
+                uk += 1
+            }
+            u += 1
+        }
+        ext_u_start = List.filled(esc_cnt, 0i32)
+        ext_u_cnt = List.filled(esc_cnt, 0i32)
+        var tot_u = 0
+        var si = 0
+        while si < esc_cnt {
+            ext_u_start[si] = tot_u.as!(Int32)
+            tot_u += u_deg[si].as(Int)
+            si += 1
+        }
+        ext_u_pool = List.filled(tot_u, 0i32)
+        last_u = List.filled(esc_cnt, -1i32)
+        u = 0
+        while u < nb {
+            let ublk = f.blocks[u]
+            let ust = ublk.inst_start.as(Int)
+            let uic = ublk.inst_count.as(Int)
+            var uk = ublk.param_count.as(Int)
+            while uk < uic {
+                ops.clear()
+                ir_push_inst_uses(f, ust + uk, ops)
+                var oi = 0
+                while oi < len(ops) {
+                    let v = ops[oi].as(Int)
+                    if v >= 0 && v < ni {
+                        let db = def_blk[v].as(Int)
+                        if db != u && db >= 0 && db < nb {
+                            let sl = esc_slot[db].as(Int)
+                            if sl >= 0 && (last_u[sl].as(Int)) != u {
+                                last_u[sl] = u.as!(Int32)
+                                let pos = (ext_u_start[sl].as(Int)) + (ext_u_cnt[sl].as(Int))
+                                ext_u_pool[pos] = u.as!(Int32)
+                                ext_u_cnt[sl] = ((ext_u_cnt[sl].as(Int)) + 1).as!(Int32)
+                            }
+                        }
+                    }
+                    oi += 1
+                }
+                uk += 1
+            }
+            u += 1
+        }
+        bad_done = List.filled(esc_cnt, false)
+        bad_flat = List.filled(esc_cnt * nb, false)
     }
+
+    let idom = ir.compute_idoms(f)
+    let dom_tt = ir.compute_dom_euler(idom)
     let reach = ir_reachable_blocks(f)
     var out = f
+    var any_t1 = false
     b = 0
     while b < nb {
-        if reach[b] && !cand[b] {
+        if reach[b] {
             let blk = f.blocks[b]
             let ic = blk.inst_count.as(Int)
             if ic > 0 {
@@ -752,7 +1128,13 @@ pure fn thread_const_arg_branches(f ir.KirFunc, inout stats CfgOptStats) ir.KirF
                     let tgt = ((term.ty_extra.as(Int)) >> 16) & 65535
                     if tgt > 0 && tgt < nb && cand[tgt] {
                         let in_a = ir_slice_args(f, term.arg0.as(Int), term.arg1.as(Int))
-                        let (dst_b, dst_a, ch) = cfg_resolve_const_arg_edge(f, cand, b, tgt, in_a, -1, 0)
+                        let (dst_b, dst_a, ch) = cfg_resolve_const_arg_edge(
+                            f, dom_tt, cand, has_escape, esc_slot,
+                            pred_start, pred_count, pred_pool,
+                            ext_u_start, ext_u_cnt, ext_u_pool,
+                            bad_done, bad_flat,
+                            b, tgt, in_a, -1, 0
+                        )
                         if ch {
                             let nst = out.push_args(dst_a)
                             out.insts[tidx] = ir.InstData.new(
@@ -764,6 +1146,7 @@ pure fn thread_const_arg_branches(f ir.KirFunc, inout stats CfgOptStats) ir.KirF
                                 len(dst_a)
                             )
                             stats.jumps_threaded += 1
+                            any_t1 = true
                         }
                     }
                 } else if top == ir.OP_BR {
@@ -773,8 +1156,20 @@ pure fn thread_const_arg_branches(f ir.KirFunc, inout stats CfgOptStats) ir.KirF
                     let ta0 = ir_slice_args(f, f.arg_pool[bp + 1].as(Int), f.arg_pool[bp + 2].as(Int))
                     let fb0 = f.arg_pool[bp + 3].as(Int)
                     let fa0 = ir_slice_args(f, f.arg_pool[bp + 4].as(Int), f.arg_pool[bp + 5].as(Int))
-                    let (tb1, ta1, ch_t) = cfg_resolve_const_arg_edge(f, cand, b, tb0, ta0, bcond, 1)
-                    let (fb1, fa1, ch_f) = cfg_resolve_const_arg_edge(f, cand, b, fb0, fa0, bcond, 0)
+                    let (tb1, ta1, ch_t) = cfg_resolve_const_arg_edge(
+                        f, dom_tt, cand, has_escape, esc_slot,
+                        pred_start, pred_count, pred_pool,
+                        ext_u_start, ext_u_cnt, ext_u_pool,
+                        bad_done, bad_flat,
+                        b, tb0, ta0, bcond, 1
+                    )
+                    let (fb1, fa1, ch_f) = cfg_resolve_const_arg_edge(
+                        f, dom_tt, cand, has_escape, esc_slot,
+                        pred_start, pred_count, pred_pool,
+                        ext_u_start, ext_u_cnt, ext_u_pool,
+                        bad_done, bad_flat,
+                        b, fb0, fa0, bcond, 0
+                    )
                     if ch_t || ch_f {
                         let new_br = ir_make_br_with_args(
                             out,
@@ -787,11 +1182,26 @@ pure fn thread_const_arg_branches(f ir.KirFunc, inout stats CfgOptStats) ir.KirF
                         )
                         out.insts[tidx] = new_br
                         stats.jumps_threaded += 1
+                        any_t1 = true
                     }
                 }
             }
         }
         b += 1
     }
-    out
+    var cur = if any_t1 { cfg_verify_or_rollback(f, out) } else { f }
+
+    // Tier 2: Promote escaping block params to single-predecessor targets for remaining diamonds!
+    if esc_cnt > 0 {
+        var pt_round = 0
+        while pt_round < 4 {
+            let (did_p, next_f) = thread_escaping_param_promote_once(cur, stats)
+            if !did_p {
+                break
+            }
+            cur = next_f
+            pt_round += 1
+        }
+    }
+    cur
 }

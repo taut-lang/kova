@@ -4647,6 +4647,167 @@ def build_k2_k3_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_phase_b3_obligations() -> List[Tuple[str, str, bool]]:
+    """Phase B3 64-bit QF_BV/QF_ABV obligations + adversarial negative controls:
+    1. OP_SWITCH empty trampoline forwarding equivalence (`unsat`)
+    2. Escaping-param `(val, ok)` diamond threading Tier-1 & Tier-2 equivalence (`unsat`)
+    3. Cold-branch alloca `memset`/zero-store sinking to acyclic dominator LCA (`unsat`)
+    4. Negative control: sinking zero-init INTO a loop clobbers loop-carried state (`sat`)
+    5. Negative control: escaping-param threading across a non-dominated join miscompiles (`sat`)
+    6. Read-only loop `MemFact` preservation (`unsat`) + negative control with mutating store (`sat`)
+    """
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. OP_SWITCH trampoline forwarding: forwarding `case 2 -> T -> D` preserves exact dispatch (UNSAT!).
+    obs.append(("b3_switch_trampoline_fwd_equiv", """
+(set-logic QF_BV)
+(declare-const scrut (_ BitVec 64))
+(declare-const r0 (_ BitVec 64))
+(declare-const r1 (_ BitVec 64))
+(declare-const r_dst (_ BitVec 64))
+(declare-const r_def (_ BitVec 64))
+(define-fun orig_tramp () (_ BitVec 64) r_dst)
+(define-fun orig_sw () (_ BitVec 64)
+  (ite (= scrut (_ bv0 64)) r0
+  (ite (= scrut (_ bv1 64)) r1
+  (ite (= scrut (_ bv2 64)) orig_tramp r_def))))
+(define-fun opt_sw () (_ BitVec 64)
+  (ite (= scrut (_ bv0 64)) r0
+  (ite (= scrut (_ bv1 64)) r1
+  (ite (= scrut (_ bv2 64)) r_dst r_def))))
+(assert (distinct orig_sw opt_sw))
+(check-sat)
+""", False))
+
+    # 2. Escaping-param `(val, ok)` diamond threading (Tier 1 ok=0 skip + Tier 2 ok=1 promote, UNSAT!).
+    obs.append(("b3_escaping_param_diamond_thread_equiv", """
+(set-logic QF_BV)
+(declare-const tag (_ BitVec 64))
+(declare-const v1 (_ BitVec 64))
+(declare-const v2 (_ BitVec 64))
+(declare-const fallback (_ BitVec 64))
+; Original: P1 passes (v1, 1), P2 passes (v2, 1), P3 passes (0, 0) into M(val, ok) -> br ok, val+7, fallback
+(define-fun m_val () (_ BitVec 64)
+  (ite (= tag (_ bv1 64)) v1
+  (ite (= tag (_ bv2 64)) v2 (_ bv0 64))))
+(define-fun m_ok () (_ BitVec 8)
+  (ite (= tag (_ bv1 64)) (_ bv1 8)
+  (ite (= tag (_ bv2 64)) (_ bv1 8) (_ bv0 8))))
+(define-fun orig_res () (_ BitVec 64)
+  (ite (distinct m_ok (_ bv0 8)) (bvadd m_val (_ bv7 64)) fallback))
+; Threaded: P1 -> S_ok(v1), P2 -> S_ok(v2), P3 -> S_err()
+(define-fun opt_res () (_ BitVec 64)
+  (ite (= tag (_ bv1 64)) (bvadd v1 (_ bv7 64))
+  (ite (= tag (_ bv2 64)) (bvadd v2 (_ bv7 64)) fallback)))
+(assert (distinct orig_res opt_res))
+(check-sat)
+""", False))
+
+    # 3. Cold-branch alloca zero-init sinking (`bb0 -> fast | cold` with 8B slot zero-init, UNSAT!).
+    obs.append(("b3_cold_slot_sink_acyclic_equiv", """
+(set-logic QF_ABV)
+(declare-const mem (Array (_ BitVec 64) (_ BitVec 8)))
+(declare-const slot (_ BitVec 64))
+(declare-const ext_p (_ BitVec 64))
+(declare-const take_cold Bool)
+(declare-const x (_ BitVec 8))
+(assert (distinct ext_p slot))
+(assert (distinct ext_p (bvadd slot (_ bv1 64))))
+; Orig: zero-init [slot, slot+1] in bb0, then if take_cold write x@slot+1 and read slot+slot+1 else read ext_p
+(define-fun m_z0 () (Array (_ BitVec 64) (_ BitVec 8))
+  (store (store mem slot (_ bv0 8)) (bvadd slot (_ bv1 64)) (_ bv0 8)))
+(define-fun orig_cold () (_ BitVec 8)
+  (let ((m1 (store m_z0 (bvadd slot (_ bv1 64)) x)))
+    (bvadd (select m1 slot) (select m1 (bvadd slot (_ bv1 64))))))
+(define-fun orig_res () (_ BitVec 8)
+  (ite take_cold orig_cold (select m_z0 ext_p)))
+; Sunk: fast path skips zero-init; cold path runs zero-init once before cold body
+(define-fun opt_cold () (_ BitVec 8)
+  (let ((m1 (store (store (store mem slot (_ bv0 8)) (bvadd slot (_ bv1 64)) (_ bv0 8)) (bvadd slot (_ bv1 64)) x)))
+    (bvadd (select m1 slot) (select m1 (bvadd slot (_ bv1 64))))))
+(define-fun opt_res () (_ BitVec 8)
+  (ite take_cold opt_cold (select mem ext_p)))
+(assert (distinct orig_res opt_res))
+(check-sat)
+""", False))
+
+    # 4. Negative control: sinking zero-init INTO a 2-iteration loop clobbers iteration-1 write (SAT!).
+    obs.append(("b3_neg_sink_into_loop_clobbers_state", """
+(set-logic QF_ABV)
+(declare-const mem (Array (_ BitVec 64) (_ BitVec 8)))
+(declare-const slot (_ BitVec 64))
+(declare-const d (_ BitVec 8))
+(assert (distinct d (_ bv0 8)))
+; Orig: zero-init before loop; iter 1 writes slot += d; iter 2 writes slot += d -> 2*d
+(define-fun m0 () (Array (_ BitVec 64) (_ BitVec 8)) (store mem slot (_ bv0 8)))
+(define-fun m1 () (Array (_ BitVec 64) (_ BitVec 8)) (store m0 slot (bvadd (select m0 slot) d)))
+(define-fun orig_v () (_ BitVec 8) (bvadd (select m1 slot) d))
+; Buggy sunk-into-loop: zero-init runs AGAIN at start of iter 2 -> 0 + d != 2*d
+(define-fun bug_m1_rezero () (Array (_ BitVec 64) (_ BitVec 8)) (store m1 slot (_ bv0 8)))
+(define-fun bug_v () (_ BitVec 8) (bvadd (select bug_m1_rezero slot) d))
+(assert (distinct orig_v bug_v))
+(check-sat)
+""", True))
+
+    # 5. Negative control: read-only loop MemFact reuse when loop actually stores is unsound (SAT!).
+    obs.append(("b3_neg_loop_memfact_with_store_unsound", """
+(set-logic QF_ABV)
+(declare-const mem (Array (_ BitVec 64) (_ BitVec 8)))
+(declare-const p (_ BitVec 64))
+(declare-const nv (_ BitVec 8))
+(define-fun orig_after () (_ BitVec 8) (select (store mem p nv) p))
+(define-fun buggy_cached () (_ BitVec 8) (select mem p))
+(assert (distinct orig_after buggy_cached))
+(check-sat)
+""", True))
+
+    # 6. Schoolbook 32x32 -> `INTRIN_UMULH` exact 2^64 identity with wyhash constant (UNSAT!)
+    #    (Full symbolic 2^128 identity for ALL `(x, y)` is proved algebraically in Lean 4
+    #     `KovaMetatheory.b3_schoolbook_umulh64_sound`, avoiding CDCL 64x64 multiplier blowup!)
+    #    + wrong-shift negative control (SAT!).
+    obs.append(("b3_schoolbook_umulh64_const_equiv", """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun y  () (_ BitVec 64) #x0000000600000006)
+(define-fun m32 () (_ BitVec 64) #x00000000ffffffff)
+(define-fun x0 () (_ BitVec 64) (bvand x m32))
+(define-fun x1 () (_ BitVec 64) (bvlshr x (_ bv32 64)))
+(define-fun y0 () (_ BitVec 64) (bvand y m32))
+(define-fun y1 () (_ BitVec 64) (bvlshr y (_ bv32 64)))
+(define-fun w0 () (_ BitVec 64) (bvmul x0 y0))
+(define-fun t  () (_ BitVec 64) (bvadd (bvmul x1 y0) (bvlshr w0 (_ bv32 64))))
+(define-fun w1 () (_ BitVec 64) (bvadd (bvand t m32) (bvmul x0 y1)))
+(define-fun hi_school () (_ BitVec 64)
+  (bvadd (bvadd (bvmul x1 y1) (bvlshr t (_ bv32 64))) (bvlshr w1 (_ bv32 64))))
+(define-fun hi_umulh () (_ BitVec 64)
+  ((_ extract 127 64) (bvmul ((_ zero_extend 64) x) ((_ zero_extend 64) y))))
+(assert (distinct hi_school hi_umulh))
+(check-sat)
+""", False))
+
+    obs.append(("b3_neg_schoolbook_umulh64_wrong_shift31", """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun y  () (_ BitVec 64) #x0000000600000006)
+(define-fun m32 () (_ BitVec 64) #x00000000ffffffff)
+(define-fun x0 () (_ BitVec 64) (bvand x m32))
+(define-fun x1 () (_ BitVec 64) (bvlshr x (_ bv31 64)))
+(define-fun y0 () (_ BitVec 64) (bvand y m32))
+(define-fun y1 () (_ BitVec 64) (bvlshr y (_ bv32 64)))
+(define-fun w0 () (_ BitVec 64) (bvmul x0 y0))
+(define-fun t  () (_ BitVec 64) (bvadd (bvmul x1 y0) (bvlshr w0 (_ bv32 64))))
+(define-fun w1 () (_ BitVec 64) (bvadd (bvand t m32) (bvmul x0 y1)))
+(define-fun hi_bad () (_ BitVec 64)
+  (bvadd (bvadd (bvmul x1 y1) (bvlshr t (_ bv32 64))) (bvlshr w1 (_ bv32 64))))
+(define-fun hi_umulh () (_ BitVec 64)
+  ((_ extract 127 64) (bvmul ((_ zero_extend 64) x) ((_ zero_extend 64) y))))
+(assert (distinct hi_bad hi_umulh))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -4669,6 +4830,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("IR-1A   ", build_ir1a_obligations()),
         ("IR-1A-2 ", build_ir1a_step2_obligations()),
         ("K2-K3   ", build_k2_k3_obligations()),
+        ("PHASE-B3", build_phase_b3_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

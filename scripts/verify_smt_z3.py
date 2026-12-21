@@ -2081,6 +2081,137 @@ bb3():
                 run_z3(z3, sp, expect_sat=False)
                 print(f"  [Auto-TV  ] {rec['pass'] + ':' + rec['fn']:<40} -> PROVED 2^64 (unsat)")
                 total += 1
+        # Phase B3: Live Auto-TV for OP_SWITCH trampoline forwarding, escaping-param diamond
+        # jump threading (Tier 1 + Tier 2), and cold-branch OP_STORE / INTRIN_MEMSET(65) sinking!
+        b3_kir = os.path.join(tmp, "b3_tv.kir")
+        b3_opt = os.path.join(tmp, "b3_tv_opt.kir")
+        b3_dir = os.path.join(tmp, "b3_tv_out")
+        with open(b3_kir, "w", encoding="utf-8") as f:
+            f.write(
+                """module "phase_b3_tv"
+fn @b3_switch_tramp(i64, i64) -> (i64) cc(c) {
+entry(i64 %k, i64 %x):
+    switch %k, tdef(), [0 => t0(), 1 => t1(), 2 => t2()]
+t0():
+    jmp b_even()
+t1():
+    jmp b_odd()
+t2():
+    jmp t0()
+tdef():
+    jmp b_odd()
+b_even():
+    %c10 = const.i64 10
+    %r0 = add.wrap.i64 %x, %c10
+    ret %r0
+b_odd():
+    %c20 = const.i64 20
+    %r1 = add.wrap.i64 %x, %c20
+    ret %r1
+}
+fn @b3_escape_diamond(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %tag, i64 %a, i64 %b):
+    %c1 = const.i64 1
+    %c2 = const.i64 2
+    %e1 = icmp.eq.i1 %tag, %c1
+    br %e1, p1(), chk2()
+chk2():
+    %e2 = icmp.eq.i1 %tag, %c2
+    br %e2, p2(), p3()
+p1():
+    %ok1 = const.i8 1
+    jmp merge(%a, %ok1)
+p2():
+    %ok2 = const.i8 1
+    jmp merge(%b, %ok2)
+p3():
+    %z64 = const.i64 0
+    %ok0 = const.i8 0
+    jmp merge(%z64, %ok0)
+merge(i64 %val, i8 %ok):
+    %z8 = const.i8 0
+    %cond = icmp.ne.i1 %ok, %z8
+    br %cond, use_val(), err_arm()
+use_val():
+    %c7 = const.i64 7
+    %r = add.wrap.i64 %val, %c7
+    ret %r
+err_arm():
+    %neg1 = const.i64 -1
+    ret %neg1
+}
+fn @b3_cold_memset65(i64, i8) -> (i64) cc(c) {
+entry(i64 %n, i8 %b):
+    %buf = stack_slot.ptr<as0> 65, align 1
+    %z8 = const.i8 0
+    %l65 = const.i64 65
+    intrin.memset %buf, %z8, %l65
+    %c100 = const.i64 100
+    %fast = icmp.slt.i1 %n, %c100
+    br %fast, ret_fast(), cold_fmt()
+ret_fast():
+    ret %n
+cold_fmt():
+    %o64 = const.i64 64
+    %p64 = ptr_add.ptr<as0> %buf, %o64
+    store %p64, %b, align 1
+    %v0 = load.i8 %buf, align 1
+    %v64 = load.i8 %p64, align 1
+    %e0 = zext.i64 %v0
+    %e64 = zext.i64 %v64
+    %sum = add.wrap.i64 %e0, %e64
+    ret %sum
+}
+fn @b3_schoolbook_umulh(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %m32 = const.i64 4294967295
+    %c32 = const.i64 32
+    %x0 = and.i64 %x, %m32
+    %x1 = lshr.i64 %x, %c32
+    %y0 = const.i64 6
+    %y1 = const.i64 6
+    %w0 = mul.wrap.i64 %x0, %y0
+    %w0h = lshr.i64 %w0, %c32
+    %p1 = mul.wrap.i64 %x1, %y0
+    %t = add.wrap.i64 %p1, %w0h
+    %t0 = and.i64 %t, %m32
+    %t1 = lshr.i64 %t, %c32
+    %p2 = mul.wrap.i64 %x0, %y1
+    %w1 = add.wrap.i64 %t0, %p2
+    %w1h = lshr.i64 %w1, %c32
+    %p3 = mul.wrap.i64 %x1, %y1
+    %hi0 = add.wrap.i64 %p3, %t1
+    %hi = add.wrap.i64 %hi0, %w1h
+    ret %hi
+}
+"""
+            )
+        b3_proc = subprocess.run(
+            [kova, "opt", b3_kir, b3_opt, "-O2", "--verify-opt", "--verify-opt-out", b3_dir],
+            capture_output=True,
+            text=True,
+        )
+        if b3_proc.returncode != 0:
+            print(f"FAIL Phase B3 opt --verify-opt:\n{b3_proc.stderr or b3_proc.stdout}", file=sys.stderr)
+            return 2
+        b3_rcpt = json.load(open(os.path.join(b3_dir, "tv_receipt.json"), "r", encoding="utf-8"))
+        b3_seen = {(rec["pass"], rec["fn"]) for rec in b3_rcpt.get("records", [])}
+        for want_pair in [
+            ("cfg_switch_dom", "b3_switch_tramp"),
+            ("cfg_switch_dom", "b3_escape_diamond"),
+            ("slot_sink", "b3_cold_memset65"),
+            ("aegraph", "b3_schoolbook_umulh"),
+        ]:
+            if want_pair not in b3_seen:
+                print(f"FAIL Phase B3: expected {want_pair} in {sorted(b3_seen)}", file=sys.stderr)
+                return 2
+        for rec in b3_rcpt.get("records", []):
+            sf = rec.get("smt_file", "")
+            if sf:
+                sp = os.path.join(b3_dir, sf)
+                run_z3(z3, sp, expect_sat=False)
+                print(f"  [Auto-TV  ] {rec['pass'] + ':' + rec['fn']:<40} -> PROVED 2^64 (unsat)")
+                total += 1
         required_passes = {"mem2reg", "mem_opt", "cfg_switch_dom", "aegraph"}
         if not required_passes.issubset(seen_passes):
             print(f"FAIL IR-1A: expected passes {sorted(required_passes)}, got {sorted(seen_passes)}", file=sys.stderr)
