@@ -1,0 +1,650 @@
+// opt/slot_sink.taut — Phase B3: General Dominator-LCA Cold-Branch Alloca Zero-Init Sinking
+// Sinks constant zero/value initializations (`OP_STORE` & `INTRIN_MEMSET`) of non-escaping `bb0`
+// `OP_STACK_SLOT`s out of the function entry block down to the dominator-tree LCA of all blocks
+// that actually read, write, or escape the slot — strictly outside all directed cycles (both
+// natural loops AND irreducible cycles!) and strictly before any call/invoke/safepoint/barrier.
+//
+// Soundness Theorem (`proofs/lean4/KovaMetatheory.lean::b3_cold_slot_sink_sound`):
+//   If `T > 0` dominates every reachable non-init use/escape of slot `s`, `T` lies on NO directed
+//   cycle (`!in_cycle[T]`), no call/invoke/safepoint/barrier executes on any path from the `bb0`
+//   init to the entry of `T`, `T` is not an `OP_LANDINGPAD`, and every sunk init is an in-bounds,
+//   non-volatile `TY_PTR_AS0` constant store or constant `INTRIN_MEMSET`, then moving the inits in
+//   program order from `bb0` to the start of `T` preserves exact memory & trap semantics on every
+//   execution path (and extends zero register live ranges across the fast path!).
+
+import ir
+import guard
+
+// Formally pinned & Lean 4 verified (`KovaMetatheory.b3_cold_slot_sink_sound`):
+// Soundness gate for sinking `bb0` constant slot initialization(s) to target block `target`.
+pub pure fn slot_sink_target_safe(
+    target Int,
+    dom_all_uses Bool,
+    target_in_cycle Bool,
+    call_before_target Bool,
+    target_is_lpad Bool,
+    inits_safe Bool
+) Bool
+    ensures !result
+    || (target > 0 && dom_all_uses && !target_in_cycle
+    && !call_before_target && !target_is_lpad && inits_safe)
+{
+    target > 0
+        && dom_all_uses
+        && !target_in_cycle
+        && !call_before_target
+        && !target_is_lpad
+        && inits_safe
+}
+
+// Classify whether `v` is a pure target-width-safe constant that can be rematerialized inside
+// the sunk cold block with zero live-range extension across the fast path:
+//   kind 1: `OP_CONST_INT`, kind 2: `OP_CONST_FLOAT`, kind 3: `bitcast.ptr<as0>(const 0)`.
+pure fn slot_sink_extract_const(f ir.KirFunc, v Int) (Int, Int, Int) {
+    let ni = len(f.insts)
+    if v < 0 || v >= ni {
+        return (0, 0, 0)
+    }
+    let ins = f.insts[v]
+    let op = (ins.op_flags.as(Int)) & 65535
+    let ty = (ins.ty_extra.as(Int)) & 65535
+    let a0 = ins.arg0.as(Int)
+    if op == ir.OP_CONST_INT {
+        if a0 >= 0 && a0 < len(f.consts) && ir.is_int_type(ty) {
+            return (1, ty, f.consts[a0])
+        }
+        return (0, 0, 0)
+    }
+    if op == ir.OP_CONST_FLOAT {
+        if a0 >= 0 && a0 < len(f.consts) && ir.is_float_type(ty) {
+            return (2, ty, f.consts[a0])
+        }
+        return (0, 0, 0)
+    }
+    if op == ir.OP_BITCAST && ty == ir.TY_PTR_AS0 && a0 >= 0 && a0 < ni {
+        let src = f.insts[a0]
+        if ((src.op_flags.as(Int)) & 65535) == ir.OP_CONST_INT {
+            let ci = src.arg0.as(Int)
+            if ci >= 0 && ci < len(f.consts) && f.consts[ci] == 0 {
+                return (3, ty, 0)
+            }
+        }
+    }
+    (0, 0, 0)
+}
+
+// True iff instruction `idx` is a call, safepoint, unwind edge, fence, atomic, or volatile op
+// that a cold zero-init MUST NOT sink past.
+pure fn slot_sink_is_barrier_inst(f ir.KirFunc, idx Int) Bool {
+    let ins = f.insts[idx]
+    let opf = ins.op_flags.as(Int)
+    let op = opf & 65535
+    let flags = (opf >> 16) & 65535
+    if op.match(
+        ir.OP_CALL | ir.OP_CALL_INDIRECT | ir.OP_TAILCALL | ir.OP_TAILCALL_INDIRECT
+        | ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT | ir.OP_BARRIER | ir.OP_TARGET_OP
+        | ir.OP_ATOMIC_LOAD | ir.OP_ATOMIC_STORE | ir.OP_ATOMIC_CAS
+    )
+        || ir.is_atomic_rmw_op(op)
+    {
+        return true
+    }
+    if (op == ir.OP_LOAD || op == ir.OP_STORE) && (flags & ir.FLAG_VOLATILE) != 0 {
+        return true
+    }
+    if op == ir.OP_INTRIN {
+        let ex = ((ins.ty_extra.as(Int)) >> 16) & 65535
+        if !ir.intrin_is_pure(ex) && ex != ir.INTRIN_MEMSET && ex != ir.INTRIN_MEMCPY && ex != ir.INTRIN_MEMCMP {
+            return true
+        }
+    }
+    false
+}
+
+// Compute dominator-tree LCA of `a` and `b` using Cooper-Harvey-Kennedy RPO numbers.
+pure fn slot_sink_lca(
+    a Int,
+    b Int,
+    nb Int,
+    idom List[ir.BlockId],
+    rpo_num List[Int32]
+) Int {
+    if a < 0 {
+        return b
+    }
+    if b < 0 {
+        return a
+    }
+    var x = a
+    var y = b
+    var guard = 0
+    while x != y && guard <= nb {
+        guard += 1
+        while (rpo_num[x].as(Int)) > (rpo_num[y].as(Int)) {
+            let nx = idom[x].as_int()
+            if nx < 0 || nx >= nb || nx == x {
+                return 0
+            }
+            x = nx
+        }
+        while (rpo_num[y].as(Int)) > (rpo_num[x].as(Int)) {
+            let ny = idom[y].as_int()
+            if ny < 0 || ny >= nb || ny == y {
+                return 0
+            }
+            y = ny
+        }
+    }
+    if x == y { x } else { 0 }
+}
+
+// Exact O(V + E) iterative Tarjan SCC cycle detector: returns `in_cycle[b] == true` iff block `b`
+// lies on ANY directed CFG cycle (covering both natural loops AND irreducible multi-entry cycles!).
+pure fn slot_sink_compute_in_cycle(
+    nb Int,
+    reach List[Bool],
+    succ_off List[Int32],
+    succ_flat List[Int32]
+) List[Bool] {
+    var in_cycle = List.filled(nb, false)
+    var disc = List.filled(nb, -1i32)
+    var low = List.filled(nb, 0i32)
+    var on_scc = List.filled(nb, false)
+    var scc_stk List[Int32] = []
+    var dfs_u List[Int32] = []
+    var dfs_si List[Int32] = []
+    var timer = 0
+
+    var root = 0
+    while root < nb {
+        if reach[root] && (disc[root].as(Int)) < 0 {
+            disc[root] = timer.as!(Int32)
+            low[root] = timer.as!(Int32)
+            timer += 1
+            on_scc[root] = true
+            scc_stk.push(root.as!(Int32))
+            dfs_u.push(root.as!(Int32))
+            dfs_si.push(succ_off[root])
+
+            while len(dfs_u) > 0 {
+                let top = len(dfs_u) - 1
+                let u = dfs_u[top].as(Int)
+                let si = dfs_si[top].as(Int)
+                let send = succ_off[u + 1].as(Int)
+                if si < send {
+                    dfs_si[top] = (si + 1).as!(Int32)
+                    let v = succ_flat[si].as(Int)
+                    if v >= 0 && v < nb && reach[v] {
+                        if v == u {
+                            in_cycle[u] = true
+                        }
+                        if (disc[v].as(Int)) < 0 {
+                            disc[v] = timer.as!(Int32)
+                            low[v] = timer.as!(Int32)
+                            timer += 1
+                            on_scc[v] = true
+                            scc_stk.push(v.as!(Int32))
+                            dfs_u.push(v.as!(Int32))
+                            dfs_si.push(succ_off[v])
+                        } else if on_scc[v] {
+                            let dv = disc[v].as(Int)
+                            if dv < (low[u].as(Int)) {
+                                low[u] = dv.as!(Int32)
+                            }
+                        }
+                    }
+                } else {
+                    discard dfs_u.pop()
+                    discard dfs_si.pop()
+                    if len(dfs_u) > 0 {
+                        let parent = dfs_u[len(dfs_u) - 1].as(Int)
+                        let lu = low[u].as(Int)
+                        if lu < (low[parent].as(Int)) {
+                            low[parent] = lu.as!(Int32)
+                        }
+                    }
+                    if (low[u].as(Int)) == (disc[u].as(Int)) {
+                        var comp List[Int32] = []
+                        while len(scc_stk) > 0 {
+                            let w = scc_stk[len(scc_stk) - 1].as(Int)
+                            discard scc_stk.pop()
+                            on_scc[w] = false
+                            comp.push(w.as!(Int32))
+                            if w == u {
+                                break
+                            }
+                        }
+                        if len(comp) >= 2 {
+                            var ci = 0
+                            while ci < len(comp) {
+                                in_cycle[comp[ci].as(Int)] = true
+                                ci += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        root += 1
+    }
+    in_cycle
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn slot_sink_cold_init_func(f ir.KirFunc) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if f.is_extern || nb <= 1 || ni == 0 {
+        return f
+    }
+    let bb0_st = f.blocks[0].inst_start.as(Int)
+    let bb0_ic = f.blocks[0].inst_count.as(Int)
+    let bb0_pc = f.blocks[0].param_count.as(Int)
+    if bb0_ic <= bb0_pc + 1 {
+        return f
+    }
+
+    var dbg_used List[Bool] = []
+    if len(f.dbg_vars) > 0 {
+        dbg_used = List.filled(ni, false)
+        var dvi = 0
+        while dvi < len(f.dbg_vars) {
+            let dv = f.dbg_vars[dvi].val_id.as_int()
+            if dv >= 0 && dv < ni {
+                dbg_used[dv] = true
+            }
+            dvi += 1
+        }
+    }
+
+    var has_slot = false
+    var k = bb0_pc
+    while k < bb0_ic {
+        let vid = bb0_st + k
+        let sz = f.insts[vid].arg0.as(Int)
+        if ((f.insts[vid].op_flags.as(Int)) & 65535) == ir.OP_STACK_SLOT
+            && ((f.insts[vid].ty_extra.as(Int)) & 65535) == ir.TY_PTR_AS0
+            && sz >= 1 && sz <= 65536
+            && (len(dbg_used) == 0 || !dbg_used[vid])
+        {
+            has_slot = true
+            break
+        }
+        k += 1
+    }
+    if !has_slot {
+        return f
+    }
+
+    var slot_id = List.filled(ni, -1i32)
+    var slot_vid List[Int32] = []
+    var slot_sz List[Int32] = []
+    k = bb0_pc
+    while k < bb0_ic && len(slot_sz) < 1024 {
+        let vid = bb0_st + k
+        let sz = f.insts[vid].arg0.as(Int)
+        if ((f.insts[vid].op_flags.as(Int)) & 65535) == ir.OP_STACK_SLOT
+            && ((f.insts[vid].ty_extra.as(Int)) & 65535) == ir.TY_PTR_AS0
+            && sz >= 1 && sz <= 65536
+            && (len(dbg_used) == 0 || !dbg_used[vid])
+        {
+            let sid = len(slot_sz)
+            slot_id[vid] = sid.as!(Int32)
+            slot_vid.push(vid.as!(Int32))
+            slot_sz.push(sz.as!(Int32))
+        }
+        k += 1
+    }
+    let ns = len(slot_sz)
+    if ns == 0 {
+        return f
+    }
+
+    // Step 1: Identify sinkable constant `OP_STORE` / `INTRIN_MEMSET` init instructions in `bb0`
+    // and track the latest barrier/call/safepoint offset `bb0_last_barrier_k` in `bb0`.
+    var init_sid = List.filled(bb0_ic, -1i32)
+    var init_is_memset = List.filled(bb0_ic, false)
+    var init_off = List.filled(bb0_ic, 0i32)
+    var init_ckind = List.filled(bb0_ic, 0i32)
+    var init_cty = List.filled(bb0_ic, 0i32)
+    var init_cval = List.filled(bb0_ic, 0)
+    var init_mlen = List.filled(bb0_ic, 0i32)
+    var init_mlen_ty = List.filled(bb0_ic, 0i32)
+    var slot_first_init_k = List.filled(ns, 2147483647i32)
+    var slot_init_cnt = List.filled(ns, 0i32)
+    var any_init = false
+    var bb0_last_barrier_k = -1
+
+    k = bb0_pc
+    while k < bb0_ic {
+        let idx = bb0_st + k
+        if slot_sink_is_barrier_inst(f, idx) {
+            bb0_last_barrier_k = k
+        }
+        let ins = f.insts[idx]
+        let opf = ins.op_flags.as(Int)
+        let op = opf & 65535
+        let flags = (opf >> 16) & 65535
+        let a0 = ins.arg0.as(Int)
+        let a1 = ins.arg1.as(Int)
+        let extra = ((ins.ty_extra.as(Int)) >> 16) & 65535
+        if op == ir.OP_STORE && (flags & ir.FLAG_VOLATILE) == 0 && a0 >= 0 && a0 < ni && a1 >= 0 && a1 < ni {
+            let (bs, bo, exact) = sdse_resolve_slot(f, a0, 0)
+            if bs == -2 { return f }
+            if exact && bs >= 0 && (slot_id[bs].as(Int)) >= 0
+                && ((f.insts[a0].ty_extra.as(Int)) & 65535) == ir.TY_PTR_AS0
+            {
+                let sid = slot_id[bs].as(Int)
+                let (ck, cty, cv) = slot_sink_extract_const(f, a1)
+                let bsz = ir.type_byte_size(cty)
+                if ck > 0 && bsz > 0 && bo >= 0 && bo <= (slot_sz[sid].as(Int)) - bsz {
+                    init_sid[k] = sid.as!(Int32)
+                    init_off[k] = bo.as!(Int32)
+                    init_ckind[k] = ck.as!(Int32)
+                    init_cty[k] = cty.as!(Int32)
+                    init_cval[k] = cv
+                    if k < (slot_first_init_k[sid].as(Int)) {
+                        slot_first_init_k[sid] = k.as!(Int32)
+                    }
+                    slot_init_cnt[sid] = ((slot_init_cnt[sid].as(Int)) + 1).as!(Int32)
+                    any_init = true
+                }
+            }
+        } else if op == ir.OP_INTRIN && extra == ir.INTRIN_MEMSET && a1 == 3 && (flags & ir.FLAG_VOLATILE) == 0 {
+            let dst_v = f.arg_pool[a0].as(Int)
+            let val_v = f.arg_pool[a0 + 1].as(Int)
+            let len_v = f.arg_pool[a0 + 2].as(Int)
+            let (bs, bo, exact) = sdse_resolve_slot(f, dst_v, 0)
+            if bs == -2 { return f }
+            if exact && bs >= 0 && (slot_id[bs].as(Int)) >= 0
+                && dst_v >= 0 && dst_v < ni && val_v >= 0 && val_v < ni && len_v >= 0 && len_v < ni
+                && ((f.insts[dst_v].ty_extra.as(Int)) & 65535) == ir.TY_PTR_AS0
+            {
+                let sid = slot_id[bs].as(Int)
+                let (vok, bv) = libc_const_int_peel(f, val_v)
+                let (lok, lv) = libc_const_int_peel(f, len_v)
+                let vty = (f.insts[val_v].ty_extra.as(Int)) & 65535
+                let lty = (f.insts[len_v].ty_extra.as(Int)) & 65535
+                if vok && lok && ir.is_int_type(vty) && ir.is_int_type(lty)
+                    && bo >= 0 && lv > 0 && bo + lv <= (slot_sz[sid].as(Int))
+                {
+                    init_sid[k] = sid.as!(Int32)
+                    init_is_memset[k] = true
+                    init_off[k] = bo.as!(Int32)
+                    init_cty[k] = vty.as!(Int32)
+                    init_cval[k] = bv
+                    init_mlen[k] = lv.as!(Int32)
+                    init_mlen_ty[k] = lty.as!(Int32)
+                    if k < (slot_first_init_k[sid].as(Int)) {
+                        slot_first_init_k[sid] = k.as!(Int32)
+                    }
+                    slot_init_cnt[sid] = ((slot_init_cnt[sid].as(Int)) + 1).as!(Int32)
+                    any_init = true
+                }
+            }
+        }
+        k += 1
+    }
+    if !any_init {
+        return f
+    }
+
+    // Step 2: Dominator tree, RPO numbers, CFG successor CSR, per-block barriers, and running
+    // dominator-tree LCA of EVERY non-init use/read/write/escape of every tracked slot!
+    let (_, _, idom, rpo_queue) = ir.compute_cfg_csr_and_idom_pub(f)
+    var reach = List.filled(nb, false)
+    var rpo_num = List.filled(nb, -1i32)
+    var qi = 0
+    while qi < len(rpo_queue) {
+        let rb = rpo_queue[qi].as_int()
+        if rb >= 0 && rb < nb {
+            reach[rb] = true
+            rpo_num[rb] = qi.as!(Int32)
+        }
+        qi += 1
+    }
+
+    var succ_off = List.filled(nb + 1, 0i32)
+    var succ_flat List[Int32] = []
+    var blk_has_barrier = List.filled(nb, false)
+    var blk_is_lpad = List.filled(nb, false)
+    var slot_lca = List.filled(ns, -1i32)
+    var ops List[Int32] = []
+    var succs List[Int32] = []
+    var b = 0
+    while b < nb {
+        succ_off[b] = len(succ_flat).as!(Int32)
+        if reach[b] {
+            let blk = f.blocks[b]
+            let st = blk.inst_start.as(Int)
+            let ic = blk.inst_count.as(Int)
+            let pc = blk.param_count.as(Int)
+            if ic > pc && ((f.insts[st + pc].op_flags.as(Int)) & 65535) == ir.OP_LANDINGPAD {
+                blk_is_lpad[b] = true
+            }
+            var bk = pc
+            while bk < ic {
+                let idx = st + bk
+                if b > 0 && slot_sink_is_barrier_inst(f, idx) {
+                    blk_has_barrier[b] = true
+                }
+                let is_sunk_cand = b == 0 && (init_sid[bk].as(Int)) >= 0
+                if !is_sunk_cand {
+                    let op = (f.insts[idx].op_flags.as(Int)) & 65535
+                    if op == ir.OP_PTR_ADD {
+                        // Pure address arithmetic `ptr_add(slot, off)` does not access slot memory;
+                        // fail closed if chain exceeds 64 hops or if a slot pointer is used as offset!
+                        let (bs_self, _, _) = sdse_resolve_slot(f, idx, 0)
+                        if bs_self == -2 { return f }
+                        let (bs_off, _, _) = sdse_resolve_slot(f, f.insts[idx].arg1.as(Int), 0)
+                        if bs_off == -2 { return f }
+                        if bs_off >= 0 && (slot_id[bs_off].as(Int)) >= 0 {
+                            let sid = slot_id[bs_off].as(Int)
+                            slot_lca[sid] = slot_sink_lca(slot_lca[sid].as(Int), b, nb, idom, rpo_num).as!(Int32)
+                        }
+                    } else if op != ir.OP_STACK_SLOT {
+                        ops.clear()
+                        ir_push_inst_uses(f, idx, ops)
+                        var oi = 0
+                        while oi < len(ops) {
+                            let (bs, _, _) = sdse_resolve_slot(f, ops[oi].as(Int), 0)
+                            if bs == -2 { return f }
+                            if bs >= 0 && (slot_id[bs].as(Int)) >= 0 {
+                                let sid = slot_id[bs].as(Int)
+                                slot_lca[sid] = slot_sink_lca(slot_lca[sid].as(Int), b, nb, idom, rpo_num).as!(Int32)
+                            }
+                            oi += 1
+                        }
+                    }
+                }
+                bk += 1
+            }
+            succs.clear()
+            ir_push_block_succs(f, b, true, succs)
+            var si = 0
+            while si < len(succs) {
+                succ_flat.push(succs[si])
+                si += 1
+            }
+        }
+        b += 1
+    }
+    succ_off[nb] = len(succ_flat).as!(Int32)
+
+    // Quick exit if no slot has `slot_lca > 0` and `bb0_last_barrier_k <= first_init_k`.
+    var any_lca_cand = false
+    var s = 0
+    while s < ns {
+        if (slot_init_cnt[s].as(Int)) > 0
+            && (slot_lca[s].as(Int)) > 0
+            && bb0_last_barrier_k <= (slot_first_init_k[s].as(Int))
+        {
+            any_lca_cand = true
+            break
+        }
+        s += 1
+    }
+    if !any_lca_cand {
+        return f
+    }
+
+    // Step 3: Forward reachability `call_before_entry[b]` (true iff any block `u > 0` with a
+    // call/invoke/barrier/atomic can reach entry of `b`) + exact directed-cycle detection!
+    var call_before_entry = List.filled(nb, false)
+    var c_q List[Int32] = []
+    b = 1
+    while b < nb {
+        if reach[b] && blk_has_barrier[b] {
+            var si = succ_off[b].as(Int)
+            let send = succ_off[b + 1].as(Int)
+            while si < send {
+                let dst = succ_flat[si].as(Int)
+                if dst >= 0 && dst < nb && reach[dst] && !call_before_entry[dst] {
+                    call_before_entry[dst] = true
+                    c_q.push(dst.as!(Int32))
+                }
+                si += 1
+            }
+        }
+        b += 1
+    }
+    var cqh = 0
+    while cqh < len(c_q) {
+        let cur = c_q[cqh].as(Int)
+        cqh += 1
+        var si = succ_off[cur].as(Int)
+        let send = succ_off[cur + 1].as(Int)
+        while si < send {
+            let dst = succ_flat[si].as(Int)
+            if dst >= 0 && dst < nb && reach[dst] && !call_before_entry[dst] {
+                call_before_entry[dst] = true
+                c_q.push(dst.as!(Int32))
+            }
+            si += 1
+        }
+    }
+
+    let in_cycle = if ir_func_has_backward_edge(f) {
+        slot_sink_compute_in_cycle(nb, reach, succ_off, succ_flat)
+    } else {
+        List.filled(nb, false)
+    }
+
+    // Step 4: Walk each candidate slot's LCA up the dominator tree out of all cycles,
+    // call-dominated regions, and EH landing pads.
+    var slot_target = List.filled(ns, 0i32)
+    var blk_has_sunk = List.filled(nb, false)
+    var any_sunk = false
+    s = 0
+    while s < ns {
+        let bb0_bar_after = bb0_last_barrier_k > (slot_first_init_k[s].as(Int))
+        if (slot_init_cnt[s].as(Int)) > 0 && (slot_lca[s].as(Int)) > 0 && !bb0_bar_after {
+            var target = slot_lca[s].as(Int)
+            var guard = 0
+            while target > 0 && guard <= nb
+                && (in_cycle[target] || call_before_entry[target] || blk_is_lpad[target])
+            {
+                guard += 1
+                let p = idom[target].as_int()
+                if p < 0 || p >= nb || p == target {
+                    target = 0
+                    break
+                }
+                target = p
+            }
+            if slot_sink_target_safe(
+                target,
+                true,
+                in_cycle[target],
+                bb0_bar_after || call_before_entry[target],
+                blk_is_lpad[target],
+                true
+            ) {
+                slot_target[s] = target.as!(Int32)
+                blk_has_sunk[target] = true
+                any_sunk = true
+            }
+        }
+        s += 1
+    }
+    if !any_sunk {
+        return f
+    }
+
+    // Step 5: Rebuild function in ONE linear pass, sinking approved `bb0` inits to start of `target`!
+    var sunk_k_to_blk = List.filled(bb0_ic, -1i32)
+    k = bb0_pc
+    while k < bb0_ic {
+        let sid = init_sid[k].as(Int)
+        if sid >= 0 && (slot_target[sid].as(Int)) > 0 {
+            sunk_k_to_blk[k] = slot_target[sid]
+        }
+        k += 1
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, true)
+        if blk_has_sunk[b] {
+            var sk = bb0_pc
+            while sk < bb0_ic {
+                if (sunk_k_to_blk[sk].as(Int)) == b {
+                    let sidx = bb0_st + sk
+                    let sins = f.insts[sidx]
+                    let sfl = ((sins.op_flags.as(Int)) >> 16) & 65535
+                    let sex = ((sins.ty_extra.as(Int)) >> 16) & 65535
+                    let sid = init_sid[sk].as(Int)
+                    let r_base = ir_remap_val(remap, slot_vid[sid].as(Int))
+                    let bo = init_off[sk].as(Int)
+                    let ptr_v = if bo == 0 {
+                        r_base
+                    } else {
+                        let oc = out.emit_const_int(ir.TY_I64, bo)
+                        out.emit6(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, r_base, oc)
+                    }
+                    if init_is_memset[sk] {
+                        let bv_v = out.emit_const_int(ir_clamp_u16(init_cty[sk].as(Int)), init_cval[sk])
+                        let lv_v = out.emit_const_int(ir_clamp_u16(init_mlen_ty[sk].as(Int)), init_mlen[sk].as(Int))
+                        let mp = out.push_args([ptr_v.as!(Int32), bv_v.as!(Int32), lv_v.as!(Int32)])
+                        discard out.emit6(ir.OP_INTRIN, sfl, ir.TY_VOID, ir.INTRIN_MEMSET, mp, 3)
+                    } else {
+                        let ck = init_ckind[sk].as(Int)
+                        let cty = ir_clamp_u16(init_cty[sk].as(Int))
+                        let val_v = if ck == 1 {
+                            out.emit_const_int(cty, init_cval[sk])
+                        } else if ck == 2 {
+                            out.emit_const_float(cty, init_cval[sk])
+                        } else {
+                            let z64 = out.emit_const_int(ir.TY_I64, 0)
+                            out.emit6(ir.OP_BITCAST, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, z64, 0)
+                        }
+                        discard out.emit6(ir.OP_STORE, sfl, ir.TY_VOID, sex, ptr_v, val_v)
+                    }
+                }
+                sk += 1
+            }
+        }
+        var bk = pc
+        while bk < ic {
+            let idx = st + bk
+            if b != 0 || (sunk_k_to_blk[bk].as(Int)) < 0 {
+                remap[idx] = ir_emit_remapped_inst(out, f, idx, remap, []).as!(Int32)
+            }
+            bk += 1
+        }
+        b += 1
+    }
+    ir_remap_dbg_vars(out, remap, true)
+    match out.verify_ssa_cfg() {
+        Ok(_) => out
+        Err(_) => f
+    }
+}

@@ -182,6 +182,12 @@ STANDALONE_LEAN_MODULES = [
             "k3_sdse_chunk_galois_sound",
             "k3_mem_store_subsumes_sound",
             "k2_thinlto_import_safety_sound",
+            "b3_switch_trampoline_fwd_sound",
+            "b3_escaping_param_thread_sound",
+            "b3_cold_slot_sink_sound",
+            "b3_readonly_loop_memfact_sound",
+            "b3_licm_pure_prefix_sound",
+            "b3_schoolbook_umulh64_sound",
         ],
     ),
     (
