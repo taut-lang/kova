@@ -480,7 +480,24 @@ entry(i64 %init8, i64 %delta8):
 }
 """
 
-GPU_KERNEL_KIR = """module "gpu_vec_add"
+GPU_KERNEL_KIR = """module "gpu_compute"
+
+fn @workgroup_math_kernel() -> () cc(c) {
+entry():
+    %sh = stack_slot.ptr<shared> 64, align 4
+    %a = const.i32 7
+    %b = const.i32 13
+    %sum = add.wrap.i32 %a, %b
+    %prod = mul.wrap.i32 %sum, %b
+    %diff = sub.wrap.i32 %prod, %a
+    barrier
+    ret
+}
+"""
+
+# P0-7 Fail-closed negative control: raw `ptr<as0>` global buffer params + `load`/`store`
+# MUST be rejected with non-zero exit (never silently dropped into a hollow kernel!).
+GPU_UNSUPPORTED_PTR_KERNEL_KIR = """module "gpu_vec_add"
 
 fn @vec_add_kernel(ptr<as0>, ptr<as0>, ptr<as0>, i64) -> (i64) cc(c) {
 entry(ptr<as0> %a, ptr<as0> %b, ptr<as0> %out, i64 %idx):
@@ -699,7 +716,27 @@ def main() -> int:
         magic, ver, gen, bound, schema = struct.unpack_from("<5I", spv_bytes, 0)
         if magic != 0x07230203 or schema != 0 or bound < 2:
             raise RuntimeError(f"Invalid SPIR-V header: magic={hex(magic)} ver={hex(ver)} bound={bound}")
-        spv_val_note = "header+words verified"
+        # Decode SPIR-V instruction stream and verify real compute ops (not a hollow shell!).
+        spv_opcodes: set[int] = set()
+        w_off = 20
+        while w_off < len(spv_bytes):
+            (hdr_w,) = struct.unpack_from("<I", spv_bytes, w_off)
+            wc = hdr_w >> 16
+            op = hdr_w & 0xFFFF
+            if wc < 1 or w_off + wc * 4 > len(spv_bytes):
+                raise RuntimeError(f"Corrupt SPIR-V instruction word at byte {w_off}: wc={wc} op={op}")
+            spv_opcodes.add(op)
+            w_off += wc * 4
+        for req_name, req_op in [
+            ("OpVariable(59)", 59),
+            ("OpIAdd(128)", 128),
+            ("OpISub(130)", 130),
+            ("OpIMul(132)", 132),
+            ("OpControlBarrier(224)", 224),
+        ]:
+            if req_op not in spv_opcodes:
+                raise RuntimeError(f"SPIR-V output missing expected compute op {req_name}: got {sorted(spv_opcodes)}")
+        spv_val_note = "header+compute-ops verified"
         spirv_val = shutil.which("spirv-val")
         if spirv_val:
             run_cmd([spirv_val, spv_out])
@@ -710,9 +747,18 @@ def main() -> int:
         run_cmd([args.kova, "emit-gpu", gkir, "wgsl", wgsl_out])
         run_cmd([args.kova, "emit-gpu", gkir, "cuda", cuda_out])
         run_cmd([args.kova, "emit-gpu", gkir, "msl", msl_out])
+        wgsl_text = open(wgsl_out, "r", encoding="utf-8").read()
+        for tok in ["var<workgroup>", " + ", " * ", " - ", "workgroupBarrier()"]:
+            if tok not in wgsl_text:
+                raise RuntimeError(f"WGSL output missing `{tok}`:\n{wgsl_text}")
+        cuda_text = open(cuda_out, "r", encoding="utf-8").read()
+        for tok in [".shared", "add.s32", "mul.lo.s32", "sub.s32", "bar.sync 0;"]:
+            if tok not in cuda_text:
+                raise RuntimeError(f"CUDA PTX output missing `{tok}`:\n{cuda_text}")
         msl_text = open(msl_out, "r", encoding="utf-8").read()
-        if "kernel void" not in msl_text and "metal_stdlib" not in msl_text:
-            raise RuntimeError(f"Unexpected Metal MSL output:\n{msl_text[:300]}")
+        for tok in ["kernel void", "threadgroup uint", " + ", " * ", " - ", "threadgroup_barrier"]:
+            if tok not in msl_text:
+                raise RuntimeError(f"Unexpected Metal MSL output (missing `{tok}`):\n{msl_text[:400]}")
         metal_note = "MSL text verified"
         if platform.system().lower() == "darwin":
             find_m = subprocess.run(["xcrun", "-sdk", "macosx", "--find", "metal"], capture_output=True, text=True)
@@ -724,6 +770,23 @@ def main() -> int:
                 else:
                     raise RuntimeError(f"Apple Metal shader compiler rejected emitted MSL:\n{p.stderr}\n--- MSL ---\n{msl_text}")
         print(f"GPU SHADERS PASS: WGSL ({os.path.getsize(wgsl_out)}B), CUDA ({os.path.getsize(cuda_out)}B), Metal MSL ({os.path.getsize(msl_out)}B, {metal_note})!")
+
+        # 4. P0-7 Negative Control: unsupported `ptr<as0>` params + `load`/`store` MUST fail closed!
+        bad_gkir = os.path.join(tmp, "gpu_unsupported_ptr.kir")
+        with open(bad_gkir, "w", encoding="utf-8") as f:
+            f.write(GPU_UNSUPPORTED_PTR_KERNEL_KIR)
+        for be, ext in [("spv", "spv"), ("wgsl", "wgsl"), ("cuda", "ptx"), ("msl", "metal")]:
+            bad_out = os.path.join(tmp, f"bad_ptr_{be}.{ext}")
+            p = subprocess.run([args.kova, "emit-gpu", bad_gkir, be, bad_out], capture_output=True, text=True)
+            msg = (p.stdout + "\n" + p.stderr).strip()
+            if p.returncode == 0 or os.path.exists(bad_out):
+                raise RuntimeError(
+                    f"P0-7 FAIL: emit-gpu {be} silently accepted unsupported ptr<as0> kernel! "
+                    f"rc={p.returncode}, exists={os.path.exists(bad_out)}, msg={msg}"
+                )
+            if "ptr<as0>" not in msg:
+                raise RuntimeError(f"P0-7 FAIL: emit-gpu {be} unexpected error message: {msg}")
+        print("GPU P0-7 FAIL-CLOSED NEG-CTRL PASS: spv/wgsl/cuda/msl all rejected raw ptr<as0> kernel with 0 output files!")
     return 0
 
 

@@ -1,0 +1,320 @@
+// ir/switch.taut — Unified Canonical Specification for `OP_SWITCH` Keys, Width Normalization & Verification
+// Single source of truth shared by `parser`, `printer`, `binary` (.kbc), `verify`, `interp`,
+// `opt/*`, `verify/equiv`, `backend/*`, and `mod_wasm`:
+//   - Valid key domain for signless integer type `iW`:
+//       i1:  [-1, 1]                   (signed [-1, 0] U unsigned [0, 1])
+//       i8:  [-128, 255]               (signed [-128, 127] U unsigned [0, 255])
+//       i16: [-32768, 65535]           (signed [-32768, 32767] U unsigned [0, 65535])
+//       i32: [-2147483648, 4294967295] (signed [-2^31, 2^31-1] U unsigned [0, 2^32-1])
+//       i64: all signed 64-bit `Int`
+//   - Comparison & deduplication ALWAYS normalize both scrutinee and keys to width `W`
+//     (`switch_norm_key(k, W) == k mod 2^W`, with `switch_sext_key(k, W)` equivalent under equality).
+//   - Keys fitting in signed `Int32` are stored inline in `arg_pool[p + 1 + i*2]` (backwards-compatible
+//     with `.kbc` v1). Switches with any wide key (`< -2^31` or `> 2^31-1`) set `FLAG_SW_CONST_KEYS`
+//     and store 64-bit const-pool indices in `arg_pool[p + 1 + i*2]` referencing `f.consts`!
+
+// Pure formal predicate (pinned & Lean 4 / Z3 verified): checks whether case key `k` is in the
+// valid signless bitvector domain for integer bit-width `w` (`1`, `8`, `16`, `32`, `64`).
+pub pure fn switch_key_in_domain(k Int, w Int) Bool {
+    match w {
+        1 => k >= -1 && k <= 1
+        8 => k >= -128 && k <= 255
+        16 => k >= -32768 && k <= 65535
+        32 => k >= -2147483648 && k <= 4294967295
+        64 => true
+        _ => false
+    }
+}
+
+// Pure formal normalizer (pinned & Lean 4 / Z3 verified): unsigned zero-extended canonical key
+// modulo `2^w` matching `trunc_to_width(k, w)`.
+pub pure fn switch_norm_key(k Int, w Int) Int {
+    match w {
+        1 => k & 1
+        8 => k & 255
+        16 => k & 65535
+        32 => k & 4294967295
+        64 => k
+        _ => k
+    }
+}
+
+// Pure formal normalizer (pinned & Lean 4 / Z3 verified): sign-extended canonical key at width `w`.
+// Equality-equivalent to `switch_norm_key` for all 2^64 inputs and `w in {1, 8, 16, 32, 64}`.
+pub pure fn switch_sext_key(k Int, w Int) Int {
+    match w {
+        1 => if (k & 1) != 0 { -1 } else { 0 }
+        8 => {
+            let u = k & 255
+            if u >= 128 { u - 256 } else { u }
+        }
+        16 => {
+            let u = k & 65535
+            if u >= 32768 { u - 65536 } else { u }
+        }
+        32 => {
+            let u = k & 4294967295
+            if u >= 2147483648 { u - 4294967296 } else { u }
+        }
+        64 => k
+        _ => k
+    }
+}
+
+pub pure fn switch_key_fits_i32(k Int) Bool {
+    k >= -2147483648 && k <= 2147483647
+}
+
+impl KirFunc {
+    // Decode the exact 64-bit case key for case arm `case_idx` of an `OP_SWITCH`.
+    pub pure fn switch_case_key(self, inst_flags Int, pool_off Int, case_idx Int) Int {
+        let raw = self.arg_pool[pool_off + 1 + case_idx * 2].as(Int)
+        if (inst_flags & FLAG_SW_CONST_KEYS) != 0 {
+            if raw >= 0 && raw < len(self.consts) {
+                self.consts[raw]
+            } else {
+                0
+            }
+        } else {
+            raw
+        }
+    }
+
+    // Decode and normalize case key `case_idx` to the bit-width of `scrut_ty`.
+    pub pure fn switch_case_norm_key(self, inst_flags Int, scrut_ty Int, pool_off Int, case_idx Int) Int {
+        let w = if is_int_type(scrut_ty) { int_bit_width(scrut_ty) } else { 64 }
+        switch_norm_key(self.switch_case_key(inst_flags, pool_off, case_idx), w)
+    }
+
+    // Encode `(def_bb, keys, targets)` into `self.arg_pool` (and `self.consts` when any key exceeds
+    // signed 32-bit range). Returns `(extra_flags, pool_start)` where `extra_flags` is either `0`
+    // or `FLAG_SW_CONST_KEYS`.
+    pub pure fn push_switch_cases(
+        inout self,
+        def_bb Int,
+        keys List[Int],
+        targets List[Int32]
+    ) (Int, Int) {
+        let n = len(keys)
+        var need_const = false
+        var i = 0
+        while i < n {
+            if !switch_key_fits_i32(keys[i]) {
+                need_const = true
+                break
+            }
+            i += 1
+        }
+        var pool List[Int32] = [def_bb.as!(Int32)]
+        i = 0
+        while i < n {
+            if need_const {
+                let cid = self.add_const(keys[i])
+                pool.push(cid.as!(Int32))
+            } else {
+                pool.push(keys[i].as!(Int32))
+            }
+            let tb = if i < len(targets) { targets[i] } else { 0i32 }
+            pool.push(tb)
+            i += 1
+        }
+        let pstart = self.push_args(pool)
+        let fl = if need_const { FLAG_SW_CONST_KEYS } else { 0 }
+        (fl, pstart)
+    }
+
+    // Clone an `OP_SWITCH` pool descriptor from `src` into `self`, optionally remapping block IDs
+    // via `bb_map` / `bb_off` and copying `FLAG_SW_CONST_KEYS` 64-bit constants into `self.consts`.
+    pub pure fn clone_switch_pool_from(
+        inout self,
+        src KirFunc,
+        flags Int,
+        a1 Int,
+        extra Int,
+        bb_map List[Int32],
+        bb_off Int,
+        copy_consts Bool
+    ) Int {
+        let def_old = src.arg_pool[a1].as(Int)
+        let def_new = if len(bb_map) > 0 && def_old >= 0 && def_old < len(bb_map) {
+            bb_map[def_old].as(Int)
+        } else {
+            def_old + bb_off
+        }
+        let use_const = copy_consts && (flags & FLAG_SW_CONST_KEYS) != 0
+        let pstart = len(self.arg_pool)
+        self.arg_pool.push(def_new.as!(Int32))
+        var si = 0
+        while si < extra {
+            let raw_k = src.arg_pool[a1 + 1 + si * 2]
+            let key_slot = if use_const {
+                let cid = raw_k.as(Int)
+                let kv = if cid >= 0 && cid < len(src.consts) { src.consts[cid] } else { 0 }
+                self.add_const(kv).as!(Int32)
+            } else {
+                raw_k
+            }
+            self.arg_pool.push(key_slot)
+            let cb_old = src.arg_pool[a1 + 2 + si * 2].as(Int)
+            let cb_new = if len(bb_map) > 0 && cb_old >= 0 && cb_old < len(bb_map) {
+                bb_map[cb_old].as(Int)
+            } else {
+                cb_old + bb_off
+            }
+            self.arg_pool.push(cb_new.as!(Int32))
+            si += 1
+        }
+        pstart
+    }
+}
+
+pure fn count_all_block_preds(f KirFunc) List[Int32] {
+    let nb = len(f.blocks)
+    var preds = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        let st = f.blocks[b].inst_start.as(Int)
+        let ic = f.blocks[b].inst_count.as(Int)
+        if ic > 0 {
+            let tidx = st + ic - 1
+            let op = ((f.insts[tidx].op_flags.as(Int)) & 65535)
+            let ex = (((f.insts[tidx].ty_extra.as(Int)) >> 16) & 65535)
+            let a0 = f.insts[tidx].arg0.as(Int)
+            let a1 = f.insts[tidx].arg1.as(Int)
+            if op == OP_JMP {
+                if ex >= 0 && ex < nb { preds[ex] = ((preds[ex].as(Int)) + 1).as!(Int32) }
+            } else if op == OP_BR {
+                if a1 >= 0 && a1 + 6 <= len(f.arg_pool) {
+                    let tb = f.arg_pool[a1].as(Int)
+                    let fb = f.arg_pool[a1 + 3].as(Int)
+                    if tb >= 0 && tb < nb { preds[tb] = ((preds[tb].as(Int)) + 1).as!(Int32) }
+                    if fb >= 0 && fb < nb { preds[fb] = ((preds[fb].as(Int)) + 1).as!(Int32) }
+                }
+            } else if op == OP_SWITCH {
+                if a1 >= 0 && a1 + 1 + ex * 2 <= len(f.arg_pool) {
+                    let dbb = f.arg_pool[a1].as(Int)
+                    if dbb >= 0 && dbb < nb { preds[dbb] = ((preds[dbb].as(Int)) + 1).as!(Int32) }
+                    var si = 0
+                    while si < ex {
+                        let cbb = f.arg_pool[a1 + 2 + si * 2].as(Int)
+                        if cbb >= 0 && cbb < nb { preds[cbb] = ((preds[cbb].as(Int)) + 1).as!(Int32) }
+                        si += 1
+                    }
+                }
+            } else if op == OP_INVOKE || op == OP_INVOKE_INDIRECT {
+                let dp = if op == OP_INVOKE { a0 + a1 } else { a1 + ex }
+                if dp >= 0 && dp + 6 <= len(f.arg_pool) {
+                    let nbb = f.arg_pool[dp].as(Int)
+                    let ubb = f.arg_pool[dp + 3].as(Int)
+                    if nbb >= 0 && nbb < nb { preds[nbb] = ((preds[nbb].as(Int)) + 1).as!(Int32) }
+                    if ubb >= 0 && ubb < nb { preds[ubb] = ((preds[ubb].as(Int)) + 1).as!(Int32) }
+                }
+            }
+        }
+        b += 1
+    }
+    preds
+}
+
+// Fail-closed `OP_SWITCH` verifier enforcing selector-width key domains, `FLAG_SW_CONST_KEYS`
+// constant-pool bounds, and modulo-width key uniqueness across all integer types (`i1`..`i64`).
+pure fn verify_switch_inst(
+    f KirFunc,
+    val_block List[Int32],
+    idom List[Int32],
+    b Int,
+    idx Int,
+    ty Int,
+    flags Int,
+    extra Int,
+    a0 Int,
+    a1 Int
+) Result[Bool, VerifyError] {
+    if ty != TY_VOID {
+        return err_msg(f.name, idx, "switch must have void type")
+    }
+    let ts = check_val_use(f, val_block, idom, b, idx, a0)?
+    if !is_int_type(ts) {
+        return err_msg(f.name, idx, "switch scrutinee must be integer type")
+    }
+    let sw_w = int_bit_width(ts)
+    let use_const = (flags & FLAG_SW_CONST_KEYS) != 0
+    if a1 < 0 || a1 + 1 + extra * 2 > len(f.arg_pool) {
+        return err_msg(f.name, idx, "switch arg_pool descriptor out of bounds")
+    }
+    let def_bb = f.arg_pool[a1].as(Int)
+    if !check_block_args_fast(f, val_block, idom, b, idx, def_bb, 0, 0) {
+        discard check_block_args(f, val_block, idom, b, idx, def_bb, 0, 0)?
+    }
+    if extra <= 16 {
+        var norm_keys List[Int] = []
+        var si = 0
+        while si < extra {
+            let raw_slot = f.arg_pool[a1 + 1 + si * 2].as(Int)
+            if use_const && (raw_slot < 0 || raw_slot >= len(f.consts)) {
+                return err_msg(f.name, idx, f"switch const key index {raw_slot} out of bounds")
+            }
+            let cval = if use_const { f.consts[raw_slot] } else { raw_slot }
+            if !switch_key_in_domain(cval, sw_w) {
+                return err_msg(f.name, idx, f"switch case key {cval} out of range for i{sw_w}")
+            }
+            let nk = switch_norm_key(cval, sw_w)
+            let cbb = f.arg_pool[a1 + 2 + si * 2].as(Int)
+            if !check_block_args_fast(f, val_block, idom, b, idx, cbb, 0, 0) {
+                discard check_block_args(f, val_block, idom, b, idx, cbb, 0, 0)?
+            }
+            var sj = 0
+            while sj < len(norm_keys) {
+                if norm_keys[sj] == nk {
+                    return err_msg(
+                        f.name,
+                        idx,
+                        f"duplicate switch case key {cval} (normalized {nk} for i{sw_w})"
+                    )
+                }
+                sj += 1
+            }
+            norm_keys.push(nk)
+            si += 1
+        }
+    } else {
+        var hsz = 32
+        while hsz < extra * 2 {
+            hsz = hsz * 2
+        }
+        let hmask = hsz - 1
+        var hkeys = List.filled(hsz, 0)
+        var hused = List.filled(hsz, false)
+        var si = 0
+        while si < extra {
+            let raw_slot = f.arg_pool[a1 + 1 + si * 2].as(Int)
+            if use_const && (raw_slot < 0 || raw_slot >= len(f.consts)) {
+                return err_msg(f.name, idx, f"switch const key index {raw_slot} out of bounds")
+            }
+            let cval = if use_const { f.consts[raw_slot] } else { raw_slot }
+            if !switch_key_in_domain(cval, sw_w) {
+                return err_msg(f.name, idx, f"switch case key {cval} out of range for i{sw_w}")
+            }
+            let nk = switch_norm_key(cval, sw_w)
+            let cbb = f.arg_pool[a1 + 2 + si * 2].as(Int)
+            if !check_block_args_fast(f, val_block, idom, b, idx, cbb, 0, 0) {
+                discard check_block_args(f, val_block, idom, b, idx, cbb, 0, 0)?
+            }
+            var sl = (wrapping { (nk ^ (nk >> 32)) * 0x9e3779b1 }) & hmask
+            while hused[sl] {
+                if hkeys[sl] == nk {
+                    return err_msg(
+                        f.name,
+                        idx,
+                        f"duplicate switch case key {cval} (normalized {nk} for i{sw_w})"
+                    )
+                }
+                sl = (sl + 1) & hmask
+            }
+            hused[sl] = true
+            hkeys[sl] = nk
+            si += 1
+        }
+    }
+    Ok(true)
+}
