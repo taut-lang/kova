@@ -2311,4 +2311,96 @@ theorem ir1a_cold_tail_blk_merge_safe_sound
         hasForbidden = false ∧ isColdOrExit = true := by
   cases isEntry <;> cases isLpad <;> cases isLoopHdr <;> cases hasForbidden <;> cases isColdOrExit <;> decide
 
+-- ============================================================================
+-- Phase IR-1A Step 2: Generalized Cold-Call Live-Range Splitting (`K-1`),
+-- Cold-Call CSR Demotion, 120-Bit Save-Table Mask, & Linux x86_64 PIC TLS
+-- ============================================================================
+
+/-- Phase IR-1A Step 2 (`backend/codegen/regalloc_cold_split.taut::cold_split_live_range_beneficial`):
+    (1) Passing guarantees strictly positive dynamic savings `useW > 4 * callW`
+        (so `useW - 2 * callW > 2 * callW ≥ 0`) and bounded static call sites `1 ≤ callCnt ≤ 64`;
+    (2) Strictly generalizes `cold_split_cost_beneficial` (every legacy split remains accepted). -/
+theorem ir1a_step2_cold_split_live_range_beneficial_sound
+    (useW callW callCnt staticUses : Int) :
+    let ok := decide (16 ≤ useW) && decide (0 < callCnt) && decide (0 ≤ callW) &&
+      decide (callW * 4 < useW) &&
+      (decide (callCnt ≤ 16) || (decide (callCnt ≤ 64) && decide (0 < staticUses) && decide (callCnt ≤ staticUses * 2)))
+    let legacy := decide (32 ≤ useW) && decide (0 < callCnt) && decide (callCnt ≤ 8) &&
+      decide (0 ≤ callW) && decide (callW * 4 < useW)
+    (ok = true → 0 < callCnt ∧ callCnt ≤ 64 ∧ 0 ≤ callW ∧ callW * 4 < useW ∧ useW - 2 * callW > 2 * callW) ∧
+    (legacy = true → ok = true) := by
+  intro ok legacy
+  constructor
+  · intro hOk
+    simp only [ok, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hOk
+    rcases hOk with ⟨⟨⟨⟨hU, hCpos⟩, hCW⟩, hProf⟩, hCap⟩
+    rcases hCap with hSmall | ⟨⟨hMax, _⟩, _⟩ <;> omega
+  · intro hLeg
+    simp only [legacy, Bool.and_eq_true, decide_eq_true_eq] at hLeg
+    simp only [ok, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+    rcases hLeg with ⟨⟨⟨⟨hU, hCpos⟩, hC8⟩, hCW⟩, hProf⟩
+    exact ⟨⟨⟨⟨by omega, hCpos⟩, hCW⟩, hProf⟩, Or.inl (by omega)⟩
+
+/-- Phase IR-1A Step 2 (`backend/codegen/regalloc_cold_split.taut::cold_csr_demote_beneficial`):
+    Demoting a cold-call-only CSR holder into a free caller-saved register to free a CSR for a hot
+    spill (`hotSpillW`) strictly saves more than 2× the added cold-call save+reload cost
+    (`hotSpillW - 2 * callW > 2 * callW ≥ 0`) with bounded static call count `1 ≤ callCnt ≤ 64`. -/
+theorem ir1a_step2_cold_csr_demote_beneficial_sound
+    (useW callW callCnt staticUses hotSpillW : Int) :
+    let splitOk := decide (16 ≤ useW) && decide (0 < callCnt) && decide (0 ≤ callW) &&
+      decide (callW * 4 < useW) &&
+      (decide (callCnt ≤ 16) || (decide (callCnt ≤ 64) && decide (0 < staticUses) && decide (callCnt ≤ staticUses * 2)))
+    let ok := decide (32 ≤ hotSpillW) && decide (0 < callCnt) && decide (0 ≤ callW) &&
+      decide (callW * 4 < hotSpillW) &&
+      (splitOk || (decide (callCnt ≤ 16) && decide (callW * 6 < hotSpillW)))
+    ok = true →
+      32 ≤ hotSpillW ∧ 0 < callCnt ∧ callCnt ≤ 64 ∧ 0 ≤ callW ∧
+      callW * 4 < hotSpillW ∧ hotSpillW - 2 * callW > 2 * callW := by
+  intro splitOk ok hOk
+  simp only [ok, splitOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hOk
+  rcases hOk with ⟨⟨⟨⟨hHot, hCpos⟩, hCW⟩, hProf⟩, hBranch⟩
+  rcases hBranch with hSplit | ⟨hSmall, _⟩
+  · rcases hSplit with ⟨_, hCap⟩
+    rcases hCap with h16 | ⟨⟨h64, _⟩, _⟩ <;> omega
+  · omega
+
+/-- Phase IR-1A Step 2 (`backend/codegen/regalloc_cold_split.taut::cs_mark_bit2`):
+    The 2×60-bit (`120`-vreg) save-table index partitioning `(word, bit) = (idx / 60, idx % 60)`
+    is strictly injective on `[0, 120)` with every shift amount in `[0, 60)` (zero signed-int64 overflow). -/
+theorem ir1a_step2_cold_split_120bit_mask_sound (i j : Nat)
+    (hi : i < 120) (hj : j < 120) :
+    let wi := if i < 60 then 0 else 1
+    let bi := if i < 60 then i else i - 60
+    let wj := if j < 60 then 0 else 1
+    let bj := if j < 60 then j else j - 60
+    bi < 60 ∧ bj < 60 ∧ (wi = wj ∧ bi = bj → i = j) := by
+  intro wi bi wj bj
+  dsimp only [wi, bi, wj, bj]
+  split <;> split <;> omega
+
+/-- Phase IR-1A Step 2 (`backend/obj/elf_verify.taut::elf64_x64_tls_reloc_pic_safe`):
+    (1) Passing guarantees PIC-safe `R_X86_64_GOTTPOFF` (22) with RIP-relative addend `-4`,
+        `REX.W = 1`, `ADD/MOV r64, [rip+disp32]`, and NEVER local-exec `R_X86_64_TPOFF32` (23);
+    (2) Negative control: `R_X86_64_TPOFF32` (23) is unconditionally rejected (`false`). -/
+theorem ir1a_step2_x64_tls_gottpoff_pic_safe
+    (rType rAddend : Int) (rex opc modrm : BitVec 8) :
+    let ok := decide (rType = 22) && decide (rAddend = -4) &&
+      decide ((rex &&& 0xf8#8) = 0x48#8) &&
+      (decide (opc = 0x03#8) || decide (opc = 0x8b#8)) &&
+      decide ((modrm &&& 0xc7#8) = 0x05#8)
+    let negTpoff := decide ((23 : Int) = 22) && decide (rAddend = -4) &&
+      decide ((rex &&& 0xf8#8) = 0x48#8) &&
+      (decide (opc = 0x03#8) || decide (opc = 0x8b#8)) &&
+      decide ((modrm &&& 0xc7#8) = 0x05#8)
+    (ok = true → rType = 22 ∧ rType ≠ 23 ∧ rAddend = -4 ∧
+      (rex &&& 0xf8#8) = 0x48#8 ∧ (opc = 0x03#8 ∨ opc = 0x8b#8) ∧ (modrm &&& 0xc7#8) = 0x05#8) ∧
+    negTpoff = false := by
+  intro ok negTpoff
+  constructor
+  · intro hOk
+    simp only [ok, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hOk
+    rcases hOk with ⟨⟨⟨⟨hRt, hAdd⟩, hRex⟩, hOpc⟩, hMod⟩
+    exact ⟨hRt, by omega, hAdd, hRex, hOpc, hMod⟩
+  · simp [negTpoff]
+
 end KovaMetatheory

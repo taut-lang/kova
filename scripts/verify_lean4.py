@@ -171,6 +171,10 @@ STANDALONE_LEAN_MODULES = [
             "ir1a_opt_tv_refinement_sound",
             "ir1a_cold_tail_merge_strictly_profitable",
             "ir1a_cold_tail_blk_merge_safe_sound",
+            "ir1a_step2_cold_split_live_range_beneficial_sound",
+            "ir1a_step2_cold_csr_demote_beneficial_sound",
+            "ir1a_step2_cold_split_120bit_mask_sound",
+            "ir1a_step2_x64_tls_gottpoff_pic_safe",
         ],
     ),
     (
