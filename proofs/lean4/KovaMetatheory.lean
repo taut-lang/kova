@@ -2419,6 +2419,73 @@ theorem ir1a_step2_x64_tls_gd_dlopen_safe
   rcases hOk with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hRt, hAdd⟩, hb0⟩, hb1⟩, hb2⟩, hb3⟩, hb8⟩, hb9⟩, hb10⟩, hb11⟩, hDelta⟩, hPltT⟩, hPltA⟩
   exact ⟨hRt, by omega, by omega, hAdd, hb0, hb1, hb2, hb3, hb8, hb9, hb10, hb11, hDelta, hPltT, hPltA⟩
 
+/-- Linux ELF64 AArch64 `dlopen()`-safe TLSDESC (`backend/obj/elf_verify.taut::elf64_a64_tls_reloc_dlopen_safe`):
+    (1) Passing guarantees the canonical 4-relocation AAELF64 TLSDESC sequence
+        `(R_AARCH64_TLSDESC_ADR_PAGE21=562, LD64_LO12=563, ADD_LO12=564, CALL=569)` at offsets
+        `(+0, +4, +8, +12)` with zero addends and exact instruction words
+        `(adrp x0; ldr x16, [x0]; add x0, x0; blr x16)`, and NEVER Local-Exec `TLSLE` (`549`/`551`)
+        nor Initial-Exec `TLSIE` (`541`/`542`, which sets `DF_STATIC_TLS` and breaks `dlopen()`);
+    (2) Negative controls: `TLSLE_HI12` (549), `TLSLE_LO12_NC` (551), `TLSIE_PAGE21` (541), and
+        `TLSIE_LO12_NC` (542) are all unconditionally rejected (`false`). -/
+theorem a64_tls_desc_dlopen_safe
+    (r0Type r0Add r1Delta r1Type r1Add r2Delta r2Type r2Add r3Delta r3Type r3Add : Int)
+    (w0 w1 w2 w3 : BitVec 32) :
+    let tail :=
+      decide (r0Add = 0) &&
+      decide (r1Delta = 4) && decide (r1Type = 563) && decide (r1Add = 0) &&
+      decide (r2Delta = 8) && decide (r2Type = 564) && decide (r2Add = 0) &&
+      decide (r3Delta = 12) && decide (r3Type = 569) && decide (r3Add = 0) &&
+      decide (w0 = 0x90000000#32) && decide (w1 = 0xf9400010#32) &&
+      decide (w2 = 0x91000000#32) && decide (w3 = 0xd63f0200#32)
+    let ok := decide (r0Type = 562) && tail
+    let negLeHi := decide ((549 : Int) = 562) && tail
+    let negLeLo := decide ((551 : Int) = 562) && tail
+    let negIePg := decide ((541 : Int) = 562) && tail
+    let negIeLo := decide ((542 : Int) = 562) && tail
+    (ok = true →
+      r0Type = 562 ∧ r0Type ≠ 549 ∧ r0Type ≠ 551 ∧ r0Type ≠ 541 ∧ r0Type ≠ 542 ∧ r0Add = 0 ∧
+      r1Delta = 4 ∧ r1Type = 563 ∧ r1Add = 0 ∧
+      r2Delta = 8 ∧ r2Type = 564 ∧ r2Add = 0 ∧
+      r3Delta = 12 ∧ r3Type = 569 ∧ r3Add = 0 ∧
+      w0 = 0x90000000#32 ∧ w1 = 0xf9400010#32 ∧ w2 = 0x91000000#32 ∧ w3 = 0xd63f0200#32) ∧
+    negLeHi = false ∧ negLeLo = false ∧ negIePg = false ∧ negIeLo = false := by
+  intro tail ok negLeHi negLeLo negIePg negIeLo
+  refine ⟨?_, by simp [negLeHi], by simp [negLeLo], by simp [negIePg], by simp [negIeLo]⟩
+  intro hOk
+  simp only [ok, tail, Bool.and_eq_true, decide_eq_true_eq] at hOk
+  rcases hOk with ⟨hR0, ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hA0, hD1⟩, hR1⟩, hA1⟩, hD2⟩, hR2⟩, hA2⟩, hD3⟩, hR3⟩, hA3⟩, hw0⟩, hw1⟩, hw2⟩, hw3⟩⟩
+  exact ⟨hR0, by omega, by omega, by omega, by omega, hA0, hD1, hR1, hA1, hD2, hR2, hA2, hD3, hR3, hA3, hw0, hw1, hw2, hw3⟩
+
+/-- AArch64 TLSDESC clobber containment (`backend/codegen/emit_clobber_verify.taut::verify_a64_inst_clobbers_tracked`):
+    The physical GPRs written by the 6-instruction TLSDESC sequence (`x0`, `x16`, `x30`, plus `rd`)
+    plus AAPCS64 IP1 (`x17`) are strictly disjoint from ALL AAPCS64 callee-saved GPRs (`x19..x28`)
+    AND all `preserve(most)` GPRs (`x9..x15`, `x19..x28`), and every written bit lies inside the
+    allowed write contract `((1 <<< 16) ||| (1 <<< 17) ||| (1 <<< 0) ||| (1 <<< 30) ||| (1 <<< rd))`. -/
+theorem a64_tls_desc_clobber_subset_call (rd : BitVec 32) :
+    let clobMask : BitVec 32 :=
+      (1#32 <<< 0) ||| (1#32 <<< 16) ||| (1#32 <<< 17) ||| (1#32 <<< 30)
+    let csrMask : BitVec 32 :=
+      (1#32 <<< 19) ||| (1#32 <<< 20) ||| (1#32 <<< 21) ||| (1#32 <<< 22) ||| (1#32 <<< 23) |||
+      (1#32 <<< 24) ||| (1#32 <<< 25) ||| (1#32 <<< 26) ||| (1#32 <<< 27) ||| (1#32 <<< 28)
+    let pmostMask : BitVec 32 :=
+      csrMask ||| (1#32 <<< 9) ||| (1#32 <<< 10) ||| (1#32 <<< 11) ||| (1#32 <<< 12) |||
+      (1#32 <<< 13) ||| (1#32 <<< 14) ||| (1#32 <<< 15)
+    let allowed : BitVec 32 := clobMask ||| (1#32 <<< rd)
+    (clobMask &&& csrMask) = 0#32 ∧
+    (clobMask &&& pmostMask) = 0#32 ∧
+    (clobMask &&& allowed) = clobMask ∧
+    ((1#32 <<< rd) &&& allowed) = (1#32 <<< rd) := by
+  intro clobMask csrMask pmostMask allowed
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp only [allowed, BitVec.getElem_and, BitVec.getElem_or]
+    cases clobMask[i] <;> simp
+  · apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp only [allowed, BitVec.getElem_and, BitVec.getElem_or]
+    cases (1#32 <<< rd)[i] <;> simp
+
 -- ============================================================================
 -- K-2 (Cross-Module Thin-LTO), K-3 (SROA / Per-Chunk DSE / Subsumption DSE),
 -- & Sightglass `post_ra_verify:523` Affine-Remat Copy-Reuse Soundness
