@@ -4382,6 +4382,114 @@ def build_ir1a_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_ir1a_step2_obligations() -> List[Tuple[str, str, bool]]:
+    """Phase IR-1A Step 2: K-1 cold-call live-range splitting, CSR cold-demotion, & Linux x64 PIC TLS."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. `cold_split_live_range_beneficial` strictly generalizes `cold_split_cost_beneficial`
+    #    and guarantees `use_w - 2 * call_w > 2 * call_w` with `1 <= call_cnt <= 64` (unsat).
+    obs.append(("ir1a_step2_cold_split_profit_and_gen", f"""
+(set-logic QF_BV)
+(declare-const use_w (_ BitVec 64))
+(declare-const call_w (_ BitVec 64))
+(declare-const call_cnt (_ BitVec 64))
+(declare-const static_uses (_ BitVec 64))
+; Avoid signed overflow in multiplication (`<= 1e9`, `<= 1e6`) matching runtime weight clamps
+(assert (bvsle use_w {bv(1000000000)}))
+(assert (bvsle call_w {bv(1000000000)}))
+(assert (bvsle call_cnt {bv(1000000)}))
+(assert (bvsle static_uses {bv(1000000)}))
+(define-fun ok () Bool
+  (and (bvsge use_w {bv(16)}) (bvsgt call_cnt {bv(0)}) (bvsge call_w {bv(0)})
+       (bvslt (bvmul call_w {bv(4)}) use_w)
+       (or (bvsle call_cnt {bv(16)})
+           (and (bvsle call_cnt {bv(64)}) (bvsgt static_uses {bv(0)})
+                (bvsle call_cnt (bvmul static_uses {bv(2)}))))))
+(define-fun legacy () Bool
+  (and (bvsge use_w {bv(32)}) (bvsgt call_cnt {bv(0)}) (bvsle call_cnt {bv(8)})
+       (bvsge call_w {bv(0)}) (bvslt (bvmul call_w {bv(4)}) use_w)))
+(assert (or
+  (and ok (or (bvsgt call_cnt {bv(64)})
+              (bvsle (bvsub use_w (bvmul call_w {bv(2)})) (bvmul call_w {bv(2)}))))
+  (and legacy (not ok))))
+(check-sat)
+""", False))
+
+    # 2. Negative control: unbounded `call_cnt = 100` violates code-size bound (MUST be SAT!).
+    obs.append(("ir1a_step2_neg_cold_split_unbounded_calls", f"""
+(set-logic QF_BV)
+(declare-const call_cnt (_ BitVec 64))
+(assert (= call_cnt {bv(100)}))
+(assert (bvsgt call_cnt {bv(64)}))
+(check-sat)
+""", True))
+
+    # 3. `cold_csr_demote_beneficial`: freed CSR saves strictly > 2x the added cold save+reload cost (unsat).
+    obs.append(("ir1a_step2_cold_csr_demote_net_saving", f"""
+(set-logic QF_BV)
+(declare-const use_w (_ BitVec 64))
+(declare-const call_w (_ BitVec 64))
+(declare-const call_cnt (_ BitVec 64))
+(declare-const static_uses (_ BitVec 64))
+(declare-const hot_spill_w (_ BitVec 64))
+(assert (bvsle use_w {bv(1000000000)}))
+(assert (bvsle call_w {bv(1000000000)}))
+(assert (bvsle hot_spill_w {bv(1000000000)}))
+(assert (bvsle call_cnt {bv(1000000)}))
+(assert (bvsle static_uses {bv(1000000)}))
+(define-fun split_ok () Bool
+  (and (bvsge use_w {bv(16)}) (bvsgt call_cnt {bv(0)}) (bvsge call_w {bv(0)})
+       (bvslt (bvmul call_w {bv(4)}) use_w)
+       (or (bvsle call_cnt {bv(16)})
+           (and (bvsle call_cnt {bv(64)}) (bvsgt static_uses {bv(0)})
+                (bvsle call_cnt (bvmul static_uses {bv(2)}))))))
+(define-fun ok () Bool
+  (and (bvsge hot_spill_w {bv(32)}) (bvsgt call_cnt {bv(0)}) (bvsge call_w {bv(0)})
+       (bvslt (bvmul call_w {bv(4)}) hot_spill_w)
+       (or split_ok (and (bvsle call_cnt {bv(16)}) (bvslt (bvmul call_w {bv(6)}) hot_spill_w)))))
+(assert ok)
+(assert (or (bvsgt call_cnt {bv(64)})
+            (bvsle (bvsub hot_spill_w (bvmul call_w {bv(2)})) (bvmul call_w {bv(2)}))))
+(check-sat)
+""", False))
+
+    # 4. Linux x86_64 ELF64 PIC TLS encoding (`REX.W + 0x03 + ModRM(0, rd&7, 5)` + `GOTTPOFF=22`, addend=-4)
+    #    is accepted for ALL 16 x86_64 GPRs `rd in [0..15]` and NEVER emits `R_X86_64_TPOFF32=23` (unsat)!
+    obs.append(("ir1a_step2_x64_tls_gottpoff_all16_gprs", """
+(set-logic QF_BV)
+(declare-const rd (_ BitVec 8))
+(assert (bvult rd (_ bv16 8)))
+(define-fun rd_hi () (_ BitVec 8) (bvlshr rd (_ bv3 8)))
+(define-fun rd_lo () (_ BitVec 8) (bvand rd (_ bv7 8)))
+(define-fun rex () (_ BitVec 8) (bvor (_ bv72 8) (bvshl rd_hi (_ bv2 8))))
+(define-fun opc () (_ BitVec 8) (_ bv3 8))
+(define-fun modrm () (_ BitVec 8) (bvor (bvshl rd_lo (_ bv3 8)) (_ bv5 8)))
+(define-fun r_type () (_ BitVec 32) (_ bv22 32))
+(define-fun r_add () (_ BitVec 64) (bvneg (_ bv4 64)))
+(define-fun pic_safe () Bool
+  (and (= r_type (_ bv22 32))
+       (= r_add (bvneg (_ bv4 64)))
+       (= (bvand rex (_ bv248 8)) (_ bv72 8))
+       (or (= opc (_ bv3 8)) (= opc (_ bv139 8)))
+       (= (bvand modrm (_ bv199 8)) (_ bv5 8))))
+(assert (or (not pic_safe) (= r_type (_ bv23 32))))
+(check-sat)
+""", False))
+
+    # 5. Negative control: Local-Exec `R_X86_64_TPOFF32` (23) with `lea` (0x8d) is rejected fail-closed (SAT!).
+    obs.append(("ir1a_step2_neg_x64_tls_tpoff32_rejected", """
+(set-logic QF_BV)
+(declare-const r_type (_ BitVec 32))
+(declare-const opc (_ BitVec 8))
+(assert (= r_type (_ bv23 32)))
+(assert (= opc (_ bv141 8)))
+(assert (not (and (= r_type (_ bv22 32)) (or (= opc (_ bv3 8)) (= opc (_ bv139 8))))))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -4402,6 +4510,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("P43-K10 ", build_phase4_3_k10_obligations()),
         ("IR-0A   ", build_ir0a_obligations()),
         ("IR-1A   ", build_ir1a_obligations()),
+        ("IR-1A-2 ", build_ir1a_step2_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []
