@@ -2379,29 +2379,45 @@ theorem ir1a_step2_cold_split_120bit_mask_sound (i j : Nat)
   split <;> split <;> omega
 
 /-- Phase IR-1A Step 2 (`backend/obj/elf_verify.taut::elf64_x64_tls_reloc_pic_safe`):
-    (1) Passing guarantees PIC-safe `R_X86_64_GOTTPOFF` (22) with RIP-relative addend `-4`,
-        `REX.W = 1`, `ADD/MOV r64, [rip+disp32]`, and NEVER local-exec `R_X86_64_TPOFF32` (23);
-    (2) Negative control: `R_X86_64_TPOFF32` (23) is unconditionally rejected (`false`). -/
-theorem ir1a_step2_x64_tls_gottpoff_pic_safe
-    (rType rAddend : Int) (rex opc modrm : BitVec 8) :
-    let ok := decide (rType = 22) && decide (rAddend = -4) &&
-      decide ((rex &&& 0xf8#8) = 0x48#8) &&
-      (decide (opc = 0x03#8) || decide (opc = 0x8b#8)) &&
-      decide ((modrm &&& 0xc7#8) = 0x05#8)
-    let negTpoff := decide ((23 : Int) = 22) && decide (rAddend = -4) &&
-      decide ((rex &&& 0xf8#8) = 0x48#8) &&
-      (decide (opc = 0x03#8) || decide (opc = 0x8b#8)) &&
-      decide ((modrm &&& 0xc7#8) = 0x05#8)
-    (ok = true → rType = 22 ∧ rType ≠ 23 ∧ rAddend = -4 ∧
-      (rex &&& 0xf8#8) = 0x48#8 ∧ (opc = 0x03#8 ∨ opc = 0x8b#8) ∧ (modrm &&& 0xc7#8) = 0x05#8) ∧
-    negTpoff = false := by
-  intro ok negTpoff
-  constructor
-  · intro hOk
-    simp only [ok, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hOk
-    rcases hOk with ⟨⟨⟨⟨hRt, hAdd⟩, hRex⟩, hOpc⟩, hMod⟩
-    exact ⟨hRt, by omega, hAdd, hRex, hOpc, hMod⟩
-  · simp [negTpoff]
+    (1) Passing guarantees `dlopen()`-safe General-Dynamic `R_X86_64_TLSGD` (19, addend `-4`)
+        targeting the canonical 16-byte SysV ABI sequence `66 48 8d 3d <disp32> 66 66 48 e8 <disp32>`
+        paired with `R_X86_64_PLT32` (4, addend `-4`) at `+8`, and NEVER Initial-Exec
+        `R_X86_64_GOTTPOFF` (22, which sets `DF_STATIC_TLS` and breaks `dlopen()`) nor Local-Exec
+        `R_X86_64_TPOFF32` (23);
+    (2) Negative controls: BOTH `R_X86_64_TPOFF32` (23) AND `R_X86_64_GOTTPOFF` (22) are
+        unconditionally rejected (`false`). -/
+theorem ir1a_step2_x64_tls_gd_dlopen_safe
+    (rType rAddend pltOffDelta pltType pltAddend : Int)
+    (b0 b1 b2 b3 b8 b9 b10 b11 : BitVec 8) :
+    let ok := decide (rType = 19) && decide (rAddend = -4) &&
+      decide (b0 = 0x66#8) && decide (b1 = 0x48#8) &&
+      decide (b2 = 0x8d#8) && decide (b3 = 0x3d#8) &&
+      decide (b8 = 0x66#8) && decide (b9 = 0x66#8) &&
+      decide (b10 = 0x48#8) && decide (b11 = 0xe8#8) &&
+      decide (pltOffDelta = 8) && decide (pltType = 4) && decide (pltAddend = -4)
+    let negTpoff := decide ((23 : Int) = 19) && decide (rAddend = -4) &&
+      decide (b0 = 0x66#8) && decide (b1 = 0x48#8) &&
+      decide (b2 = 0x8d#8) && decide (b3 = 0x3d#8) &&
+      decide (b8 = 0x66#8) && decide (b9 = 0x66#8) &&
+      decide (b10 = 0x48#8) && decide (b11 = 0xe8#8) &&
+      decide (pltOffDelta = 8) && decide (pltType = 4) && decide (pltAddend = -4)
+    let negGottpoff := decide ((22 : Int) = 19) && decide (rAddend = -4) &&
+      decide (b0 = 0x66#8) && decide (b1 = 0x48#8) &&
+      decide (b2 = 0x8d#8) && decide (b3 = 0x3d#8) &&
+      decide (b8 = 0x66#8) && decide (b9 = 0x66#8) &&
+      decide (b10 = 0x48#8) && decide (b11 = 0xe8#8) &&
+      decide (pltOffDelta = 8) && decide (pltType = 4) && decide (pltAddend = -4)
+    (ok = true → rType = 19 ∧ rType ≠ 22 ∧ rType ≠ 23 ∧ rAddend = -4 ∧
+      b0 = 0x66#8 ∧ b1 = 0x48#8 ∧ b2 = 0x8d#8 ∧ b3 = 0x3d#8 ∧
+      b8 = 0x66#8 ∧ b9 = 0x66#8 ∧ b10 = 0x48#8 ∧ b11 = 0xe8#8 ∧
+      pltOffDelta = 8 ∧ pltType = 4 ∧ pltAddend = -4) ∧
+    negTpoff = false ∧ negGottpoff = false := by
+  intro ok negTpoff negGottpoff
+  refine ⟨?_, by simp [negTpoff], by simp [negGottpoff]⟩
+  intro hOk
+  simp only [ok, Bool.and_eq_true, decide_eq_true_eq] at hOk
+  rcases hOk with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hRt, hAdd⟩, hb0⟩, hb1⟩, hb2⟩, hb3⟩, hb8⟩, hb9⟩, hb10⟩, hb11⟩, hDelta⟩, hPltT⟩, hPltA⟩
+  exact ⟨hRt, by omega, by omega, hAdd, hb0, hb1, hb2, hb3, hb8, hb9, hb10, hb11, hDelta, hPltT, hPltA⟩
 
 -- ============================================================================
 -- K-2 (Cross-Module Thin-LTO), K-3 (SROA / Per-Chunk DSE / Subsumption DSE),

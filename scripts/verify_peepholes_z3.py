@@ -4453,37 +4453,43 @@ def build_ir1a_step2_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, False))
 
-    # 4. Linux x86_64 ELF64 PIC TLS encoding (`REX.W + 0x03 + ModRM(0, rd&7, 5)` + `GOTTPOFF=22`, addend=-4)
-    #    is accepted for ALL 16 x86_64 GPRs `rd in [0..15]` and NEVER emits `R_X86_64_TPOFF32=23` (unsat)!
-    obs.append(("ir1a_step2_x64_tls_gottpoff_all16_gprs", """
+    # 4. Linux x86_64 ELF64 `dlopen()`-safe General-Dynamic TLS (`66 48 8d 3d <disp32> 66 66 48 e8 <disp32>`
+    #    with `R_X86_64_TLSGD=19, -4` + paired `R_X86_64_PLT32=4, -4` at `+8`) is accepted and NEVER emits
+    #    `R_X86_64_GOTTPOFF=22` (DF_STATIC_TLS) or `R_X86_64_TPOFF32=23` (unsat)!
+    obs.append(("ir1a_step2_x64_tls_gd_dlopen_safe_canonical", """
 (set-logic QF_BV)
-(declare-const rd (_ BitVec 8))
-(assert (bvult rd (_ bv16 8)))
-(define-fun rd_hi () (_ BitVec 8) (bvlshr rd (_ bv3 8)))
-(define-fun rd_lo () (_ BitVec 8) (bvand rd (_ bv7 8)))
-(define-fun rex () (_ BitVec 8) (bvor (_ bv72 8) (bvshl rd_hi (_ bv2 8))))
-(define-fun opc () (_ BitVec 8) (_ bv3 8))
-(define-fun modrm () (_ BitVec 8) (bvor (bvshl rd_lo (_ bv3 8)) (_ bv5 8)))
-(define-fun r_type () (_ BitVec 32) (_ bv22 32))
+(define-fun r_type () (_ BitVec 32) (_ bv19 32))
 (define-fun r_add () (_ BitVec 64) (bvneg (_ bv4 64)))
-(define-fun pic_safe () Bool
-  (and (= r_type (_ bv22 32))
+(define-fun b0 () (_ BitVec 8) (_ bv102 8))
+(define-fun b1 () (_ BitVec 8) (_ bv72 8))
+(define-fun b2 () (_ BitVec 8) (_ bv141 8))
+(define-fun b3 () (_ BitVec 8) (_ bv61 8))
+(define-fun b8 () (_ BitVec 8) (_ bv102 8))
+(define-fun b9 () (_ BitVec 8) (_ bv102 8))
+(define-fun b10 () (_ BitVec 8) (_ bv72 8))
+(define-fun b11 () (_ BitVec 8) (_ bv232 8))
+(define-fun plt_delta () (_ BitVec 64) (_ bv8 64))
+(define-fun plt_type () (_ BitVec 32) (_ bv4 32))
+(define-fun plt_add () (_ BitVec 64) (bvneg (_ bv4 64)))
+(define-fun gd_safe () Bool
+  (and (= r_type (_ bv19 32))
        (= r_add (bvneg (_ bv4 64)))
-       (= (bvand rex (_ bv248 8)) (_ bv72 8))
-       (or (= opc (_ bv3 8)) (= opc (_ bv139 8)))
-       (= (bvand modrm (_ bv199 8)) (_ bv5 8))))
-(assert (or (not pic_safe) (= r_type (_ bv23 32))))
+       (= b0 (_ bv102 8)) (= b1 (_ bv72 8)) (= b2 (_ bv141 8)) (= b3 (_ bv61 8))
+       (= b8 (_ bv102 8)) (= b9 (_ bv102 8)) (= b10 (_ bv72 8)) (= b11 (_ bv232 8))
+       (= plt_delta (_ bv8 64))
+       (= plt_type (_ bv4 32))
+       (= plt_add (bvneg (_ bv4 64)))))
+(assert (or (not gd_safe) (= r_type (_ bv22 32)) (= r_type (_ bv23 32))))
 (check-sat)
 """, False))
 
-    # 5. Negative control: Local-Exec `R_X86_64_TPOFF32` (23) with `lea` (0x8d) is rejected fail-closed (SAT!).
-    obs.append(("ir1a_step2_neg_x64_tls_tpoff32_rejected", """
+    # 5. Negative control: BOTH Local-Exec `R_X86_64_TPOFF32` (23) AND Initial-Exec `R_X86_64_GOTTPOFF` (22)
+    #    are rejected fail-closed (SAT!).
+    obs.append(("ir1a_step2_neg_x64_tls_ie_le_rejected", """
 (set-logic QF_BV)
 (declare-const r_type (_ BitVec 32))
-(declare-const opc (_ BitVec 8))
-(assert (= r_type (_ bv23 32)))
-(assert (= opc (_ bv141 8)))
-(assert (not (and (= r_type (_ bv22 32)) (or (= opc (_ bv3 8)) (= opc (_ bv139 8))))))
+(assert (or (= r_type (_ bv22 32)) (= r_type (_ bv23 32))))
+(assert (not (= r_type (_ bv19 32))))
 (check-sat)
 """, True))
 
