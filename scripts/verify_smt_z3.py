@@ -1997,6 +1997,90 @@ def():
             return 2
         receipt = json.load(open(receipt_path, "r", encoding="utf-8"))
         seen_passes = {rec["pass"] for rec in receipt.get("records", [])}
+        required_passes = {"sroa", "mem2reg", "mem_opt", "slot_dse", "cfg_switch_dom", "aegraph"}
+        # Also test K-3 SROA wide const-zero split + Per-Chunk Cross-Block DSE under `--verify-opt`!
+        k3_kir = os.path.join(tmp, "k3_tv.kir")
+        k3_opt = os.path.join(tmp, "k3_tv_opt.kir")
+        k3_dir = os.path.join(tmp, "k3_tv_out")
+        with open(k3_kir, "w", encoding="utf-8") as f:
+            f.write(
+                """module "k3_tv"
+fn @k3_sroa_dse(i32, i8, i16) -> (i64) cc(c) {
+entry(i32 %a, i8 %b, i16 %c):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %z = const.i64 0
+    store %s, %z, align 8
+    %o8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %s, %o8
+    store %p8, %z, align 8
+    store %s, %a, align 4
+    %o4 = const.i64 4
+    %p4 = ptr_add.ptr<as0> %s, %o4
+    store %p4, %b, align 1
+    %o6 = const.i64 6
+    %p6 = ptr_add.ptr<as0> %s, %o6
+    store %p6, %c, align 2
+    %v0 = load.i32 %s, align 4
+    %v1 = load.i8 %p4, align 1
+    %v2 = load.i16 %p6, align 2
+    %e0 = zext.i64 %v0
+    %e1 = zext.i64 %v1
+    %e2 = zext.i64 %v2
+    %r1 = add.wrap.i64 %e0, %e1
+    %r2 = add.wrap.i64 %r1, %e2
+    ret %r2
+}
+fn @k3_chunk_dse_branch(i32, i64, i64) -> (i64) cc(c) {
+entry(i32 %cond, i64 %x, i64 %y):
+    %s = stack_slot.ptr<as0> 16, align 8
+    %z = const.i64 0
+    store %s, %z, align 8
+    %o8 = const.i64 8
+    %p8 = ptr_add.ptr<as0> %s, %o8
+    store %p8, %y, align 8
+    %c0 = const.i32 0
+    %k = icmp.ne.i1 %cond, %c0
+    br %k, bb1(), bb2()
+bb1():
+    store %s, %x, align 8
+    jmp bb3()
+bb2():
+    %x1 = add.wrap.i64 %x, %o8
+    store %s, %x1, align 8
+    jmp bb3()
+bb3():
+    %o4 = const.i64 4
+    %p4 = ptr_add.ptr<as0> %s, %o4
+    %a = load.i64 %s, align 8
+    %b = load.i64 %p8, align 8
+    %c = load.i32 %p4, align 4
+    %ec = zext.i64 %c
+    %r0 = add.wrap.i64 %a, %b
+    %r = add.wrap.i64 %r0, %ec
+    ret %r
+}
+"""
+            )
+        k3_proc = subprocess.run(
+            [kova, "opt", k3_kir, k3_opt, "-O2", "--verify-opt", "--verify-opt-out", k3_dir],
+            capture_output=True,
+            text=True,
+        )
+        if k3_proc.returncode != 0:
+            print(f"FAIL K-3 opt --verify-opt:\n{k3_proc.stderr or k3_proc.stdout}", file=sys.stderr)
+            return 2
+        k3_rcpt = json.load(open(os.path.join(k3_dir, "tv_receipt.json"), "r", encoding="utf-8"))
+        k3_seen = {rec["pass"] for rec in k3_rcpt.get("records", [])}
+        if not {"sroa", "slot_dse"}.issubset(k3_seen):
+            print(f"FAIL K-3: expected sroa & slot_dse in {sorted(k3_seen)}", file=sys.stderr)
+            return 2
+        for rec in k3_rcpt.get("records", []):
+            sf = rec.get("smt_file", "")
+            if sf:
+                sp = os.path.join(k3_dir, sf)
+                run_z3(z3, sp, expect_sat=False)
+                print(f"  [Auto-TV  ] {rec['pass'] + ':' + rec['fn']:<40} -> PROVED 2^64 (unsat)")
+                total += 1
         required_passes = {"mem2reg", "mem_opt", "cfg_switch_dom", "aegraph"}
         if not required_passes.issubset(seen_passes):
             print(f"FAIL IR-1A: expected passes {sorted(required_passes)}, got {sorted(seen_passes)}", file=sys.stderr)

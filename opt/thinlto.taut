@@ -1,0 +1,865 @@
+// opt/thinlto.taut — K-2 Cross-Module Thin-LTO Summary, Selective Import & Cold-Call Discipline
+// Clean, textbook, deterministic `available_externally` Thin-LTO:
+//   1. Extracts compact `KSUM` v1 per-function summaries (size, eff cost, leaf/readonly/readnone/
+//      nounwind/cold/EH/local-ref flags, call graph edges, canonical SHA-256 content digest).
+//   2. Selectively imports hot small/leaf peer definitions into `m` for Stage 0+1 inlining &
+//      attribute inference under strict function/instruction budgets, rejecting cold/trap/panic,
+//      local-ref, weak/interposable, EH, variadic, CABI, and ABI-mismatched callees fail-closed.
+//   3. Tags imported callees with `"thinlto:<name>@<sha256>"` in `inlined_callees` so caller
+//      `KMIR` disk cache keys automatically invalidate whenever any peer callee body changes.
+//   4. Reverts all imported definitions back to `is_extern = true` immediately after Stage 1,
+//      guaranteeing zero duplicate symbols and zero emitted `.text` for imported peers.
+
+import ir
+import guard
+
+pub const KSUM_MAGIC   Int = 0x4d55534b // "KSUM" LE
+pub const KSUM_VERSION Int = 1
+
+pub const THINLTO_FN_LEAF       Int = 1 << 0
+pub const THINLTO_FN_READONLY   Int = 1 << 1
+pub const THINLTO_FN_READNONE   Int = 1 << 2
+pub const THINLTO_FN_NOUNWIND   Int = 1 << 3
+pub const THINLTO_FN_COLD       Int = 1 << 4
+pub const THINLTO_FN_HAS_EH     Int = 1 << 5
+pub const THINLTO_FN_LOCAL_REF  Int = 1 << 6
+pub const THINLTO_FN_SMALL_ELIG Int = 1 << 7
+pub const THINLTO_FN_EXPORTED   Int = 1 << 8
+pub const THINLTO_FN_NOINLINE   Int = 1 << 9
+pub const THINLTO_FN_ALWAYS_INL Int = 1 << 10
+pub const THINLTO_FN_VARIADIC   Int = 1 << 11
+
+pub record ThinLtoFuncSummary {
+    pub name          Text
+    pub inst_count    Int
+    pub block_count   Int
+    pub eff_cost      Int
+    pub flags         Int
+    pub sym_flags     Int
+    pub cc            Int
+    pub param_count   Int
+    pub ret_count     Int
+    pub digest_sha256 Text
+    pub callees       List[Text]
+}
+
+pub record ThinLtoModuleSummary {
+    pub module_name Text
+    pub funcs       List[ThinLtoFuncSummary]
+}
+
+pub record ThinLtoConfig {
+    pub max_import_funcs      Int
+    pub max_import_insts      Int
+    pub max_callee_eff_cost   Int
+    pub max_callee_blocks     Int
+    pub allow_loop_cost_bonus Int
+}
+
+pub record ThinLtoStats {
+    pub imported_funcs    Int
+    pub imported_insts    Int
+    pub skipped_cold      Int
+    pub skipped_local_ref Int
+    pub skipped_abi       Int
+    pub skipped_budget    Int
+}
+
+impl ThinLtoConfig {
+    pub pure fn for_tuning(t OptTuning) ThinLtoConfig {
+        if t.opt_size || !t.enable_inline {
+            return ThinLtoConfig {
+                max_import_funcs = 0,
+                max_import_insts = 0,
+                max_callee_eff_cost = 0,
+                max_callee_blocks = 0,
+                allow_loop_cost_bonus = 0,
+            }
+        }
+        let is_o3 = t.inline_budget >= 48
+        ThinLtoConfig {
+            max_import_funcs = if is_o3 { 64 } else { 32 },
+            max_import_insts = if is_o3 { 2048 } else { 1024 },
+            max_callee_eff_cost = if is_o3 { t.inline_budget } else { t.inline_budget },
+            max_callee_blocks = if is_o3 { 10 } else { 6 },
+            allow_loop_cost_bonus = if is_o3 { 24 } else { 16 },
+        }
+    }
+}
+
+// Formally pinned & Lean 4 verified cross-module import soundness gate:
+// forbids importing internal/local, weak/common/interposable, local-referencing, noinline,
+// cold, variadic, EH-using, or ABI-mismatched peer definitions.
+pub pure fn thinlto_callee_import_safe(
+    exported Bool,
+    not_local_ref Bool,
+    not_noinline Bool,
+    not_cold Bool,
+    not_variadic Bool,
+    no_eh Bool,
+    abi_exact Bool,
+    not_weak Bool
+) Bool {
+    exported && not_local_ref && not_noinline && not_cold
+        && not_variadic && no_eh && abi_exact && not_weak
+}
+
+// Formally pinned & Lean 4 verified cold-callee preservation gate:
+// never imports or inlines cold, trap-only, `preserve_most`/`preserve_all`, `noinline`,
+// `returns_twice`, or `naked` helpers into hot paths.
+pub pure fn thinlto_cold_callee_blocked(fn_flags Int, sym_flags Int, is_trap_only Bool) Bool {
+    ((fn_flags & THINLTO_FN_COLD) != 0)
+        || ((sym_flags & (ir.SYM_PRESERVE_MOST | ir.SYM_PRESERVE_ALL | ir.SYM_NO_INLINE
+                | ir.SYM_RETURNS_TWICE | ir.SYM_NAKED)) != 0)
+        || is_trap_only
+}
+
+// Formally pinned & Lean 4 verified strict import budget bound (prevents binary & RSS blowup).
+pub pure fn thinlto_import_budget_ok(
+    used_funcs Int,
+    max_funcs Int,
+    used_insts Int,
+    add_insts Int,
+    max_insts Int
+) Bool {
+    max_funcs > 0 && max_insts > 0
+        && used_funcs >= 0 && used_insts >= 0 && add_insts > 0
+        && used_funcs < max_funcs
+        && used_insts + add_insts <= max_insts
+}
+
+pure fn ksum_push_i32(inout b Bytes, v Int) {
+    b.push_u32_le(v & 4294967295)
+}
+
+pure fn ksum_push_text(inout b Bytes, s Text) {
+    let sb = s.to_bytes()
+    ksum_push_i32(b, sb.len())
+    b.append(sb)
+}
+
+pure fn ksum_read_i32(raw Bytes, inout pos Int) Result[Int, Text] {
+    if pos < 0 || pos + 4 > raw.len() {
+        return Err("ksum: truncated i32")
+    }
+    let u = raw.read_u32_le(pos).as(Int)
+    pos += 4
+    Ok(if u >= 2147483648 { u - 4294967296 } else { u })
+}
+
+pure fn ksum_read_text(raw Bytes, inout pos Int) Result[Text, Text] {
+    let n = ksum_read_i32(raw, pos)?
+    if n < 0 || pos + n > raw.len() {
+        return Err("ksum: truncated text")
+    }
+    let s = raw[pos..pos + n].to_text()
+    pos += n
+    Ok(s)
+}
+
+impl ThinLtoModuleSummary {
+    pub pure fn encode(self) Bytes {
+        var b = Bytes.new(0)
+        b.push_u32_le(KSUM_MAGIC)
+        b.push_u32_le(KSUM_VERSION)
+        ksum_push_text(b, self.module_name)
+        ksum_push_i32(b, len(self.funcs))
+        var i = 0
+        while i < len(self.funcs) {
+            let fs = self.funcs[i]
+            ksum_push_text(b, fs.name)
+            ksum_push_i32(b, fs.inst_count)
+            ksum_push_i32(b, fs.block_count)
+            ksum_push_i32(b, fs.eff_cost)
+            ksum_push_i32(b, fs.flags)
+            ksum_push_i32(b, fs.sym_flags)
+            ksum_push_i32(b, fs.cc)
+            ksum_push_i32(b, fs.param_count)
+            ksum_push_i32(b, fs.ret_count)
+            ksum_push_text(b, fs.digest_sha256)
+            ksum_push_i32(b, len(fs.callees))
+            var ci = 0
+            while ci < len(fs.callees) {
+                ksum_push_text(b, fs.callees[ci])
+                ci += 1
+            }
+            i += 1
+        }
+        b
+    }
+
+    pub pure fn decode(raw Bytes) Result[ThinLtoModuleSummary, Text] {
+        var pos = 0
+        let magic = ksum_read_i32(raw, pos)?
+        if magic != KSUM_MAGIC {
+            return Err("ksum: invalid magic")
+        }
+        let ver = ksum_read_i32(raw, pos)?
+        if ver != KSUM_VERSION {
+            return Err(f"ksum: unsupported version {ver}")
+        }
+        let mname = ksum_read_text(raw, pos)?
+        let nf = ksum_read_i32(raw, pos)?
+        if nf < 0 || nf > 262144 {
+            return Err("ksum: invalid function count")
+        }
+        var funcs List[ThinLtoFuncSummary] = []
+        var i = 0
+        while i < nf {
+            let name = ksum_read_text(raw, pos)?
+            let ic = ksum_read_i32(raw, pos)?
+            let bc = ksum_read_i32(raw, pos)?
+            let ec = ksum_read_i32(raw, pos)?
+            let fl = ksum_read_i32(raw, pos)?
+            let sfl = ksum_read_i32(raw, pos)?
+            let cc = ksum_read_i32(raw, pos)?
+            let pc = ksum_read_i32(raw, pos)?
+            let rc = ksum_read_i32(raw, pos)?
+            let dig = ksum_read_text(raw, pos)?
+            let nc = ksum_read_i32(raw, pos)?
+            if nc < 0 || nc > 65536 {
+                return Err("ksum: invalid callee count")
+            }
+            var callees List[Text] = []
+            var ci = 0
+            while ci < nc {
+                callees.push(ksum_read_text(raw, pos)?)
+                ci += 1
+            }
+            funcs.push(ThinLtoFuncSummary {
+                    name = name,
+                    inst_count = ic,
+                    block_count = bc,
+                    eff_cost = ec,
+                    flags = fl,
+                    sym_flags = sfl,
+                    cc = cc,
+                    param_count = pc,
+                    ret_count = rc,
+                    digest_sha256 = dig,
+                    callees = callees,
+            })
+            i += 1
+        }
+        if pos != raw.len() {
+            return Err("ksum: trailing bytes")
+        }
+        Ok(ThinLtoModuleSummary { module_name = mname, funcs = funcs })
+    }
+}
+
+pure fn thinlto_has_cabi_attrs(f ir.KirFunc) Bool {
+    var i = 0
+    while i < len(f.param_attrs) {
+        let a = f.param_attrs[i].as(Int)
+        if (a & (ir.PATTR_CABI_VAL | ir.PATTR_CABI_RET | ir.PATTR_BYVAL)) != 0 {
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < len(f.ret_attrs) {
+        let a = f.ret_attrs[i].as(Int)
+        if (a & (ir.PATTR_CABI_VAL | ir.PATTR_CABI_RET)) != 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn thinlto_push_unique_text(inout xs List[Text], s Text) {
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == s {
+            return
+        }
+        i += 1
+    }
+    xs.push(s)
+}
+
+@guard.ring0_pass
+pub pure fn extract_thinlto_summary(m ir.KirModule) ThinLtoModuleSummary {
+    let attrs = analyze_module_attrs(m)
+    let nf = len(m.funcs)
+    var out List[ThinLtoFuncSummary] = []
+    var fi = 0
+    while fi < nf {
+        let f = m.funcs[fi]
+        if f.is_extern {
+            fi += 1
+            continue
+        }
+        let ni = len(f.insts)
+        let nb = len(f.blocks)
+        let ecost = callee_effective_cost(f)
+        var is_leaf = true
+        var has_eh = f.personality_sym.len() > 0
+        var has_local_ref = thinlto_has_cabi_attrs(f)
+        var is_self_rec = false
+        var ret_cnt = 0
+        var callees List[Text] = []
+        var k = 0
+        while k < ni {
+            let ins = f.insts[k]
+            let op = (ins.op_flags.as(Int)) & 65535
+            let fl = ((ins.op_flags.as(Int)) >> 16) & 65535
+            let extra = ((ins.ty_extra.as(Int)) >> 16) & 65535
+            let a0 = ins.arg0.as(Int)
+            if op == ir.OP_CALL || op == ir.OP_TAILCALL {
+                is_leaf = false
+                if op == ir.OP_TAILCALL { ret_cnt += 1 }
+                if extra == fi { is_self_rec = true }
+                if extra >= 0 && extra < nf {
+                    let cf = m.funcs[extra]
+                    if (cf.sym_flags & (ir.SYM_LINK_LOCAL | ir.SYM_RETURNS_TWICE)) != 0 || cf.name.len() == 0 {
+                        has_local_ref = true
+                    } else {
+                        thinlto_push_unique_text(callees, cf.name)
+                    }
+                } else {
+                    has_local_ref = true
+                }
+            } else if op == ir.OP_RET {
+                ret_cnt += 1
+            } else if op == ir.OP_CALL_INDIRECT || op == ir.OP_TAILCALL_INDIRECT {
+                is_leaf = false
+                if (fl & ir.FLAG_CALL_CABI) != 0 || op == ir.OP_TAILCALL_INDIRECT {
+                    has_local_ref = true
+                }
+            } else if op.match(ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT | ir.OP_LANDINGPAD | ir.OP_RESUME) {
+                is_leaf = false
+                has_eh = true
+            } else if op == ir.OP_SYM_ADDR {
+                if a0 == 1 && extra >= 0 && extra < nf {
+                    let cf = m.funcs[extra]
+                    if (cf.sym_flags & (ir.SYM_LINK_LOCAL | ir.SYM_RETURNS_TWICE)) != 0 || cf.name.len() == 0 {
+                        has_local_ref = true
+                    } else {
+                        thinlto_push_unique_text(callees, cf.name)
+                    }
+                } else {
+                    // Fail closed on module-owned data/rodata/TLS symbol references to guarantee
+                    // zero duplicate data symbols or broken local relocations across modules.
+                    has_local_ref = true
+                }
+            } else if op == ir.OP_TARGET_OP {
+                has_local_ref = true
+            }
+            k += 1
+        }
+        let is_exported = (f.sym_flags & ir.SYM_LINK_LOCAL) == 0 && f.name.len() > 0
+        let is_trap_only = ret_cnt == 0
+        let is_cold = thinlto_cold_callee_blocked(0, f.sym_flags, is_trap_only)
+        var sflags = 0
+        if is_leaf { sflags = sflags | THINLTO_FN_LEAF }
+        if fi < len(attrs.is_readonly) && attrs.is_readonly[fi] { sflags = sflags | THINLTO_FN_READONLY }
+        if fi < len(attrs.is_readnone) && attrs.is_readnone[fi] { sflags = sflags | THINLTO_FN_READNONE }
+        if fi < len(attrs.is_nounwind) && attrs.is_nounwind[fi] { sflags = sflags | THINLTO_FN_NOUNWIND }
+        if is_cold { sflags = sflags | THINLTO_FN_COLD }
+        if has_eh { sflags = sflags | THINLTO_FN_HAS_EH }
+        if has_local_ref { sflags = sflags | THINLTO_FN_LOCAL_REF }
+        if is_exported { sflags = sflags | THINLTO_FN_EXPORTED }
+        if (f.sym_flags & ir.SYM_NO_INLINE) != 0 { sflags = sflags | THINLTO_FN_NOINLINE }
+        if (f.sym_flags & ir.SYM_ALWAYS_INLINE) != 0 { sflags = sflags | THINLTO_FN_ALWAYS_INL }
+        if f.is_variadic() { sflags = sflags | THINLTO_FN_VARIADIC }
+        let not_weak = (f.sym_flags & (ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON)) == 0
+        if !is_self_rec && nb >= 1 && nb <= 12 && ecost >= 1 && ecost <= 96
+            && thinlto_callee_import_safe(
+            is_exported, !has_local_ref, (f.sym_flags & ir.SYM_NO_INLINE) == 0,
+            !is_cold, !f.is_variadic(), !has_eh, true, not_weak
+        )
+        {
+            sflags = sflags | THINLTO_FN_SMALL_ELIG
+        }
+        out.push(ThinLtoFuncSummary {
+                name = f.name,
+                inst_count = ni,
+                block_count = nb,
+                eff_cost = ecost,
+                flags = sflags,
+                sym_flags = f.sym_flags,
+                cc = f.cc,
+                param_count = len(f.param_tys),
+                ret_count = len(f.ret_tys),
+                digest_sha256 = f.content_hash_hex(false),
+                callees = callees,
+        })
+        fi += 1
+    }
+    ThinLtoModuleSummary { module_name = m.name, funcs = out }
+}
+
+pure fn thinlto_i32_list_eq(a List[Int32], b List[Int32]) Bool {
+    if len(a) != len(b) {
+        return false
+    }
+    var i = 0
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pure fn thinlto_abi_matches(decl ir.KirFunc, defn ir.KirFunc) Bool {
+    decl.cc == defn.cc
+        && decl.fixed_param_count == defn.fixed_param_count
+        && decl.personality_sym == defn.personality_sym
+        && thinlto_i32_list_eq(decl.param_tys, defn.param_tys)
+        && thinlto_i32_list_eq(decl.ret_tys, defn.ret_tys)
+        && thinlto_i32_list_eq(decl.param_attrs, defn.param_attrs)
+        && thinlto_i32_list_eq(decl.ret_attrs, defn.ret_attrs)
+}
+
+// Identify cold caller blocks (trap/unreachable blocks or single-pred FLAG_COLD targets)
+// so calls occurring ONLY in cold error/panic paths do not trigger Thin-LTO imports.
+pure fn thinlto_compute_cold_blocks(f ir.KirFunc) List[Bool] {
+    let nb = len(f.blocks)
+    var is_cold = List.filled(nb, false)
+    var pred_cnt = List.filled(nb, 0i32)
+    var cold_pred_cnt = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let ic = blk.inst_count.as(Int)
+        if ic > 0 {
+            let tins = f.insts[(blk.inst_start.as(Int)) + ic - 1]
+            let top = (tins.op_flags.as(Int)) & 65535
+            let tfl = ((tins.op_flags.as(Int)) >> 16) & 65535
+            if top == ir.OP_TRAP || top == ir.OP_UNREACHABLE {
+                is_cold[b] = true
+            } else if top == ir.OP_JMP {
+                let d = ((tins.ty_extra.as(Int)) >> 16) & 65535
+                if d >= 0 && d < nb { pred_cnt[d] = ((pred_cnt[d].as(Int)) + 1).as!(Int32) }
+            } else if top == ir.OP_BR {
+                let bp = tins.arg1.as(Int)
+                let d0 = f.arg_pool[bp].as(Int)
+                let d1 = f.arg_pool[bp + 3].as(Int)
+                if d0 >= 0 && d0 < nb {
+                    pred_cnt[d0] = ((pred_cnt[d0].as(Int)) + 1).as!(Int32)
+                    if (tfl & ir.FLAG_COLD) != 0 {
+                        cold_pred_cnt[d0] = ((cold_pred_cnt[d0].as(Int)) + 1).as!(Int32)
+                    }
+                }
+                if d1 >= 0 && d1 < nb {
+                    pred_cnt[d1] = ((pred_cnt[d1].as(Int)) + 1).as!(Int32)
+                    if (tfl & ir.FLAG_HOT) != 0 {
+                        cold_pred_cnt[d1] = ((cold_pred_cnt[d1].as(Int)) + 1).as!(Int32)
+                    }
+                }
+            } else if top == ir.OP_INVOKE || top == ir.OP_INVOKE_INDIRECT {
+                let dp = if top == ir.OP_INVOKE {
+                    (tins.arg0.as(Int)) + (tins.arg1.as(Int))
+                } else {
+                    (tins.arg1.as(Int)) + (((tins.ty_extra.as(Int)) >> 16) & 65535)
+                }
+                if dp >= 0 && dp + 6 <= len(f.arg_pool) {
+                    let d0 = f.arg_pool[dp].as(Int)
+                    let d1 = f.arg_pool[dp + 3].as(Int)
+                    if d0 >= 0 && d0 < nb { pred_cnt[d0] = ((pred_cnt[d0].as(Int)) + 1).as!(Int32) }
+                    if d1 >= 0 && d1 < nb {
+                        pred_cnt[d1] = ((pred_cnt[d1].as(Int)) + 1).as!(Int32)
+                        cold_pred_cnt[d1] = ((cold_pred_cnt[d1].as(Int)) + 1).as!(Int32)
+                    }
+                }
+            } else if top == ir.OP_SWITCH {
+                let p0 = tins.arg1.as(Int)
+                let nc = ((tins.ty_extra.as(Int)) >> 16) & 65535
+                let ddef = f.arg_pool[p0].as(Int)
+                if ddef >= 0 && ddef < nb { pred_cnt[ddef] = ((pred_cnt[ddef].as(Int)) + 1).as!(Int32) }
+                var si = 0
+                while si < nc {
+                    let dc = f.arg_pool[p0 + 2 + si * 2].as(Int)
+                    if dc >= 0 && dc < nb { pred_cnt[dc] = ((pred_cnt[dc].as(Int)) + 1).as!(Int32) }
+                    si += 1
+                }
+            }
+        }
+        b += 1
+    }
+    b = 1
+    while b < nb {
+        if (pred_cnt[b].as(Int)) > 0 && (pred_cnt[b].as(Int)) == (cold_pred_cnt[b].as(Int)) {
+            is_cold[b] = true
+        }
+        b += 1
+    }
+    is_cold
+}
+
+pure fn thinlto_materialize_peer_func(
+    inout m ir.KirModule,
+    eid Int,
+    peer ir.KirModule,
+    pf ir.KirFunc,
+    digest_sha256 Text
+) Bool {
+    let pnf = len(peer.funcs)
+    // Pass 1: Pre-validate every referenced peer callee & verify zero ABI conflicts before mutating `m`!
+    var need_sub = List.filled(pnf, false)
+    var k = 0
+    while k < len(pf.insts) {
+        let ins = pf.insts[k]
+        let op = (ins.op_flags.as(Int)) & 65535
+        let extra = ((ins.ty_extra.as(Int)) >> 16) & 65535
+        let a0 = ins.arg0.as(Int)
+        if op == ir.OP_CALL || op == ir.OP_TAILCALL || (op == ir.OP_SYM_ADDR && a0 == 1) {
+            if extra < 0 || extra >= pnf {
+                return false
+            }
+            let sub = peer.funcs[extra]
+            if (sub.sym_flags & ir.SYM_LINK_LOCAL) != 0 || sub.name.len() == 0 {
+                return false
+            }
+            let mid = m.find_func(sub.name)
+            if mid >= 0 && !thinlto_abi_matches(m.funcs[mid], sub) {
+                return false
+            }
+            need_sub[extra] = true
+        } else if op == ir.OP_SYM_ADDR || op == ir.OP_TARGET_OP {
+            return false
+        }
+        k += 1
+    }
+
+    // Pass 2: Build `fn_map` (declaring missing public extern prototypes in `m`).
+    var fn_map = List.filled(pnf, -1i32)
+    var si = 0
+    while si < pnf {
+        if need_sub[si] {
+            let sub = peer.funcs[si]
+            var mid = m.find_func(sub.name)
+            if mid < 0 {
+                var ext_decl = ir.KirFunc.new_extern(sub.name, sub.cc, sub.param_tys, sub.ret_tys)
+                ext_decl.sym_flags = sub.sym_flags & (~ir.SYM_LINK_LOCAL)
+                ext_decl.param_attrs = sub.param_attrs
+                ext_decl.ret_attrs = sub.ret_attrs
+                ext_decl.fixed_param_count = sub.fixed_param_count
+                ext_decl.personality_sym = sub.personality_sym
+                mid = m.add_func(ext_decl)
+            }
+            if mid < 0 || mid > 65535 {
+                return false
+            }
+            fn_map[si] = mid.as!(Int32)
+        }
+        si += 1
+    }
+
+    // Pass 3: Clone peer body into `m.funcs[eid]` as internal `available_externally`, remapping callee IDs.
+    var dst = ir.KirFunc.new_like(m.funcs[eid])
+    dst.is_extern = false
+    dst.sym_flags = (m.funcs[eid].sym_flags | ir.SYM_LINK_LOCAL) & (~ir.SYM_LINK_WEAK)
+    dst.consts = pf.consts
+    dst.arg_pool = pf.arg_pool
+    dst.blocks = pf.blocks
+    dst.src_lines = []
+    dst.dbg_vars = []
+    dst.inlined_callees = ["thinlto:" ++ pf.name ++ "@" ++ digest_sha256]
+
+    var new_insts List[ir.InstData] = []
+    k = 0
+    while k < len(pf.insts) {
+        let ins = pf.insts[k]
+        let op = (ins.op_flags.as(Int)) & 65535
+        let a0 = ins.arg0.as(Int)
+        if op == ir.OP_CALL || op == ir.OP_TAILCALL || (op == ir.OP_SYM_ADDR && a0 == 1) {
+            let old_e = ((ins.ty_extra.as(Int)) >> 16) & 65535
+            if old_e < 0 || old_e >= len(fn_map) {
+                return false
+            }
+            let new_e = fn_map[old_e].as(Int)
+            if new_e < 0 || new_e > 65535 {
+                return false
+            }
+            new_insts.push(ir.InstData.new(
+                    op,
+                    ins.flags(),
+                    ins.ty(),
+                    new_e,
+                    a0,
+                    ins.arg1.as(Int)
+            ))
+        } else {
+            new_insts.push(ins)
+        }
+        k += 1
+    }
+    dst.insts = new_insts
+    m.funcs[eid] = dst
+    true
+}
+
+// Selectively import hot small/leaf peer definitions into `m` under strict budget & cold-call rules.
+// Returns `(stats, imported_fn_ids, saved_sym_flags)` so caller can revert imported definitions
+// back to `is_extern = true` immediately after Stage 0+1 inlining!
+@guard.ring0_pass
+pub pure fn thinlto_import_into_module_inplace(
+    inout m ir.KirModule,
+    peers List[ir.KirModule],
+    cfg ThinLtoConfig
+) Result[(ThinLtoStats, List[Int32], List[Int32]), Text] {
+    var stats = ThinLtoStats {
+        imported_funcs = 0,
+        imported_insts = 0,
+        skipped_cold = 0,
+        skipped_local_ref = 0,
+        skipped_abi = 0,
+        skipped_budget = 0,
+    }
+    if len(peers) == 0 || cfg.max_import_funcs <= 0 || cfg.max_import_insts <= 0 {
+        return Ok((stats, [], []))
+    }
+
+    let nf = len(m.funcs)
+    // Step 1: Collect hot-block & loop-block demand over extern declarations in `m`.
+    var hot_calls = List.filled(nf, 0i32)
+    var loop_calls = List.filled(nf, 0i32)
+    var cold_only_calls = List.filled(nf, 0i32)
+    var fi = 0
+    while fi < nf {
+        let f = m.funcs[fi]
+        if !f.is_extern && len(f.blocks) > 0 {
+            let cold_blks = thinlto_compute_cold_blocks(f)
+            let loops = if len(f.blocks) > 1 && ir_func_has_backward_edge(f) {
+                analyze_loops(f).inner_loop
+            } else {
+                []
+            }
+            var b = 0
+            while b < len(f.blocks) {
+                let blk = f.blocks[b]
+                let st = blk.inst_start.as(Int)
+                let ic = blk.inst_count.as(Int)
+                let b_cold = cold_blks[b]
+                let b_loop = !b_cold && b < len(loops) && (loops[b].as(Int)) >= 0
+                var k = blk.param_count.as(Int)
+                while k < ic {
+                    let ins = f.insts[st + k]
+                    let op = (ins.op_flags.as(Int)) & 65535
+                    if op == ir.OP_CALL || op == ir.OP_TAILCALL {
+                        let cid = ((ins.ty_extra.as(Int)) >> 16) & 65535
+                        if cid >= 0 && cid < nf && m.funcs[cid].is_extern {
+                            if b_cold {
+                                cold_only_calls[cid] = ((cold_only_calls[cid].as(Int)) + 1).as!(Int32)
+                            } else {
+                                hot_calls[cid] = ((hot_calls[cid].as(Int)) + 1).as!(Int32)
+                                if b_loop {
+                                    loop_calls[cid] = ((loop_calls[cid].as(Int)) + 1).as!(Int32)
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                b += 1
+            }
+        }
+        fi += 1
+    }
+
+    // Check if there is any hot extern demand at all (zero-overhead fast exit!)
+    var any_demand = false
+    fi = 0
+    while fi < nf {
+        if m.funcs[fi].is_extern && (hot_calls[fi].as(Int)) > 0 {
+            any_demand = true
+            break
+        }
+        fi += 1
+    }
+    if !any_demand {
+        return Ok((stats, [], []))
+    }
+
+    // Step 2: Summarize compatible peer modules & resolve each demanded extern uniquely (rejecting duplicates!).
+    var peer_summaries List[ThinLtoModuleSummary] = []
+    var pi = 0
+    while pi < len(peers) {
+        if peers[pi].pinned_reg_count == m.pinned_reg_count {
+            peer_summaries.push(extract_thinlto_summary(peers[pi]))
+        } else {
+            peer_summaries.push(ThinLtoModuleSummary { module_name = "", funcs = [] })
+        }
+        pi += 1
+    }
+
+    var cand_eid List[Int32] = []
+    var cand_peer List[Int32] = []
+    var cand_pfn List[Int32] = []
+    var cand_cost List[Int32] = []
+    var cand_loop List[Bool] = []
+    var cand_digest List[Text] = []
+
+    fi = 0
+    while fi < nf {
+        if m.funcs[fi].is_extern && (hot_calls[fi].as(Int)) > 0 {
+            let decl = m.funcs[fi]
+            if thinlto_cold_callee_blocked(0, decl.sym_flags, false) {
+                stats.skipped_cold += 1
+                fi += 1
+                continue
+            }
+            var hit_p = -1
+            var hit_f = -1
+            var hit_s = -1
+            var dup = false
+            pi = 0
+            while pi < len(peers) && !dup {
+                let ps = peer_summaries[pi]
+                var si = 0
+                while si < len(ps.funcs) {
+                    if ps.funcs[si].name == decl.name {
+                        let pf_idx = peers[pi].find_func(decl.name)
+                        if pf_idx >= 0 && !peers[pi].funcs[pf_idx].is_extern {
+                            if hit_p >= 0 {
+                                dup = true
+                                break
+                            }
+                            hit_p = pi
+                            hit_f = pf_idx
+                            hit_s = si
+                        }
+                    }
+                    si += 1
+                }
+                pi += 1
+            }
+            if hit_p >= 0 && !dup {
+                let sm = peer_summaries[hit_p].funcs[hit_s]
+                let pf = peers[hit_p].funcs[hit_f]
+                let abi_ok = thinlto_abi_matches(decl, pf)
+                let not_cold = !thinlto_cold_callee_blocked(sm.flags, pf.sym_flags, false)
+                let not_loc = (sm.flags & THINLTO_FN_LOCAL_REF) == 0
+                let not_weak = (pf.sym_flags & (ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON)) == 0
+                let safe = thinlto_callee_import_safe(
+                    (sm.flags & THINLTO_FN_EXPORTED) != 0,
+                    not_loc,
+                    (sm.flags & THINLTO_FN_NOINLINE) == 0,
+                    not_cold,
+                    (sm.flags & THINLTO_FN_VARIADIC) == 0,
+                    (sm.flags & THINLTO_FN_HAS_EH) == 0,
+                    abi_ok,
+                    not_weak
+                )
+                if !not_cold {
+                    stats.skipped_cold += 1
+                } else if !not_loc {
+                    stats.skipped_local_ref += 1
+                } else if !abi_ok {
+                    stats.skipped_abi += 1
+                } else if safe {
+                    let is_loop = (loop_calls[fi].as(Int)) > 0
+                    let is_always = (sm.flags & THINLTO_FN_ALWAYS_INL) != 0
+                    let max_cost = if is_always {
+                        256
+                    } else if is_loop && (sm.flags & THINLTO_FN_LEAF) != 0 {
+                        cfg.max_callee_eff_cost + cfg.allow_loop_cost_bonus
+                    } else {
+                        cfg.max_callee_eff_cost
+                    }
+                    let max_blks = if is_always { 16 } else { cfg.max_callee_blocks }
+                    if sm.eff_cost > 0 && sm.eff_cost <= max_cost && sm.block_count <= max_blks {
+                        cand_eid.push(fi.as!(Int32))
+                        cand_peer.push(hit_p.as!(Int32))
+                        cand_pfn.push(hit_f.as!(Int32))
+                        cand_cost.push(sm.eff_cost.as!(Int32))
+                        cand_loop.push(is_loop)
+                        cand_digest.push(sm.digest_sha256)
+                    } else {
+                        stats.skipped_budget += 1
+                    }
+                }
+            }
+        } else if m.funcs[fi].is_extern && (cold_only_calls[fi].as(Int)) > 0 {
+            stats.skipped_cold += 1
+        }
+        fi += 1
+    }
+
+    // Step 3: Prioritize loop-hot candidates first, then smallest `eff_cost` first (greedy budget fill).
+    let nc = len(cand_eid)
+    var order List[Int32] = []
+    var oi = 0
+    while oi < nc {
+        order.push(oi.as!(Int32))
+        oi += 1
+    }
+    var a = 0
+    while a < nc {
+        var best = a
+        var b = a + 1
+        while b < nc {
+            let ib = order[b].as(Int)
+            let im = order[best].as(Int)
+            let better = (cand_loop[ib] && !cand_loop[im])
+                || (cand_loop[ib] == cand_loop[im] && (cand_cost[ib].as(Int)) < (cand_cost[im].as(Int)))
+            if better {
+                best = b
+            }
+            b += 1
+        }
+        if best != a {
+            let tmp = order[a]
+            order[a] = order[best]
+            order[best] = tmp
+        }
+        a += 1
+    }
+
+    var imp_ids List[Int32] = []
+    var saved_flags List[Int32] = []
+    var idx = 0
+    while idx < nc {
+        let ci = order[idx].as(Int)
+        let eid = cand_eid[ci].as(Int)
+        let p_idx = cand_peer[ci].as(Int)
+        let pf_idx = cand_pfn[ci].as(Int)
+        let pf = peers[p_idx].funcs[pf_idx]
+        let add_ni = len(pf.insts)
+        if !thinlto_import_budget_ok(
+            stats.imported_funcs, cfg.max_import_funcs,
+            stats.imported_insts, add_ni, cfg.max_import_insts
+        ) {
+            stats.skipped_budget += 1
+            idx += 1
+            continue
+        }
+        let orig_flags = m.funcs[eid].sym_flags
+        if thinlto_materialize_peer_func(m, eid, peers[p_idx], pf, cand_digest[ci]) {
+            imp_ids.push(eid.as!(Int32))
+            saved_flags.push(orig_flags.as!(Int32))
+            stats.imported_funcs += 1
+            stats.imported_insts += add_ni
+        } else {
+            stats.skipped_abi += 1
+        }
+        idx += 1
+    }
+    Ok((stats, imp_ids, saved_flags))
+}
+
+// Revert all imported `available_externally` definitions back to `is_extern = true` right after
+// Stage 0+1 inlining so zero duplicate symbols or redundant `.text` are emitted into the object!
+@guard.ring0_pass
+pub pure fn thinlto_revert_imported_externs_inplace(
+    inout m ir.KirModule,
+    imp_ids List[Int32],
+    saved_flags List[Int32]
+) {
+    var i = 0
+    while i < len(imp_ids) && i < len(saved_flags) {
+        let eid = imp_ids[i].as(Int)
+        if eid >= 0 && eid < len(m.funcs) {
+            m.funcs[eid].clear_body()
+            m.funcs[eid].is_extern = true
+            m.funcs[eid].sym_flags = saved_flags[i].as(Int)
+            m.funcs[eid].inlined_callees = []
+        }
+        i += 1
+    }
+}

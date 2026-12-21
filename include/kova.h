@@ -29,6 +29,8 @@ extern int64_t kova_compile_kbc_mem(const uint8_t* kbc_ptr, int64_t kbc_len, con
 extern int64_t kova_assemble(const uint8_t* src_ptr, int64_t src_len, const uint8_t* dialect_cstr, const uint8_t* target_cstr, int64_t* out_ptr_slot, int64_t* out_len_slot);
 extern int64_t kova_targets_json(int64_t* out_ptr_slot, int64_t* out_len_slot);
 extern int64_t kova_compile_kbc_mem_reentrant(const uint8_t* kbc_ptr, int64_t kbc_len, const uint8_t* target_cstr, int64_t opt_level, int64_t* out_ptr_slot, int64_t* out_len_slot, int64_t* out_err_ptr_slot, int64_t* out_err_len_slot);
+extern int64_t kova_thinlto_summary_mem(const uint8_t* kbc_ptr, int64_t kbc_len, int64_t* out_ptr_slot, int64_t* out_len_slot, int64_t* out_err_ptr_slot, int64_t* out_err_len_slot);
+extern int64_t kova_compile_kbc_thinlto_mem_reentrant(const uint8_t* kbc_ptr, int64_t kbc_len, const int64_t* peer_ptrs, const int64_t* peer_lens, int64_t peer_count, const uint8_t* target_cstr, int64_t opt_level, int64_t* out_ptr_slot, int64_t* out_len_slot, int64_t* out_err_ptr_slot, int64_t* out_err_len_slot);
 
 #ifdef __cplusplus
 }

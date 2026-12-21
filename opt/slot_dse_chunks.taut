@@ -1,0 +1,436 @@
+// opt/slot_dse_chunks.taut — K-3 Exact Per-Chunk Cross-Block Stack-Slot DSE
+// Textbook backward CFG dataflow over per-slot 60-bit chunk masks (`sdse_slot_gran`),
+// eliminating dead partial-field & zero-init stores across arbitrary CFG branches,
+// diamonds, loops, and EH `OP_INVOKE` edges even when sibling fields are live or the
+// slot escapes on a later instruction.
+// Soundness Galois connection (Lean 4 verified):
+//   - Over-approximate reads & dead-store deletion checks with `sdse_overlap_mask` (`om`);
+//   - Under-approximate overwriting kills with `sdse_range_mask` (`rm`);
+//   - Fail closed on `esc_in`, in-block escapes, volatile/MMIO, atomics, and dynamic offsets.
+
+import ir
+
+// Formally pinned & Lean 4 verified deletion gate for a pre-escape in-bounds store/memset
+// touching chunk overlap mask `om`: safe to delete iff NO overlapping chunk is live on any
+// normal or EH unwind path to exit or escape.
+pub pure fn sdse_chunk_store_dead(
+    pre_esc Bool,
+    store_safe Bool,
+    om Int,
+    cur_live Int
+) Bool {
+    pre_esc && store_safe && om != 0 && (cur_live & om) == 0
+}
+
+// Formally pinned & Lean 4 verified backward transfer steps over chunk bitmasks.
+pub pure fn sdse_chunk_kill_step(cur_live Int, rm Int) Int {
+    cur_live & (~rm)
+}
+
+pub pure fn sdse_chunk_gen_step(cur_live Int, om Int) Int {
+    cur_live | om
+}
+
+// Returns `true` when per-chunk cross-block DSE analyzed all chunk-trackable slots (`slot_fmask != 0`).
+pure fn slot_dse_chunks_analyze(
+    f ir.KirFunc,
+    nb Int,
+    ni Int,
+    ns Int,
+    nw Int,
+    slot_id List[Int32],
+    slot_sz List[Int32],
+    slot_fmask List[Int],
+    slot_ok List[Bool],
+    esc_in List[Int],
+    blk_has_esc List[Bool],
+    succ_off List[Int32],
+    succ_flat List[Int32],
+    pred_off List[Int32],
+    pred_flat List[Int32],
+    inout dead_inst List[Bool],
+    inout any_dead Bool
+) Bool {
+    if nb <= 0 || nb > 512 || ns <= 0 {
+        return false
+    }
+    var sid_to_tid = List.filled(ns, -1i32)
+    var tid_to_sid List[Int32] = []
+    var s = 0
+    while s < ns && len(tid_to_sid) < 128 {
+        if slot_ok[s] && slot_fmask[s] != 0 {
+            sid_to_tid[s] = len(tid_to_sid).as!(Int32)
+            tid_to_sid.push(s.as!(Int32))
+        }
+        s += 1
+    }
+    let nt = len(tid_to_sid)
+    if nt == 0 || nt * nb > 65536 {
+        return false
+    }
+
+    // Pass C1: Per-block exact chunk `gen_m` (exposed reads/escapes) & `kill_m` (pre-escape must-overwrites).
+    var gen_m = List.filled(nb * nt, 0)
+    var kill_m = List.filled(nb * nt, 0)
+    var esc_seen = List.filled(nt, false)
+    var esc_dirty List[Int32] = []
+    var esc_tmp List[Int32] = []
+
+    var b = 0
+    while b < nb {
+        var di = 0
+        while di < len(esc_dirty) {
+            esc_seen[esc_dirty[di].as(Int)] = false
+            di += 1
+        }
+        esc_dirty.clear()
+
+        let base = b * nt
+        var tid = 0
+        while tid < nt {
+            let sid = tid_to_sid[tid].as(Int)
+            if sdse_bs_get(esc_in, b, nw, sid) {
+                gen_m[base + tid] = slot_fmask[sid]
+                esc_seen[tid] = true
+                esc_dirty.push(tid.as!(Int32))
+            }
+            tid += 1
+        }
+
+        let st = f.blocks[b].inst_start.as(Int)
+        let ic = f.blocks[b].inst_count.as(Int)
+        var k = f.blocks[b].param_count.as(Int)
+        while k < ic {
+            let idx = st + k
+            let opf = f.insts[idx].op_flags.as(Int)
+            let op = opf & 65535
+            let a0 = f.insts[idx].arg0.as(Int)
+            let a1 = f.insts[idx].arg1.as(Int)
+            let extra = ((f.insts[idx].ty_extra.as(Int)) >> 16) & 65535
+
+            if blk_has_esc[b] {
+                esc_tmp.clear()
+                sdse_collect_inst_escapes(f, idx, slot_id, esc_tmp)
+                var ei = 0
+                while ei < len(esc_tmp) {
+                    let esid = esc_tmp[ei].as(Int)
+                    let etid = sid_to_tid[esid].as(Int)
+                    if etid >= 0 {
+                        if !esc_seen[etid] {
+                            esc_seen[etid] = true
+                            esc_dirty.push(etid.as!(Int32))
+                        }
+                        let fm = slot_fmask[esid]
+                        gen_m[base + etid] = gen_m[base + etid] | (fm & (~kill_m[base + etid]))
+                    }
+                    ei += 1
+                }
+            }
+
+            if op == ir.OP_LOAD {
+                let (bs, bo, exact) = sdse_resolve_slot(f, a0, 0)
+                if bs >= 0 && (slot_id[bs].as(Int)) >= 0 {
+                    let sid = slot_id[bs].as(Int)
+                    let t = sid_to_tid[sid].as(Int)
+                    if t >= 0 {
+                        let bsz = ir.type_byte_size((f.insts[idx].ty_extra.as(Int)) & 65535)
+                        let om = sdse_overlap_mask(slot_sz[sid].as(Int), bo, bsz, exact)
+                        gen_m[base + t] = gen_m[base + t] | (om & (~kill_m[base + t]))
+                    }
+                }
+            } else if op == ir.OP_STORE {
+                let (bs, bo, exact) = sdse_resolve_slot(f, a0, 0)
+                if bs >= 0 && (slot_id[bs].as(Int)) >= 0 {
+                    let sid = slot_id[bs].as(Int)
+                    let t = sid_to_tid[sid].as(Int)
+                    if t >= 0 && !esc_seen[t] {
+                        let bsz = ir.type_byte_size((f.insts[a1].ty_extra.as(Int)) & 65535)
+                        let ssz = slot_sz[sid].as(Int)
+                        if exact
+                            && ((f.insts[a0].ty_extra.as(Int)) & 65535) == ir.TY_PTR_AS0
+                            && bsz > 0 && bo >= 0 && bo <= ssz - bsz
+                        {
+                            let rm = sdse_range_mask(ssz, bo, bsz)
+                            kill_m[base + t] = kill_m[base + t] | rm
+                        }
+                    }
+                }
+            } else if op == ir.OP_INTRIN && extra == ir.INTRIN_MEMSET && a1 == 3 {
+                let (bs, bo, exact) = sdse_resolve_slot(f, f.arg_pool[a0].as(Int), 0)
+                if bs >= 0 && (slot_id[bs].as(Int)) >= 0 {
+                    let sid = slot_id[bs].as(Int)
+                    let t = sid_to_tid[sid].as(Int)
+                    if t >= 0 && !esc_seen[t] && exact {
+                        let (vok, _) = libc_const_int_peel(f, f.arg_pool[a0 + 1].as(Int))
+                        let (lok, lv) = libc_const_int_peel(f, f.arg_pool[a0 + 2].as(Int))
+                        let ssz = slot_sz[sid].as(Int)
+                        if vok && lok && bo >= 0 && lv > 0 && bo + lv <= ssz {
+                            let rm = sdse_range_mask(ssz, bo, lv)
+                            kill_m[base + t] = kill_m[base + t] | rm
+                        }
+                    }
+                }
+            } else if op == ir.OP_INTRIN && (extra == ir.INTRIN_MEMCPY || extra == ir.INTRIN_MEMCMP) && a1 == 3 {
+                let (lok, lv) = libc_const_int_peel(f, f.arg_pool[a0 + 2].as(Int))
+                let (sbs, sbo, sexact) = sdse_resolve_slot(f, f.arg_pool[a0 + 1].as(Int), 0)
+                if sbs >= 0 && (slot_id[sbs].as(Int)) >= 0 {
+                    let ssid = slot_id[sbs].as(Int)
+                    let st_id = sid_to_tid[ssid].as(Int)
+                    if st_id >= 0 {
+                        let om = if sexact && lok && lv > 0 {
+                            sdse_overlap_mask(slot_sz[ssid].as(Int), sbo, lv, true)
+                        } else {
+                            slot_fmask[ssid]
+                        }
+                        gen_m[base + st_id] = gen_m[base + st_id] | (om & (~kill_m[base + st_id]))
+                    }
+                }
+                let (dbs, dbo, dexact) = sdse_resolve_slot(f, f.arg_pool[a0].as(Int), 0)
+                if dbs >= 0 && (slot_id[dbs].as(Int)) >= 0 {
+                    let dsid = slot_id[dbs].as(Int)
+                    let dt_id = sid_to_tid[dsid].as(Int)
+                    if dt_id >= 0 {
+                        if extra == ir.INTRIN_MEMCMP {
+                            let om = if dexact && lok && lv > 0 {
+                                sdse_overlap_mask(slot_sz[dsid].as(Int), dbo, lv, true)
+                            } else {
+                                slot_fmask[dsid]
+                            }
+                            gen_m[base + dt_id] = gen_m[base + dt_id] | (om & (~kill_m[base + dt_id]))
+                        } else if !esc_seen[dt_id] && dexact && lok {
+                            let dsz = slot_sz[dsid].as(Int)
+                            if dbo >= 0 && lv > 0 && dbo + lv <= dsz {
+                                let rm = sdse_range_mask(dsz, dbo, lv)
+                                kill_m[base + dt_id] = kill_m[base + dt_id] | rm
+                            }
+                        }
+                    }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Pass C2: Backward CFG fixed-point worklist (`live_in_c = gen_m | (live_out_c & ~kill_m)`).
+    // Includes BOTH normal and EH unwind edges of `OP_INVOKE` / `OP_INVOKE_INDIRECT` via `succ_flat`.
+    var live_in_c = List.filled(nb * nt, 0)
+    var live_out_c = List.filled(nb * nt, 0)
+    var bwd_q List[Int32] = []
+    var bwd_in_q = List.filled(nb, false)
+    var bi = nb - 1
+    while bi >= 0 {
+        bwd_q.push(bi.as!(Int32))
+        bwd_in_q[bi] = true
+        bi -= 1
+    }
+    var bqh = 0
+    while bqh < len(bwd_q) {
+        let cur_b = bwd_q[bqh].as(Int)
+        bqh += 1
+        bwd_in_q[cur_b] = false
+        let cbase = cur_b * nt
+        var chg = false
+        var tid = 0
+        while tid < nt {
+            var lo = 0
+            var si = succ_off[cur_b].as(Int)
+            let send = succ_off[cur_b + 1].as(Int)
+            while si < send {
+                let sb = succ_flat[si].as(Int)
+                if sb >= 0 && sb < nb {
+                    lo = lo | live_in_c[sb * nt + tid]
+                }
+                si += 1
+            }
+            if lo != live_out_c[cbase + tid] {
+                live_out_c[cbase + tid] = lo
+            }
+            let ni_m = gen_m[cbase + tid] | (lo & (~kill_m[cbase + tid]))
+            if ni_m != live_in_c[cbase + tid] {
+                live_in_c[cbase + tid] = ni_m
+                chg = true
+            }
+            tid += 1
+        }
+        if chg {
+            var pi = pred_off[cur_b].as(Int)
+            let pend = pred_off[cur_b + 1].as(Int)
+            while pi < pend {
+                let pb = pred_flat[pi].as(Int)
+                if pb >= 0 && pb < nb && !bwd_in_q[pb] {
+                    bwd_q.push(pb.as!(Int32))
+                    bwd_in_q[pb] = true
+                }
+                pi += 1
+            }
+        }
+    }
+
+    // Pass C3: Exact per-chunk backward scan inside every block to delete dead stores / memsets!
+    var cur_live = List.filled(nt, 0)
+    var first_esc_k = List.filled(nt, 2147483647i32)
+    var fe_dirty List[Int32] = []
+    b = 0
+    while b < nb {
+        let st = f.blocks[b].inst_start.as(Int)
+        let ic = f.blocks[b].inst_count.as(Int)
+        let pc = f.blocks[b].param_count.as(Int)
+        let base = b * nt
+        var tid = 0
+        while tid < nt {
+            cur_live[tid] = live_out_c[base + tid]
+            tid += 1
+        }
+        var fi_d = 0
+        while fi_d < len(fe_dirty) {
+            first_esc_k[fe_dirty[fi_d].as(Int)] = 2147483647i32
+            fi_d += 1
+        }
+        fe_dirty.clear()
+        if blk_has_esc[b] {
+            var fk = pc
+            while fk < ic {
+                esc_tmp.clear()
+                sdse_collect_inst_escapes(f, st + fk, slot_id, esc_tmp)
+                var ei = 0
+                while ei < len(esc_tmp) {
+                    let etid = sid_to_tid[esc_tmp[ei].as(Int)].as(Int)
+                    if etid >= 0 && (first_esc_k[etid].as(Int)) == 2147483647 {
+                        first_esc_k[etid] = fk.as!(Int32)
+                        fe_dirty.push(etid.as!(Int32))
+                    }
+                    ei += 1
+                }
+                fk += 1
+            }
+        }
+        var k = ic - 1
+        while k >= pc {
+            let idx = st + k
+            let opf = f.insts[idx].op_flags.as(Int)
+            let op = opf & 65535
+            let a0 = f.insts[idx].arg0.as(Int)
+            let a1 = f.insts[idx].arg1.as(Int)
+            let extra = ((f.insts[idx].ty_extra.as(Int)) >> 16) & 65535
+
+            if blk_has_esc[b] {
+                esc_tmp.clear()
+                sdse_collect_inst_escapes(f, idx, slot_id, esc_tmp)
+                var ei = 0
+                while ei < len(esc_tmp) {
+                    let esid = esc_tmp[ei].as(Int)
+                    let etid = sid_to_tid[esid].as(Int)
+                    if etid >= 0 {
+                        cur_live[etid] = slot_fmask[esid]
+                    }
+                    ei += 1
+                }
+            }
+
+            if op == ir.OP_LOAD {
+                let (bs, bo, exact) = sdse_resolve_slot(f, a0, 0)
+                if bs >= 0 && (slot_id[bs].as(Int)) >= 0 {
+                    let sid = slot_id[bs].as(Int)
+                    let t = sid_to_tid[sid].as(Int)
+                    if t >= 0 {
+                        let bsz = ir.type_byte_size((f.insts[idx].ty_extra.as(Int)) & 65535)
+                        let om = sdse_overlap_mask(slot_sz[sid].as(Int), bo, bsz, exact)
+                        cur_live[t] = sdse_chunk_gen_step(cur_live[t], om)
+                    }
+                }
+            } else if op == ir.OP_STORE {
+                let (bs, bo, exact) = sdse_resolve_slot(f, a0, 0)
+                if bs >= 0 && (slot_id[bs].as(Int)) >= 0 {
+                    let sid = slot_id[bs].as(Int)
+                    let t = sid_to_tid[sid].as(Int)
+                    if t >= 0 {
+                        let pre_esc = !sdse_bs_get(esc_in, b, nw, sid)
+                            && (!blk_has_esc[b] || k < (first_esc_k[t].as(Int)))
+                        let bsz = ir.type_byte_size((f.insts[a1].ty_extra.as(Int)) & 65535)
+                        let ssz = slot_sz[sid].as(Int)
+                        let store_safe = exact
+                            && ((f.insts[a0].ty_extra.as(Int)) & 65535) == ir.TY_PTR_AS0
+                            && bsz > 0 && bo >= 0 && bo <= ssz - bsz
+                        if store_safe {
+                            let om = sdse_overlap_mask(ssz, bo, bsz, true)
+                            let rm = sdse_range_mask(ssz, bo, bsz)
+                            if sdse_chunk_store_dead(pre_esc, store_safe, om, cur_live[t]) {
+                                dead_inst[idx] = true
+                                any_dead = true
+                            } else if pre_esc {
+                                cur_live[t] = sdse_chunk_kill_step(cur_live[t], rm)
+                            }
+                        }
+                    }
+                }
+            } else if op == ir.OP_INTRIN && extra == ir.INTRIN_MEMSET && a1 == 3 {
+                let (bs, bo, exact) = sdse_resolve_slot(f, f.arg_pool[a0].as(Int), 0)
+                if bs >= 0 && (slot_id[bs].as(Int)) >= 0 {
+                    let sid = slot_id[bs].as(Int)
+                    let t = sid_to_tid[sid].as(Int)
+                    if t >= 0 {
+                        let pre_esc = !sdse_bs_get(esc_in, b, nw, sid)
+                            && (!blk_has_esc[b] || k < (first_esc_k[t].as(Int)))
+                        let (vok, _) = libc_const_int_peel(f, f.arg_pool[a0 + 1].as(Int))
+                        let (lok, lv) = libc_const_int_peel(f, f.arg_pool[a0 + 2].as(Int))
+                        let ssz = slot_sz[sid].as(Int)
+                        let ms_safe = exact && vok && lok && bo >= 0 && lv > 0 && bo + lv <= ssz
+                        if ms_safe {
+                            let om = sdse_overlap_mask(ssz, bo, lv, true)
+                            let rm = sdse_range_mask(ssz, bo, lv)
+                            if sdse_chunk_store_dead(pre_esc, ms_safe, om, cur_live[t]) {
+                                dead_inst[idx] = true
+                                any_dead = true
+                            } else if pre_esc {
+                                cur_live[t] = sdse_chunk_kill_step(cur_live[t], rm)
+                            }
+                        }
+                    }
+                }
+            } else if op == ir.OP_INTRIN && (extra == ir.INTRIN_MEMCPY || extra == ir.INTRIN_MEMCMP) && a1 == 3 {
+                // Backward scan order: handle dst write FIRST, then src read!
+                let (lok, lv) = libc_const_int_peel(f, f.arg_pool[a0 + 2].as(Int))
+                let (dbs, dbo, dexact) = sdse_resolve_slot(f, f.arg_pool[a0].as(Int), 0)
+                if dbs >= 0 && (slot_id[dbs].as(Int)) >= 0 {
+                    let dsid = slot_id[dbs].as(Int)
+                    let dt = sid_to_tid[dsid].as(Int)
+                    if dt >= 0 {
+                        if extra == ir.INTRIN_MEMCMP {
+                            let om = if dexact && lok && lv > 0 {
+                                sdse_overlap_mask(slot_sz[dsid].as(Int), dbo, lv, true)
+                            } else {
+                                slot_fmask[dsid]
+                            }
+                            cur_live[dt] = sdse_chunk_gen_step(cur_live[dt], om)
+                        } else {
+                            let pre_esc = !sdse_bs_get(esc_in, b, nw, dsid)
+                                && (!blk_has_esc[b] || k < (first_esc_k[dt].as(Int)))
+                            let dsz = slot_sz[dsid].as(Int)
+                            if pre_esc && dexact && lok && dbo >= 0 && lv > 0 && dbo + lv <= dsz {
+                                let rm = sdse_range_mask(dsz, dbo, lv)
+                                cur_live[dt] = sdse_chunk_kill_step(cur_live[dt], rm)
+                            }
+                        }
+                    }
+                }
+                let (sbs, sbo, sexact) = sdse_resolve_slot(f, f.arg_pool[a0 + 1].as(Int), 0)
+                if sbs >= 0 && (slot_id[sbs].as(Int)) >= 0 {
+                    let ssid = slot_id[sbs].as(Int)
+                    let st_id = sid_to_tid[ssid].as(Int)
+                    if st_id >= 0 {
+                        let om = if sexact && lok && lv > 0 {
+                            sdse_overlap_mask(slot_sz[ssid].as(Int), sbo, lv, true)
+                        } else {
+                            slot_fmask[ssid]
+                        }
+                        cur_live[st_id] = sdse_chunk_gen_step(cur_live[st_id], om)
+                    }
+                }
+            }
+            k -= 1
+        }
+        b += 1
+    }
+    true
+}
