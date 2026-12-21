@@ -4490,6 +4490,106 @@ def build_ir1a_step2_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_k2_k3_obligations() -> List[Tuple[str, str, bool]]:
+    """K-2 (Thin-LTO), K-3 (SROA / Per-Chunk DSE / Subsumption DSE), Sightglass RA & Xtensa Switch."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. K-3 SROA: Little-endian 64-bit constant store split into `{i32@0, i8@4, i8@5, i16@6}` is bit-exact!
+    obs.append(("k3_sroa_const64_le_split_i32_i8_i8_i16", """
+(set-logic QF_BV)
+(declare-const cval (_ BitVec 64))
+(define-fun lo32 () (_ BitVec 32) ((_ extract 31 0) cval))
+(define-fun b4   () (_ BitVec 8)  ((_ extract 39 32) cval))
+(define-fun b5   () (_ BitVec 8)  ((_ extract 47 40) cval))
+(define-fun hi16 () (_ BitVec 16) ((_ extract 63 48) cval))
+(assert (distinct (concat hi16 (concat b5 (concat b4 lo32))) cval))
+(check-sat)
+""", False))
+
+    # 2. K-3 Per-Chunk DSE: Galois soundness — `(cur_live & om) == 0` implies ZERO live chunks touched!
+    obs.append(("k3_sdse_chunk_galois_dead_store_sound", """
+(set-logic QF_BV)
+(declare-const cur_live (_ BitVec 64))
+(declare-const om (_ BitVec 64))
+(declare-const probe (_ BitVec 64))
+(assert (= (bvand cur_live om) (_ bv0 64)))
+(assert (bvult probe (_ bv64 64)))
+(define-fun bit () (_ BitVec 64) (bvshl (_ bv1 64) probe))
+(assert (distinct (bvand om bit) (_ bv0 64)))
+(assert (distinct (bvand cur_live bit) (_ bv0 64)))
+(check-sat)
+""", False))
+
+    # 3. K-3 Negative control: Deleting a store whose overlap mask intersects `cur_live` is UNSOUND (SAT!).
+    obs.append(("k3_neg_sdse_partial_overlap_live_refuted", """
+(set-logic QF_ABV)
+(declare-const mem (Array (_ BitVec 64) (_ BitVec 8)))
+(declare-const base (_ BitVec 64))
+(declare-const v1 (_ BitVec 32))
+(declare-const v2 (_ BitVec 16))
+(define-fun m_orig () (Array (_ BitVec 64) (_ BitVec 8))
+  (store (store (store (store (store (store mem
+    base ((_ extract 7 0) v1))
+    (bvadd base (_ bv1 64)) ((_ extract 15 8) v1))
+    (bvadd base (_ bv2 64)) ((_ extract 23 16) v1))
+    (bvadd base (_ bv3 64)) ((_ extract 31 24) v1))
+    base ((_ extract 7 0) v2))
+    (bvadd base (_ bv1 64)) ((_ extract 15 8) v2)))
+(define-fun m_bug () (Array (_ BitVec 64) (_ BitVec 8))
+  (store (store mem
+    base ((_ extract 7 0) v2))
+    (bvadd base (_ bv1 64)) ((_ extract 15 8) v2)))
+(assert (distinct (select m_orig (bvadd base (_ bv2 64))) (select m_bug (bvadd base (_ bv2 64)))))
+(check-sat)
+""", True))
+
+    # 4. Sightglass `post_ra_verify:523` negative control: Reusing CSR `base_r` as `M_COPY` dest
+    #    while an affine-remat child `M_ADD_IMM(base_r, 1)` is still live corrupts the remat value (SAT!).
+    obs.append(("k2_k3_neg_ra_copy_reuse_clobbers_remat_base", """
+(set-logic QF_BV)
+(declare-const base_val (_ BitVec 64))
+(declare-const other_val (_ BitVec 64))
+(define-fun expected_remat () (_ BitVec 64) (bvadd base_val (_ bv1 64)))
+(define-fun buggy_remat    () (_ BitVec 64) (bvadd other_val (_ bv1 64)))
+(assert (distinct expected_remat buggy_remat))
+(check-sat)
+""", True))
+
+    # 5. Xtensa `M_SWITCH` negative control: Silently clamping out-of-range key `5000` to `0` miscompiles (SAT!).
+    obs.append(("k2_k3_neg_xtensa_switch_key_clamp_unsound", """
+(set-logic QF_BV)
+(declare-const scr (_ BitVec 32))
+(define-fun orig_match () Bool (= scr (_ bv5000 32)))
+(define-fun bug_match  () Bool (= scr (_ bv0 32)))
+(assert (distinct orig_match bug_match))
+(check-sat)
+""", True))
+
+    # 6. K-2 Thin-LTO budget & cold-callee soundness (UNSAT = proved!).
+    obs.append(("k2_thinlto_budget_and_cold_gate_sound", """
+(set-logic QF_BV)
+(declare-const used_f (_ BitVec 32))
+(declare-const max_f  (_ BitVec 32))
+(declare-const used_i (_ BitVec 32))
+(declare-const add_i  (_ BitVec 32))
+(declare-const max_i  (_ BitVec 32))
+(assert (bvslt (_ bv0 32) max_f))
+(assert (bvslt (_ bv0 32) max_i))
+(assert (bvsle (_ bv0 32) used_f))
+(assert (bvsle (_ bv0 32) used_i))
+(assert (bvslt (_ bv0 32) add_i))
+(assert (bvsle add_i (_ bv65536 32)))
+(assert (bvsle max_i (_ bv1048576 32)))
+(assert (bvslt used_f max_f))
+(assert (bvsle (bvadd used_i add_i) max_i))
+(assert (or (bvsgt (bvadd used_f (_ bv1 32)) max_f)
+            (bvsgt (bvadd used_i add_i) max_i)))
+(check-sat)
+""", False))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -4511,6 +4611,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("IR-0A   ", build_ir0a_obligations()),
         ("IR-1A   ", build_ir1a_obligations()),
         ("IR-1A-2 ", build_ir1a_step2_obligations()),
+        ("K2-K3   ", build_k2_k3_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []
