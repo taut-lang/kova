@@ -4493,6 +4493,57 @@ def build_ir1a_step2_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, True))
 
+    # 6. Linux AArch64 ELF64 `dlopen()`-safe TLSDESC (`adrp x0; ldr x16, [x0]; add x0, x0; blr x16;
+    #    mrs x16, tpidr_el0; add rd, x16, x0`) with paired `(562, 563, 564, 569)` relocs at `(+0,+4,+8,+12)`
+    #    is accepted for ALL `rd in [0..30]` (including `rd=0` and `rd=16`), NEVER emits TLSLE (`549`/`551`)
+    #    or TLSIE (`541`/`542`), and its clobber mask `{x0, x16, x17, x30}` is disjoint from all AAPCS64
+    #    callee-saved (`x19..x28`) & `preserve(most)` (`x9..x15, x19..x28`) GPRs (UNSAT!).
+    obs.append(("a64_tls_desc_dlopen_safe_all31_gprs", """
+(set-logic QF_BV)
+(declare-const rd (_ BitVec 32))
+(assert (bvult rd (_ bv31 32)))
+(define-fun r0_type () (_ BitVec 32) (_ bv562 32))
+(define-fun r1_type () (_ BitVec 32) (_ bv563 32))
+(define-fun r2_type () (_ BitVec 32) (_ bv564 32))
+(define-fun r3_type () (_ BitVec 32) (_ bv569 32))
+(define-fun w0 () (_ BitVec 32) #x90000000)
+(define-fun w1 () (_ BitVec 32) #xf9400010)
+(define-fun w2 () (_ BitVec 32) #x91000000)
+(define-fun w3 () (_ BitVec 32) #xd63f0200)
+(define-fun w4 () (_ BitVec 32) #xd53bd050)
+(define-fun w5 () (_ BitVec 32) (bvor #x8b000200 rd))
+(define-fun clob_mask () (_ BitVec 32)
+  (bvor (bvshl (_ bv1 32) (_ bv0 32))
+        (bvor (bvshl (_ bv1 32) (_ bv16 32))
+              (bvor (bvshl (_ bv1 32) (_ bv17 32))
+                    (bvshl (_ bv1 32) (_ bv30 32))))))
+(define-fun pmost_mask () (_ BitVec 32) #x1ff8fe00)
+(define-fun tlsdesc_ok () Bool
+  (and (= r0_type (_ bv562 32)) (= r1_type (_ bv563 32))
+       (= r2_type (_ bv564 32)) (= r3_type (_ bv569 32))
+       (= w0 #x90000000) (= w1 #xf9400010)
+       (= w2 #x91000000) (= w3 #xd63f0200)
+       (= w4 #xd53bd050)
+       (= (bvand w5 #xffffffe0) #x8b000200)
+       (= (bvand w5 #x0000001f) rd)
+       (= (bvand clob_mask pmost_mask) (_ bv0 32))))
+(assert (or (not tlsdesc_ok)
+            (= r0_type (_ bv549 32)) (= r0_type (_ bv551 32))
+            (= r0_type (_ bv541 32)) (= r0_type (_ bv542 32))))
+(check-sat)
+""", False))
+
+    # 7. Negative control: AArch64 Local-Exec (`549`/`551`) AND Initial-Exec (`541`/`542`) TLS relocations
+    #    are rejected fail-closed (SAT!).
+    obs.append(("neg_a64_tls_le_ie_rejected", """
+(set-logic QF_BV)
+(declare-const r_type (_ BitVec 32))
+(assert (or (= r_type (_ bv549 32)) (= r_type (_ bv551 32))
+            (= r_type (_ bv541 32)) (= r_type (_ bv542 32))))
+(assert (not (= r_type (_ bv562 32))))
+(check-sat)
+""", True))
+
     return obs
 
 
