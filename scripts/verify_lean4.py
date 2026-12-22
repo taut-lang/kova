@@ -197,6 +197,10 @@ STANDALONE_LEAN_MODULES = [
             "mc_receipt_endpoint_monotonicity_and_fail_closed",
             "rv_select_diamond_clobber_sound",
             "win64_realign_seh_frame_sound",
+            "rev1a_simt_bitwidth_symmetry",
+            "rev1a_rv32_fcvt_unsigned_rs2_exact",
+            "rev1a_xtensa_checked_mem_disp_sound",
+            "rev1a_narrow_bv_signed_ovf_and_sdiv_trap_iff",
         ],
     ),
     (

@@ -2557,7 +2557,222 @@ entry(i64 %x, i64 %y):
             )
         print(f"  [Leaf-MC  ] {'part8_total_elapsed':<40} -> {time.monotonic() - p8_t0:.2f}s (0 128-bit div queries)", flush=True)
 
-    print(f"Z3 64-BIT SMT + LIVE ALIVE2 TV + G1 PEEPHOLE + LEAF-MC REPLAY PASS: {total}/{total} obligations verified!")
+        # 9. Wave REV-1a Track D: Live Compiled RV32 ELF32 Object-Code Unsigned FP Refinement (QF_FPBV)
+        import struct
+        rv32_fp_kir = os.path.join(tmp, "rev1a_rv32_fp.kir")
+        with open(rv32_fp_kir, "w", encoding="utf-8") as f:
+            f.write(
+                """module "rev1a_rv32_fp"
+fn @u32_to_f32(i32) -> (f32) cc(c) {
+entry(i32 %x):
+    %r = uitofp.f32 %x
+    ret %r
+}
+fn @f32_to_u32(f32) -> (i32) cc(c) {
+entry(f32 %x):
+    %r = fptoui.i32 %x
+    ret %r
+}
+"""
+            )
+        rv32_obj = os.path.join(tmp, "rev1a_rv32_fp.o")
+        subprocess.run([kova, "compile", rv32_fp_kir, "riscv32", rv32_obj], check=True, capture_output=True, timeout=60)
+        elf32 = open(rv32_obj, "rb").read()
+        assert elf32[:4] == b"\x7fELF" and elf32[4] == 1 and elf32[5] == 1
+        e_shoff, = struct.unpack_from("<I", elf32, 32)
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", elf32, 46)
+        sh_str_off, sh_str_sz = struct.unpack_from("<II", elf32, e_shoff + e_shstrndx * e_shentsize + 16)
+        shstr = elf32[sh_str_off : sh_str_off + sh_str_sz]
+        text_bytes = b""
+        for si in range(e_shnum):
+            sb = e_shoff + si * e_shentsize
+            sh_name, sh_type, _, _, sh_off, sh_sz = struct.unpack_from("<6I", elf32, sb)
+            end = shstr.find(b"\x00", sh_name)
+            sname = shstr[sh_name:end].decode("ascii", errors="ignore")
+            if sname == ".text":
+                text_bytes = elf32[sh_off : sh_off + sh_sz]
+                break
+        assert len(text_bytes) >= 8 and len(text_bytes) % 4 == 0
+        words = [struct.unpack_from("<I", text_bytes, off)[0] for off in range(0, len(text_bytes), 4)]
+        u2f_words = [w for w in words if (w & 0x7F) == 0x53 and ((w >> 25) & 0x7F) == 0x68]
+        f2u_words = [w for w in words if (w & 0x7F) == 0x53 and ((w >> 25) & 0x7F) == 0x60]
+        assert len(u2f_words) == 1 and len(f2u_words) == 1, f"unexpected RV32 FP words: {u2f_words}, {f2u_words}"
+        w_u2f = u2f_words[0]
+        w_f2u = f2u_words[0]
+        rv32_fp_hdr = """(set-logic QF_FPBV)
+(define-fun dec_f7  ((w (_ BitVec 32))) (_ BitVec 7) ((_ extract 31 25) w))
+(define-fun dec_rs2 ((w (_ BitVec 32))) (_ BitVec 5) ((_ extract 24 20) w))
+(define-fun dec_f3  ((w (_ BitVec 32))) (_ BitVec 3) ((_ extract 14 12) w))
+(define-fun dec_opc ((w (_ BitVec 32))) (_ BitVec 7) ((_ extract 6 0) w))
+(define-fun rv32_fcvt_s_int ((w (_ BitVec 32)) (x (_ BitVec 32))) Float32
+  (ite (and (= (dec_opc w) #b1010011) (= (dec_f7 w) #b1101000) (= (dec_f3 w) #b000) (= (dec_rs2 w) #b00001))
+    ((_ to_fp_unsigned 8 24) RNE x)
+    ((_ to_fp 8 24) RNE x)))
+(define-fun rv32_fcvt_int_s ((w (_ BitVec 32)) (f Float32)) (_ BitVec 32)
+  (ite (and (= (dec_opc w) #b1010011) (= (dec_f7 w) #b1100000) (= (dec_f3 w) #b001) (= (dec_rs2 w) #b00001))
+    ((_ fp.to_ubv 32) RTZ f)
+    ((_ fp.to_sbv 32) RTZ f)))
+"""
+        rv32_obj_checks = [
+            (
+                "rv32_obj_uitofp_fcvt_s_wu",
+                rv32_fp_hdr
+                + f"(declare-const x (_ BitVec 32))\n"
+                + f"(assert (not (= (rv32_fcvt_s_int (_ bv{w_u2f} 32) x) ((_ to_fp_unsigned 8 24) RNE x))))\n(check-sat)\n",
+                "unsat",
+            ),
+            (
+                "rv32_obj_fptoui_fcvt_wu_s",
+                rv32_fp_hdr
+                + f"(declare-const f Float32)\n"
+                + "(assert (fp.geq f ((_ to_fp 8 24) #x00000000)))\n"
+                + "(assert (fp.lt  f ((_ to_fp 8 24) #x4f800000)))\n"
+                + f"(assert (distinct (rv32_fcvt_int_s (_ bv{w_f2u} 32) f) ((_ fp.to_ubv 32) RTZ f)))\n(check-sat)\n",
+                "unsat",
+            ),
+            (
+                "rv32_obj_neg_flip_rs2_uitofp_0x80000000",
+                rv32_fp_hdr
+                + f"(define-fun w_mut () (_ BitVec 32) (_ bv{w_u2f ^ (1 << 20)} 32))\n"
+                + "(assert (not (= (rv32_fcvt_s_int w_mut #x80000000) ((_ to_fp_unsigned 8 24) RNE #x80000000))))\n(check-sat)\n",
+                "sat",
+            ),
+            (
+                "rv32_obj_neg_flip_rs2_fptoui_2p31",
+                rv32_fp_hdr
+                + f"(define-fun w_mut () (_ BitVec 32) (_ bv{w_f2u ^ (1 << 20)} 32))\n"
+                + "(define-fun f () Float32 ((_ to_fp 8 24) #x4f000000))\n"
+                + "(assert (distinct (rv32_fcvt_int_s w_mut f) ((_ fp.to_ubv 32) RTZ f)))\n(check-sat)\n",
+                "sat",
+            ),
+        ]
+        for cname, qtxt, exp in rv32_obj_checks:
+            qp = os.path.join(tmp, f"{cname}.smt2")
+            with open(qp, "w", encoding="utf-8") as f:
+                f.write(qtxt)
+            got = run_z3(z3, qp, exp == "sat")
+            if got != exp:
+                print(f"FAIL Part 9 {cname}: expected `{exp}`, got `{got}`", file=sys.stderr)
+                return 2
+            total += 1
+        print(
+            f"  [RV32-FP  ] {'elf32_obj_uitofp+fptoui+2neg_ctrls':<40} -> PROVED 2^32 + NEG-CTRL REFUTED (4/4)",
+            flush=True,
+        )
+
+        # 10. Wave REV-1a Tier-3 Meta-Verification: Narrow-Width TV Soundness Fuzzer (100% SAT on Mutants!)
+        tv_fuzz_cases: list[tuple[str, str, str, str]] = []
+        for wt in ("i8", "i16", "i32"):
+            tv_fuzz_cases.extend(
+                [
+                    (
+                        f"tvfuzz_sdiv_m1_drop_trap_{wt}",
+                        f'module "b"\nfn @f({wt}) -> ({wt}) cc(c) {{\nentry({wt} %x):\n  %m1 = const.{wt} -1\n  %r = sdiv.{wt} %x, %m1\n  ret %r\n}}\n',
+                        f'module "a"\nfn @f({wt}) -> ({wt}) cc(c) {{\nentry({wt} %x):\n  %r = neg.wrap.{wt} %x\n  ret %r\n}}\n',
+                        "sat",
+                    ),
+                    (
+                        f"tvfuzz_srem_m1_drop_trap_{wt}",
+                        f'module "b"\nfn @f({wt}) -> ({wt}) cc(c) {{\nentry({wt} %x):\n  %m1 = const.{wt} -1\n  %r = srem.{wt} %x, %m1\n  ret %r\n}}\n',
+                        f'module "a"\nfn @f({wt}) -> ({wt}) cc(c) {{\nentry({wt} %x):\n  %r = const.{wt} 0\n  ret %r\n}}\n',
+                        "sat",
+                    ),
+                    (
+                        f"tvfuzz_sdiv_to_udiv_{wt}",
+                        f'module "b"\nfn @f({wt}, {wt}) -> ({wt}) cc(c) {{\nentry({wt} %x, {wt} %y):\n  %r = sdiv.{wt} %x, %y\n  ret %r\n}}\n',
+                        f'module "a"\nfn @f({wt}, {wt}) -> ({wt}) cc(c) {{\nentry({wt} %x, {wt} %y):\n  %r = udiv.{wt} %x, %y\n  ret %r\n}}\n',
+                        "sat",
+                    ),
+                    (
+                        f"tvfuzz_srem_to_urem_{wt}",
+                        f'module "b"\nfn @f({wt}, {wt}) -> ({wt}) cc(c) {{\nentry({wt} %x, {wt} %y):\n  %r = srem.{wt} %x, %y\n  ret %r\n}}\n',
+                        f'module "a"\nfn @f({wt}, {wt}) -> ({wt}) cc(c) {{\nentry({wt} %x, {wt} %y):\n  %r = urem.{wt} %x, %y\n  ret %r\n}}\n',
+                        "sat",
+                    ),
+                    (
+                        f"tvfuzz_sdiv2_to_ashr1_{wt}",
+                        f'module "b"\nfn @f({wt}) -> ({wt}) cc(c) {{\nentry({wt} %x):\n  %c2 = const.{wt} 2\n  %r = sdiv.{wt} %x, %c2\n  ret %r\n}}\n',
+                        f'module "a"\nfn @f({wt}) -> ({wt}) cc(c) {{\nentry({wt} %x):\n  %c1 = const.{wt} 1\n  %r = ashr.{wt} %x, %c1\n  ret %r\n}}\n',
+                        "sat",
+                    ),
+                    (
+                        f"tvfuzz_add_ovf_to_wrap_{wt}",
+                        f'module "b"\nfn @f({wt}, {wt}) -> ({wt}) cc(c) {{\nentry({wt} %x, {wt} %y):\n  %r = add.ovf.{wt} %x, %y\n  ret %r\n}}\n',
+                        f'module "a"\nfn @f({wt}, {wt}) -> ({wt}) cc(c) {{\nentry({wt} %x, {wt} %y):\n  %r = add.wrap.{wt} %x, %y\n  ret %r\n}}\n',
+                        "sat",
+                    ),
+                    (
+                        f"tvfuzz_sub_ovf_to_wrap_{wt}",
+                        f'module "b"\nfn @f({wt}, {wt}) -> ({wt}) cc(c) {{\nentry({wt} %x, {wt} %y):\n  %r = sub.ovf.{wt} %x, %y\n  ret %r\n}}\n',
+                        f'module "a"\nfn @f({wt}, {wt}) -> ({wt}) cc(c) {{\nentry({wt} %x, {wt} %y):\n  %r = sub.wrap.{wt} %x, %y\n  ret %r\n}}\n',
+                        "sat",
+                    ),
+                    (
+                        f"tvfuzz_mul_ovf_to_wrap_{wt}",
+                        f'module "b"\nfn @f({wt}, {wt}) -> ({wt}) cc(c) {{\nentry({wt} %x, {wt} %y):\n  %r = mul.ovf.{wt} %x, %y\n  ret %r\n}}\n',
+                        f'module "a"\nfn @f({wt}, {wt}) -> ({wt}) cc(c) {{\nentry({wt} %x, {wt} %y):\n  %r = mul.wrap.{wt} %x, %y\n  ret %r\n}}\n',
+                        "sat",
+                    ),
+                    (
+                        f"tvfuzz_neg_ovf_to_wrap_{wt}",
+                        f'module "b"\nfn @f({wt}) -> ({wt}) cc(c) {{\nentry({wt} %x):\n  %r = neg.ovf.{wt} %x\n  ret %r\n}}\n',
+                        f'module "a"\nfn @f({wt}) -> ({wt}) cc(c) {{\nentry({wt} %x):\n  %r = neg.wrap.{wt} %x\n  ret %r\n}}\n',
+                        "sat",
+                    ),
+                    (
+                        f"tvfuzz_ok_udiv2_lshr1_{wt}",
+                        f'module "b"\nfn @f({wt}) -> ({wt}) cc(c) {{\nentry({wt} %x):\n  %c2 = const.{wt} 2\n  %r = udiv.{wt} %x, %c2\n  ret %r\n}}\n',
+                        f'module "a"\nfn @f({wt}) -> ({wt}) cc(c) {{\nentry({wt} %x):\n  %c1 = const.{wt} 1\n  %r = lshr.{wt} %x, %c1\n  ret %r\n}}\n',
+                        "unsat",
+                    ),
+                ]
+            )
+        # Additional narrow-width `sext i8 -> i32` vs `zext i8 -> i32` mutant
+        tv_fuzz_cases.append(
+            (
+                "tvfuzz_sext_i8_i32_to_zext",
+                'module "b"\nfn @f(i8) -> (i32) cc(c) {\nentry(i8 %x):\n  %r = sext.i32 %x\n  ret %r\n}\n',
+                'module "a"\nfn @f(i8) -> (i32) cc(c) {\nentry(i8 %x):\n  %r = zext.i32 %x\n  ret %r\n}\n',
+                "sat",
+            )
+        )
+        fuzz_mutants = 0
+        fuzz_ok = 0
+        for cname, b_src, a_src, exp in tv_fuzz_cases:
+            bp = os.path.join(tmp, f"{cname}_b.kir")
+            ap = os.path.join(tmp, f"{cname}_a.kir")
+            sp = os.path.join(tmp, f"{cname}.smt2")
+            with open(bp, "w", encoding="utf-8") as f:
+                f.write(b_src)
+            with open(ap, "w", encoding="utf-8") as f:
+                f.write(a_src)
+            eq_p = subprocess.run(
+                [kova, "verify-equiv", bp, ap, "--fn", "f", "--out", sp],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if eq_p.returncode != 0:
+                print(f"FAIL Part 10 verify-equiv {cname}:\n{eq_p.stderr or eq_p.stdout}", file=sys.stderr)
+                return 2
+            got = run_z3(z3, sp, exp == "sat")
+            if got != exp:
+                print(
+                    f"FAIL Part 10 TV Soundness Fuzzer `{cname}`: expected `{exp}`, got `{got}` (FALSE UNSAT/SAT!)",
+                    file=sys.stderr,
+                )
+                return 2
+            if exp == "sat":
+                fuzz_mutants += 1
+            else:
+                fuzz_ok += 1
+            total += 1
+        print(
+            f"  [TV-FUZZ  ] {'narrow_width_mutants+controls':<40} -> {fuzz_mutants}/{fuzz_mutants} MUTANTS REFUTED (sat), {fuzz_ok}/{fuzz_ok} CONTROLS PROVED (unsat)",
+            flush=True,
+        )
+
+    print(f"Z3 64-BIT SMT + LIVE ALIVE2 TV + G1 PEEPHOLE + LEAF-MC + RV32-FP + TV-FUZZ PASS: {total}/{total} obligations verified!")
     return 0
 
 

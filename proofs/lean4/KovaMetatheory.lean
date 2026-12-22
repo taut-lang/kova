@@ -3800,4 +3800,335 @@ theorem win64_realign_seh_frame_sound
   · omega
   · omega
 
+-- =========================================================================
+-- Wave REV-1a: SIMT Bitwidth Symmetry, RV32 Unsigned FCVT, Xtensa Fail-Closed
+--              Bounds, & Narrow-Width Signed Overflow / SDIV Trap Exactness
+-- =========================================================================
+
+inductive SimtBackend where
+  | wgsl
+  | msl
+  | spirvAsm
+  | spirvBin
+  | cudaPtx
+  deriving DecidableEq
+
+def kirIsPtrTy (ty : Nat) : Bool :=
+  10 ≤ ty && ty ≤ 15
+
+def kirTyBitwidth (ty : Nat) : Nat :=
+  if ty == 1 then 1
+  else if ty == 2 then 8
+  else if ty == 3 || ty == 6 || ty == 7 then 16
+  else if ty == 4 || ty == 8 then 32
+  else if ty == 5 || ty == 9 then 64
+  else if ty == 16 then 128
+  else 0
+
+def simtEmitTyBitwidth (be : SimtBackend) (ty : Nat) : Nat :=
+  match be with
+  | .wgsl     => if ty == 1 then 1 else if ty == 4 || ty == 8 then 32 else 0
+  | .msl      => if ty == 1 then 1 else if ty == 4 || ty == 8 then 32 else if ty == 5 then 64 else 0
+  | .spirvAsm => if ty == 4 || ty == 8 then 32 else 0
+  | .spirvBin => 0
+  | .cudaPtx  => 0
+
+def simtParamTySupported (be : SimtBackend) (ty : Nat) : Bool :=
+  if kirIsPtrTy ty then false
+  else match be with
+  | .wgsl     => ty == 1 || ty == 4 || ty == 8
+  | .msl      => ty == 1 || ty == 4 || ty == 5 || ty == 8
+  | .spirvAsm => ty == 4 || ty == 8
+  | .spirvBin => false
+  | .cudaPtx  => false
+
+/-- Wave REV-1a (`mod_simt/simt.taut::simt_param_ty_supported`, `emit_ty_bitwidth`, `kir_ty_bitwidth`):
+    Assume-Guarantee Bitwidth Symmetry Theorem — EVERY `(backend, ty)` accepted by
+    `simtParamTySupported` is non-pointer AND emits at the exact native bitwidth of
+    `kirTyBitwidth ty > 0` (zero silent `F64->f32` or `I64->i32` narrowing!). -/
+theorem rev1a_simt_bitwidth_symmetry (be : SimtBackend) (ty : Nat) :
+    (simtParamTySupported be ty = true →
+      kirIsPtrTy ty = false ∧
+      simtEmitTyBitwidth be ty = kirTyBitwidth ty ∧
+      0 < simtEmitTyBitwidth be ty) ∧
+    simtParamTySupported .wgsl 9 = false ∧
+    simtParamTySupported .msl 9 = false ∧
+    simtParamTySupported .wgsl 5 = false := by
+  refine ⟨?_, by decide, by decide, by decide⟩
+  intro hSup
+  cases be <;> simp [simtParamTySupported, simtEmitTyBitwidth, kirTyBitwidth, kirIsPtrTy] at hSup ⊢
+  · rcases hSup with ⟨hPtr, (rfl | rfl) | rfl⟩ <;> simp_all
+  · rcases hSup with ⟨hPtr, ((rfl | rfl) | rfl) | rfl⟩ <;> simp_all
+  · rcases hSup with ⟨hPtr, rfl | rfl⟩ <;> simp_all
+
+/-- Wave REV-1a (`target/riscv32/riscv32.taut::rv_fcvt_s_wu`, `rv_fcvt_wu_s`):
+    Exact 32-bit R-type encoding roundtrip for RV32F unsigned conversions (`rs2 = 1#5`),
+    proved disjoint from signed conversions (`rs2 = 0#5`) using pure bit-level kernel proofs
+    (0 `bv_decide`, 0 `Lean.ofReduceBool`, standard axioms only). -/
+def rvPackR (f7 : BitVec 7) (rs2 rs1 : BitVec 5) (f3 : BitVec 3) (rd : BitVec 5) (opc : BitVec 7) : BitVec 32 :=
+  (BitVec.zeroExtend 32 f7 <<< 25) |||
+  (BitVec.zeroExtend 32 rs2 <<< 20) |||
+  (BitVec.zeroExtend 32 rs1 <<< 15) |||
+  (BitVec.zeroExtend 32 f3 <<< 12) |||
+  (BitVec.zeroExtend 32 rd <<< 7) |||
+  (BitVec.zeroExtend 32 opc)
+
+private theorem rvPackR_getLsbD (f7 : BitVec 7) (rs2 rs1 : BitVec 5) (f3 : BitVec 3) (rd : BitVec 5) (opc : BitVec 7) (i : Nat) (hi : i < 32) :
+    (rvPackR f7 rs2 rs1 f3 rd opc).getLsbD i =
+      if i < 7 then opc.getLsbD i
+      else if i < 12 then rd.getLsbD (i - 7)
+      else if i < 15 then f3.getLsbD (i - 12)
+      else if i < 20 then rs1.getLsbD (i - 15)
+      else if i < 25 then rs2.getLsbD (i - 20)
+      else f7.getLsbD (i - 25) := by
+  unfold rvPackR
+  have hge : ∀ {n : Nat} (v : BitVec n) (j : Nat), n ≤ j → v.getLsbD j = false := by
+    intro n v j hj
+    exact BitVec.getLsbD_of_ge v j hj
+  have hb : ∀ (n k : Nat) (v : BitVec n), (BitVec.zeroExtend 32 v <<< k).getLsbD i =
+      (decide (k ≤ i) && decide (i - k < n) && v.getLsbD (i - k)) := by
+    intro n k v
+    rw [BitVec.getLsbD_shiftLeft]
+    by_cases hki : k ≤ i
+    · have hnotlt : ¬(i < k) := by omega
+      simp only [hi, decide_true, Bool.true_and, hki, hnotlt, decide_false, Bool.not_false,
+                 BitVec.zeroExtend, BitVec.getLsbD_setWidth, show i - k < 32 by omega]
+      by_cases hlt : i - k < n
+      · simp [hlt]
+      · simp [hlt, hge v (i - k) (by omega)]
+    · have hlt : i < k := by omega
+      simp [hki, hlt]
+  have hopc_ze : (BitVec.zeroExtend 32 opc).getLsbD i = opc.getLsbD i := by
+    simp [BitVec.zeroExtend, hi]
+  simp only [BitVec.getLsbD_or, hb 7 25 f7, hb 5 20 rs2, hb 5 15 rs1, hb 3 12 f3, hb 5 7 rd, hopc_ze]
+  by_cases h7 : i < 7
+  · simp [h7, show ¬(25 ≤ i) by omega, show ¬(20 ≤ i) by omega, show ¬(15 ≤ i) by omega,
+          show ¬(12 ≤ i) by omega, show ¬(7 ≤ i) by omega]
+  · by_cases h12 : i < 12
+    · simp [h7, h12, show ¬(25 ≤ i) by omega, show ¬(20 ≤ i) by omega, show ¬(15 ≤ i) by omega,
+            show ¬(12 ≤ i) by omega, show 7 ≤ i by omega, show i - 7 < 5 by omega]
+    · by_cases h15 : i < 15
+      · simp [h7, h12, h15, show ¬(25 ≤ i) by omega, show ¬(20 ≤ i) by omega, show ¬(15 ≤ i) by omega,
+              show 12 ≤ i by omega, show i - 12 < 3 by omega, show ¬(i - 7 < 5) by omega,
+              hge opc i (by omega)]
+      · by_cases h20 : i < 20
+        · simp [h7, h12, h15, h20, show ¬(25 ≤ i) by omega, show ¬(20 ≤ i) by omega,
+                show 15 ≤ i by omega, show i - 15 < 5 by omega, show ¬(i - 12 < 3) by omega,
+                show ¬(i - 7 < 5) by omega, hge opc i (by omega)]
+        · by_cases h25 : i < 25
+          · simp [h7, h12, h15, h20, h25, show ¬(25 ≤ i) by omega, show 20 ≤ i by omega,
+                  show i - 20 < 5 by omega, show ¬(i - 15 < 5) by omega, show ¬(i - 12 < 3) by omega,
+                  show ¬(i - 7 < 5) by omega, hge opc i (by omega)]
+          · simp [h7, h12, h15, h20, h25, show 25 ≤ i by omega, show i - 25 < 7 by omega,
+                  show ¬(i - 20 < 5) by omega, show ¬(i - 15 < 5) by omega, show ¬(i - 12 < 3) by omega,
+                  show ¬(i - 7 < 5) by omega, hge opc i (by omega)]
+
+theorem rev1a_rv32_fcvt_unsigned_rs2_exact (rd rs1 : BitVec 5) :
+    let w_u2f := rvPackR 0x68#7 1#5 rs1 0#3 rd 0x53#7
+    let w_f2u := rvPackR 0x60#7 1#5 rs1 1#3 rd 0x53#7
+    let w_s2f := rvPackR 0x68#7 0#5 rs1 0#3 rd 0x53#7
+    let w_f2s := rvPackR 0x60#7 0#5 rs1 1#3 rd 0x53#7
+    w_u2f.extractLsb' 25 7 = 0x68#7 ∧
+    w_u2f.extractLsb' 20 5 = 1#5 ∧
+    w_u2f.extractLsb' 15 5 = rs1 ∧
+    w_u2f.extractLsb' 12 3 = 0#3 ∧
+    w_u2f.extractLsb' 7 5 = rd ∧
+    w_u2f.extractLsb' 0 7 = 0x53#7 ∧
+    w_f2u.extractLsb' 25 7 = 0x60#7 ∧
+    w_f2u.extractLsb' 20 5 = 1#5 ∧
+    w_f2u.extractLsb' 15 5 = rs1 ∧
+    w_f2u.extractLsb' 12 3 = 1#3 ∧
+    w_f2u.extractLsb' 7 5 = rd ∧
+    w_f2u.extractLsb' 0 7 = 0x53#7 ∧
+    w_u2f ≠ w_s2f ∧
+    w_f2u ≠ w_f2s := by
+  intro w_u2f w_f2u w_s2f w_f2s
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi, show ¬(25 + i < 7) by omega, show ¬(25 + i < 12) by omega, show ¬(25 + i < 15) by omega, show ¬(25 + i < 20) by omega, show ¬(25 + i < 25) by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi, show ¬(20 + i < 7) by omega, show ¬(20 + i < 12) by omega, show ¬(20 + i < 15) by omega, show ¬(20 + i < 20) by omega, show 20 + i < 25 by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi, show ¬(15 + i < 7) by omega, show ¬(15 + i < 12) by omega, show ¬(15 + i < 15) by omega, show 15 + i < 20 by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi, show ¬(12 + i < 7) by omega, show ¬(12 + i < 12) by omega, show 12 + i < 15 by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi, show ¬(7 + i < 7) by omega, show 7 + i < 12 by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi, show ¬(25 + i < 7) by omega, show ¬(25 + i < 12) by omega, show ¬(25 + i < 15) by omega, show ¬(25 + i < 20) by omega, show ¬(25 + i < 25) by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi, show ¬(20 + i < 7) by omega, show ¬(20 + i < 12) by omega, show ¬(20 + i < 15) by omega, show ¬(20 + i < 20) by omega, show 20 + i < 25 by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi, show ¬(15 + i < 7) by omega, show ¬(15 + i < 12) by omega, show ¬(15 + i < 15) by omega, show 15 + i < 20 by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi, show ¬(12 + i < 7) by omega, show ¬(12 + i < 12) by omega, show 12 + i < 15 by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi, show ¬(7 + i < 7) by omega, show 7 + i < 12 by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi; rw [BitVec.getLsbD_extractLsb', rvPackR_getLsbD _ _ _ _ _ _ _ (by omega)]; simp [hi]
+  · intro heq
+    have h20 := congrArg (fun x => x.getLsbD 20) heq
+    rw [rvPackR_getLsbD _ _ _ _ _ _ 20 (by omega), rvPackR_getLsbD _ _ _ _ _ _ 20 (by omega)] at h20
+    simp at h20
+  · intro heq
+    have h20 := congrArg (fun x => x.getLsbD 20) heq
+    rw [rvPackR_getLsbD _ _ _ _ _ _ 20 (by omega), rvPackR_getLsbD _ _ _ _ _ _ 20 (by omega)] at h20
+    simp at h20
+
+/-- Wave REV-1a (`backend/emit/xtensa/emit_xtensa.taut::xt_checked_mem_disp`, `xt_require_reg`):
+    Fail-closed Xtensa memory displacement validator — guarantees exact alignment,
+    exact `d * w = off`, `d ≤ 255`, and rejects negative/unaligned/OOR/8B accesses. -/
+def xtCheckedMemDisp (off width : Int) : Option Int :=
+  if off < 0 then none
+  else if width == 1 then (if off ≤ 255 then some off else none)
+  else if width == 2 then (if off % 2 == 0 && off ≤ 510 then some (off / 2) else none)
+  else if width == 4 then (if off % 4 == 0 && off ≤ 1020 then some (off / 4) else none)
+  else none
+
+def xtRequireReg (r : Int) : Option Int :=
+  if 0 ≤ r && r ≤ 15 then some r else none
+
+theorem rev1a_xtensa_checked_mem_disp_sound (off width d r rr : Int) :
+    (xtCheckedMemDisp off width = some d →
+      (width = 1 ∨ width = 2 ∨ width = 4) ∧
+      0 ≤ off ∧ off % width = 0 ∧ 0 ≤ d ∧ d ≤ 255 ∧ d * width = off) ∧
+    (xtRequireReg r = some rr → 0 ≤ rr ∧ rr ≤ 15 ∧ rr = r) ∧
+    xtCheckedMemDisp (-1) 1 = none ∧
+    xtCheckedMemDisp 256 1 = none ∧
+    xtCheckedMemDisp 3 2 = none ∧
+    xtCheckedMemDisp 512 2 = none ∧
+    xtCheckedMemDisp 6 4 = none ∧
+    xtCheckedMemDisp 1024 4 = none ∧
+    xtCheckedMemDisp 0 8 = none ∧
+    xtRequireReg (-1) = none ∧
+    xtRequireReg 16 = none := by
+  refine ⟨?_, ?_, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+  · intro h
+    unfold xtCheckedMemDisp at h
+    split at h
+    · simp at h
+    · split at h
+      · rename_i hneg hw1
+        have hw : width = 1 := by simpa using hw1
+        subst hw
+        split at h <;> simp at h
+        omega
+      · split at h
+        · rename_i hneg hw1 hw2
+          have hw : width = 2 := by simpa using hw2
+          subst hw
+          split at h
+          · simp at h
+            rename_i hcond
+            simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+            omega
+          · simp at h
+        · split at h
+          · rename_i hneg hw1 hw2 hw4
+            have hw : width = 4 := by simpa using hw4
+            subst hw
+            split at h
+            · simp at h
+              rename_i hcond
+              simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+              omega
+            · simp at h
+          · simp at h
+  · intro hr
+    unfold xtRequireReg at hr
+    split at hr
+    · simp at hr
+      rename_i hc
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+      omega
+    · simp at hr
+
+private theorem signExtend_add_ovf_iff_w (w : Nat) (hw : 1 ≤ w) (a b : BitVec w) :
+    (BitVec.signExtend (w + 1) (a + b) ≠ BitVec.signExtend (w + 1) a + BitVec.signExtend (w + 1) b) ↔
+      (a.toInt + b.toInt < -((2 ^ (w - 1) : Nat) : Int) ∨ ((2 ^ (w - 1) : Nat) : Int) ≤ a.toInt + b.toInt) := by
+  have h1 : 2 ^ w = 2 * 2 ^ (w - 1) := by
+    have : w = (w - 1) + 1 := by omega
+    conv => lhs; rw [this, Nat.pow_succ, Nat.mul_comm]
+  have h2 : 2 ^ (w + 1) = 2 * 2 ^ w := by rw [Nat.pow_succ, Nat.mul_comm]
+  have ha : a.toInt < ((2 ^ (w - 1) : Nat) : Int) := by simpa using a.toInt_lt
+  have ha0 : -((2 ^ (w - 1) : Nat) : Int) ≤ a.toInt := by simpa using a.le_toInt
+  have hb : b.toInt < ((2 ^ (w - 1) : Nat) : Int) := by simpa using b.toInt_lt
+  have hb0 : -((2 ^ (w - 1) : Nat) : Int) ≤ b.toInt := by simpa using b.le_toInt
+  have hse_a : (BitVec.signExtend (w + 1) a).toInt = a.toInt := by
+    rw [BitVec.toInt_signExtend_of_le (by omega)]
+  have hse_b : (BitVec.signExtend (w + 1) b).toInt = b.toInt := by
+    rw [BitVec.toInt_signExtend_of_le (by omega)]
+  have hse_ab : (BitVec.signExtend (w + 1) (a + b)).toInt = (a + b).toInt := by
+    rw [BitVec.toInt_signExtend_of_le (by omega)]
+  have hsum_w1 : (BitVec.signExtend (w + 1) a + BitVec.signExtend (w + 1) b).toInt = a.toInt + b.toInt := by
+    rw [BitVec.toInt_add, hse_a, hse_b]
+    unfold Int.bmod
+    dsimp only
+    have hdiv : (((2 ^ (w + 1) : Nat) : Int) + 1) / 2 = ((2 ^ w : Nat) : Int) := by omega
+    rw [hdiv]
+    by_cases hs : 0 ≤ a.toInt + b.toInt
+    · have hmod : (a.toInt + b.toInt) % ((2 ^ (w + 1) : Nat) : Int) = a.toInt + b.toInt :=
+        Int.emod_eq_of_lt hs (by omega)
+      rw [hmod]
+      split <;> omega
+    · have hmod : (a.toInt + b.toInt) % ((2 ^ (w + 1) : Nat) : Int) = a.toInt + b.toInt + ((2 ^ (w + 1) : Nat) : Int) := by
+        have hadd := Int.add_emod_right (a.toInt + b.toInt) ((2 ^ (w + 1) : Nat) : Int)
+        rw [← hadd]
+        exact Int.emod_eq_of_lt (by omega) (by omega)
+      rw [hmod]
+      split <;> omega
+  have hne_iff : (BitVec.signExtend (w + 1) (a + b) ≠ BitVec.signExtend (w + 1) a + BitVec.signExtend (w + 1) b) ↔
+      ((a + b).toInt ≠ a.toInt + b.toInt) := by
+    constructor
+    · intro hne heq
+      apply hne
+      apply BitVec.eq_of_toInt_eq
+      rw [hse_ab, hsum_w1, heq]
+    · intro hne heq
+      apply hne
+      have h := congrArg BitVec.toInt heq
+      rw [hse_ab, hsum_w1] at h
+      exact h
+  rw [hne_iff, BitVec.toInt_add]
+  unfold Int.bmod
+  dsimp only
+  have hdivw : (((2 ^ w : Nat) : Int) + 1) / 2 = ((2 ^ (w - 1) : Nat) : Int) := by omega
+  rw [hdivw]
+  by_cases hs : 0 ≤ a.toInt + b.toInt
+  · by_cases hlt : a.toInt + b.toInt < ((2 ^ (w - 1) : Nat) : Int)
+    · have hmod : (a.toInt + b.toInt) % ((2 ^ w : Nat) : Int) = a.toInt + b.toInt :=
+        Int.emod_eq_of_lt hs (by omega)
+      rw [hmod]
+      split <;> omega
+    · have hltw : a.toInt + b.toInt < ((2 ^ w : Nat) : Int) := by omega
+      have hmod : (a.toInt + b.toInt) % ((2 ^ w : Nat) : Int) = a.toInt + b.toInt :=
+        Int.emod_eq_of_lt hs hltw
+      rw [hmod]
+      split <;> omega
+  · by_cases hge : -((2 ^ (w - 1) : Nat) : Int) ≤ a.toInt + b.toInt
+    · have hmod : (a.toInt + b.toInt) % ((2 ^ w : Nat) : Int) = a.toInt + b.toInt + ((2 ^ w : Nat) : Int) := by
+        have hadd := Int.add_emod_right (a.toInt + b.toInt) ((2 ^ w : Nat) : Int)
+        rw [← hadd]
+        exact Int.emod_eq_of_lt (by omega) (by omega)
+      rw [hmod]
+      split <;> omega
+    · have hmod : (a.toInt + b.toInt) % ((2 ^ w : Nat) : Int) = a.toInt + b.toInt + ((2 ^ w : Nat) : Int) := by
+        have hadd := Int.add_emod_right (a.toInt + b.toInt) ((2 ^ w : Nat) : Int)
+        rw [← hadd]
+        exact Int.emod_eq_of_lt (by omega) (by omega)
+      rw [hmod]
+      split <;> omega
+
+/-- Wave REV-1a (`verify/equiv.taut` narrow-width signed overflow & `INT_MIN(bw) / -1` trap):
+    Pure kernel proof (0 `bv_decide`, standard axioms only) that `(w+1)`-bit sign-extended addition
+    overflows `w`-bit signed arithmetic IFF the mathematical sum falls outside `[-2^(w-1), 2^(w-1))`,
+    specialized to `i8`, `i16`, `i32`, PLUS exact `INT_MIN(w) / -1` signed-div overflow traps! -/
+theorem rev1a_narrow_bv_signed_ovf_and_sdiv_trap_iff
+    (a8 b8 : BitVec 8) (a16 b16 : BitVec 16) (a32 b32 : BitVec 32) :
+    ((BitVec.signExtend 9 (a8 + b8) ≠ BitVec.signExtend 9 a8 + BitVec.signExtend 9 b8) ↔
+      (a8.toInt + b8.toInt < -128 ∨ 128 ≤ a8.toInt + b8.toInt)) ∧
+    ((BitVec.signExtend 17 (a16 + b16) ≠ BitVec.signExtend 17 a16 + BitVec.signExtend 17 b16) ↔
+      (a16.toInt + b16.toInt < -32768 ∨ 32768 ≤ a16.toInt + b16.toInt)) ∧
+    ((BitVec.signExtend 33 (a32 + b32) ≠ BitVec.signExtend 33 a32 + BitVec.signExtend 33 b32) ↔
+      (a32.toInt + b32.toInt < -2147483648 ∨ 2147483648 ≤ a32.toInt + b32.toInt)) ∧
+    (BitVec.sdivOverflow (BitVec.intMin 8) (BitVec.allOnes 8) = true) ∧
+    (BitVec.sdivOverflow (BitVec.intMin 16) (BitVec.allOnes 16) = true) ∧
+    (BitVec.sdivOverflow (BitVec.intMin 32) (BitVec.allOnes 32) = true) := by
+  exact ⟨
+    signExtend_add_ovf_iff_w 8 (by decide) a8 b8,
+    signExtend_add_ovf_iff_w 16 (by decide) a16 b16,
+    signExtend_add_ovf_iff_w 32 (by decide) a32 b32,
+    by decide, by decide, by decide
+  ⟩
+
 end KovaMetatheory
