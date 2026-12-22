@@ -2274,7 +2274,238 @@ entry(i64 %x):
 
         total += verify_peepholes_z3.run_all_peephole_checks(z3)
 
-    print(f"Z3 64-BIT SMT + LIVE ALIVE2 TV + G1 PEEPHOLE REPLAY PASS: {total}/{total} obligations verified!")
+        # Part 8: Live End-to-End Leaf Object-Code Machine-Code Refinement & 3-Way Negative Controls
+        # (Mach-O ARM64, ELF64 AArch64, ELF64 x86_64: `kova compile --verify-mc-receipt` + `kova verify-obj`)
+        leaf_kir = os.path.join(tmp, "leaf_mc_suite.kir")
+        leaf_kir_src = """module "leaf_mc_suite"
+
+fn @max_u8(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %y):
+    %c = icmp.ult %x, %y
+    %r = select.i64 %c, %y, %x
+    ret %r
+}
+
+fn @clamp_i64(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %lo, i64 %hi):
+    %c1 = icmp.slt %x, %lo
+    %t = select.i64 %c1, %lo, %x
+    %c2 = icmp.sgt %t, %hi
+    %r = select.i64 %c2, %hi, %t
+    ret %r
+}
+
+fn @abs_i64(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %z = const.i64 0
+    %neg = sub.wrap.i64 %z, %x
+    %c = icmp.slt %x, %z
+    %r = select.i64 %c, %neg, %x
+    ret %r
+}
+
+fn @bounded_add(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b, i64 %lim):
+    %s = add.wrap.i64 %a, %b
+    %c = icmp.ugt %s, %lim
+    %r = select.i64 %c, %lim, %s
+    ret %r
+}
+
+fn @checked_div_nonzero(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %z = const.i64 0
+    %is_zero = icmp.eq %b, %z
+    br %is_zero, zero_ret(), do_div()
+zero_ret():
+    ret %z
+do_div():
+    %q = udiv.i64 %a, %b
+    ret %q
+}
+
+fn @bitwise_select(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %mask, i64 %a, i64 %b):
+    %d = xor.i64 %a, %b
+    %m = and.i64 %d, %mask
+    %r = xor.i64 %b, %m
+    ret %r
+}
+"""
+        with open(leaf_kir, "w", encoding="utf-8") as f:
+            f.write(leaf_kir_src)
+        leaf_bad_kir = os.path.join(tmp, "leaf_mc_bad.kir")
+        with open(leaf_bad_kir, "w", encoding="utf-8") as f:
+            f.write(
+                """module "leaf_mc_bad"
+fn @max_u8(i64, i64) -> (i64) cc(c) {
+entry(i64 %x, i64 %y):
+    ret %x
+}
+"""
+            )
+        leaf_kir_sha = hashlib.sha256(leaf_kir_src.encode("utf-8")).hexdigest()
+        leaf_fns = [
+            "max_u8",
+            "clamp_i64",
+            "abs_i64",
+            "bounded_add",
+            "checked_div_nonzero",
+            "bitwise_select",
+        ]
+        for tgt, exp_arch, exp_fmt in [
+            ("aarch64-macos", "aarch64", "macho"),
+            ("aarch64-linux", "aarch64", "elf64"),
+            ("x86_64-linux", "x86_64", "elf64"),
+        ]:
+            obj_p = os.path.join(tmp, f"leaf_{tgt}.o")
+            rcpt_cmp = os.path.join(tmp, f"leaf_{tgt}_compile_rcpt.json")
+            cproc = subprocess.run(
+                [
+                    kova,
+                    "compile",
+                    leaf_kir,
+                    tgt,
+                    obj_p,
+                    "-O3",
+                    "--verify-mc-receipt",
+                    rcpt_cmp,
+                    "--verify-mc-fn",
+                    "max_u8",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if cproc.returncode != 0:
+                print(f"FAIL Part 8 compile --verify-mc-receipt ({tgt}):\n{cproc.stderr or cproc.stdout}", file=sys.stderr)
+                return 2
+            rcpt_data = json.load(open(rcpt_cmp, "r", encoding="utf-8"))
+            obj_bytes = open(obj_p, "rb").read()
+            assert rcpt_data["schema"] == "kova-mc-receipt-v1"
+            assert rcpt_data["endpoint"] == "machine_code"
+            assert rcpt_data["verdict"] == "RefinedMachineCode"
+            assert rcpt_data["arch"] == exp_arch and rcpt_data["format"] == exp_fmt
+            assert rcpt_data["object_sha256"] == hashlib.sha256(obj_bytes).hexdigest()
+            assert rcpt_data["kir_sha256"] == leaf_kir_sha
+            co = rcpt_data["code_offset"]
+            cs = rcpt_data["code_size"]
+            assert rcpt_data["code_sha256"] == hashlib.sha256(obj_bytes[co : co + cs]).hexdigest()
+            total += 1
+            print(f"  [Leaf-MC  ] {tgt + ':compile--verify-mc-receipt':<40} -> PASS (machine_code, {cs}B)")
+
+            for fn_name in leaf_fns:
+                fn_rcpt = os.path.join(tmp, f"leaf_{tgt}_{fn_name}.json")
+                vproc = subprocess.run(
+                    [kova, "verify-obj", obj_p, "--fn", fn_name, "--kir", leaf_kir, "--receipt", fn_rcpt, "--json"],
+                    capture_output=True,
+                    text=True,
+                )
+                if vproc.returncode != 0:
+                    print(f"FAIL Part 8 verify-obj {tgt}:{fn_name}:\n{vproc.stderr or vproc.stdout}", file=sys.stderr)
+                    return 2
+                vj = json.loads(vproc.stdout)
+                assert vj["verdict"] == "RefinedMachineCode" and vj["endpoint"] == "machine_code"
+                chk = subprocess.run(
+                    [kova, "verify-obj", "--check-receipt", fn_rcpt, obj_p, "--kir", leaf_kir],
+                    capture_output=True,
+                    text=True,
+                )
+                if chk.returncode != 0:
+                    print(f"FAIL Part 8 --check-receipt {tgt}:{fn_name}:\n{chk.stderr or chk.stdout}", file=sys.stderr)
+                    return 2
+                total += 1
+            print(f"  [Leaf-MC  ] {tgt + ':6_leaf_fns_verify+check-receipt':<40} -> PROVED 2^64 (6/6)")
+
+            # Neg-1: Bad implementation body (`max_u8` returns `x` unconditionally) -> Refuted
+            bad_obj = os.path.join(tmp, f"leaf_bad_{tgt}.o")
+            subprocess.run([kova, "compile", leaf_bad_kir, tgt, bad_obj, "-O3"], check=True, capture_output=True)
+            n1 = subprocess.run(
+                [kova, "verify-obj", bad_obj, "--fn", "max_u8", "--kir", leaf_kir, "--json"],
+                capture_output=True,
+                text=True,
+            )
+            if n1.returncode == 0:
+                print(f"FAIL Part 8 Neg-1 ({tgt}): bad body unexpectedly passed!", file=sys.stderr)
+                return 2
+            n1j = json.loads(n1.stdout)
+            assert n1j["verdict"] == "Refuted" and n1j["endpoint"] == "unverified"
+            total += 1
+
+            # Neg-2: Tampered emitted machine-code bytes -> Refuted + receipt seal rejects tampered .o & forged JSON
+            tamp_bytes = bytearray(obj_bytes)
+            if exp_arch == "aarch64":
+                w_off = co + 4
+                w = int.from_bytes(tamp_bytes[w_off : w_off + 4], "little")
+                swapped = w ^ ((1 << 16) | (1 << 5))
+                tamp_bytes[w_off : w_off + 4] = swapped.to_bytes(4, "little")
+            else:
+                cmov_pos = -1
+                for p in range(co, co + cs - 2):
+                    if tamp_bytes[p] == 0x48 and tamp_bytes[p + 1] == 0x0F and 0x40 <= tamp_bytes[p + 2] <= 0x4F:
+                        cmov_pos = p + 2
+                        break
+                assert cmov_pos >= 0, f"expected CMOV in x86_64 max_u8 span"
+                tamp_bytes[cmov_pos] ^= 1
+            tamp_obj = os.path.join(tmp, f"leaf_tamp_{tgt}.o")
+            with open(tamp_obj, "wb") as f:
+                f.write(tamp_bytes)
+            tamp_rcpt_p = os.path.join(tmp, f"leaf_tamp_{tgt}.json")
+            n2 = subprocess.run(
+                [kova, "verify-obj", tamp_obj, "--fn", "max_u8", "--kir", leaf_kir, "--receipt", tamp_rcpt_p, "--json"],
+                capture_output=True,
+                text=True,
+            )
+            if n2.returncode == 0:
+                print(f"FAIL Part 8 Neg-2 ({tgt}): tampered machine code unexpectedly passed!", file=sys.stderr)
+                return 2
+            n2j = json.loads(n2.stdout)
+            assert n2j["verdict"] == "Refuted" and n2j["endpoint"] == "unverified"
+            chk_tamp = subprocess.run(
+                [kova, "verify-obj", "--check-receipt", rcpt_cmp, tamp_obj, "--kir", leaf_kir],
+                capture_output=True,
+                text=True,
+            )
+            if chk_tamp.returncode == 0:
+                print(f"FAIL Part 8 Neg-2 ({tgt}): clean receipt accepted tampered object!", file=sys.stderr)
+                return 2
+            forged_json = open(tamp_rcpt_p, "r", encoding="utf-8").read()
+            forged_json = forged_json.replace('"Refuted"', '"RefinedMachineCode"').replace('"unverified"', '"machine_code"')
+            forged_p = os.path.join(tmp, f"leaf_forged_{tgt}.json")
+            with open(forged_p, "w", encoding="utf-8") as f:
+                f.write(forged_json)
+            chk_forged = subprocess.run(
+                [kova, "verify-obj", "--check-receipt", forged_p, tamp_obj],
+                capture_output=True,
+                text=True,
+            )
+            if chk_forged.returncode == 0:
+                print(f"FAIL Part 8 Neg-2 ({tgt}): forged receipt unexpectedly passed seal check!", file=sys.stderr)
+                return 2
+            total += 1
+
+            # Neg-3: Unsupported instruction injection (`BL #0` on A64, `CALL rel32` on x64) -> Unsupported
+            unsup_bytes = bytearray(obj_bytes)
+            if exp_arch == "aarch64":
+                unsup_bytes[co + 4 : co + 8] = (0x94000000).to_bytes(4, "little")
+            else:
+                unsup_bytes[co : co + 5] = bytes([0xE8, 0x00, 0x00, 0x00, 0x00])
+            unsup_obj = os.path.join(tmp, f"leaf_unsup_{tgt}.o")
+            with open(unsup_obj, "wb") as f:
+                f.write(unsup_bytes)
+            n3 = subprocess.run(
+                [kova, "verify-obj", unsup_obj, "--fn", "max_u8", "--kir", leaf_kir, "--json"],
+                capture_output=True,
+                text=True,
+            )
+            if n3.returncode == 0:
+                print(f"FAIL Part 8 Neg-3 ({tgt}): unsupported opcode injection unexpectedly passed!", file=sys.stderr)
+                return 2
+            n3j = json.loads(n3.stdout)
+            assert n3j["verdict"] == "Unsupported" and n3j["endpoint"] == "unverified"
+            total += 1
+            print(f"  [Leaf-MC  ] {tgt + ':3way_neg_controls+tamper_seal':<40} -> NEG-CTRL REFUTED/FAIL-CLOSED (3/3)")
+
+    print(f"Z3 64-BIT SMT + LIVE ALIVE2 TV + G1 PEEPHOLE + LEAF-MC REPLAY PASS: {total}/{total} obligations verified!")
     return 0
 
 

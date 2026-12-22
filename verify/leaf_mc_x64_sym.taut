@@ -1,0 +1,760 @@
+// verify/leaf_mc_x64_sym.taut — Pure-Taut Forward-DAG SysV AMD64 QF_BV Symbolic Executor
+//
+// Sibling module to `verify/leaf_mc_x64.taut`. Translates decoded x86_64 leaf instruction
+// streams into standalone 64-bit `QF_BV` SMT-LIB2 under SysV AMD64 (`rdi..r9 -> rax`).
+
+import std.text
+
+// =========================================================================
+// 4. Forward-DAG SysV AMD64 Symbolic Executor -> QF_BV SMT-LIB2
+// =========================================================================
+
+record X64EdgeState {
+    cond      Text
+    reg_def   List[Bool]
+    reg_sym   List[Text]
+    flags_def Bool
+    f_cf      Text
+    f_zf      Text
+    f_sf      Text
+    f_of      Text
+}
+
+record X64DagStep {
+    rel_off    Int
+    inst       X64LeafInst
+    target_idx Option[Int]
+}
+
+pure fn x64_read_reg(r Int, is_64 Bool, reg_def List[Bool], reg_sym List[Text]) Result[Text, Text] {
+    if r < 0 || r >= 16 || x64_is_forbidden_body_reg(r) || !reg_def[r] {
+        return Err(f"x64-symexec: read of uninitialized or forbidden register r{r}")
+    }
+    if is_64 {
+        Ok(reg_sym[r])
+    } else {
+        Ok(f"((_ extract 31 0) {reg_sym[r]})")
+    }
+}
+
+pure fn x64_cond_expr(cc Int, fcf Text, fzf Text, fsf Text, fof Text) Result[Text, Text] {
+    match cc {
+        0 => Ok(fof)
+        1 => Ok(f"(not {fof})")
+        2 => Ok(fcf)
+        3 => Ok(f"(not {fcf})")
+        4 => Ok(fzf)
+        5 => Ok(f"(not {fzf})")
+        6 => Ok(f"(or {fcf} {fzf})")
+        7 => Ok(f"(and (not {fcf}) (not {fzf}))")
+        8 => Ok(fsf)
+        9 => Ok(f"(not {fsf})")
+        12 => Ok(f"(distinct {fsf} {fof})")
+        13 => Ok(f"(= {fsf} {fof})")
+        14 => Ok(f"(or {fzf} (distinct {fsf} {fof}))")
+        15 => Ok(f"(and (not {fzf}) (= {fsf} {fof}))")
+        _ => Err(f"x64-symexec: unsupported condition code {cc}")
+    }
+}
+
+pure fn x64_find_step_idx(steps List[X64DagStep], off Int) Option[Int] {
+    var i = 0
+    while i < len(steps) {
+        if steps[i].rel_off == off {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+pure fn x64_strip_and_validate_frame(raw_steps List[X64DecodedStep]) Result[List[X64DagStep], Text] {
+    let nr = len(raw_steps)
+    if nr == 0 {
+        return Err("x64-symexec: empty decoded instruction stream")
+    }
+    var has_frame = false
+    var frame_sz = 0
+    var start_idx = 0
+    if raw_steps[0].inst.op == X64LeafOp.PushRbp {
+        if nr < 3 || raw_steps[1].inst.op != X64LeafOp.MovRbpRsp {
+            return Err("x64-symexec: malformed frame prologue (expected `push rbp; mov rbp, rsp`)")
+        }
+        has_frame = true
+        start_idx = 2
+        if raw_steps[2].inst.op == X64LeafOp.SubRspImm {
+            frame_sz = raw_steps[2].inst.imm
+            if frame_sz < 0 || (frame_sz % 16) != 0 {
+                return Err(f"x64-symexec: unbalanced/misaligned frame sub rsp, {frame_sz}")
+            }
+            start_idx = 3
+        }
+    }
+
+    var dag List[X64DagStep] = []
+    var i = start_idx
+    while i < nr {
+        let cur = raw_steps[i]
+        if has_frame {
+            if frame_sz > 0 && cur.inst.op == X64LeafOp.AddRspImm {
+                if cur.inst.imm != frame_sz || i + 2 >= nr
+                    || raw_steps[i + 1].inst.op != X64LeafOp.PopRbp
+                    || raw_steps[i + 2].inst.op != X64LeafOp.Ret
+                {
+                    return Err(f"x64-symexec: mismatched epilogue at +0x{a64_hex_u32(cur.rel_off)}")
+                }
+                dag.push(X64DagStep {
+                        rel_off = cur.rel_off,
+                        inst = raw_steps[i + 2].inst,
+                        target_idx = None,
+                })
+                i += 3
+                continue
+            }
+            if frame_sz == 0 && cur.inst.op == X64LeafOp.PopRbp {
+                if i + 1 >= nr || raw_steps[i + 1].inst.op != X64LeafOp.Ret {
+                    return Err(f"x64-symexec: pop rbp without ret at +0x{a64_hex_u32(cur.rel_off)}")
+                }
+                dag.push(X64DagStep {
+                        rel_off = cur.rel_off,
+                        inst = raw_steps[i + 1].inst,
+                        target_idx = None,
+                })
+                i += 2
+                continue
+            }
+            if cur.inst.op == X64LeafOp.Ret {
+                return Err(f"x64-symexec: unbalanced RET without matching epilogue at +0x{a64_hex_u32(cur.rel_off)}")
+            }
+        }
+        if cur.inst.op.is_frame_op() {
+            return Err(f"x64-symexec: unexpected frame/stack op inside body at +0x{a64_hex_u32(cur.rel_off)}")
+        }
+        dag.push(X64DagStep { rel_off = cur.rel_off, inst = cur.inst, target_idx = None })
+        i += 1
+    }
+    if len(dag) == 0 {
+        return Err("x64-symexec: empty function body")
+    }
+    // Resolve and validate strictly forward branch targets onto exact DAG step boundaries
+    var si = 0
+    while si < len(dag) {
+        let st = dag[si]
+        if st.inst.op.match(X64LeafOp.JmpFwd | X64LeafOp.JccFwd) {
+            let tgt_idx = x64_find_step_idx(dag, st.inst.imm)
+                ?? return Err(
+                f"x64-symexec: branch at +0x{a64_hex_u32(st.rel_off)} targets invalid offset +0x{a64_hex_u32(st.inst.imm)}"
+            )
+            if tgt_idx <= si {
+                return Err(f"x64-symexec: non-forward branch at +0x{a64_hex_u32(st.rel_off)}")
+            }
+            dag[si] = X64DagStep { rel_off = st.rel_off, inst = st.inst, target_idx = Some(tgt_idx) }
+        }
+        si += 1
+    }
+    Ok(dag)
+}
+
+pub record X64LeafSymExec {}
+
+impl X64LeafSymExec {
+    /// Decode `code` and emit forward-DAG SysV AMD64 QF_BV definitions under prefix `pfx`
+    /// (`<pfx>ret` : `(_ BitVec 64)`, `<pfx>trap` : `Bool`), reading inputs from `arg_0..arg_{n-1}`.
+    pub pure fn encode_dag_smt2(
+        tb text.TextBuilder,
+        code Bytes,
+        arg_count Int,
+        pfx Text
+    ) Result[Bool, Text] {
+        if arg_count < 0 || arg_count > 6 {
+            return Err(f"x64-symexec: unsupported SysV AMD64 arg count {arg_count}")
+        }
+        let raw_steps = X64LeafDecoder.decode_stream(code)?
+        let steps = x64_strip_and_validate_frame(raw_steps)?
+        let n = len(steps)
+
+        var in_edges List[List[X64EdgeState]] = []
+        var si = 0
+        while si < n {
+            in_edges.push([])
+            si += 1
+        }
+
+        // SysV AMD64 entry ABI: arg_0..arg_5 -> rdi(7), rsi(6), rdx(2), rcx(1), r8(8), r9(9)
+        let abi_regs = [7, 6, 2, 1, 8, 9]
+        var init_def = List.filled(16, false)
+        var init_sym = List.filled(16, "(_ bv0 64)")
+        var ai = 0
+        while ai < arg_count {
+            let pr = abi_regs[ai]
+            init_def[pr] = true
+            init_sym[pr] = f"arg_{ai}"
+            ai += 1
+        }
+        var e0 = in_edges[0]
+        e0.push(X64EdgeState {
+                cond = "true",
+                reg_def = init_def,
+                reg_sym = init_sym,
+                flags_def = false,
+                f_cf = "false",
+                f_zf = "false",
+                f_sf = "false",
+                f_of = "false",
+        })
+        in_edges[0] = e0
+
+        var ret_conds List[Text] = []
+        var ret_vals List[Text] = []
+        var trap_conds List[Text] = []
+        var ssa_id = 0
+
+        si = 0
+        while si < n {
+            let edges = in_edges[si]
+            if len(edges) == 0 {
+                si += 1
+                continue
+            }
+
+            var reach = edges[0].cond
+            var cur_def = a64_clone_bools(edges[0].reg_def)
+            var cur_sym = a64_clone_texts(edges[0].reg_sym)
+            var cur_fdef = edges[0].flags_def
+            var cur_cf = edges[0].f_cf
+            var cur_zf = edges[0].f_zf
+            var cur_sf = edges[0].f_sf
+            var cur_of = edges[0].f_of
+
+            if len(edges) > 1 {
+                var rcs List[Text] = []
+                var ei = 0
+                while ei < len(edges) {
+                    rcs.push(edges[ei].cond)
+                    ei += 1
+                }
+                let rnm = f"{pfx}reach_{si}"
+                tb.push(f"(define-fun {rnm} () Bool {a64_or_list(rcs)})\n")
+                reach = rnm
+
+                var r = 0
+                while r < 16 {
+                    var all_def = true
+                    var all_same = true
+                    let first_s = edges[0].reg_sym[r]
+                    ei = 0
+                    while ei < len(edges) {
+                        if !edges[ei].reg_def[r] { all_def = false }
+                        if edges[ei].reg_sym[r] != first_s { all_same = false }
+                        ei += 1
+                    }
+                    cur_def[r] = all_def
+                    if all_def && !all_same {
+                        var acc = edges[len(edges) - 1].reg_sym[r]
+                        var ki = len(edges) - 2
+                        while ki >= 0 {
+                            acc = f"(ite {edges[ki].cond} {edges[ki].reg_sym[r]} {acc})"
+                            ki -= 1
+                        }
+                        let mnm = f"{pfx}m_{si}_r{r}"
+                        tb.push(f"(define-fun {mnm} () (_ BitVec 64) {acc})\n")
+                        cur_sym[r] = mnm
+                    }
+                    r += 1
+                }
+
+                var all_fdef = true
+                ei = 0
+                while ei < len(edges) {
+                    if !edges[ei].flags_def { all_fdef = false }
+                    ei += 1
+                }
+                cur_fdef = all_fdef
+                if all_fdef {
+                    var ac = edges[len(edges) - 1].f_cf
+                    var az = edges[len(edges) - 1].f_zf
+                    var as_f = edges[len(edges) - 1].f_sf
+                    var ao = edges[len(edges) - 1].f_of
+                    var ki = len(edges) - 2
+                    while ki >= 0 {
+                        let ec = edges[ki].cond
+                        ac = f"(ite {ec} {edges[ki].f_cf} {ac})"
+                        az = f"(ite {ec} {edges[ki].f_zf} {az})"
+                        as_f = f"(ite {ec} {edges[ki].f_sf} {as_f})"
+                        ao = f"(ite {ec} {edges[ki].f_of} {ao})"
+                        ki -= 1
+                    }
+                    cur_cf = f"{pfx}mfC_{si}"
+                    cur_zf = f"{pfx}mfZ_{si}"
+                    cur_sf = f"{pfx}mfS_{si}"
+                    cur_of = f"{pfx}mfO_{si}"
+                    tb.push(f"(define-fun {cur_cf} () Bool {ac})\n")
+                    tb.push(f"(define-fun {cur_zf} () Bool {az})\n")
+                    tb.push(f"(define-fun {cur_sf} () Bool {as_f})\n")
+                    tb.push(f"(define-fun {cur_of} () Bool {ao})\n")
+                }
+            }
+
+            let st = steps[si]
+            let inst = st.inst
+            let w_bits = if inst.is_64 { 64 } else { 32 }
+            let msb = w_bits - 1
+
+            match inst.op {
+                X64LeafOp.Ret => {
+                    if !cur_def[0] {
+                        return Err("x64-symexec: SysV return register rax undefined at RET")
+                    }
+                    ret_conds.push(reach)
+                    ret_vals.push(cur_sym[0])
+                }
+                X64LeafOp.Ud2 => {
+                    trap_conds.push(reach)
+                }
+                X64LeafOp.Nop => {
+                    if si + 1 >= n { return Err("x64-symexec: falls off end after NOP") }
+                    var ne = in_edges[si + 1]
+                    ne.push(X64EdgeState {
+                            cond = reach, reg_def = cur_def, reg_sym = cur_sym,
+                            flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                    })
+                    in_edges[si + 1] = ne
+                }
+                X64LeafOp.JmpFwd => {
+                    let tgt = st.target_idx ?? return Err("x64-symexec: unresolved JMP target")
+                    var te = in_edges[tgt]
+                    te.push(X64EdgeState {
+                            cond = reach, reg_def = cur_def, reg_sym = cur_sym,
+                            flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                    })
+                    in_edges[tgt] = te
+                }
+                X64LeafOp.JccFwd => {
+                    if si + 1 >= n { return Err("x64-symexec: Jcc fall-through exceeds symbol") }
+                    if !cur_fdef { return Err(f"x64-symexec: Jcc at step {si} reads undefined RFLAGS") }
+                    let tgt = st.target_idx ?? return Err("x64-symexec: unresolved Jcc target")
+                    let ce = x64_cond_expr(inst.cc, cur_cf, cur_zf, cur_sf, cur_of)?
+                    let bnm = f"{pfx}br_{si}"
+                    let tk = f"{pfx}br_t_{si}"
+                    let nt = f"{pfx}br_f_{si}"
+                    tb.push(f"(define-fun {bnm} () Bool {ce})\n")
+                    tb.push(f"(define-fun {tk} () Bool (and {reach} {bnm}))\n")
+                    tb.push(f"(define-fun {nt} () Bool (and {reach} (not {bnm})))\n")
+
+                    var te = in_edges[tgt]
+                    te.push(X64EdgeState {
+                            cond = tk,
+                            reg_def = a64_clone_bools(cur_def),
+                            reg_sym = a64_clone_texts(cur_sym),
+                            flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                    })
+                    in_edges[tgt] = te
+
+                    var ne = in_edges[si + 1]
+                    ne.push(X64EdgeState {
+                            cond = nt, reg_def = cur_def, reg_sym = cur_sym,
+                            flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                    })
+                    in_edges[si + 1] = ne
+                }
+                X64LeafOp.PushRbp
+                    | X64LeafOp.MovRbpRsp
+                    | X64LeafOp.SubRspImm
+                    | X64LeafOp.AddRspImm
+                    | X64LeafOp.PopRbp => {
+                    return Err("x64-symexec: unexpected frame op after validation")
+                }
+                X64LeafOp.CdqCqo => {
+                    if si + 1 >= n { return Err("x64-symexec: falls off end after CDQ/CQO") }
+                    let ax = x64_read_reg(0, inst.is_64, cur_def, cur_sym)?
+                    ssa_id += 1
+                    let sid = ssa_id
+                    let dnm = f"{pfx}r2_{sid}"
+                    let sign_w = f"(ite (= ((_ extract {msb} {msb}) {ax}) #b1) {mc_bv_hex(-1, w_bits)} (_ bv0 {w_bits}))"
+                    let dst_e = if inst.is_64 { sign_w } else { f"((_ zero_extend 32) {sign_w})" }
+                    tb.push(f"(define-fun {dnm} () (_ BitVec 64) {dst_e})\n")
+                    cur_def[2] = true
+                    cur_sym[2] = dnm
+                    var ne = in_edges[si + 1]
+                    ne.push(X64EdgeState {
+                            cond = reach, reg_def = cur_def, reg_sym = cur_sym,
+                            flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                    })
+                    in_edges[si + 1] = ne
+                }
+                X64LeafOp.UdivR | X64LeafOp.SdivR => {
+                    if si + 1 >= n { return Err("x64-symexec: falls off end after DIV/IDIV") }
+                    let lo = x64_read_reg(0, inst.is_64, cur_def, cur_sym)?
+                    let hi = x64_read_reg(2, inst.is_64, cur_def, cur_sym)?
+                    let dv = x64_read_reg(inst.src, inst.is_64, cur_def, cur_sym)?
+                    let dw = w_bits * 2
+                    ssa_id += 1
+                    let sid = ssa_id
+                    let num = f"{pfx}divn_{sid}"
+                    let den = f"{pfx}divd_{sid}"
+                    let qnm = f"{pfx}divq_{sid}"
+                    let rnm = f"{pfx}divr_{sid}"
+                    tb.push(f"(define-fun {num} () (_ BitVec {dw}) (concat {hi} {lo}))\n")
+                    let zero_d = f"(= {dv} (_ bv0 {w_bits}))"
+                    if inst.op == X64LeafOp.UdivR {
+                        tb.push(f"(define-fun {den} () (_ BitVec {dw}) ((_ zero_extend {w_bits}) {dv}))\n")
+                        tb.push(f"(define-fun {qnm} () (_ BitVec {dw}) (ite {zero_d} (_ bv0 {dw}) (bvudiv {num} {den})))\n")
+                        tb.push(f"(define-fun {rnm} () (_ BitVec {dw}) (ite {zero_d} (_ bv0 {dw}) (bvurem {num} {den})))\n")
+                        let ovf = f"(distinct ((_ extract {dw - 1} {w_bits}) {qnm}) (_ bv0 {w_bits}))"
+                        trap_conds.push(f"(and {reach} (or {zero_d} {ovf}))")
+                    } else {
+                        tb.push(f"(define-fun {den} () (_ BitVec {dw}) ((_ sign_extend {w_bits}) {dv}))\n")
+                        tb.push(f"(define-fun {qnm} () (_ BitVec {dw}) (ite {zero_d} (_ bv0 {dw}) (bvsdiv {num} {den})))\n")
+                        tb.push(f"(define-fun {rnm} () (_ BitVec {dw}) (ite {zero_d} (_ bv0 {dw}) (bvsrem {num} {den})))\n")
+                        let q_lo = f"((_ extract {w_bits - 1} 0) {qnm})"
+                        let ovf = f"(distinct ((_ sign_extend {w_bits}) {q_lo}) {qnm})"
+                        trap_conds.push(f"(and {reach} (or {zero_d} {ovf}))")
+                    }
+                    let q_out = f"((_ extract {w_bits - 1} 0) {qnm})"
+                    let r_out = f"((_ extract {w_bits - 1} 0) {rnm})"
+                    let ax_nm = f"{pfx}r0_{sid}"
+                    let dx_nm = f"{pfx}r2_{sid}"
+                    tb.push(
+                        f"(define-fun {ax_nm} () (_ BitVec 64) {if inst.is_64 { q_out } else { f"((_ zero_extend 32) {q_out})" }})\n"
+                    )
+                    tb.push(
+                        f"(define-fun {dx_nm} () (_ BitVec 64) {if inst.is_64 { r_out } else { f"((_ zero_extend 32) {r_out})" }})\n"
+                    )
+                    cur_def[0] = true
+                    cur_sym[0] = ax_nm
+                    cur_def[2] = true
+                    cur_sym[2] = dx_nm
+                    cur_fdef = false
+                    var ne = in_edges[si + 1]
+                    ne.push(X64EdgeState {
+                            cond = reach, reg_def = cur_def, reg_sym = cur_sym,
+                            flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                    })
+                    in_edges[si + 1] = ne
+                }
+                X64LeafOp.MovRR
+                    | X64LeafOp.MovImm
+                    | X64LeafOp.Cmovcc
+                    | X64LeafOp.Setcc
+                    | X64LeafOp.MovzxB
+                    | X64LeafOp.MovzxW
+                    | X64LeafOp.MovsxB
+                    | X64LeafOp.MovsxW
+                    | X64LeafOp.Movsxd
+                    | X64LeafOp.AddRR
+                    | X64LeafOp.SubRR
+                    | X64LeafOp.AndRR
+                    | X64LeafOp.OrRR
+                    | X64LeafOp.XorRR
+                    | X64LeafOp.CmpRR
+                    | X64LeafOp.TestRR
+                    | X64LeafOp.AddImm
+                    | X64LeafOp.SubImm
+                    | X64LeafOp.AndImm
+                    | X64LeafOp.OrImm
+                    | X64LeafOp.XorImm
+                    | X64LeafOp.CmpImm
+                    | X64LeafOp.Neg
+                    | X64LeafOp.Not
+                    | X64LeafOp.ImulRR
+                    | X64LeafOp.LeaBaseDisp
+                    | X64LeafOp.LeaScaled
+                    | X64LeafOp.ShlImm
+                    | X64LeafOp.ShrImm
+                    | X64LeafOp.SarImm
+                    | X64LeafOp.ShlCl
+                    | X64LeafOp.ShrCl
+                    | X64LeafOp.SarCl => {
+                    if si + 1 >= n {
+                        return Err("x64-symexec: control falls off end without RET")
+                    }
+                    ssa_id += 1
+                    let sid = ssa_id
+                    let vnm = f"{pfx}v_{sid}"
+                    var computed = ""
+                    var full64_direct = false
+                    var flag_mode = 0 // 0=preserve, 1=add, 2=sub/cmp, 3=logic/test, 4=neg, 5=undef
+                    var fl_lhs = ""
+                    var fl_rhs = ""
+
+                    match inst.op {
+                        X64LeafOp.MovRR => {
+                            computed = x64_read_reg(inst.src, inst.is_64, cur_def, cur_sym)?
+                        }
+                        X64LeafOp.MovImm => {
+                            computed = mc_bv_hex(inst.imm, w_bits)
+                        }
+                        X64LeafOp.Cmovcc => {
+                            if !cur_fdef { return Err(f"x64-symexec: CMOVcc at step {si} reads undefined RFLAGS") }
+                            let d_old = x64_read_reg(inst.dst, inst.is_64, cur_def, cur_sym)?
+                            let s_val = x64_read_reg(inst.src, inst.is_64, cur_def, cur_sym)?
+                            let ce = x64_cond_expr(inst.cc, cur_cf, cur_zf, cur_sf, cur_of)?
+                            computed = f"(ite {ce} {s_val} {d_old})"
+                        }
+                        X64LeafOp.Setcc => {
+                            if !cur_fdef { return Err(f"x64-symexec: SETcc at step {si} reads undefined RFLAGS") }
+                            let ce = x64_cond_expr(inst.cc, cur_cf, cur_zf, cur_sf, cur_of)?
+                            let b8 = f"(ite {ce} (_ bv1 8) (_ bv0 8))"
+                            let hi56 = if cur_def[inst.dst] {
+                                f"((_ extract 63 8) {cur_sym[inst.dst]})"
+                            } else {
+                                let unm = f"{pfx}undef_hi56_{sid}"
+                                tb.push(f"(declare-const {unm} (_ BitVec 56))\n")
+                                unm
+                            }
+                            computed = f"(concat {hi56} {b8})"
+                            full64_direct = true
+                        }
+                        X64LeafOp.MovzxB => {
+                            let s = x64_read_reg(inst.src, true, cur_def, cur_sym)?
+                            computed = f"((_ zero_extend 56) ((_ extract 7 0) {s}))"
+                            full64_direct = true
+                        }
+                        X64LeafOp.MovzxW => {
+                            let s = x64_read_reg(inst.src, true, cur_def, cur_sym)?
+                            computed = f"((_ zero_extend 48) ((_ extract 15 0) {s}))"
+                            full64_direct = true
+                        }
+                        X64LeafOp.MovsxB => {
+                            let s = x64_read_reg(inst.src, true, cur_def, cur_sym)?
+                            computed = if inst.is_64 {
+                                f"((_ sign_extend 56) ((_ extract 7 0) {s}))"
+                            } else {
+                                f"((_ sign_extend 24) ((_ extract 7 0) {s}))"
+                            }
+                        }
+                        X64LeafOp.MovsxW => {
+                            let s = x64_read_reg(inst.src, true, cur_def, cur_sym)?
+                            computed = if inst.is_64 {
+                                f"((_ sign_extend 48) ((_ extract 15 0) {s}))"
+                            } else {
+                                f"((_ sign_extend 16) ((_ extract 15 0) {s}))"
+                            }
+                        }
+                        X64LeafOp.Movsxd => {
+                            let s = x64_read_reg(inst.src, true, cur_def, cur_sym)?
+                            computed = f"((_ sign_extend 32) ((_ extract 31 0) {s}))"
+                            full64_direct = true
+                        }
+                        X64LeafOp.AddRR | X64LeafOp.SubRR | X64LeafOp.CmpRR => {
+                            if inst.op == X64LeafOp.SubRR && inst.dst == inst.src {
+                                // Standard x86_64 self-zeroing idiom (`sub r, r`) -> 0 even if uninitialized!
+                                computed = f"(_ bv0 {w_bits})"
+                                fl_lhs = f"(_ bv0 {w_bits})"
+                                fl_rhs = f"(_ bv0 {w_bits})"
+                                flag_mode = 2
+                            } else {
+                                let lhs = x64_read_reg(inst.dst, inst.is_64, cur_def, cur_sym)?
+                                let rhs = x64_read_reg(inst.src, inst.is_64, cur_def, cur_sym)?
+                                computed = if inst.op == X64LeafOp.AddRR {
+                                    f"(bvadd {lhs} {rhs})"
+                                } else {
+                                    f"(bvsub {lhs} {rhs})"
+                                }
+                                fl_lhs = lhs
+                                fl_rhs = rhs
+                                flag_mode = if inst.op == X64LeafOp.AddRR { 1 } else { 2 }
+                            }
+                        }
+                        X64LeafOp.AndRR | X64LeafOp.OrRR | X64LeafOp.XorRR | X64LeafOp.TestRR => {
+                            if inst.op == X64LeafOp.XorRR && inst.dst == inst.src {
+                                // Standard x86_64 self-zeroing idiom (`xor eax, eax` / `xor edx, edx`)!
+                                computed = f"(_ bv0 {w_bits})"
+                                flag_mode = 3
+                            } else {
+                                let lhs = x64_read_reg(inst.dst, inst.is_64, cur_def, cur_sym)?
+                                let rhs = x64_read_reg(inst.src, inst.is_64, cur_def, cur_sym)?
+                                let bvop = if inst.op == X64LeafOp.OrRR {
+                                    "bvor"
+                                } else if inst.op == X64LeafOp.XorRR {
+                                    "bvxor"
+                                } else {
+                                    "bvand"
+                                }
+                                computed = f"({bvop} {lhs} {rhs})"
+                                flag_mode = 3
+                            }
+                        }
+                        X64LeafOp.AddImm
+                            | X64LeafOp.SubImm
+                            | X64LeafOp.AndImm
+                            | X64LeafOp.OrImm
+                            | X64LeafOp.XorImm
+                            | X64LeafOp.CmpImm => {
+                            let lhs = x64_read_reg(inst.dst, inst.is_64, cur_def, cur_sym)?
+                            let rhs = mc_bv_hex(inst.imm, w_bits)
+                            if inst.op == X64LeafOp.AddImm {
+                                computed = f"(bvadd {lhs} {rhs})"
+                                fl_lhs = lhs
+                                fl_rhs = rhs
+                                flag_mode = 1
+                            } else if inst.op.match(X64LeafOp.SubImm | X64LeafOp.CmpImm) {
+                                computed = f"(bvsub {lhs} {rhs})"
+                                fl_lhs = lhs
+                                fl_rhs = rhs
+                                flag_mode = 2
+                            } else {
+                                let bvop = if inst.op == X64LeafOp.OrImm {
+                                    "bvor"
+                                } else if inst.op == X64LeafOp.XorImm {
+                                    "bvxor"
+                                } else {
+                                    "bvand"
+                                }
+                                computed = f"({bvop} {lhs} {rhs})"
+                                flag_mode = 3
+                            }
+                        }
+                        X64LeafOp.Neg => {
+                            let lhs = x64_read_reg(inst.dst, inst.is_64, cur_def, cur_sym)?
+                            computed = f"(bvneg {lhs})"
+                            fl_lhs = lhs
+                            flag_mode = 4
+                        }
+                        X64LeafOp.Not => {
+                            let lhs = x64_read_reg(inst.dst, inst.is_64, cur_def, cur_sym)?
+                            computed = f"(bvnot {lhs})"
+                        }
+                        X64LeafOp.ImulRR => {
+                            let lhs = x64_read_reg(inst.dst, inst.is_64, cur_def, cur_sym)?
+                            let rhs = x64_read_reg(inst.src, inst.is_64, cur_def, cur_sym)?
+                            computed = f"(bvmul {lhs} {rhs})"
+                            flag_mode = 5
+                        }
+                        X64LeafOp.LeaBaseDisp => {
+                            let base_v = x64_read_reg(inst.src, true, cur_def, cur_sym)?
+                            let sum64 = if inst.imm == 0 {
+                                base_v
+                            } else {
+                                f"(bvadd {base_v} {mc_bv_hex(inst.imm, 64)})"
+                            }
+                            computed = if inst.is_64 { sum64 } else { f"((_ extract 31 0) {sum64})" }
+                        }
+                        X64LeafOp.LeaScaled => {
+                            let base_v = x64_read_reg(inst.src, true, cur_def, cur_sym)?
+                            let idx_v = x64_read_reg(inst.idx, true, cur_def, cur_sym)?
+                            let scaled = if inst.scale == 0 {
+                                idx_v
+                            } else {
+                                f"(bvshl {idx_v} (_ bv{inst.scale} 64))"
+                            }
+                            let s0 = f"(bvadd {base_v} {scaled})"
+                            let sum64 = if inst.imm == 0 { s0 } else { f"(bvadd {s0} {mc_bv_hex(inst.imm, 64)})" }
+                            computed = if inst.is_64 { sum64 } else { f"((_ extract 31 0) {sum64})" }
+                        }
+                        X64LeafOp.ShlImm | X64LeafOp.ShrImm | X64LeafOp.SarImm => {
+                            let lhs = x64_read_reg(inst.dst, inst.is_64, cur_def, cur_sym)?
+                            let sh = inst.imm & (if inst.is_64 { 63 } else { 31 })
+                            let bvop = if inst.op == X64LeafOp.ShlImm {
+                                "bvshl"
+                            } else if inst.op == X64LeafOp.ShrImm {
+                                "bvlshr"
+                            } else {
+                                "bvashr"
+                            }
+                            computed = f"({bvop} {lhs} (_ bv{sh} {w_bits}))"
+                            flag_mode = 5
+                        }
+                        X64LeafOp.ShlCl | X64LeafOp.ShrCl | X64LeafOp.SarCl => {
+                            let lhs = x64_read_reg(inst.dst, inst.is_64, cur_def, cur_sym)?
+                            let rcx = x64_read_reg(1, inst.is_64, cur_def, cur_sym)?
+                            let mask = if inst.is_64 { "(_ bv63 64)" } else { "(_ bv31 32)" }
+                            let bvop = if inst.op == X64LeafOp.ShlCl {
+                                "bvshl"
+                            } else if inst.op == X64LeafOp.ShrCl {
+                                "bvlshr"
+                            } else {
+                                "bvashr"
+                            }
+                            computed = f"({bvop} {lhs} (bvand {rcx} {mask}))"
+                            flag_mode = 5
+                        }
+                        X64LeafOp.Ret
+                            | X64LeafOp.Nop
+                            | X64LeafOp.Ud2
+                            | X64LeafOp.JmpFwd
+                            | X64LeafOp.JccFwd
+                            | X64LeafOp.PushRbp
+                            | X64LeafOp.MovRbpRsp
+                            | X64LeafOp.SubRspImm
+                            | X64LeafOp.AddRspImm
+                            | X64LeafOp.PopRbp
+                            | X64LeafOp.CdqCqo
+                            | X64LeafOp.UdivR
+                            | X64LeafOp.SdivR => {
+                            return Err("x64-symexec: internal non-ALU op in ALU dispatch")
+                        }
+                    }
+
+                    if full64_direct {
+                        tb.push(f"(define-fun {vnm} () (_ BitVec 64) {computed})\n")
+                    } else {
+                        tb.push(f"(define-fun {vnm} () (_ BitVec {w_bits}) {computed})\n")
+                    }
+
+                    if flag_mode == 5 {
+                        cur_fdef = false
+                    } else if flag_mode != 0 {
+                        cur_cf = f"{pfx}fC_{sid}"
+                        cur_zf = f"{pfx}fZ_{sid}"
+                        cur_sf = f"{pfx}fS_{sid}"
+                        cur_of = f"{pfx}fO_{sid}"
+                        tb.push(f"(define-fun {cur_sf} () Bool (= ((_ extract {msb} {msb}) {vnm}) #b1))\n")
+                        tb.push(f"(define-fun {cur_zf} () Bool (= {vnm} (_ bv0 {w_bits})))\n")
+                        if flag_mode == 1 {
+                            tb.push(f"(define-fun {cur_cf} () Bool (bvult {vnm} {fl_lhs}))\n")
+                            tb.push(
+                                f"(define-fun {cur_of} () Bool (and (= ((_ extract {msb} {msb}) {fl_lhs}) ((_ extract {msb} {msb}) {fl_rhs})) (distinct ((_ extract {msb} {msb}) {fl_lhs}) ((_ extract {msb} {msb}) {vnm}))))\n"
+                            )
+                        } else if flag_mode == 2 {
+                            tb.push(f"(define-fun {cur_cf} () Bool (bvult {fl_lhs} {fl_rhs}))\n")
+                            tb.push(
+                                f"(define-fun {cur_of} () Bool (and (distinct ((_ extract {msb} {msb}) {fl_lhs}) ((_ extract {msb} {msb}) {fl_rhs})) (distinct ((_ extract {msb} {msb}) {fl_lhs}) ((_ extract {msb} {msb}) {vnm}))))\n"
+                            )
+                        } else if flag_mode == 3 {
+                            tb.push(f"(define-fun {cur_cf} () Bool false)\n")
+                            tb.push(f"(define-fun {cur_of} () Bool false)\n")
+                        } else {
+                            let smin = if inst.is_64 { "#x8000000000000000" } else { "#x80000000" }
+                            tb.push(f"(define-fun {cur_cf} () Bool (distinct {fl_lhs} (_ bv0 {w_bits})))\n")
+                            tb.push(f"(define-fun {cur_of} () Bool (= {fl_lhs} {smin}))\n")
+                        }
+                        cur_fdef = true
+                    }
+
+                    if inst.op.writes_dst() {
+                        let dnm = f"{pfx}r{inst.dst}_{sid}"
+                        let dst_e = if full64_direct || inst.is_64 {
+                            vnm
+                        } else {
+                            f"((_ zero_extend 32) {vnm})"
+                        }
+                        tb.push(f"(define-fun {dnm} () (_ BitVec 64) {dst_e})\n")
+                        cur_def[inst.dst] = true
+                        cur_sym[inst.dst] = dnm
+                    }
+                    var ne = in_edges[si + 1]
+                    ne.push(X64EdgeState {
+                            cond = reach, reg_def = cur_def, reg_sym = cur_sym,
+                            flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                    })
+                    in_edges[si + 1] = ne
+                }
+            }
+            si += 1
+        }
+
+        if len(ret_vals) == 0 {
+            return Err("x64-symexec: no reachable RET instruction")
+        }
+        var res_e = ret_vals[len(ret_vals) - 1]
+        var ri = len(ret_vals) - 2
+        while ri >= 0 {
+            res_e = f"(ite {ret_conds[ri]} {ret_vals[ri]} {res_e})"
+            ri -= 1
+        }
+        tb.push(f"(define-fun {pfx}ret () (_ BitVec 64) {res_e})\n")
+        tb.push(f"(define-fun {pfx}trap () Bool {a64_or_list(trap_conds)})\n")
+        Ok(true)
+    }
+}

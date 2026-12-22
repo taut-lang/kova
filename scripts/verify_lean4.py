@@ -190,6 +190,11 @@ STANDALONE_LEAN_MODULES = [
             "b3_schoolbook_umulh64_sound",
             "k2_thinlto_global_ref_export_sound",
             "k2_thinlto_global_remap_zero_dup_sound",
+            "a64_leaf_max_u8_refines_and_swap_refuted",
+            "a64_leaf_clamp_i64_refines",
+            "x64_leaf_max_u8_refines_and_swap_refuted",
+            "x64_leaf_clamp_i64_refines",
+            "mc_receipt_endpoint_monotonicity_and_fail_closed",
         ],
     ),
     (
