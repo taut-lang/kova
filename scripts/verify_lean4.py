@@ -228,6 +228,9 @@ STANDALONE_LEAN_MODULES = [
             "x64_sdiv32_sext_hi_reduces",
             "x64_udiv64_nonzero_hi_counterexample",
             "x64_sdiv64_non_sext_hi_counterexample",
+            "mc_cert_v2_replay_sound_and_fail_closed",
+            "bv_sub_flags_ult_and_slt_exact",
+            "bv_add_flags_carry_and_ovf_exact",
         ],
     ),
 ]
