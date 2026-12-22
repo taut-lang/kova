@@ -4319,6 +4319,57 @@ def build_ir1a_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, True))
 
+    # 2b. Win64/SysV entry ABI invariant: forall rsp_in with (rsp_in & 15) == 8 (CALL pushes 8B retaddr),
+    #     push rbp (-8) -> sub rsp, callee_bytes -> sub rsp, body_bytes -> and rsp, -realign
+    #     guarantees effective_slot_addr % slot_align == 0 for slot_align in {16, 32, 64} on ALL parities!
+    obs.append(("win64_realign_entry_rsp_parity_invariance_bv64", f"""
+(set-logic QF_BV)
+(declare-const rsp_in (_ BitVec 64))
+(declare-const callee_bytes (_ BitVec 64))
+(declare-const body16 (_ BitVec 64))
+(declare-const body32 (_ BitVec 64))
+(declare-const body64 (_ BitVec 64))
+(declare-const loc16 (_ BitVec 64))
+(declare-const loc32 (_ BitVec 64))
+(declare-const loc64 (_ BitVec 64))
+(declare-const off16 (_ BitVec 64))
+(declare-const off32 (_ BitVec 64))
+(declare-const off64 (_ BitVec 64))
+(assert (= (bvand rsp_in {bv(15)}) {bv(8)}))
+(assert (= (bvand callee_bytes {bv(15)}) {bv(0)}))
+(assert (= (bvand body16 {bv(15)}) {bv(0)}))
+(assert (= (bvand body32 {bv(31)}) {bv(0)}))
+(assert (= (bvand body64 {bv(63)}) {bv(0)}))
+(assert (= (bvand loc16 {bv(15)}) {bv(0)}))
+(assert (= (bvand loc32 {bv(31)}) {bv(0)}))
+(assert (= (bvand loc64 {bv(63)}) {bv(0)}))
+(assert (= (bvand off16 {bv(15)}) {bv(0)}))
+(assert (= (bvand off32 {bv(31)}) {bv(0)}))
+(assert (= (bvand off64 {bv(63)}) {bv(0)}))
+(define-fun fixed_base () (_ BitVec 64) (bvsub (bvsub rsp_in {bv(8)}) callee_bytes))
+(define-fun rsp16 () (_ BitVec 64) (bvsub fixed_base body16))
+(define-fun rsp32 () (_ BitVec 64) (bvand (bvsub fixed_base body32) (bvneg {bv(32)})))
+(define-fun rsp64 () (_ BitVec 64) (bvand (bvsub fixed_base body64) (bvneg {bv(64)})))
+(define-fun eff16 () (_ BitVec 64) (bvadd (bvadd rsp16 loc16) off16))
+(define-fun eff32 () (_ BitVec 64) (bvadd (bvadd rsp32 loc32) off32))
+(define-fun eff64 () (_ BitVec 64) (bvadd (bvadd rsp64 loc64) off64))
+(assert (or
+  (distinct (bvand eff16 {bv(15)}) {bv(0)})
+  (distinct (bvand eff32 {bv(31)}) {bv(0)})
+  (distinct (bvand eff64 {bv(63)}) {bv(0)})))
+(check-sat)
+""", False))
+
+    # 2c. Negative control: omitting `and rsp, -32` on Win64 (`realign=0`) fails 32B alignment when rsp_in%32==24 (SAT!)
+    obs.append(("win64_neg_missing_realign32_refuted", f"""
+(set-logic QF_BV)
+(declare-const rsp_in (_ BitVec 64))
+(assert (= (bvand rsp_in {bv(15)}) {bv(8)}))
+(define-fun eff32_buggy () (_ BitVec 64) (bvsub rsp_in {bv(8)}))
+(assert (distinct (bvand eff32_buggy {bv(31)}) {bv(0)}))
+(check-sat)
+""", True))
+
     # 3. `opt_tv_refinement_step_ok` exact Alive2 refinement characterization (unsat)
     obs.append(("ir1a_opt_tv_refinement_step_sound", """
 (set-logic QF_BV)
