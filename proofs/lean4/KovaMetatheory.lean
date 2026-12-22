@@ -4131,4 +4131,41 @@ theorem rev1a_narrow_bv_signed_ovf_and_sdiv_trap_iff
     by decide, by decide, by decide
   ⟩
 
+/-- Non-empty directed path in a finite CFG over `Fin n`. -/
+inductive LeafCfgPath {n : Nat} (E : Fin n → Fin n → Prop) : Fin n → Fin n → Prop
+  | single {u v : Fin n} : E u v → LeafCfgPath E u v
+  | cons {u v w : Fin n} : E u v → LeafCfgPath E v w → LeafCfgPath E u w
+
+private theorem leaf_cfg_path_strict_rank {n : Nat} {E : Fin n → Fin n → Prop}
+    (pos : Fin n → Nat)
+    (hRank : ∀ u v, E u v → pos u < pos v)
+    {u v : Fin n} (p : LeafCfgPath E u v) : pos u < pos v := by
+  induction p with
+  | single h => exact hRank _ _ h
+  | cons h _ ih => exact Nat.lt_trans (hRank _ _ h) ih
+
+/-- Wave REV-1a (`verify/leaf_mc_dag.taut::leaf_mc_topo_order`):
+    Pure kernel proof (standard axioms only) that any finite leaf machine-code CFG admitting
+    a topological ordering `pos` (`∀ u v, E u v → pos u < pos v`, as constructed by Kahn's
+    algorithm when `len(order) = num_reach`) is strictly acyclic (no self-loops and no
+    multi-step cycles of any length `k ≥ 1`), and conversely every non-empty cycle prevents
+    any valid topological ranking (so Kahn's fails closed). -/
+theorem rev1a_leaf_mc_kahn_dag_acyclic_sound {n : Nat} (E : Fin n → Fin n → Prop)
+    (pos : Fin n → Nat)
+    (hRank : ∀ u v, E u v → pos u < pos v) :
+    (∀ u : Fin n, ¬ E u u) ∧
+    (∀ u v : Fin n, E u v → E v u → False) ∧
+    (∀ u : Fin n, ¬ LeafCfgPath E u u) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro u hu
+    have h := hRank u u hu
+    omega
+  · intro u v huv hvu
+    have h1 := hRank u v huv
+    have h2 := hRank v u hvu
+    omega
+  · intro u hcyc
+    have h := leaf_cfg_path_strict_rank pos hRank hcyc
+    omega
+
 end KovaMetatheory
