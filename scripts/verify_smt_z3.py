@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 LIVE_TV_CASES = [
@@ -2276,6 +2277,7 @@ entry(i64 %x):
 
         # Part 8: Live End-to-End Leaf Object-Code Machine-Code Refinement & 3-Way Negative Controls
         # (Mach-O ARM64, ELF64 AArch64, ELF64 x86_64: `kova compile --verify-mc-receipt` + `kova verify-obj`)
+        p8_t0 = time.monotonic()
         leaf_kir = os.path.join(tmp, "leaf_mc_suite.kir")
         leaf_kir_src = """module "leaf_mc_suite"
 
@@ -2324,6 +2326,18 @@ do_div():
     ret %q
 }
 
+fn @checked_sdiv_pos(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %z = const.i64 0
+    %bad = icmp.sle %b, %z
+    br %bad, zero_ret(), do_sdiv()
+zero_ret():
+    ret %z
+do_sdiv():
+    %q = sdiv.i64 %a, %b
+    ret %q
+}
+
 fn @bitwise_select(i64, i64, i64) -> (i64) cc(c) {
 entry(i64 %mask, i64 %a, i64 %b):
     %d = xor.i64 %a, %b
@@ -2351,6 +2365,7 @@ entry(i64 %x, i64 %y):
             "abs_i64",
             "bounded_add",
             "checked_div_nonzero",
+            "checked_sdiv_pos",
             "bitwise_select",
         ]
         for tgt, exp_arch, exp_fmt in [
@@ -2358,6 +2373,7 @@ entry(i64 %x, i64 %y):
             ("aarch64-linux", "aarch64", "elf64"),
             ("x86_64-linux", "x86_64", "elf64"),
         ]:
+            tgt_t0 = time.monotonic()
             obj_p = os.path.join(tmp, f"leaf_{tgt}.o")
             rcpt_cmp = os.path.join(tmp, f"leaf_{tgt}_compile_rcpt.json")
             cproc = subprocess.run(
@@ -2375,6 +2391,7 @@ entry(i64 %x, i64 %y):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=60,
             )
             if cproc.returncode != 0:
                 print(f"FAIL Part 8 compile --verify-mc-receipt ({tgt}):\n{cproc.stderr or cproc.stdout}", file=sys.stderr)
@@ -2391,38 +2408,65 @@ entry(i64 %x, i64 %y):
             cs = rcpt_data["code_size"]
             assert rcpt_data["code_sha256"] == hashlib.sha256(obj_bytes[co : co + cs]).hexdigest()
             total += 1
-            print(f"  [Leaf-MC  ] {tgt + ':compile--verify-mc-receipt':<40} -> PASS (machine_code, {cs}B)")
+            print(f"  [Leaf-MC  ] {tgt + ':compile--verify-mc-receipt':<40} -> PASS (machine_code, {cs}B)", flush=True)
 
             for fn_name in leaf_fns:
                 fn_rcpt = os.path.join(tmp, f"leaf_{tgt}_{fn_name}.json")
+                fn_smt = os.path.join(tmp, f"leaf_{tgt}_{fn_name}.smt2")
                 vproc = subprocess.run(
-                    [kova, "verify-obj", obj_p, "--fn", fn_name, "--kir", leaf_kir, "--receipt", fn_rcpt, "--json"],
+                    [
+                        kova,
+                        "verify-obj",
+                        obj_p,
+                        "--fn",
+                        fn_name,
+                        "--kir",
+                        leaf_kir,
+                        "--receipt",
+                        fn_rcpt,
+                        "--emit-smt",
+                        fn_smt,
+                        "--json",
+                    ],
                     capture_output=True,
                     text=True,
+                    timeout=60,
                 )
                 if vproc.returncode != 0:
                     print(f"FAIL Part 8 verify-obj {tgt}:{fn_name}:\n{vproc.stderr or vproc.stdout}", file=sys.stderr)
                     return 2
                 vj = json.loads(vproc.stdout)
                 assert vj["verdict"] == "RefinedMachineCode" and vj["endpoint"] == "machine_code"
+                if exp_arch == "x86_64" and fn_name in ("checked_div_nonzero", "checked_sdiv_pos"):
+                    smt_txt = open(fn_smt, "r", encoding="utf-8").read()
+                    assert "(define-fun mc_divq_" in smt_txt
+                    assert "mc_divn_" not in smt_txt and "() (_ BitVec 128) (ite" not in smt_txt, (
+                        f"FAIL Part 8 {tgt}:{fn_name}: unexpected 128-bit bvudiv/bvsdiv in SMT-LIB2!"
+                    )
+                    assert "(set-option :timeout 30000)" in smt_txt
                 chk = subprocess.run(
                     [kova, "verify-obj", "--check-receipt", fn_rcpt, obj_p, "--kir", leaf_kir],
                     capture_output=True,
                     text=True,
+                    timeout=60,
                 )
                 if chk.returncode != 0:
                     print(f"FAIL Part 8 --check-receipt {tgt}:{fn_name}:\n{chk.stderr or chk.stdout}", file=sys.stderr)
                     return 2
                 total += 1
-            print(f"  [Leaf-MC  ] {tgt + ':6_leaf_fns_verify+check-receipt':<40} -> PROVED 2^64 (6/6)")
+            print(
+                f"  [Leaf-MC  ] {tgt + ':7_leaf_fns_verify+check-receipt':<40} -> PROVED 2^64 (7/7, {time.monotonic() - tgt_t0:.2f}s)",
+                flush=True,
+            )
 
             # Neg-1: Bad implementation body (`max_u8` returns `x` unconditionally) -> Refuted
             bad_obj = os.path.join(tmp, f"leaf_bad_{tgt}.o")
-            subprocess.run([kova, "compile", leaf_bad_kir, tgt, bad_obj, "-O3"], check=True, capture_output=True)
+            subprocess.run([kova, "compile", leaf_bad_kir, tgt, bad_obj, "-O3"], check=True, capture_output=True, timeout=60)
             n1 = subprocess.run(
                 [kova, "verify-obj", bad_obj, "--fn", "max_u8", "--kir", leaf_kir, "--json"],
                 capture_output=True,
                 text=True,
+                timeout=60,
             )
             if n1.returncode == 0:
                 print(f"FAIL Part 8 Neg-1 ({tgt}): bad body unexpectedly passed!", file=sys.stderr)
@@ -2454,6 +2498,7 @@ entry(i64 %x, i64 %y):
                 [kova, "verify-obj", tamp_obj, "--fn", "max_u8", "--kir", leaf_kir, "--receipt", tamp_rcpt_p, "--json"],
                 capture_output=True,
                 text=True,
+                timeout=60,
             )
             if n2.returncode == 0:
                 print(f"FAIL Part 8 Neg-2 ({tgt}): tampered machine code unexpectedly passed!", file=sys.stderr)
@@ -2464,6 +2509,7 @@ entry(i64 %x, i64 %y):
                 [kova, "verify-obj", "--check-receipt", rcpt_cmp, tamp_obj, "--kir", leaf_kir],
                 capture_output=True,
                 text=True,
+                timeout=60,
             )
             if chk_tamp.returncode == 0:
                 print(f"FAIL Part 8 Neg-2 ({tgt}): clean receipt accepted tampered object!", file=sys.stderr)
@@ -2477,6 +2523,7 @@ entry(i64 %x, i64 %y):
                 [kova, "verify-obj", "--check-receipt", forged_p, tamp_obj],
                 capture_output=True,
                 text=True,
+                timeout=60,
             )
             if chk_forged.returncode == 0:
                 print(f"FAIL Part 8 Neg-2 ({tgt}): forged receipt unexpectedly passed seal check!", file=sys.stderr)
@@ -2496,6 +2543,7 @@ entry(i64 %x, i64 %y):
                 [kova, "verify-obj", unsup_obj, "--fn", "max_u8", "--kir", leaf_kir, "--json"],
                 capture_output=True,
                 text=True,
+                timeout=60,
             )
             if n3.returncode == 0:
                 print(f"FAIL Part 8 Neg-3 ({tgt}): unsupported opcode injection unexpectedly passed!", file=sys.stderr)
@@ -2503,7 +2551,11 @@ entry(i64 %x, i64 %y):
             n3j = json.loads(n3.stdout)
             assert n3j["verdict"] == "Unsupported" and n3j["endpoint"] == "unverified"
             total += 1
-            print(f"  [Leaf-MC  ] {tgt + ':3way_neg_controls+tamper_seal':<40} -> NEG-CTRL REFUTED/FAIL-CLOSED (3/3)")
+            print(
+                f"  [Leaf-MC  ] {tgt + ':3way_neg_controls+tamper_seal':<40} -> NEG-CTRL REFUTED/FAIL-CLOSED (3/3, {time.monotonic() - tgt_t0:.2f}s total)",
+                flush=True,
+            )
+        print(f"  [Leaf-MC  ] {'part8_total_elapsed':<40} -> {time.monotonic() - p8_t0:.2f}s (0 128-bit div queries)", flush=True)
 
     print(f"Z3 64-BIT SMT + LIVE ALIVE2 TV + G1 PEEPHOLE + LEAF-MC REPLAY PASS: {total}/{total} obligations verified!")
     return 0

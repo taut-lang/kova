@@ -215,6 +215,21 @@ STANDALONE_LEAN_MODULES = [
             "k6_loop_mov_optimality_bracket",
         ],
     ),
+    (
+        "proofs/lean4/LeafMcRefinement.lean",
+        "LeafMcRefinement",
+        [
+            "x64SignFill_append_eq_signExtend",
+            "x64_udiv_zero_hi_reduces",
+            "x64_udiv64_zero_hi_reduces",
+            "x64_udiv32_zero_hi_reduces",
+            "x64_sdiv_sext_hi_reduces",
+            "x64_sdiv64_sext_hi_reduces",
+            "x64_sdiv32_sext_hi_reduces",
+            "x64_udiv64_nonzero_hi_counterexample",
+            "x64_sdiv64_non_sext_hi_counterexample",
+        ],
+    ),
 ]
 
 STANDARD_AXIOMS_ONLY = {
