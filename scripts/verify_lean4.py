@@ -195,6 +195,8 @@ STANDALONE_LEAN_MODULES = [
             "x64_leaf_max_u8_refines_and_swap_refuted",
             "x64_leaf_clamp_i64_refines",
             "mc_receipt_endpoint_monotonicity_and_fail_closed",
+            "rv_select_diamond_clobber_sound",
+            "win64_realign_seh_frame_sound",
         ],
     ),
     (

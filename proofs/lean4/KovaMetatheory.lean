@@ -3657,4 +3657,147 @@ theorem mc_receipt_endpoint_monotonicity_and_fail_closed
     cases z3Unsat <;> cases z3Sat <;> cases kirVerified <;> cases objShaBound <;>
     simp [mcClassifyVerdict, mcEndpointFor, mcEndpointMonotoneOk]
 
+-- =========================================================================
+-- RV64/RV32 M_SELECT Diamond Semantics & Track-C Per-Arm RAW Soundness
+-- =========================================================================
+
+/-- Architectural register-file model of RV32/RV64 `M_SELECT(rd, rn, rm, rc)`:
+    `+0: bne rc, x0, +12; +4: addi rd, rm, 0; +8: jal x0, +8; +12: addi rd, rn, 0`.
+    Write to `x0` is architecturally ignored (`r = 0`). -/
+def rvWriteReg (regs : Fin 32 → BitVec 64) (rd : Fin 32) (v : BitVec 64) : Fin 32 → BitVec 64 :=
+  fun r => if rd.val ≠ 0 ∧ r = rd then v else regs r
+
+def rvExecSelectDiamond (regs : Fin 32 → BitVec 64) (rd rn rm rc : Fin 32) : Fin 32 → BitVec 64 :=
+  if regs rc ≠ 0#64 then
+    rvWriteReg regs rd (regs rn)
+  else
+    rvWriteReg regs rd (regs rm)
+
+/-- Exact 32-bit GPR bitmask check matching `backend/codegen/emit_clobber_rv64.taut::rv_select_diamond_arm_raw_ok`:
+    an instruction writing `wm` after reading `rm_read` against `unread_arm` (and `saved`)
+    has zero RAW clobber iff `(wm &&& (unread_arm &&& ~~~rm_read) &&& ~~~saved) = 0#32`. -/
+def rvArmRawSafe (wm rm_read unread_arm saved : BitVec 32) : Bool :=
+  (wm &&& (unread_arm &&& (~~~rm_read)) &&& (~~~saved)) == 0#32
+
+/-- RV32/RV64 `M_SELECT` Diamond Soundness Theorem:
+    (1) Executing the 4-instruction diamond produces `if regs rc ≠ 0 then regs rn else regs rm`
+        in `rd` (when `rd ≠ x0`) and preserves every `r ≠ rd` for ALL register overlaps
+        (including `rd = rn` such as `x26`/`s10`, `rd = rm`, `rd = rc`, `rn = rm`)!
+    (2) Per-arm RAW checking (`FalseArm` checks `unread = bit(rm)`, `TrueArm` checks `unread = bit(rn)`):
+        - Accepts `addi rd, rm, 0` on `FalseArm` even when `rd = rn` (reads `rm`, writes `rd`),
+        - Accepts `addi rd, rn, 0` on `TrueArm` even when `rd = rm` (reads `rn`, writes `rd`),
+        - Strictly REJECTS overwriting an unread arm input (`w = 1, read = 0, unread = 1, saved = 0`)! -/
+theorem rv_select_diamond_clobber_sound
+    (regs : Fin 32 → BitVec 64) (rd rn rm rc : Fin 32)
+    (w_b r_b u_b s_b : Bool) :
+    (rd.val ≠ 0 →
+      rvExecSelectDiamond regs rd rn rm rc rd =
+        if regs rc ≠ 0#64 then regs rn else regs rm) ∧
+    (∀ r : Fin 32, r ≠ rd →
+      rvExecSelectDiamond regs rd rn rm rc r = regs r) ∧
+    (let rdBit : BitVec 32 := if rd.val ≠ 0 then (1#32 <<< rd.val) else 0#32
+     let rmBit : BitVec 32 := if rm.val ≠ 0 then (1#32 <<< rm.val) else 0#32
+     let rnBit : BitVec 32 := if rn.val ≠ 0 then (1#32 <<< rn.val) else 0#32
+     rvArmRawSafe rdBit rmBit rmBit 0#32 = true ∧
+     rvArmRawSafe rdBit rnBit rnBit 0#32 = true) ∧
+    ((let wb : BitVec 32 := if w_b then 1#32 else 0#32
+      let rb : BitVec 32 := if r_b then 1#32 else 0#32
+      let ub : BitVec 32 := if u_b then 1#32 else 0#32
+      let sb : BitVec 32 := if s_b then 1#32 else 0#32
+      rvArmRawSafe wb rb ub sb = true) ↔
+      ¬(w_b = true ∧ r_b = false ∧ u_b = true ∧ s_b = false)) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro hrd
+    unfold rvExecSelectDiamond rvWriteReg
+    by_cases hc : regs rc ≠ 0#64 <;> simp [hc, hrd]
+  · intro r hne
+    unfold rvExecSelectDiamond rvWriteReg
+    by_cases hc : regs rc ≠ 0#64 <;> simp [hc, hne]
+  · refine ⟨?_, ?_⟩
+    · simp [rvArmRawSafe]
+    · simp [rvArmRawSafe]
+  · cases w_b <;> cases r_b <;> cases u_b <;> cases s_b <;> decide
+
+-- =========================================================================
+-- Windows x64 SEH Realigned Frame Layout, FrameOffset & Stack Probe Bounds
+-- =========================================================================
+
+/-- Exact model of `backend/emit/x64/emit_x64_helpers.taut::x64_win64_realign_frame_off`
+    and `x64_win64_realign_fp_bias` + `max_dyn_drop` guard-page probe bound. -/
+def win64RealignFrameOff (calleeBytes : Nat) : Nat :=
+  if calleeBytes ≤ 240 then calleeBytes / 16 else 0
+
+def win64RealignFpBias (calleeBytes : Nat) : Nat :=
+  if calleeBytes > 240 then calleeBytes else 0
+
+/-- Windows x64 SEH Realigned Frame Soundness Theorem:
+    For ANY 16B-aligned callee-save area `calleeBytes`, ANY power-of-2 realignment `2^k`
+    (`5 ≤ k ≤ 12`, i.e., `32..4096`), ANY `bodyBytes` divisible by `2^k`, and ANY 16B-aligned
+    `fixedBase` (covering BOTH `RSP % 32 == 0` AND `RSP % 32 == 16` after `push rbp; sub rsp, calleeBytes`!):
+    (1) `frameOff ≤ 15` fits Microsoft x64 `UNWIND_INFO` 4-bit `FrameOffset` with zero truncation;
+    (2) With `rbp := fixedBase + 16 * frameOff`, `RtlVirtualUnwind`'s `rbp - 16 * frameOff = fixedBase`
+        recovers the exact callee-save base AND `rbp + fpBias = fixedBase + calleeBytes` (`savedRbpAddr`)
+        recovers caller stack args for BOTH `calleeBytes ≤ 240` AND `calleeBytes > 240`;
+    (3) After `sub rsp, bodyBytes; and rsp, -(2^k)`, the aligned stack pointer `sp'` satisfies:
+        - `sp' % 2^k = 0` (100% deterministic regardless of caller `RSP % 32` / `RSP % 64` parity!),
+        - `sp' + bodyBytes ≤ fixedBase` (body is strictly disjoint from callee saves `[fixedBase, savedRbpAddr)`),
+        - `fixedBase - sp' ≤ bodyBytes + (2^k - 16)` (Win64 4KB guard-page stack probe upper bound!). -/
+theorem win64_realign_seh_frame_sound
+    (fixedBase bodyBytes calleeBytes k : Nat)
+    (hk5 : 5 ≤ k) (hk12 : k ≤ 12)
+    (hCal16 : calleeBytes % 16 = 0)
+    (hFixed16 : fixedBase % 16 = 0)
+    (hBodyAlign : bodyBytes % 2 ^ k = 0)
+    (hNoUnderflow : bodyBytes + 2 ^ k ≤ fixedBase) :
+    let frameOff := win64RealignFrameOff calleeBytes
+    let fpBias := win64RealignFpBias calleeBytes
+    let rbp := fixedBase + 16 * frameOff
+    let preMask := fixedBase - bodyBytes
+    let sp' := (preMask / 2 ^ k) * 2 ^ k
+    frameOff ≤ 15 ∧
+    rbp - 16 * frameOff = fixedBase ∧
+    rbp + fpBias = fixedBase + calleeBytes ∧
+    sp' % 2 ^ k = 0 ∧
+    sp' + bodyBytes ≤ fixedBase ∧
+    fixedBase - sp' ≤ bodyBytes + (2 ^ k - 16) := by
+  intro frameOff fpBias rbp preMask sp'
+  have h16dvd : 16 ∣ 2 ^ k := by
+    have hk4 : 4 ≤ k := by omega
+    have hpow : 2 ^ 4 ∣ 2 ^ k := Nat.pow_dvd_pow 2 hk4
+    simpa using hpow
+  have hPowGe32 : 32 ≤ 2 ^ k := by
+    have hpow : 2 ^ 5 ≤ 2 ^ k := Nat.pow_le_pow_right (by decide) hk5
+    simpa using hpow
+  have hPowPos : 0 < 2 ^ k := by omega
+  have hBodyDvd16 : 16 ∣ bodyBytes := Nat.dvd_trans h16dvd (Nat.dvd_of_mod_eq_zero hBodyAlign)
+  have hBody16 : bodyBytes % 16 = 0 := Nat.mod_eq_zero_of_dvd hBodyDvd16
+  have hPre16 : preMask % 16 = 0 := by
+    dsimp only [preMask]
+    omega
+  have hRemLt : preMask % 2 ^ k < 2 ^ k := Nat.mod_lt preMask hPowPos
+  have hRemDvd16 : 16 ∣ (preMask % 2 ^ k) := by
+    have h1 : 16 ∣ preMask := Nat.dvd_of_mod_eq_zero hPre16
+    have h2 : 16 ∣ (preMask / 2 ^ k) * 2 ^ k := Nat.dvd_mul_left_of_dvd h16dvd _
+    have h3 : (preMask / 2 ^ k) * 2 ^ k + preMask % 2 ^ k = preMask := by
+      rw [Nat.mul_comm]; exact Nat.div_add_mod preMask (2 ^ k)
+    exact (Nat.dvd_add_right h2).mp (h3.symm ▸ h1)
+  have hRemBound : preMask % 2 ^ k ≤ 2 ^ k - 16 := by
+    obtain ⟨a, ha⟩ := hRemDvd16
+    obtain ⟨b, hb⟩ := h16dvd
+    omega
+  have hSpEq : sp' + preMask % 2 ^ k = preMask := by
+    dsimp only [sp']
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod preMask (2 ^ k)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · dsimp only [frameOff, win64RealignFrameOff]
+    split <;> omega
+  · dsimp only [rbp]; omega
+  · dsimp only [rbp, frameOff, fpBias, win64RealignFrameOff, win64RealignFpBias]
+    split <;> split <;> omega
+  · dsimp only [sp']
+    exact Nat.mul_mod_left (preMask / 2 ^ k) (2 ^ k)
+  · omega
+  · omega
+
 end KovaMetatheory
