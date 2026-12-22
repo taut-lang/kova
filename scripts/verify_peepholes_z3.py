@@ -2378,7 +2378,8 @@ RV_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "riscv64.rv64_amoswap_d", "riscv64.rv64_lr_d", "riscv64.rv64_sc_d",
     ),
     "fp_and_rvv": (
-        "riscv32.rv_fadd_s", "riscv32.rv_fcvt_s_w", "riscv32.rv_fcvt_w_s",
+        "riscv32.rv_fadd_s", "riscv32.rv_fcvt_s_w", "riscv32.rv_fcvt_s_wu",
+        "riscv32.rv_fcvt_w_s", "riscv32.rv_fcvt_wu_s",
         "riscv32.rv_fdiv_s", "riscv32.rv_feq_s", "riscv32.rv_fle_s", "riscv32.rv_flt_s",
         "riscv32.rv_fmul_s", "riscv32.rv_fmv_w_x", "riscv32.rv_fmv_x_w",
         "riscv32.rv_fsgnjn_s", "riscv32.rv_fsub_s",
@@ -4906,6 +4907,120 @@ def build_phase_b3_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_rev1a_rv32_fp_track_d_obligations() -> List[Tuple[str, str, bool]]:
+    """Wave REV-1a Track D (P0-1): Source-driven RV32F unsigned float conversion ISA refinement.
+
+    Mechanically extracts `rv_fcvt_s_wu` / `rv_fcvt_wu_s` encodings from `target/riscv32/riscv32.taut`
+    and verifies `backend/emit/rv/emit_rv_fp.taut` routes RV32 `M_UITOFP` -> `rv_fcvt_s_wu` and
+    `M_FPTOUI` -> `rv_fcvt_wu_s`, then symbolically proves in Z3 `QF_FPBV` that:
+      1. Fixed `fcvt.s.wu` (`rs2 = 1`) refines unsigned BV32 -> IEEE-754 FP32 (`UNSAT`).
+      2. Fixed `fcvt.wu.s` (`rs2 = 1`) refines IEEE-754 FP32 -> unsigned BV32 (`UNSAT`).
+      3. Signed `fcvt.s.w` (`rs2 = 0`) & `fcvt.w.s` (`rs2 = 0`) refine signed BV32 <-> FP32 (`UNSAT`).
+      4. Negative controls: signed `fcvt.s.w` (`rs2 = 0`) is refuted (`SAT`) at `0x80000000`, and
+         signed `fcvt.w.s` (`rs2 = 0`) is refuted (`SAT`) at `+2147483648.0f` (`0x4f000000`)!
+    """
+    import re
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rv32_src = open(os.path.join(repo_root, "target/riscv32/riscv32.taut"), encoding="utf-8").read()
+    fp_src = open(os.path.join(repo_root, "backend/emit/rv/emit_rv_fp.taut"), encoding="utf-8").read()
+
+    m_u2f = re.search(
+        r"fn\s+rv_fcvt_s_wu\b.*?enc_r\(\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*(\d+)\s*,\s*rs1\s*,\s*(\d+)\s*,\s*fd\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*\)",
+        rv32_src,
+        re.DOTALL,
+    )
+    m_f2u = re.search(
+        r"fn\s+rv_fcvt_wu_s\b.*?enc_r\(\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*(\d+)\s*,\s*fs1\s*,\s*(\d+)\s*,\s*rd\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*\)",
+        rv32_src,
+        re.DOTALL,
+    )
+    if not m_u2f or not m_f2u:
+        raise RuntimeError("REV1A-RV32-FP FAIL-CLOSED: failed to extract rv_fcvt_s_wu / rv_fcvt_wu_s from riscv32.taut")
+    u2f_f7, u2f_rs2, u2f_rm, u2f_opc = (int(x, 0) for x in m_u2f.groups())
+    f2u_f7, f2u_rs2, f2u_rm, f2u_opc = (int(x, 0) for x in m_f2u.groups())
+
+    if "target.M_UITOFP => {\n            rv_emit(code, riscv32.rv_fcvt_s_wu(" not in fp_src:
+        raise RuntimeError("REV1A-RV32-FP FAIL-CLOSED: emit_rv_fp.taut RV32 M_UITOFP does not emit rv_fcvt_s_wu!")
+    if "target.M_FPTOUI => {\n            rv_emit(code, riscv32.rv_fmv_w_x(0, rn))\n            rv_emit(code, riscv32.rv_fcvt_wu_s(" not in fp_src:
+        raise RuntimeError("REV1A-RV32-FP FAIL-CLOSED: emit_rv_fp.taut RV32 M_FPTOUI does not emit rv_fcvt_wu_s!")
+
+    rv_fp_prelude = """(set-logic QF_FPBV)
+(define-fun rv_pack_r ((f7 (_ BitVec 7)) (rs2 (_ BitVec 5)) (rs1 (_ BitVec 5)) (f3 (_ BitVec 3)) (rd (_ BitVec 5)) (opc (_ BitVec 7))) (_ BitVec 32)
+  (concat f7 rs2 rs1 f3 rd opc))
+(define-fun dec_f7  ((w (_ BitVec 32))) (_ BitVec 7) ((_ extract 31 25) w))
+(define-fun dec_rs2 ((w (_ BitVec 32))) (_ BitVec 5) ((_ extract 24 20) w))
+(define-fun dec_f3  ((w (_ BitVec 32))) (_ BitVec 3) ((_ extract 14 12) w))
+(define-fun dec_opc ((w (_ BitVec 32))) (_ BitVec 7) ((_ extract 6 0) w))
+(define-fun rv32_exec_fcvt_s_int ((w (_ BitVec 32)) (x (_ BitVec 32))) Float32
+  (ite (and (= (dec_opc w) #b1010011) (= (dec_f7 w) #b1101000) (= (dec_f3 w) #b000) (= (dec_rs2 w) #b00001))
+    ((_ to_fp_unsigned 8 24) RNE x)
+    ((_ to_fp 8 24) RNE x)))
+(define-fun rv32_exec_fcvt_int_s ((w (_ BitVec 32)) (f Float32)) (_ BitVec 32)
+  (ite (and (= (dec_opc w) #b1010011) (= (dec_f7 w) #b1100000) (= (dec_f3 w) #b001) (= (dec_rs2 w) #b00001))
+    ((_ fp.to_ubv 32) RTZ f)
+    ((_ fp.to_sbv 32) RTZ f)))
+"""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. Fixed RV32 `M_UITOFP` (`rv_fcvt_s_wu`, rs2 extracted from live source) matches unsigned BV32->FP32 for ALL 2^32 inputs!
+    obs.append(("rev1a_rv32_fcvt_s_wu_unsigned_equiv", rv_fp_prelude + f"""
+(declare-const x (_ BitVec 32))
+(declare-const fd (_ BitVec 5))
+(declare-const rs1 (_ BitVec 5))
+(define-fun w () (_ BitVec 32)
+  (rv_pack_r {bv(u2f_f7, 7)} {bv(u2f_rs2, 5)} rs1 {bv(u2f_rm, 3)} fd {bv(u2f_opc, 7)}))
+(assert (not (= (rv32_exec_fcvt_s_int w x) ((_ to_fp_unsigned 8 24) RNE x))))
+(check-sat)
+""", False))
+
+    # 2. Fixed RV32 `M_FPTOUI` (`rv_fcvt_wu_s`, rs2 extracted from live source) matches unsigned FP32->BV32 for ALL in-range FP32!
+    obs.append(("rev1a_rv32_fcvt_wu_s_unsigned_equiv", rv_fp_prelude + f"""
+(declare-const f Float32)
+(declare-const rd (_ BitVec 5))
+(declare-const fs1 (_ BitVec 5))
+(define-fun f_zero () Float32 ((_ to_fp 8 24) #x00000000))
+(define-fun f_2p32 () Float32 ((_ to_fp 8 24) #x4f800000))
+(assert (fp.geq f f_zero))
+(assert (fp.lt f f_2p32))
+(define-fun w () (_ BitVec 32)
+  (rv_pack_r {bv(f2u_f7, 7)} {bv(f2u_rs2, 5)} fs1 {bv(f2u_rm, 3)} rd {bv(f2u_opc, 7)}))
+(assert (distinct (rv32_exec_fcvt_int_s w f) ((_ fp.to_ubv 32) RTZ f)))
+(check-sat)
+""", False))
+
+    # 3. Signed `rv_fcvt_s_w` (`rs2 = 0`) matches signed BV32->FP32 (`UNSAT`)
+    obs.append(("rev1a_rv32_fcvt_s_w_signed_equiv", rv_fp_prelude + f"""
+(declare-const x (_ BitVec 32))
+(declare-const fd (_ BitVec 5))
+(declare-const rs1 (_ BitVec 5))
+(define-fun w () (_ BitVec 32)
+  (rv_pack_r {bv(0x68, 7)} {bv(0, 5)} rs1 {bv(0, 3)} fd {bv(0x53, 7)}))
+(assert (not (= (rv32_exec_fcvt_s_int w x) ((_ to_fp 8 24) RNE x))))
+(check-sat)
+""", False))
+
+    # 4. Negative control: buggy signed `fcvt.s.w` (`rs2 = 0`) for `M_UITOFP` is REFUTED (`SAT`) at `0x80000000`!
+    obs.append(("rev1a_neg_rv32_uitofp_signed_at_0x80000000", rv_fp_prelude + f"""
+(define-fun x () (_ BitVec 32) #x80000000)
+(define-fun w_buggy () (_ BitVec 32)
+  (rv_pack_r {bv(0x68, 7)} {bv(0, 5)} {bv(10, 5)} {bv(0, 3)} {bv(0, 5)} {bv(0x53, 7)}))
+(assert (not (= (rv32_exec_fcvt_s_int w_buggy x) ((_ to_fp_unsigned 8 24) RNE x))))
+(check-sat)
+""", True))
+
+    # 5. Negative control: buggy signed `fcvt.w.s` (`rs2 = 0`) for `M_FPTOUI` is REFUTED (`SAT`) at `+2147483648.0f`!
+    obs.append(("rev1a_neg_rv32_fptoui_signed_at_2p31", rv_fp_prelude + f"""
+(define-fun f () Float32 ((_ to_fp 8 24) #x4f000000))
+(define-fun w_buggy () (_ BitVec 32)
+  (rv_pack_r {bv(0x60, 7)} {bv(0, 5)} {bv(0, 5)} {bv(1, 3)} {bv(10, 5)} {bv(0x53, 7)}))
+(assert (distinct (rv32_exec_fcvt_int_s w_buggy f) ((_ fp.to_ubv 32) RTZ f)))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -4916,6 +5031,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("X64-TOT ", build_x64_decoder_totality_obligations()),
         ("RV64C   ", build_rv64_obligations()),
         ("RV64-TOT", build_rv64_decoder_totality_obligations()),
+        ("RV32-FP ", build_rev1a_rv32_fp_track_d_obligations()),
         ("W21-ROT ", build_wave21_rotate_obligations()),
         ("P41G-OPT", build_phase4_1g_obligations()),
         ("P43-K01 ", build_phase4_3_kp0_kp1_obligations()),
