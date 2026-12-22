@@ -3195,4 +3195,466 @@ theorem k2_thinlto_global_remap_zero_dup_sound
   · simp [thinltoRemapGlobal, thinltoFindIdx]
   · simp [thinltoRemapGlobal, thinltoFindIdx]
 
+-- =========================================================================
+-- 37. End-to-End Heap-Free Leaf Object-Code Refinement & Receipt Soundness
+--     (AArch64 Mach-O/ELF64 & x86_64 ELF64 Real Decoded Words/Bytes -> KIR)
+-- =========================================================================
+
+/-- Exact 64-bit two's-complement subtraction flags shared by ARMv8-A (`SUBS`/`CMP`)
+    and x86_64 (`SUB`/`CMP`), differing only in carry/borrow polarity (`C_arm = !CF_x64`). -/
+def subFlagN (a b : BitVec 64) : Bool := (a - b).msb
+def subFlagZ (a b : BitVec 64) : Bool := (a - b) == 0#64
+def subFlagCArm (a b : BitVec 64) : Bool := !(BitVec.ult a b)
+def subFlagCFX64 (a b : BitVec 64) : Bool := BitVec.ult a b
+def subFlagV (a b : BitVec 64) : Bool := (a.msb != b.msb) && (a.msb != (a - b).msb)
+
+private theorem bv64_msb_iff_toNat (v : BitVec 64) :
+    v.msb = decide (2 ^ 63 ≤ v.toNat) := by
+  rw [BitVec.msb_eq_decide]
+
+private theorem bv64_toNat_sub_cases (a b : BitVec 64) :
+    (a - b).toNat = if b.toNat ≤ a.toNat then a.toNat - b.toNat else a.toNat + 2 ^ 64 - b.toNat := by
+  have ha := a.isLt
+  have hb := b.isLt
+  rw [BitVec.toNat_sub]
+  by_cases h : b.toNat ≤ a.toNat
+  · simp only [h, ↓reduceIte]
+    have h1 : 2 ^ 64 - b.toNat + a.toNat = (a.toNat - b.toNat) + 2 ^ 64 := by omega
+    rw [h1, Nat.add_mod_right]
+    exact Nat.mod_eq_of_lt (by omega)
+  · simp only [h, ↓reduceIte]
+    have h1 : 2 ^ 64 - b.toNat + a.toNat = a.toNat + 2 ^ 64 - b.toNat := by omega
+    rw [h1]
+    exact Nat.mod_eq_of_lt (by omega)
+
+private theorem subFlag_lt_iff_slt (a b : BitVec 64) :
+    (subFlagN a b != subFlagV a b) = BitVec.slt a b := by
+  unfold subFlagN subFlagV
+  rw [bv64_msb_iff_toNat a, bv64_msb_iff_toNat b, bv64_msb_iff_toNat (a - b)]
+  rw [bv64_toNat_sub_cases a b]
+  rw [BitVec.slt_eq_decide, BitVec.toInt_eq_toNat_cond a, BitVec.toInt_eq_toNat_cond b]
+  have ha := a.isLt
+  have hb := b.isLt
+  by_cases ha1 : 2 ^ 63 ≤ a.toNat
+  · have ha2 : ¬ (2 * a.toNat < 2 ^ 64) := by omega
+    by_cases hb1 : 2 ^ 63 ≤ b.toNat
+    · have hb2 : ¬ (2 * b.toNat < 2 ^ 64) := by omega
+      by_cases hab : b.toNat ≤ a.toNat
+      · have hs : ¬ (2 ^ 63 ≤ a.toNat - b.toNat) := by omega
+        simp [ha1, ha2, hb1, hb2, hab, hs]
+      · have hs : 2 ^ 63 ≤ a.toNat + 2 ^ 64 - b.toNat := by omega
+        simp [ha1, ha2, hb1, hb2, hab, hs]
+        omega
+    · have hb2 : 2 * b.toNat < 2 ^ 64 := by omega
+      have hab : b.toNat ≤ a.toNat := by omega
+      by_cases hs : 2 ^ 63 ≤ a.toNat - b.toNat <;> simp [ha1, ha2, hb1, hb2, hab, hs] <;> omega
+  · have ha2 : 2 * a.toNat < 2 ^ 64 := by omega
+    by_cases hb1 : 2 ^ 63 ≤ b.toNat
+    · have hb2 : ¬ (2 * b.toNat < 2 ^ 64) := by omega
+      have hab : ¬ (b.toNat ≤ a.toNat) := by omega
+      by_cases hs : 2 ^ 63 ≤ a.toNat + 2 ^ 64 - b.toNat <;> simp [ha1, ha2, hb1, hb2, hab, hs] <;> omega
+    · have hb2 : 2 * b.toNat < 2 ^ 64 := by omega
+      by_cases hab : b.toNat ≤ a.toNat
+      · have hs : ¬ (2 ^ 63 ≤ a.toNat - b.toNat) := by omega
+        simp [ha1, ha2, hb1, hb2, hab, hs]
+      · have hs : 2 ^ 63 ≤ a.toNat + 2 ^ 64 - b.toNat := by omega
+        simp [ha1, ha2, hb1, hb2, hab, hs]
+        omega
+
+private theorem subFlag_z_iff_eq (a b : BitVec 64) :
+    subFlagZ a b = (a == b) := by
+  unfold subFlagZ
+  cases h : (a == b) with
+  | true =>
+    have hab : a = b := beq_iff_eq.mp h
+    subst hab
+    simp
+  | false =>
+    have hne : a ≠ b := fun heq => by simp [heq] at h
+    apply beq_false_of_ne
+    intro hsub
+    apply hne
+    apply BitVec.eq_of_toNat_eq
+    have ha := a.isLt
+    have hb := b.isLt
+    have h0 : (a - b).toNat = 0 := congrArg BitVec.toNat hsub
+    rw [bv64_toNat_sub_cases] at h0
+    split at h0 <;> omega
+
+private theorem subFlag_gt_iff_sgt (a b : BitVec 64) :
+    (!subFlagZ a b && (subFlagN a b == subFlagV a b)) = BitVec.slt b a := by
+  rw [subFlag_z_iff_eq]
+  have hlt := subFlag_lt_iff_slt a b
+  have hge : (subFlagN a b == subFlagV a b) = !(BitVec.slt a b) := by
+    cases hN : subFlagN a b <;> cases hV : subFlagV a b <;> simp_all
+  rw [hge, BitVec.slt_eq_decide, BitVec.slt_eq_decide]
+  cases heq : (a == b) with
+  | true =>
+    have hab : a = b := beq_iff_eq.mp heq
+    subst hab
+    simp
+  | false =>
+    have hne : a ≠ b := fun h => by simp [h] at heq
+    have hint_ne : a.toInt ≠ b.toInt := fun h => hne (BitVec.eq_of_toInt_eq h)
+    simp only [Bool.not_false, Bool.true_and, Bool.not_eq_eq_eq_not]
+    by_cases h : a.toInt < b.toInt <;> by_cases h2 : b.toInt < a.toInt <;> simp_all <;> omega
+
+private theorem u8_zext64_slt_eq_ult (x y : BitVec 8) :
+    BitVec.slt (BitVec.zeroExtend 64 x) (BitVec.zeroExtend 64 y) =
+      BitVec.ult (BitVec.zeroExtend 64 x) (BitVec.zeroExtend 64 y) := by
+  rw [BitVec.slt_eq_decide, BitVec.ult_eq_decide]
+  rw [BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond]
+  have hx : (BitVec.zeroExtend 64 x).toNat < 256 := by
+    simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
+    have := x.isLt
+    exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) this
+  have hy : (BitVec.zeroExtend 64 y).toNat < 256 := by
+    simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
+    have := y.isLt
+    exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) this
+  have hlt1 : 2 * (BitVec.zeroExtend 64 x).toNat < 2 ^ 64 := by omega
+  have hlt2 : 2 * (BitVec.zeroExtend 64 y).toNat < 2 ^ 64 := by omega
+  simp only [hlt1, hlt2, ↓reduceIte]
+  by_cases h : (BitVec.zeroExtend 64 x).toNat < (BitVec.zeroExtend 64 y).toNat <;> simp_all <;> omega
+
+/-- Minimal AArch64 leaf CPU state: 32-entry register file (`x31 = 0`) + NZCV flags + `halted`. -/
+structure A64LeafState where
+  regs   : Nat → BitVec 64
+  fN     : Bool
+  fZ     : Bool
+  fC     : Bool
+  fV     : Bool
+  halted : Bool
+
+def a64ReadReg (st : A64LeafState) (r : Nat) : BitVec 64 :=
+  if r == 31 then 0#64 else st.regs r
+
+def a64WriteReg (st : A64LeafState) (rd : Nat) (v : BitVec 64) : A64LeafState :=
+  if rd == 31 then st
+  else { st with regs := fun r => if r == rd then v else st.regs r }
+
+def a64EvalCond (st : A64LeafState) (cond : Nat) : Bool :=
+  match cond with
+  | 0 => st.fZ
+  | 1 => !st.fZ
+  | 2 => st.fC
+  | 3 => !st.fC
+  | 10 => st.fN == st.fV
+  | 11 => st.fN != st.fV
+  | 12 => !st.fZ && (st.fN == st.fV)
+  | 13 => st.fZ || (st.fN != st.fV)
+  | _ => false
+
+/-- Exact bit-decoding step function for 32-bit AArch64 `SUBS`/`CMP`, `CSEL`, and `RET` words. -/
+def a64DecodeExecWord (st : A64LeafState) (w : Nat) : Option A64LeafState :=
+  if st.halted then some st
+  else if w == 0xd65f03c0 then
+    some { st with halted := true }
+  else if (w &&& 0xffe0fc00) == 0xeb000000 then
+    let rd := w &&& 31
+    let rn := (w >>> 5) &&& 31
+    let rm := (w >>> 16) &&& 31
+    let a := a64ReadReg st rn
+    let b := a64ReadReg st rm
+    let st1 := a64WriteReg st rd (a - b)
+    some { st1 with fN := subFlagN a b, fZ := subFlagZ a b, fC := subFlagCArm a b, fV := subFlagV a b }
+  else if (w &&& 0xffe00c00) == 0x9a800000 then
+    let rd := w &&& 31
+    let rn := (w >>> 5) &&& 31
+    let rm := (w >>> 16) &&& 31
+    let cond := (w >>> 12) &&& 15
+    let v := if a64EvalCond st cond then a64ReadReg st rn else a64ReadReg st rm
+    some (a64WriteReg st rd v)
+  else
+    none
+
+def a64ExecWords (st : A64LeafState) : List Nat → Option A64LeafState
+  | [] => some st
+  | w :: ws => (a64DecodeExecWord st w).bind (fun st' => a64ExecWords st' ws)
+
+def a64InitState (args : Nat → BitVec 64) : A64LeafState :=
+  { regs := args, fN := false, fZ := false, fC := false, fV := false, halted := false }
+
+def kirMaxU8 (x y : BitVec 8) : BitVec 64 :=
+  let x64 := BitVec.zeroExtend 64 x
+  let y64 := BitVec.zeroExtend 64 y
+  if BitVec.ult x64 y64 then y64 else x64
+
+def kirClampI64 (x lo hi : BitVec 64) : BitVec 64 :=
+  let t := if BitVec.slt x lo then lo else x
+  if BitVec.slt hi t then hi else t
+
+/-- Exact AArch64 leaf machine-code refinement & swapped-CSEL refutation theorem:
+    (1) Executing Kova's real emitted 3-word Mach-O/ELF64 sequence `[0xeb01001f, 0x9a80b020, 0xd65f03c0]`
+        (`cmp x0, x1; csel x0, x1, x0, lt; ret`) computes exact `max_u8(x, y)` for ALL `x, y : BitVec 8`;
+    (2) Executing the unsigned-LO variant `[0xeb01001f, 0x9a803020, 0xd65f03c0]` also computes exact `max_u8(x, y)`;
+    (3) Adversarial negative control: swapping `Rn <-> Rm` (`0x9a80b020 ^^^ ((1 <<< 16) ||| (1 <<< 5))`)
+        produces `x0 = 0#64 ≠ kirMaxU8 1#8 0#8 = 1#64` on `(x = 1, y = 0)`! -/
+theorem a64_leaf_max_u8_refines_and_swap_refuted :
+    (∀ x y : BitVec 8,
+      let st0 := a64InitState (fun r => if r == 0 then BitVec.zeroExtend 64 x else if r == 1 then BitVec.zeroExtend 64 y else 0#64)
+      ∃ stf, a64ExecWords st0 [0xeb01001f, 0x9a80b020, 0xd65f03c0] = some stf ∧
+             stf.halted = true ∧ stf.regs 0 = kirMaxU8 x y) ∧
+    (∀ x y : BitVec 8,
+      let st0 := a64InitState (fun r => if r == 0 then BitVec.zeroExtend 64 x else if r == 1 then BitVec.zeroExtend 64 y else 0#64)
+      ∃ stf, a64ExecWords st0 [0xeb01001f, 0x9a803020, 0xd65f03c0] = some stf ∧
+             stf.halted = true ∧ stf.regs 0 = kirMaxU8 x y) ∧
+    (let swapped := 0x9a80b020 ^^^ ((1 <<< 16) ||| (1 <<< 5))
+     let st0 := a64InitState (fun r => if r == 0 then BitVec.zeroExtend 64 1#8 else if r == 1 then BitVec.zeroExtend 64 0#8 else 0#64)
+     ∃ stf, a64ExecWords st0 [0xeb01001f, swapped, 0xd65f03c0] = some stf ∧
+            stf.regs 0 = 0#64 ∧ stf.regs 0 ≠ kirMaxU8 1#8 0#8) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro x y
+    let x64 := BitVec.zeroExtend 64 x
+    let y64 := BitVec.zeroExtend 64 y
+    refine ⟨_, rfl, rfl, ?_⟩
+    change (if (subFlagN x64 y64 != subFlagV x64 y64) = true then y64 else x64) = kirMaxU8 x y
+    unfold kirMaxU8
+    rw [subFlag_lt_iff_slt, u8_zext64_slt_eq_ult]
+  · intro x y
+    let x64 := BitVec.zeroExtend 64 x
+    let y64 := BitVec.zeroExtend 64 y
+    refine ⟨_, rfl, rfl, ?_⟩
+    change (if (!subFlagCArm x64 y64) = true then y64 else x64) = kirMaxU8 x y
+    unfold kirMaxU8 subFlagCArm
+    simp only [Bool.not_not]
+    rfl
+  · refine ⟨_, rfl, ?_, ?_⟩
+    · decide
+    · decide
+
+/-- Exact AArch64 5-word `clamp_i64` refinement theorem over ALL 2^192 `(x, lo, hi : BitVec 64)`:
+    Kova's real emitted words `[0xeb01001f, 0x9a80b021, 0xeb02003f, 0x9a81c040, 0xd65f03c0]`
+    (`cmp x0, x1; csel x1, x1, x0, lt; cmp x1, x2; csel x0, x2, x1, gt; ret`) compute exact `kirClampI64`. -/
+theorem a64_leaf_clamp_i64_refines (x lo hi : BitVec 64) :
+    let st0 := a64InitState (fun r => if r == 0 then x else if r == 1 then lo else if r == 2 then hi else 0#64)
+    ∃ stf, a64ExecWords st0 [0xeb01001f, 0x9a80b021, 0xeb02003f, 0x9a81c040, 0xd65f03c0] = some stf ∧
+           stf.halted = true ∧ stf.regs 0 = kirClampI64 x lo hi := by
+  intro st0
+  let t := if (subFlagN x lo != subFlagV x lo) = true then lo else x
+  let st1 : A64LeafState :=
+    { regs := st0.regs, fN := subFlagN x lo, fZ := subFlagZ x lo, fC := subFlagCArm x lo, fV := subFlagV x lo, halted := false }
+  let st2 : A64LeafState := a64WriteReg st1 1 t
+  let st3 : A64LeafState :=
+    { regs := st2.regs, fN := subFlagN t hi, fZ := subFlagZ t hi, fC := subFlagCArm t hi, fV := subFlagV t hi, halted := false }
+  let r := if (!subFlagZ t hi && (subFlagN t hi == subFlagV t hi)) = true then hi else t
+  let st4 : A64LeafState := a64WriteReg st3 0 r
+  let st5 : A64LeafState := { st4 with halted := true }
+  have h1 : a64DecodeExecWord st0 0xeb01001f = some st1 := rfl
+  have h2 : a64DecodeExecWord st1 0x9a80b021 = some st2 := rfl
+  have h3 : a64DecodeExecWord st2 0xeb02003f = some st3 := rfl
+  have h4 : a64DecodeExecWord st3 0x9a81c040 = some st4 := rfl
+  have h5 : a64DecodeExecWord st4 0xd65f03c0 = some st5 := rfl
+  refine ⟨st5, ?_, rfl, ?_⟩
+  · simp only [a64ExecWords, h1, h2, h3, h4, h5, Option.bind_some]
+  · have ht : t = if BitVec.slt x lo then lo else x := by
+      dsimp only [t]
+      exact congrArg (fun b => if b = true then lo else x) (subFlag_lt_iff_slt x lo)
+    have hr : r = if BitVec.slt hi t then hi else t := by
+      dsimp only [r]
+      exact congrArg (fun b => if b = true then hi else t) (subFlag_gt_iff_sgt t hi)
+    change r = kirClampI64 x lo hi
+    rw [hr, ht]
+    rfl
+
+/-- Minimal x86_64 SysV leaf CPU state (`rax=0, rcx=1, rdx=2, rsi=6, rdi=7`) + RFLAGS + `halted`. -/
+structure X64LeafState where
+  regs   : Nat → BitVec 64
+  fCF    : Bool
+  fZF    : Bool
+  fSF    : Bool
+  fOF    : Bool
+  halted : Bool
+
+def x64WriteReg (st : X64LeafState) (rd : Nat) (v : BitVec 64) : X64LeafState :=
+  { st with regs := fun r => if r == rd then v else st.regs r }
+
+def x64EvalCC (st : X64LeafState) (cc : Nat) : Bool :=
+  match cc with
+  | 2 => st.fCF
+  | 3 => !st.fCF
+  | 12 => st.fSF != st.fOF
+  | 13 => st.fSF == st.fOF
+  | 15 => !st.fZF && (st.fSF == st.fOF)
+  | _ => false
+
+/-- Exact byte-level x86_64 decoder & step function for `48 39 /r` (`cmp`), `48 89 /r` (`mov`),
+    `48 0f 4x /r` (`cmovcc`), and `c3` (`ret`). -/
+def x64DecodeExecBytes (st : X64LeafState) : List Nat → Option X64LeafState
+  | [] => some st
+  | 0xc3 :: rest =>
+    if rest.isEmpty then some { st with halted := true } else none
+  | 0x48 :: 0x39 :: modrm :: rest =>
+    if (modrm >>> 6) == 3 then
+      let src := (modrm >>> 3) &&& 7
+      let dst := modrm &&& 7
+      let a := st.regs dst
+      let b := st.regs src
+      x64DecodeExecBytes { st with fCF := subFlagCFX64 a b, fZF := subFlagZ a b, fSF := subFlagN a b, fOF := subFlagV a b } rest
+    else none
+  | 0x48 :: 0x89 :: modrm :: rest =>
+    if (modrm >>> 6) == 3 then
+      let src := (modrm >>> 3) &&& 7
+      let dst := modrm &&& 7
+      x64DecodeExecBytes (x64WriteReg st dst (st.regs src)) rest
+    else none
+  | 0x48 :: 0x0f :: op2 :: modrm :: rest =>
+    if (op2 &&& 0xf0) == 0x40 && (modrm >>> 6) == 3 then
+      let dst := (modrm >>> 3) &&& 7
+      let src := modrm &&& 7
+      let cc := op2 &&& 0x0f
+      let v := if x64EvalCC st cc then st.regs src else st.regs dst
+      x64DecodeExecBytes (x64WriteReg st dst v) rest
+    else none
+  | _ => none
+
+def x64InitState (args : Nat → BitVec 64) : X64LeafState :=
+  { regs := args, fCF := false, fZF := false, fSF := false, fOF := false, halted := false }
+
+/-- Exact x86_64 ELF64 leaf machine-code refinement & tampered-CMOV refutation theorem:
+    (1) Executing Kova's real emitted x86_64 bytes `48 39 f7; 48 89 fa; 48 0f 42 d6; 48 89 d0; c3`
+        (`cmp rsi, rdi; mov rdx, rdi; cmovb rdx, rsi; mov rax, rdx; ret`) computes exact `max_u8(x, y)`;
+    (2) Executing the signed `cmovl` variant (`48 0f 4c d6`) also computes exact `max_u8(x, y)`;
+    (3) Adversarial negative control: flipping bit 0 of the `cmovb` (`0x42 -> 0x43`, `cmovae`) opcode byte
+        produces `rax = 0#64 ≠ kirMaxU8 1#8 0#8 = 1#64` on `(x = 1, y = 0)`! -/
+theorem x64_leaf_max_u8_refines_and_swap_refuted :
+    (∀ x y : BitVec 8,
+      let st0 := x64InitState (fun r => if r == 7 then BitVec.zeroExtend 64 x else if r == 6 then BitVec.zeroExtend 64 y else 0#64)
+      let bytes := [0x48, 0x39, 0xf7, 0x48, 0x89, 0xfa, 0x48, 0x0f, 0x42, 0xd6, 0x48, 0x89, 0xd0, 0xc3]
+      ∃ stf, x64DecodeExecBytes st0 bytes = some stf ∧ stf.halted = true ∧ stf.regs 0 = kirMaxU8 x y) ∧
+    (∀ x y : BitVec 8,
+      let st0 := x64InitState (fun r => if r == 7 then BitVec.zeroExtend 64 x else if r == 6 then BitVec.zeroExtend 64 y else 0#64)
+      let bytes := [0x48, 0x39, 0xf7, 0x48, 0x89, 0xfa, 0x48, 0x0f, 0x4c, 0xd6, 0x48, 0x89, 0xd0, 0xc3]
+      ∃ stf, x64DecodeExecBytes st0 bytes = some stf ∧ stf.halted = true ∧ stf.regs 0 = kirMaxU8 x y) ∧
+    (let st0 := x64InitState (fun r => if r == 7 then BitVec.zeroExtend 64 1#8 else if r == 6 then BitVec.zeroExtend 64 0#8 else 0#64)
+     let badBytes := [0x48, 0x39, 0xf7, 0x48, 0x89, 0xfa, 0x48, 0x0f, 0x42 ^^^ 1, 0xd6, 0x48, 0x89, 0xd0, 0xc3]
+     ∃ stf, x64DecodeExecBytes st0 badBytes = some stf ∧
+            stf.regs 0 = 0#64 ∧ stf.regs 0 ≠ kirMaxU8 1#8 0#8) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro x y
+    let x64 := BitVec.zeroExtend 64 x
+    let y64 := BitVec.zeroExtend 64 y
+    refine ⟨_, rfl, rfl, ?_⟩
+    change (if subFlagCFX64 x64 y64 = true then y64 else x64) = kirMaxU8 x y
+    rfl
+  · intro x y
+    let x64 := BitVec.zeroExtend 64 x
+    let y64 := BitVec.zeroExtend 64 y
+    refine ⟨_, rfl, rfl, ?_⟩
+    change (if (subFlagN x64 y64 != subFlagV x64 y64) = true then y64 else x64) = kirMaxU8 x y
+    unfold kirMaxU8
+    rw [subFlag_lt_iff_slt, u8_zext64_slt_eq_ult]
+  · refine ⟨_, rfl, ?_, ?_⟩
+    · decide
+    · decide
+
+/-- Exact x86_64 ELF64 `clamp_i64` body refinement theorem over ALL 2^192 `(x, lo, hi : BitVec 64)`:
+    Kova's real emitted bytes `48 39 f7; 48 89 f9; 48 0f 4c ce; 48 39 d1; 48 89 c8; 48 0f 4f c2; c3`
+    (`cmp rsi, rdi; mov rcx, rdi; cmovl rcx, rsi; cmp rdx, rcx; mov rax, rcx; cmovg rax, rdx; ret`)
+    compute exact `kirClampI64 x lo hi` in `rax`. -/
+theorem x64_leaf_clamp_i64_refines (x lo hi : BitVec 64) :
+    let st0 := x64InitState (fun r => if r == 7 then x else if r == 6 then lo else if r == 2 then hi else 0#64)
+    let bytes := [
+      0x48, 0x39, 0xf7,
+      0x48, 0x89, 0xf9,
+      0x48, 0x0f, 0x4c, 0xce,
+      0x48, 0x39, 0xd1,
+      0x48, 0x89, 0xc8,
+      0x48, 0x0f, 0x4f, 0xc2,
+      0xc3
+    ]
+    ∃ stf, x64DecodeExecBytes st0 bytes = some stf ∧ stf.halted = true ∧ stf.regs 0 = kirClampI64 x lo hi := by
+  intro st0 bytes
+  let st1 : X64LeafState :=
+    { st0 with fCF := subFlagCFX64 x lo, fZF := subFlagZ x lo, fSF := subFlagN x lo, fOF := subFlagV x lo }
+  let st2 : X64LeafState := x64WriteReg st1 1 x
+  let t := if (subFlagN x lo != subFlagV x lo) = true then lo else x
+  let st3 : X64LeafState := x64WriteReg st2 1 t
+  let st4 : X64LeafState :=
+    { st3 with fCF := subFlagCFX64 t hi, fZF := subFlagZ t hi, fSF := subFlagN t hi, fOF := subFlagV t hi }
+  let st5 : X64LeafState := x64WriteReg st4 0 t
+  let r := if (!subFlagZ t hi && (subFlagN t hi == subFlagV t hi)) = true then hi else t
+  let st6 : X64LeafState := x64WriteReg st5 0 r
+  let st7 : X64LeafState := { st6 with halted := true }
+  have hstep1 : x64DecodeExecBytes st0 bytes =
+      x64DecodeExecBytes st1 [0x48, 0x89, 0xf9, 0x48, 0x0f, 0x4c, 0xce, 0x48, 0x39, 0xd1, 0x48, 0x89, 0xc8, 0x48, 0x0f, 0x4f, 0xc2, 0xc3] := rfl
+  have hstep2 : x64DecodeExecBytes st1 [0x48, 0x89, 0xf9, 0x48, 0x0f, 0x4c, 0xce, 0x48, 0x39, 0xd1, 0x48, 0x89, 0xc8, 0x48, 0x0f, 0x4f, 0xc2, 0xc3] =
+      x64DecodeExecBytes st2 [0x48, 0x0f, 0x4c, 0xce, 0x48, 0x39, 0xd1, 0x48, 0x89, 0xc8, 0x48, 0x0f, 0x4f, 0xc2, 0xc3] := rfl
+  have hstep3 : x64DecodeExecBytes st2 [0x48, 0x0f, 0x4c, 0xce, 0x48, 0x39, 0xd1, 0x48, 0x89, 0xc8, 0x48, 0x0f, 0x4f, 0xc2, 0xc3] =
+      x64DecodeExecBytes st3 [0x48, 0x39, 0xd1, 0x48, 0x89, 0xc8, 0x48, 0x0f, 0x4f, 0xc2, 0xc3] := rfl
+  have hstep4 : x64DecodeExecBytes st3 [0x48, 0x39, 0xd1, 0x48, 0x89, 0xc8, 0x48, 0x0f, 0x4f, 0xc2, 0xc3] =
+      x64DecodeExecBytes st4 [0x48, 0x89, 0xc8, 0x48, 0x0f, 0x4f, 0xc2, 0xc3] := rfl
+  have hstep5 : x64DecodeExecBytes st4 [0x48, 0x89, 0xc8, 0x48, 0x0f, 0x4f, 0xc2, 0xc3] =
+      x64DecodeExecBytes st5 [0x48, 0x0f, 0x4f, 0xc2, 0xc3] := rfl
+  have hstep6 : x64DecodeExecBytes st5 [0x48, 0x0f, 0x4f, 0xc2, 0xc3] =
+      x64DecodeExecBytes st6 [0xc3] := rfl
+  have hstep7 : x64DecodeExecBytes st6 [0xc3] = some st7 := rfl
+  refine ⟨st7, ?_, rfl, ?_⟩
+  · rw [hstep1, hstep2, hstep3, hstep4, hstep5, hstep6, hstep7]
+  · have ht : t = if BitVec.slt x lo then lo else x := by
+      dsimp only [t]
+      exact congrArg (fun b => if b = true then lo else x) (subFlag_lt_iff_slt x lo)
+    have hr : r = if BitVec.slt hi t then hi else t := by
+      dsimp only [r]
+      exact congrArg (fun b => if b = true then hi else t) (subFlag_gt_iff_sgt t hi)
+    change r = kirClampI64 x lo hi
+    rw [hr, ht]
+    rfl
+
+/-- Exact model of `verify/leaf_mc_refine.taut::{McRefinementVerdict, McReceiptEndpoint}` and
+    `mc_receipt_classify_verdict` / `McRefinementVerdict.endpoint_for` / `McRefinementVerdict.endpoint_monotone_ok`. -/
+inductive McVerdictModel where
+  | refinedMachineCode
+  | refuted
+  | unsupported
+  deriving DecidableEq
+
+inductive McEndpointModel where
+  | machineCode
+  | kir
+  | unverified
+  deriving DecidableEq
+
+def mcClassifyVerdict (codeShaBound decodedOk nonVacuous z3Unsat z3Sat : Bool) : McVerdictModel :=
+  if !codeShaBound || !decodedOk || !nonVacuous then .unsupported
+  else if z3Unsat && !z3Sat then .refinedMachineCode
+  else if z3Sat && !z3Unsat then .refuted
+  else .unsupported
+
+def mcEndpointFor (v : McVerdictModel) (kirVerified : Bool) : McEndpointModel :=
+  match v with
+  | .refinedMachineCode => .machineCode
+  | .refuted | .unsupported => if kirVerified then .kir else .unverified
+
+def mcEndpointMonotoneOk (v : McVerdictModel) (ep : McEndpointModel)
+    (codeShaBound objShaBound : Bool) (codeSize : Nat) : Bool :=
+  match ep with
+  | .machineCode => (v == .refinedMachineCode) && codeShaBound && objShaBound && (0 < codeSize)
+  | .kir | .unverified => v != .refinedMachineCode
+
+/-- Receipt Endpoint Monotonicity & Fail-Closed Soundness Theorem:
+    (1) `verdict = refinedMachineCode` IFF `codeShaBound ∧ decodedOk ∧ nonVacuous ∧ z3Unsat ∧ ¬z3Sat`;
+    (2) `mcEndpointFor verdict kirVerified = machineCode` IFF `verdict = refinedMachineCode`;
+    (3) Every receipt produced by `(mcClassifyVerdict, mcEndpointFor)` with bound hashes and `codeSize > 0`
+        satisfies `mcEndpointMonotoneOk = true`;
+    (4) Fail-closed negative controls: untrusted hash (`codeShaBound = false`), unsupported opcode
+        (`decodedOk = false`), vacuous KIR (`nonVacuous = false`), or Z3 counterexample (`z3Sat = true`)
+        NEVER yield `refinedMachineCode` or `endpoint = machineCode`. -/
+theorem mc_receipt_endpoint_monotonicity_and_fail_closed
+    (codeShaBound decodedOk nonVacuous z3Unsat z3Sat kirVerified objShaBound : Bool)
+    (codeSize : Nat) :
+    let v := mcClassifyVerdict codeShaBound decodedOk nonVacuous z3Unsat z3Sat
+    let ep := mcEndpointFor v kirVerified
+    (v = .refinedMachineCode ↔
+      codeShaBound = true ∧ decodedOk = true ∧ nonVacuous = true ∧ z3Unsat = true ∧ z3Sat = false) ∧
+    (ep = .machineCode ↔ v = .refinedMachineCode) ∧
+    (objShaBound = true → 0 < codeSize → mcEndpointMonotoneOk v ep codeShaBound objShaBound codeSize = true) ∧
+    mcClassifyVerdict false decodedOk nonVacuous z3Unsat z3Sat ≠ .refinedMachineCode ∧
+    mcClassifyVerdict codeShaBound false nonVacuous z3Unsat z3Sat ≠ .refinedMachineCode ∧
+    mcClassifyVerdict codeShaBound decodedOk false z3Unsat z3Sat ≠ .refinedMachineCode ∧
+    mcClassifyVerdict codeShaBound decodedOk nonVacuous z3Unsat true ≠ .refinedMachineCode := by
+  cases codeShaBound <;> cases decodedOk <;> cases nonVacuous <;>
+    cases z3Unsat <;> cases z3Sat <;> cases kirVerified <;> cases objShaBound <;>
+    simp [mcClassifyVerdict, mcEndpointFor, mcEndpointMonotoneOk]
+
 end KovaMetatheory

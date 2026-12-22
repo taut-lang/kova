@@ -190,6 +190,11 @@ STANDALONE_LEAN_MODULES = [
             "b3_schoolbook_umulh64_sound",
             "k2_thinlto_global_ref_export_sound",
             "k2_thinlto_global_remap_zero_dup_sound",
+            "a64_leaf_max_u8_refines_and_swap_refuted",
+            "a64_leaf_clamp_i64_refines",
+            "x64_leaf_max_u8_refines_and_swap_refuted",
+            "x64_leaf_clamp_i64_refines",
+            "mc_receipt_endpoint_monotonicity_and_fail_closed",
         ],
     ),
     (
@@ -208,6 +213,21 @@ STANDALONE_LEAN_MODULES = [
             "a64_subs_cmp_sub_bv32_equiv",
             "post_ra_copy_reorder_equiv",
             "k6_loop_mov_optimality_bracket",
+        ],
+    ),
+    (
+        "proofs/lean4/LeafMcRefinement.lean",
+        "LeafMcRefinement",
+        [
+            "x64SignFill_append_eq_signExtend",
+            "x64_udiv_zero_hi_reduces",
+            "x64_udiv64_zero_hi_reduces",
+            "x64_udiv32_zero_hi_reduces",
+            "x64_sdiv_sext_hi_reduces",
+            "x64_sdiv64_sext_hi_reduces",
+            "x64_sdiv32_sext_hi_reduces",
+            "x64_udiv64_nonzero_hi_counterexample",
+            "x64_sdiv64_non_sext_hi_counterexample",
         ],
     ),
 ]
