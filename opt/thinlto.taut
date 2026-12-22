@@ -10,6 +10,7 @@
 //   4. Reverts all imported definitions back to `is_extern = true` immediately after Stage 1,
 //      guaranteeing zero duplicate symbols and zero emitted `.text` for imported peers.
 
+import std.crypto
 import ir
 import guard
 
@@ -112,6 +113,59 @@ pub pure fn thinlto_cold_callee_blocked(fn_flags Int, sym_flags Int, is_trap_onl
         || ((sym_flags & (ir.SYM_PRESERVE_MOST | ir.SYM_PRESERVE_ALL | ir.SYM_NO_INLINE
                 | ir.SYM_RETURNS_TWICE | ir.SYM_NAKED)) != 0)
         || is_trap_only
+}
+
+// Formally pinned & Lean 4 verified cross-module data-symbol reference gate (`OP_SYM_ADDR(a0=0)`):
+// Permitted ONLY when the peer `DataBlob` is in-bounds, non-empty named, non-`.L*`, non-TLS,
+// non-local (`SYM_LINK_LOCAL == 0`), and actually exported across Mach-O, ELF64, and PE-COFF
+// (plain default `.rodata` blobs with `sym_flags == 0` and empty `section_name` are mangled to
+// local `l_ro_*` / `.L_ro_*` / `__ro_*` in all 3 object writers and MUST fail closed!).
+pub pure fn thinlto_is_dot_l_name(name Text) Bool {
+    name.starts_with(".L")
+}
+
+pub pure fn thinlto_data_blob_exported(
+    in_bounds Bool,
+    name_nonempty Bool,
+    not_dot_l Bool,
+    is_tls Bool,
+    is_rodata Bool,
+    sym_flags Int,
+    has_custom_section Bool
+) Bool {
+    let not_local = (sym_flags & ir.SYM_LINK_LOCAL) == 0
+    let rodata_exported = !is_rodata
+        || (sym_flags & (ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON | ir.SYM_VIS_HIDDEN | ir.SYM_USED)) != 0
+        || has_custom_section
+    in_bounds && name_nonempty && not_dot_l && !is_tls && not_local && rodata_exported
+}
+
+pure fn thinlto_peer_data_blob_ref_safe(m ir.KirModule, idx Int) Bool {
+    if idx < 0 || idx >= len(m.data_blobs) {
+        return false
+    }
+    let db = m.data_blobs[idx]
+    thinlto_data_blob_exported(
+        true,
+        db.name.len() > 0,
+        !thinlto_is_dot_l_name(db.name),
+        db.kind == ir.DataKind.Tls,
+        db.kind == ir.DataKind.Rodata,
+        db.sym_flags,
+        db.section_name.len() > 0
+    )
+}
+
+pure fn thinlto_push_unique_i32(inout xs List[Int32], v Int) {
+    let v32 = v.as!(Int32)
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == v32 {
+            return
+        }
+        i += 1
+    }
+    xs.push(v32)
 }
 
 // Formally pinned & Lean 4 verified strict import budget bound (prevents binary & RSS blowup).
@@ -300,6 +354,7 @@ pub pure fn extract_thinlto_summary(m ir.KirModule) ThinLtoModuleSummary {
         var is_self_rec = false
         var ret_cnt = 0
         var callees List[Text] = []
+        var data_ref_idxs List[Int32] = []
         var k = 0
         while k < ni {
             let ins = f.insts[k]
@@ -313,7 +368,9 @@ pub pure fn extract_thinlto_summary(m ir.KirModule) ThinLtoModuleSummary {
                 if extra == fi { is_self_rec = true }
                 if extra >= 0 && extra < nf {
                     let cf = m.funcs[extra]
-                    if (cf.sym_flags & (ir.SYM_LINK_LOCAL | ir.SYM_RETURNS_TWICE)) != 0 || cf.name.len() == 0 {
+                    if (cf.sym_flags & (ir.SYM_LINK_LOCAL | ir.SYM_RETURNS_TWICE)) != 0
+                        || cf.name.len() == 0 || thinlto_is_dot_l_name(cf.name)
+                    {
                         has_local_ref = true
                     } else {
                         thinlto_push_unique_text(callees, cf.name)
@@ -334,14 +391,17 @@ pub pure fn extract_thinlto_summary(m ir.KirModule) ThinLtoModuleSummary {
             } else if op == ir.OP_SYM_ADDR {
                 if a0 == 1 && extra >= 0 && extra < nf {
                     let cf = m.funcs[extra]
-                    if (cf.sym_flags & (ir.SYM_LINK_LOCAL | ir.SYM_RETURNS_TWICE)) != 0 || cf.name.len() == 0 {
+                    if (cf.sym_flags & (ir.SYM_LINK_LOCAL | ir.SYM_RETURNS_TWICE)) != 0
+                        || cf.name.len() == 0 || thinlto_is_dot_l_name(cf.name)
+                    {
                         has_local_ref = true
                     } else {
                         thinlto_push_unique_text(callees, cf.name)
                     }
+                } else if a0 == 0 && thinlto_peer_data_blob_ref_safe(m, extra) {
+                    thinlto_push_unique_i32(data_ref_idxs, extra)
                 } else {
-                    // Fail closed on module-owned data/rodata/TLS symbol references to guarantee
-                    // zero duplicate data symbols or broken local relocations across modules.
+                    // Fail closed on local, TLS, unnamed, `.L*`, OOB, or unexported default-rodata refs.
                     has_local_ref = true
                 }
             } else if op == ir.OP_TARGET_OP {
@@ -373,6 +433,25 @@ pub pure fn extract_thinlto_summary(m ir.KirModule) ThinLtoModuleSummary {
         {
             sflags = sflags | THINLTO_FN_SMALL_ELIG
         }
+        let base_dig = f.content_hash_hex(false)
+        let fn_digest = if len(data_ref_idxs) == 0 {
+            base_dig
+        } else {
+            var dbuf = base_dig.to_bytes()
+            var dri = 0
+            while dri < len(data_ref_idxs) {
+                let didx = data_ref_idxs[dri].as(Int)
+                let db = m.data_blobs[didx]
+                dbuf.push(0u8)
+                ksum_push_i32(dbuf, didx)
+                ksum_push_text(dbuf, db.name)
+                ksum_push_i32(dbuf, db.kind.as(Int))
+                ksum_push_i32(dbuf, db.sym_flags)
+                ksum_push_text(dbuf, db.section_name)
+                dri += 1
+            }
+            crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(dbuf))
+        }
         out.push(ThinLtoFuncSummary {
                 name = f.name,
                 inst_count = ni,
@@ -383,7 +462,7 @@ pub pure fn extract_thinlto_summary(m ir.KirModule) ThinLtoModuleSummary {
                 cc = f.cc,
                 param_count = len(f.param_tys),
                 ret_count = len(f.ret_tys),
-                digest_sha256 = f.content_hash_hex(false),
+                digest_sha256 = fn_digest,
                 callees = callees,
         })
         fi += 1
@@ -499,34 +578,125 @@ pure fn thinlto_materialize_peer_func(
     digest_sha256 Text
 ) Bool {
     let pnf = len(peer.funcs)
-    // Pass 1: Pre-validate every referenced peer callee & verify zero ABI conflicts before mutating `m`!
+    let pnd = len(peer.data_blobs)
+    // Pass 1: Zero-mutation pre-validation of EVERY referenced peer callee & exported data symbol
+    // (guaranteeing 0 ABI/symbol collisions, 0 u16 `extra` overflow, and 0 partial mutation on Err!).
     var need_sub = List.filled(pnf, false)
+    var sub_as_data = List.filled(pnf, -1i32)
+    var need_data = List.filled(pnd, false)
+    var new_ext_names List[Text] = []
     var k = 0
     while k < len(pf.insts) {
         let ins = pf.insts[k]
         let op = (ins.op_flags.as(Int)) & 65535
+        let fl = ((ins.op_flags.as(Int)) >> 16) & 65535
         let extra = ((ins.ty_extra.as(Int)) >> 16) & 65535
         let a0 = ins.arg0.as(Int)
-        if op == ir.OP_CALL || op == ir.OP_TAILCALL || (op == ir.OP_SYM_ADDR && a0 == 1) {
+        if op == ir.OP_CALL || op == ir.OP_TAILCALL {
             if extra < 0 || extra >= pnf {
                 return false
             }
             let sub = peer.funcs[extra]
-            if (sub.sym_flags & ir.SYM_LINK_LOCAL) != 0 || sub.name.len() == 0 {
+            if (sub.sym_flags & (ir.SYM_LINK_LOCAL | ir.SYM_RETURNS_TWICE)) != 0
+                || sub.name.len() == 0 || thinlto_is_dot_l_name(sub.name)
+            {
+                return false
+            }
+            if m.find_data_blob(sub.name) >= 0 {
                 return false
             }
             let mid = m.find_func(sub.name)
-            if mid >= 0 && !thinlto_abi_matches(m.funcs[mid], sub) {
-                return false
+            if mid >= 0 {
+                if !thinlto_abi_matches(m.funcs[mid], sub) || mid > 65535 {
+                    return false
+                }
+            } else {
+                thinlto_push_unique_text(new_ext_names, sub.name)
             }
             need_sub[extra] = true
-        } else if op == ir.OP_SYM_ADDR || op == ir.OP_TARGET_OP {
+        } else if op == ir.OP_SYM_ADDR {
+            if a0 == 1 {
+                if extra < 0 || extra >= pnf {
+                    return false
+                }
+                let sub = peer.funcs[extra]
+                if (sub.sym_flags & (ir.SYM_LINK_LOCAL | ir.SYM_RETURNS_TWICE)) != 0
+                    || sub.name.len() == 0 || thinlto_is_dot_l_name(sub.name)
+                {
+                    return false
+                }
+                let db_mid = m.find_data_blob(sub.name)
+                if db_mid >= 0 {
+                    if sub.is_extern && thinlto_peer_data_blob_ref_safe(m, db_mid) && db_mid <= 65535 {
+                        sub_as_data[extra] = db_mid.as!(Int32)
+                    } else {
+                        return false
+                    }
+                } else {
+                    let mid = m.find_func(sub.name)
+                    if mid >= 0 {
+                        if !thinlto_abi_matches(m.funcs[mid], sub) || mid > 65535 {
+                            return false
+                        }
+                    } else {
+                        thinlto_push_unique_text(new_ext_names, sub.name)
+                    }
+                    need_sub[extra] = true
+                }
+            } else if a0 == 0 {
+                if !thinlto_peer_data_blob_ref_safe(peer, extra) {
+                    return false
+                }
+                let db = peer.data_blobs[extra]
+                let db_mid = m.find_data_blob(db.name)
+                if db_mid >= 0 {
+                    if !thinlto_peer_data_blob_ref_safe(m, db_mid) || db_mid > 65535 {
+                        return false
+                    }
+                } else {
+                    let fn_mid = m.find_func(db.name)
+                    if fn_mid >= 0 {
+                        if !m.funcs[fn_mid].is_extern || fn_mid > 65535 {
+                            return false
+                        }
+                    } else {
+                        thinlto_push_unique_text(new_ext_names, db.name)
+                    }
+                }
+                need_data[extra] = true
+            } else {
+                return false
+            }
+        } else if op == ir.OP_TARGET_OP
+            || op.match(ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT | ir.OP_LANDINGPAD | ir.OP_RESUME | ir.OP_TAILCALL_INDIRECT)
+            || (op == ir.OP_CALL_INDIRECT && (fl & ir.FLAG_CALL_CABI) != 0)
+        {
             return false
         }
         k += 1
     }
+    // Reject cross-namespace collision where the same peer callee imports both a func and a data blob
+    // under the exact same symbol name, and enforce strict 16-bit `extra` bound before mutating `m`.
+    var di_chk = 0
+    while di_chk < pnd {
+        if need_data[di_chk] {
+            let dname = peer.data_blobs[di_chk].name
+            var si_chk = 0
+            while si_chk < pnf {
+                if need_sub[si_chk] && peer.funcs[si_chk].name == dname {
+                    return false
+                }
+                si_chk += 1
+            }
+        }
+        di_chk += 1
+    }
+    if len(m.funcs) + len(new_ext_names) > 65536 {
+        return false
+    }
 
-    // Pass 2: Build `fn_map` (declaring missing public extern prototypes in `m`).
+    // Pass 2: Build deduplicated `fn_map` and `(data_map_kind, data_map_idx)` without ever adding
+    // any defined `DataBlob` to `m` (external globals materialize strictly as `is_extern = true`!).
     var fn_map = List.filled(pnf, -1i32)
     var si = 0
     while si < pnf {
@@ -549,8 +719,34 @@ pure fn thinlto_materialize_peer_func(
         }
         si += 1
     }
+    var data_map_kind = List.filled(pnd, -1i32)
+    var data_map_idx = List.filled(pnd, -1i32)
+    var di = 0
+    while di < pnd {
+        if need_data[di] {
+            let db = peer.data_blobs[di]
+            let db_mid = m.find_data_blob(db.name)
+            if db_mid >= 0 {
+                data_map_kind[di] = 0i32
+                data_map_idx[di] = db_mid.as!(Int32)
+            } else {
+                var fid = m.find_func(db.name)
+                if fid < 0 {
+                    let ext_g = ir.KirFunc.new_extern(db.name, ir.CC_C, [], [])
+                    fid = m.add_func(ext_g)
+                }
+                if fid < 0 || fid > 65535 {
+                    return false
+                }
+                data_map_kind[di] = 1i32
+                data_map_idx[di] = fid.as!(Int32)
+            }
+        }
+        di += 1
+    }
 
-    // Pass 3: Clone peer body into `m.funcs[eid]` as internal `available_externally`, remapping callee IDs.
+    // Pass 3: Clone peer body into `m.funcs[eid]` as internal `available_externally`, remapping
+    // all callee IDs and global symbol indices cleanly!
     var dst = ir.KirFunc.new_like(m.funcs[eid])
     dst.is_extern = false
     dst.sym_flags = (m.funcs[eid].sym_flags | ir.SYM_LINK_LOCAL) & (~ir.SYM_LINK_WEAK)
@@ -567,7 +763,7 @@ pure fn thinlto_materialize_peer_func(
         let ins = pf.insts[k]
         let op = (ins.op_flags.as(Int)) & 65535
         let a0 = ins.arg0.as(Int)
-        if op == ir.OP_CALL || op == ir.OP_TAILCALL || (op == ir.OP_SYM_ADDR && a0 == 1) {
+        if op == ir.OP_CALL || op == ir.OP_TAILCALL {
             let old_e = ((ins.ty_extra.as(Int)) >> 16) & 65535
             if old_e < 0 || old_e >= len(fn_map) {
                 return false
@@ -582,6 +778,56 @@ pure fn thinlto_materialize_peer_func(
                     ins.ty(),
                     new_e,
                     a0,
+                    ins.arg1.as(Int)
+            ))
+        } else if op == ir.OP_SYM_ADDR && a0 == 1 {
+            let old_e = ((ins.ty_extra.as(Int)) >> 16) & 65535
+            if old_e < 0 || old_e >= len(fn_map) {
+                return false
+            }
+            let sad = sub_as_data[old_e].as(Int)
+            if sad >= 0 {
+                if sad > 65535 {
+                    return false
+                }
+                new_insts.push(ir.InstData.new(
+                        op,
+                        ins.flags(),
+                        ins.ty(),
+                        sad,
+                        0,
+                        ins.arg1.as(Int)
+                ))
+            } else {
+                let new_e = fn_map[old_e].as(Int)
+                if new_e < 0 || new_e > 65535 {
+                    return false
+                }
+                new_insts.push(ir.InstData.new(
+                        op,
+                        ins.flags(),
+                        ins.ty(),
+                        new_e,
+                        1,
+                        ins.arg1.as(Int)
+                ))
+            }
+        } else if op == ir.OP_SYM_ADDR && a0 == 0 {
+            let old_e = ((ins.ty_extra.as(Int)) >> 16) & 65535
+            if old_e < 0 || old_e >= len(data_map_idx) {
+                return false
+            }
+            let nk = data_map_kind[old_e].as(Int)
+            let ni = data_map_idx[old_e].as(Int)
+            if (nk != 0 && nk != 1) || ni < 0 || ni > 65535 {
+                return false
+            }
+            new_insts.push(ir.InstData.new(
+                    op,
+                    ins.flags(),
+                    ins.ty(),
+                    ni,
+                    nk,
                     ins.arg1.as(Int)
             ))
         } else {

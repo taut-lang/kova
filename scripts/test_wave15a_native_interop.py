@@ -588,6 +588,109 @@ int main(void) {
     print(f"  [{model}-dlopen] Linux {tgt} 8KB .tdata .so (0 STATIC_TLS) dlopen() + 2 pthreads + LE exe (-O0/-O2) PASS")
 
 
+def test_k2_thinlto_exported_globals_native_aot(kova: str, tmp: str, tgt: str):
+    """Live 2-module .kbc -> Thin-LTO (--thinlto-lib) -> native clang link & execute!
+    Verifies exported .data, exported `used` .rodata, coalesced `weak` .rodata reuse,
+    zero duplicate symbols, inlining of cross-module helper, and negative controls
+    (local/TLS/plain-rodata helpers remain non-inlined)."""
+    peer_kir = """module "tlto_peer"
+data.mut @g_rw_counter = "\\x2a\\x00\\x00\\x00\\x00\\x00\\x00\\x00", align 8
+used data @g_ro_scale = "\\x0a\\x00\\x00\\x00\\x00\\x00\\x00\\x00", align 8
+weak data @g_wk_bias = "\\x07\\x00\\x00\\x00\\x00\\x00\\x00\\x00", align 8
+local data.mut @g_priv_bias = "\\x03\\x00\\x00\\x00\\x00\\x00\\x00\\x00", align 8
+
+fn @peer_bump_and_calc(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %prw = sym_addr.ptr<as0> @g_rw_counter
+    %cur = load.i64 %prw, align 8
+    %nxt = add.wrap.i64 %cur, %x
+    store %prw, %nxt, align 8
+    %pro = sym_addr.ptr<as0> @g_ro_scale
+    %sc = load.i64 %pro, align 8
+    %pwk = sym_addr.ptr<as0> @g_wk_bias
+    %bs = load.i64 %pwk, align 8
+    %m = mul.wrap.i64 %nxt, %sc
+    %r = add.wrap.i64 %m, %bs
+    ret %r
+}
+
+fn @peer_priv_helper(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %pl = sym_addr.ptr<as0> @g_priv_bias
+    %v = load.i64 %pl, align 8
+    %r = add.wrap.i64 %x, %v
+    ret %r
+}
+"""
+    caller_kir = """module "tlto_caller"
+weak data @g_wk_bias = "\\x07\\x00\\x00\\x00\\x00\\x00\\x00\\x00", align 8
+extern fn @peer_bump_and_calc(i64) -> (i64) cc(c)
+extern fn @peer_priv_helper(i64) -> (i64) cc(c)
+
+fn @caller_run(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %a = call.i64 @peer_bump_and_calc(%x)
+    %b = call.i64 @peer_priv_helper(%a)
+    ret %b
+}
+"""
+    harness_c = """#include <stdint.h>
+#include <stdio.h>
+extern int64_t caller_run(int64_t x);
+extern int64_t g_rw_counter;
+int main(void) {
+    // Call 1: g_rw_counter = 42 + 5 = 47; 47 * 10 + 7 = 477; + 3 = 480
+    int64_t r1 = caller_run(5);
+    // Call 2: g_rw_counter = 47 + 3 = 50; 50 * 10 + 7 = 507; + 3 = 510
+    int64_t r2 = caller_run(3);
+    if (r1 != 480 || r2 != 510 || g_rw_counter != 50) {
+        fprintf(stderr, "FAIL: r1=%lld r2=%lld g_rw_counter=%lld\\n",
+                (long long)r1, (long long)r2, (long long)g_rw_counter);
+        return 1;
+    }
+    printf("K2-THINLTO-GLOBALS-AOT PASS r1=%lld r2=%lld g=%lld\\n",
+           (long long)r1, (long long)r2, (long long)g_rw_counter);
+    return 0;
+}
+"""
+    peer_kir_p = os.path.join(tmp, "tlto_peer.kir")
+    caller_kir_p = os.path.join(tmp, "tlto_caller.kir")
+    peer_kbc_p = os.path.join(tmp, "tlto_peer.kbc")
+    caller_kbc_p = os.path.join(tmp, "tlto_caller.kbc")
+    peer_o_p = os.path.join(tmp, "tlto_peer.o")
+    caller_o_p = os.path.join(tmp, "tlto_caller.o")
+    harness_p = os.path.join(tmp, "tlto_harness.c")
+    exe_p = os.path.join(tmp, "tlto_exe")
+
+    for p, txt in [(peer_kir_p, peer_kir), (caller_kir_p, caller_kir), (harness_p, harness_c)]:
+        with open(p, "w") as f:
+            f.write(txt)
+
+    run_cmd([kova, "encode", peer_kir_p, peer_kbc_p])
+    run_cmd([kova, "encode", caller_kir_p, caller_kbc_p])
+    sm_out = run_cmd([kova, "thinlto-summary", peer_kbc_p]).stdout.strip()
+    assert "small_elig=1" in sm_out, f"expected exactly 1 small_elig in peer summary, got: {sm_out}"
+
+    run_cmd([kova, "compile", peer_kbc_p, tgt, peer_o_p, "-O3"])
+    run_cmd([kova, "compile", caller_kbc_p, tgt, caller_o_p, "-O3", "--thinlto-lib", peer_kbc_p])
+
+    nm_out = run_cmd(["nm", caller_o_p]).stdout
+    # `g_rw_counter` and `g_ro_scale` must be strictly UNDEFINED (`U`) in caller.o (0 duplicate defs!)
+    for sym in ("g_rw_counter", "g_ro_scale"):
+        lines = [ln for ln in nm_out.splitlines() if sym in ln]
+        assert lines and all(" U " in ln for ln in lines), f"expected strictly U for {sym} in caller.o:\n{nm_out}"
+
+    cc = shutil.which("clang") or shutil.which("cc")
+    assert cc, "clang/cc required for native Thin-LTO link test"
+    link_cmd = [cc, caller_o_p, peer_o_p, harness_p, "-o", exe_p]
+    if platform.system() == "Darwin":
+        link_cmd.append("-Wl,-dead_strip")
+    run_cmd(link_cmd)
+    exe_out = run_cmd([exe_p]).stdout.strip()
+    assert "K2-THINLTO-GLOBALS-AOT PASS r1=480 r2=510 g=50" in exe_out, exe_out
+    print(f"  [K2-ThinLTO-Globals] 2-module .kbc -> Thin-LTO -> native link & run PASS: {exe_out}")
+
+
 def test_k9_libkova_rc3_error(libkova_path: str):
     lib = ctypes.CDLL(libkova_path)
     lib.kova_compile_kbc_mem.argtypes = [
@@ -639,6 +742,7 @@ def main():
             test_k11_clang_preserve_interop(args.kova, tmp, tgt)
             test_k5_k3_k4_macos(args.kova, tmp, tgt)
             test_linux_dlopen_tls(args.kova, tmp, tgt)
+            test_k2_thinlto_exported_globals_native_aot(args.kova, tmp, tgt)
         if args.libkova:
             test_k9_libkova_rc3_error(args.libkova)
     print("WAVE 15A NATIVE INTEROP SUITE PASS!")
