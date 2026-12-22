@@ -4644,6 +4644,53 @@ def build_k2_k3_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, False))
 
+    # 7. K-2 Thin-LTO exported global reference gate (`opt/thinlto.taut::thinlto_data_blob_exported`):
+    #    passing implies non-local, non-TLS, non-`.L*`, and unmangled cross-format export across
+    #    Mach-O, ELF64, and PE-COFF (UNSAT = proved!).
+    obs.append(("k2_thinlto_global_ref_export_sound", """
+(set-logic QF_BV)
+(declare-const sym_flags (_ BitVec 32))
+(declare-const in_bounds Bool)
+(declare-const name_nonempty Bool)
+(declare-const not_dot_l Bool)
+(declare-const is_tls Bool)
+(declare-const is_rodata Bool)
+(declare-const has_csec Bool)
+(define-fun not_local () Bool (= (bvand sym_flags (_ bv1 32)) (_ bv0 32)))
+(define-fun ro_vis () Bool (or (not is_rodata)
+                               (distinct (bvand sym_flags (_ bv2310 32)) (_ bv0 32))
+                               has_csec))
+(define-fun gate () Bool (and in_bounds name_nonempty not_dot_l (not is_tls) not_local ro_vis))
+(define-fun all_obj_exported () Bool (and (not is_tls) not_local not_dot_l ro_vis))
+(assert gate)
+(assert (not (and in_bounds name_nonempty not_dot_l (not is_tls) not_local all_obj_exported)))
+(check-sat)
+""", False))
+
+    # 8. K-2 Thin-LTO global negative controls: local, TLS, or unexported default rodata MUST fail closed (UNSAT!).
+    obs.append(("k2_thinlto_global_ref_neg_controls", """
+(set-logic QF_BV)
+(declare-const sym_flags (_ BitVec 32))
+(declare-const in_bounds Bool)
+(declare-const name_nonempty Bool)
+(declare-const not_dot_l Bool)
+(declare-const is_tls Bool)
+(declare-const is_rodata Bool)
+(declare-const has_csec Bool)
+(define-fun eval_gate ((ib Bool) (nn Bool) (ndl Bool) (tls Bool) (ro Bool) (sf (_ BitVec 32)) (cs Bool)) Bool
+  (and ib nn ndl (not tls)
+       (= (bvand sf (_ bv1 32)) (_ bv0 32))
+       (or (not ro) (distinct (bvand sf (_ bv2310 32)) (_ bv0 32)) cs)))
+(assert (or
+  (eval_gate false name_nonempty not_dot_l is_tls is_rodata sym_flags has_csec)
+  (eval_gate in_bounds false not_dot_l is_tls is_rodata sym_flags has_csec)
+  (eval_gate in_bounds name_nonempty false is_tls is_rodata sym_flags has_csec)
+  (eval_gate in_bounds name_nonempty not_dot_l true is_rodata sym_flags has_csec)
+  (eval_gate in_bounds name_nonempty not_dot_l is_tls is_rodata (bvor sym_flags (_ bv1 32)) has_csec)
+  (eval_gate in_bounds name_nonempty not_dot_l is_tls true (_ bv0 32) false)))
+(check-sat)
+""", False))
+
     return obs
 
 

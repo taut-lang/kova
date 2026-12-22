@@ -2972,4 +2972,227 @@ theorem b3_schoolbook_umulh64_sound (x y : BitVec 64) (hi32 lo32 : Int) :
   · rw [← hB2]
     exact hCore.2
 
+-- ============================================================================
+-- K-2 Thin-LTO Cross-Module Exported Global References (`OP_SYM_ADDR(a0=0)`)
+-- ============================================================================
+
+def THINLTO_SYM_LOCAL   : Nat := 1
+def THINLTO_SYM_WEAK    : Nat := 2
+def THINLTO_SYM_HIDDEN  : Nat := 4
+def THINLTO_SYM_COMMON  : Nat := 256
+def THINLTO_SYM_USED    : Nat := 2048
+def THINLTO_RO_VIS_MASK : Nat :=
+  THINLTO_SYM_WEAK ||| THINLTO_SYM_COMMON ||| THINLTO_SYM_HIDDEN ||| THINLTO_SYM_USED
+
+/-- Exact model of `opt/thinlto.taut::thinlto_data_blob_exported`. -/
+def thinltoDataBlobExported
+    (inBounds nameNonEmpty notDotL isTls isRodata : Bool)
+    (symFlags : Nat) (hasCustomSec : Bool) : Bool :=
+  let notLocal := (symFlags &&& THINLTO_SYM_LOCAL) == 0
+  let roExported := !isRodata || ((symFlags &&& THINLTO_RO_VIS_MASK) != 0) || hasCustomSec
+  inBounds && nameNonEmpty && notDotL && !isTls && notLocal && roExported
+
+/-- Cross-format object-writer export predicate matching Mach-O (`backend/obj/macho.taut`),
+    ELF64 (`backend/obj/elf.taut`), and PE-COFF (`backend/obj/coff.taut`):
+    plain default `.rodata` blobs (`sym_flags = 0`, `section = ""`) are mangled to local
+    `l_ro_*` / `.L_ro_*` / `__ro_*` symbols in all 3 object formats, whereas non-local non-TLS
+    `.data`/`.bss` and explicitly visible/weak/used/custom-section `.rodata` are exported! -/
+def objWritersEmitExportedGlobal
+    (notDotL isTls isRodata : Bool) (symFlags : Nat) (hasCustomSec : Bool) : Bool :=
+  let notLocal := (symFlags &&& THINLTO_SYM_LOCAL) == 0
+  let roVis := !isRodata || ((symFlags &&& THINLTO_RO_VIS_MASK) != 0) || hasCustomSec
+  let machoOk := !isTls && notLocal && roVis
+  let elfOk := !isTls && notLocal && notDotL && roVis
+  let coffOk := !isTls && notLocal && roVis
+  machoOk && elfOk && coffOk
+
+/-- K-2 Thin-LTO Exported Global Reference Gate (`opt/thinlto.taut::thinlto_data_blob_exported`):
+    (1) Passing guarantees in-bounds index, non-empty name, non-`.L*`, non-TLS, non-local, and
+        that Mach-O, ELF64, and PE-COFF all emit the exact unmangled external/weak symbol;
+    (2) Negative controls: OOB, unnamed, `.L*` local label, `DataKind.Tls`, `SYM_LINK_LOCAL`,
+        and unexported default `.rodata` (`symFlags = 0`, `hasCustomSec = false`) ALL fail closed (`false`). -/
+theorem k2_thinlto_global_ref_export_sound
+    (inBounds nameNonEmpty notDotL isTls isRodata hasCustomSec : Bool)
+    (symFlags : Nat) :
+    let ok := thinltoDataBlobExported inBounds nameNonEmpty notDotL isTls isRodata symFlags hasCustomSec
+    (ok = true →
+      inBounds = true ∧ nameNonEmpty = true ∧ notDotL = true ∧ isTls = false ∧
+      (symFlags &&& THINLTO_SYM_LOCAL) = 0 ∧
+      objWritersEmitExportedGlobal notDotL isTls isRodata symFlags hasCustomSec = true) ∧
+    thinltoDataBlobExported false nameNonEmpty notDotL isTls isRodata symFlags hasCustomSec = false ∧
+    thinltoDataBlobExported inBounds false notDotL isTls isRodata symFlags hasCustomSec = false ∧
+    thinltoDataBlobExported inBounds nameNonEmpty false isTls isRodata symFlags hasCustomSec = false ∧
+    thinltoDataBlobExported inBounds nameNonEmpty notDotL true isRodata symFlags hasCustomSec = false ∧
+    thinltoDataBlobExported inBounds nameNonEmpty notDotL isTls isRodata (symFlags ||| THINLTO_SYM_LOCAL) hasCustomSec = false ∧
+    thinltoDataBlobExported inBounds nameNonEmpty notDotL isTls true 0 false = false := by
+  have hLocBit : ((symFlags ||| THINLTO_SYM_LOCAL) &&& THINLTO_SYM_LOCAL) = 1 := by
+    apply Nat.eq_of_testBit_eq
+    intro k
+    rw [Nat.testBit_and, Nat.testBit_or]
+    cases k with
+    | zero => simp [THINLTO_SYM_LOCAL]
+    | succ k' =>
+      simp [THINLTO_SYM_LOCAL, Nat.testBit, Nat.shiftRight_succ]
+      exact Or.inr
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro hOk
+    unfold thinltoDataBlobExported at hOk
+    simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hOk
+    rcases hOk with ⟨⟨⟨⟨⟨hIn, hNm⟩, hDot⟩, hTls⟩, hNotLoc⟩, hRo⟩
+    refine ⟨hIn, hNm, hDot, hTls, hNotLoc, ?_⟩
+    unfold objWritersEmitExportedGlobal
+    simp [hTls, hNotLoc, hDot, hRo]
+  · simp [thinltoDataBlobExported]
+  · simp [thinltoDataBlobExported]
+  · simp [thinltoDataBlobExported]
+  · simp [thinltoDataBlobExported]
+  · unfold thinltoDataBlobExported
+    simp [hLocBit]
+  · simp [thinltoDataBlobExported, THINLTO_RO_VIS_MASK, THINLTO_SYM_WEAK,
+      THINLTO_SYM_COMMON, THINLTO_SYM_HIDDEN, THINLTO_SYM_USED]
+
+/-- Index lookup helper modeling `KirModule.find_data_blob` / `KirModule.find_func`. -/
+def thinltoFindIdx (xs : List (String × Bool)) (name : String) : Option Nat :=
+  match xs with
+  | [] => none
+  | (n, _) :: rest =>
+    if n == name then some 0
+    else (thinltoFindIdx rest name).map (· + 1)
+
+private theorem thinltoFindIdx_some_get :
+    ∀ (xs : List (String × Bool)) (name : String) (i : Nat),
+      thinltoFindIdx xs name = some i →
+      ∃ b, xs[i]? = some (name, b)
+  | [], _, _, h => by simp [thinltoFindIdx] at h
+  | (n, f) :: rest, name, i, h => by
+    unfold thinltoFindIdx at h
+    by_cases hEq : (n == name) = true
+    · simp only [hEq, ↓reduceIte, Option.some.injEq] at h
+      subst h
+      have hNm : n = name := beq_iff_eq.mp hEq
+      subst hNm
+      exact ⟨f, rfl⟩
+    · simp only [hEq, Bool.false_eq_true, ↓reduceIte, Option.map_eq_some_iff] at h
+      rcases h with ⟨k, hk, rfl⟩
+      rcases thinltoFindIdx_some_get rest name k hk with ⟨b, hb⟩
+      exact ⟨b, by simpa using hb⟩
+
+private theorem thinltoFindIdx_none_not_mem :
+    ∀ (xs : List (String × Bool)) (name : String),
+      thinltoFindIdx xs name = none →
+      name ∉ xs.map Prod.fst
+  | [], _, _ => by simp
+  | (n, f) :: rest, name, h => by
+    unfold thinltoFindIdx at h
+    by_cases hEq : (n == name) = true
+    · simp [hEq] at h
+    · simp only [hEq, Bool.false_eq_true, ↓reduceIte, Option.map_eq_none_iff] at h
+      have hNe : name ≠ n := fun hS => hEq (beq_iff_eq.mpr hS.symm)
+      simp [List.mem_cons, hNe, thinltoFindIdx_none_not_mem rest name h]
+
+/-- Exact model of `opt/thinlto.taut::thinlto_materialize_peer_func` global slot resolution:
+    - If `gName` exists in `destBlobs`, reuses `(0, i)` iff exported (`flag = true`) and `i ≤ 65535`;
+    - Else if `gName` exists in `destFuncs`, reuses `(1, j)` iff `is_extern = true` and `j ≤ 65535`;
+    - Else appends ONE `is_extern = true` declaration `(gName, true)` to `destFuncs` (`0` new blobs). -/
+def thinltoRemapGlobal
+    (destBlobs destFuncs : List (String × Bool)) (gName : String) :
+    Option (Nat × Nat × List (String × Bool) × List (String × Bool)) :=
+  match thinltoFindIdx destBlobs gName with
+  | some i =>
+    match destBlobs[i]? with
+    | some (_, true) =>
+      if i ≤ 65535 then some (0, i, destBlobs, destFuncs) else none
+    | _ => none
+  | none =>
+    match thinltoFindIdx destFuncs gName with
+    | some j =>
+      match destFuncs[j]? with
+      | some (_, true) =>
+        if j ≤ 65535 then some (1, j, destBlobs, destFuncs) else none
+      | _ => none
+    | none =>
+      if destFuncs.length ≤ 65535 then
+        some (1, destFuncs.length, destBlobs, destFuncs ++ [(gName, true)])
+      else
+        none
+
+/-- K-2 Thin-LTO Zero-Duplicate Global Materialization & Deduplication Theorem:
+    (1) `destBlobs' = destBlobs` ALWAYS (zero duplicate/new data definitions emitted);
+    (2) `idx ≤ 65535` (16-bit KIR `InstData.extra` never truncates);
+    (3) Resolved slot `(kind, idx)` points to exact symbol `gName` (exported blob when `kind = 0`,
+        strictly `is_extern = true` slot when `kind = 1`);
+    (4) Preserves `List.Nodup` on `destFuncs.map Prod.fst` and disjointness between
+        `destBlobs.map Prod.fst` and `destFuncs.map Prod.fst` (zero duplicate externs & sound alias analysis);
+    (5) Negative controls: local-blob collision and defined-function collision fail closed (`none`). -/
+theorem k2_thinlto_global_remap_zero_dup_sound
+    (destBlobs destFuncs : List (String × Bool)) (gName : String)
+    (hNoDupF : (destFuncs.map Prod.fst).Nodup)
+    (hDisj : ∀ s, s ∈ destBlobs.map Prod.fst → s ∉ destFuncs.map Prod.fst) :
+    (∀ kind idx blobs' funcs',
+      thinltoRemapGlobal destBlobs destFuncs gName = some (kind, idx, blobs', funcs') →
+      blobs' = destBlobs ∧
+      idx ≤ 65535 ∧
+      ((kind = 0 ∧ blobs'[idx]? = some (gName, true) ∧ funcs' = destFuncs) ∨
+       (kind = 1 ∧ funcs'[idx]? = some (gName, true))) ∧
+      (funcs'.map Prod.fst).Nodup ∧
+      (∀ s, s ∈ blobs'.map Prod.fst → s ∉ funcs'.map Prod.fst)) ∧
+    thinltoRemapGlobal [(gName, false)] destFuncs gName = none ∧
+    thinltoRemapGlobal [] [(gName, false)] gName = none := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro kind idx blobs' funcs' hRes
+    unfold thinltoRemapGlobal at hRes
+    cases hB : thinltoFindIdx destBlobs gName with
+    | some i =>
+      simp only [hB] at hRes
+      rcases thinltoFindIdx_some_get destBlobs gName i hB with ⟨bf, hGetB⟩
+      simp only [hGetB] at hRes
+      cases bf with
+      | false => simp at hRes
+      | true =>
+        by_cases hLe : i ≤ 65535
+        · simp only [hLe, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hRes
+          rcases hRes with ⟨rfl, rfl, rfl, rfl⟩
+          exact ⟨rfl, hLe, Or.inl ⟨rfl, hGetB, rfl⟩, hNoDupF, hDisj⟩
+        · simp [hLe] at hRes
+    | none =>
+      simp only [hB] at hRes
+      have hNotInB : gName ∉ destBlobs.map Prod.fst := thinltoFindIdx_none_not_mem destBlobs gName hB
+      cases hF : thinltoFindIdx destFuncs gName with
+      | some j =>
+        simp only [hF] at hRes
+        rcases thinltoFindIdx_some_get destFuncs gName j hF with ⟨ff, hGetF⟩
+        simp only [hGetF] at hRes
+        cases ff with
+        | false => simp at hRes
+        | true =>
+          by_cases hLe : j ≤ 65535
+          · simp only [hLe, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hRes
+            rcases hRes with ⟨rfl, rfl, rfl, rfl⟩
+            exact ⟨rfl, hLe, Or.inr ⟨rfl, hGetF⟩, hNoDupF, hDisj⟩
+          · simp [hLe] at hRes
+      | none =>
+        simp only [hF] at hRes
+        have hNotInF : gName ∉ destFuncs.map Prod.fst := thinltoFindIdx_none_not_mem destFuncs gName hF
+        by_cases hLe : destFuncs.length ≤ 65535
+        · simp only [hLe, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hRes
+          rcases hRes with ⟨rfl, rfl, rfl, rfl⟩
+          refine ⟨rfl, hLe, Or.inr ⟨rfl, ?_⟩, ?_, ?_⟩
+          · simp
+          · rw [List.map_append, List.map_singleton, List.nodup_append]
+            refine ⟨hNoDupF, List.nodup_cons.mpr ⟨by simp, List.nodup_nil⟩, ?_⟩
+            intro a ha b hb
+            simp only [List.mem_singleton] at hb
+            subst hb
+            intro hEq
+            subst hEq
+            exact hNotInF ha
+          · intro s hs hMem
+            rw [List.map_append, List.map_singleton, List.mem_append, List.mem_singleton] at hMem
+            rcases hMem with hOld | rfl
+            · exact hDisj s hs hOld
+            · exact hNotInB hs
+        · simp [hLe] at hRes
+  · simp [thinltoRemapGlobal, thinltoFindIdx]
+  · simp [thinltoRemapGlobal, thinltoFindIdx]
+
 end KovaMetatheory

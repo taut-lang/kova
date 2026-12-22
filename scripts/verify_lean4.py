@@ -188,6 +188,8 @@ STANDALONE_LEAN_MODULES = [
             "b3_readonly_loop_memfact_sound",
             "b3_licm_pure_prefix_sound",
             "b3_schoolbook_umulh64_sound",
+            "k2_thinlto_global_ref_export_sound",
+            "k2_thinlto_global_remap_zero_dup_sound",
         ],
     ),
     (
