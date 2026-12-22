@@ -397,4 +397,177 @@ theorem x64_sdiv64_non_sext_hi_counterexample :
     ((0#64 ++ (-(2#64))).sdiv (BitVec.signExtend 128 2#64)).extractLsb' 0 64 ≠ (-(2#64)).sdiv 2#64 := by
   decide
 
+/-!
+  Z3-Free Independent Certificate Replay (`kova-mc-cert-v2`) Verdict Classifier
+  & Shared-Adder `SUBS`/`ADDS` NZCV Bitvector Circuit Soundness (`verify/cert/`).
+-/
+
+/-- Exact model of `verify/cert/mc_cert_v2.taut::mc_cert_v2_classify_verdict`. -/
+inductive McCertV2Verdict where
+  | refinedMachineCode
+  | unsupported
+  deriving DecidableEq
+
+def mcCertV2ClassifyVerdict
+    (schemaV2Ok sealOk objShaOk codeShaOk kirShaOk decodedOk satWitnessOk unsatCertOk : Bool)
+    : McCertV2Verdict :=
+  if schemaV2Ok && sealOk && objShaOk && codeShaOk && kirShaOk &&
+      decodedOk && satWitnessOk && unsatCertOk
+  then .refinedMachineCode
+  else .unsupported
+
+/-- Fail-closed soundness & necessity theorem for `kova-mc-cert-v2` offline independent replay:
+    1. Verdict is `refinedMachineCode` IFF ALL 8 independent obligations hold (`schema_v2`, SHA-256
+       seal, `.o` hash, extracted code-span hash, `.kir` hash, strict subset decode, SAT non-vacuity
+       witness replay, AND UNSAT `BvCert` replay).
+    2. Failing ANY single obligation (legacy v1 receipt, tampered seal, tampered object, tampered
+       machine code, tampered KIR, unsupported opcode, bad SAT witness, or swapped/corrupted UNSAT
+       certificate) ALWAYS fails closed (`≠ refinedMachineCode`). -/
+theorem mc_cert_v2_replay_sound_and_fail_closed
+    (schemaV2Ok sealOk objShaOk codeShaOk kirShaOk decodedOk satWitnessOk unsatCertOk : Bool) :
+    (mcCertV2ClassifyVerdict schemaV2Ok sealOk objShaOk codeShaOk kirShaOk decodedOk satWitnessOk unsatCertOk
+        = .refinedMachineCode ↔
+      schemaV2Ok = true ∧ sealOk = true ∧ objShaOk = true ∧ codeShaOk = true ∧
+      kirShaOk = true ∧ decodedOk = true ∧ satWitnessOk = true ∧ unsatCertOk = true) ∧
+    mcCertV2ClassifyVerdict false sealOk objShaOk codeShaOk kirShaOk decodedOk satWitnessOk unsatCertOk ≠ .refinedMachineCode ∧
+    mcCertV2ClassifyVerdict schemaV2Ok false objShaOk codeShaOk kirShaOk decodedOk satWitnessOk unsatCertOk ≠ .refinedMachineCode ∧
+    mcCertV2ClassifyVerdict schemaV2Ok sealOk false codeShaOk kirShaOk decodedOk satWitnessOk unsatCertOk ≠ .refinedMachineCode ∧
+    mcCertV2ClassifyVerdict schemaV2Ok sealOk objShaOk false kirShaOk decodedOk satWitnessOk unsatCertOk ≠ .refinedMachineCode ∧
+    mcCertV2ClassifyVerdict schemaV2Ok sealOk objShaOk codeShaOk false decodedOk satWitnessOk unsatCertOk ≠ .refinedMachineCode ∧
+    mcCertV2ClassifyVerdict schemaV2Ok sealOk objShaOk codeShaOk kirShaOk false satWitnessOk unsatCertOk ≠ .refinedMachineCode ∧
+    mcCertV2ClassifyVerdict schemaV2Ok sealOk objShaOk codeShaOk kirShaOk decodedOk false unsatCertOk ≠ .refinedMachineCode ∧
+    mcCertV2ClassifyVerdict schemaV2Ok sealOk objShaOk codeShaOk kirShaOk decodedOk satWitnessOk false ≠ .refinedMachineCode := by
+  cases schemaV2Ok <;> cases sealOk <;> cases objShaOk <;> cases codeShaOk <;>
+    cases kirShaOk <;> cases decodedOk <;> cases satWitnessOk <;> cases unsatCertOk <;>
+    simp [mcCertV2ClassifyVerdict]
+
+private theorem msb_eq_ge_half (w : Nat) (_hw : 1 ≤ w) (x : BitVec w) :
+    x.msb = decide (2 ^ (w - 1) ≤ x.toNat) :=
+  BitVec.msb_eq_decide x
+
+/-- Width-parametric soundness of `verify/cert/bv_builder.taut::bv_sub_flags`:
+    For EVERY bit width `w ≥ 1` and ALL `a, b : BitVec w`, letting `r := a - b`:
+    1. `maj(!a.msb, b.msb, r.msb) = a.ult b` (so ARM64 `C = !ult` is exact `a ≥ᵤ b`),
+    2. `r.msb ^^ ((a.msb ^^ b.msb) && (a.msb ^^ r.msb)) = a.slt b` (ARM64 `LT = N ≠ V` is exact `a <ₛ b`),
+    3. `((a.msb ^^ b.msb) && (a.msb ^^ r.msb)) = BitVec.ssubOverflow a b`. -/
+theorem bv_sub_flags_ult_and_slt_exact (w : Nat) (hw : 1 ≤ w) (a b : BitVec w) :
+    let r := a - b
+    let ultBit := ((!a.msb) && b.msb) || (((!a.msb) || b.msb) && r.msb)
+    let ovfBit := (a.msb != b.msb) && (a.msb != r.msb)
+    let sltBit := r.msb != ovfBit
+    ultBit = a.ult b ∧
+    sltBit = a.slt b ∧
+    ovfBit = BitVec.ssubOverflow a b := by
+  intro r ultBit ovfBit sltBit
+  have h2 := pow2_succ_half w hw
+  have ha_lt := a.isLt
+  have hb_lt := b.isLt
+  have hr_nat : r.toNat = (a.toNat + (2 ^ w - b.toNat)) % 2 ^ w := by
+    change (a - b).toNat = _
+    rw [BitVec.toNat_sub]
+    have : (2 ^ w - b.toNat + a.toNat) = a.toNat + (2 ^ w - b.toNat) := by omega
+    rw [this]
+  have ha_m := msb_eq_ge_half w hw a
+  have hb_m := msb_eq_ge_half w hw b
+  have hr_m := msb_eq_ge_half w hw r
+  have hr_case :
+      (b.toNat ≤ a.toNat → r.toNat = a.toNat - b.toNat) ∧
+      (a.toNat < b.toNat → r.toNat = 2 ^ w + a.toNat - b.toNat) := by
+    constructor
+    · intro hle
+      rw [hr_nat]
+      have h1 : a.toNat + (2 ^ w - b.toNat) = (a.toNat - b.toNat) + 2 ^ w := by omega
+      rw [h1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+    · intro hlt
+      rw [hr_nat]
+      have h1 : a.toNat + (2 ^ w - b.toNat) = 2 ^ w + a.toNat - b.toNat := by omega
+      rw [h1, Nat.mod_eq_of_lt (by omega)]
+  have hult : ultBit = a.ult b := by
+    change (((!a.msb) && b.msb) || (((!a.msb) || b.msb) && r.msb)) = decide (a.toNat < b.toNat)
+    rw [ha_m, hb_m, hr_m]
+    by_cases hcmp : a.toNat < b.toNat
+    · have hr := hr_case.2 hcmp
+      by_cases ha : 2 ^ (w - 1) ≤ a.toNat <;> by_cases hb : 2 ^ (w - 1) ≤ b.toNat <;>
+        by_cases hrp : 2 ^ (w - 1) ≤ r.toNat <;> simp [hcmp, ha, hb, hrp] <;> omega
+    · have hr := hr_case.1 (by omega)
+      by_cases ha : 2 ^ (w - 1) ≤ a.toNat <;> by_cases hb : 2 ^ (w - 1) ≤ b.toNat <;>
+        by_cases hrp : 2 ^ (w - 1) ≤ r.toNat <;> simp [hcmp, ha, hb, hrp] <;> omega
+  have hovf : ovfBit = BitVec.ssubOverflow a b := by
+    change ((a.msb != b.msb) && (a.msb != r.msb)) = BitVec.ssubOverflow a b
+    rw [BitVec.ssubOverflow_eq]
+    change ((a.msb != b.msb) && (a.msb != r.msb)) =
+      ((!a.msb && b.msb && r.msb) || (a.msb && !b.msb && !r.msb))
+    cases a.msb <;> cases b.msb <;> cases r.msb <;> rfl
+  have hslt : sltBit = a.slt b := by
+    change (r.msb != ((a.msb != b.msb) && (a.msb != r.msb))) = decide (a.toInt < b.toInt)
+    have ha2 : (2 * a.toNat < 2 ^ w) ↔ ¬ (2 ^ (w - 1) ≤ a.toNat) := by omega
+    have hb2 : (2 * b.toNat < 2 ^ w) ↔ ¬ (2 ^ (w - 1) ≤ b.toNat) := by omega
+    rw [ha_m, hb_m, hr_m, BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond]
+    by_cases hcmp : a.toNat < b.toNat
+    · have hr := hr_case.2 hcmp
+      by_cases ha : 2 ^ (w - 1) ≤ a.toNat <;> by_cases hb : 2 ^ (w - 1) ≤ b.toNat <;>
+        by_cases hrp : 2 ^ (w - 1) ≤ r.toNat <;>
+        simp only [ha, hb, hrp, ha2, hb2, decide_true, decide_false, not_true_eq_false, not_false_eq_true,
+          ↓reduceIte, Bool.bne_true, Bool.bne_false, Bool.true_and, Bool.false_and, Bool.not_true, Bool.not_false] <;>
+        first | rfl | (symm; first | exact decide_eq_true (by omega) | exact decide_eq_false (by omega))
+    · have hr := hr_case.1 (by omega)
+      by_cases ha : 2 ^ (w - 1) ≤ a.toNat <;> by_cases hb : 2 ^ (w - 1) ≤ b.toNat <;>
+        by_cases hrp : 2 ^ (w - 1) ≤ r.toNat <;>
+        simp only [ha, hb, hrp, ha2, hb2, decide_true, decide_false, not_true_eq_false, not_false_eq_true,
+          ↓reduceIte, Bool.bne_true, Bool.bne_false, Bool.true_and, Bool.false_and, Bool.not_true, Bool.not_false] <;>
+        first | rfl | (symm; first | exact decide_eq_true (by omega) | exact decide_eq_false (by omega))
+  exact ⟨hult, hslt, hovf⟩
+
+/-- Width-parametric soundness of `verify/cert/bv_builder.taut::bv_add_flags`:
+    For EVERY bit width `w ≥ 1` and ALL `a, b : BitVec w`, letting `r := a + b`:
+    1. `maj(a.msb, b.msb, !r.msb) = BitVec.uaddOverflow a b` (exact ARM64 `ADDS` carry `C`),
+    2. `(!(a.msb != b.msb)) && (a.msb != r.msb) = BitVec.saddOverflow a b` (exact ARM64 `ADDS` overflow `V`). -/
+theorem bv_add_flags_carry_and_ovf_exact (w : Nat) (hw : 1 ≤ w) (a b : BitVec w) :
+    let r := a + b
+    let carryBit := (a.msb && b.msb) || ((a.msb || b.msb) && (!r.msb))
+    let ovfBit := (!(a.msb != b.msb)) && (a.msb != r.msb)
+    carryBit = BitVec.uaddOverflow a b ∧
+    ovfBit = BitVec.saddOverflow a b := by
+  intro r carryBit ovfBit
+  have h2 := pow2_succ_half w hw
+  have ha_lt := a.isLt
+  have hb_lt := b.isLt
+  have hr_nat : r.toNat = (a.toNat + b.toNat) % 2 ^ w := BitVec.toNat_add a b
+  have ha_m := msb_eq_ge_half w hw a
+  have hb_m := msb_eq_ge_half w hw b
+  have hr_m := msb_eq_ge_half w hw r
+  have hr_case :
+      (a.toNat + b.toNat < 2 ^ w → r.toNat = a.toNat + b.toNat) ∧
+      (2 ^ w ≤ a.toNat + b.toNat → r.toNat = a.toNat + b.toNat - 2 ^ w) := by
+    constructor
+    · intro hlt; rw [hr_nat, Nat.mod_eq_of_lt hlt]
+    · intro hge
+      rw [hr_nat]
+      have hsub : a.toNat + b.toNat - 2 ^ w < 2 ^ w := by omega
+      have h1 : (a.toNat + b.toNat) % 2 ^ w = (a.toNat + b.toNat - 2 ^ w + 2 ^ w) % 2 ^ w := by
+        congr 1; omega
+      rw [h1, Nat.add_mod_right, Nat.mod_eq_of_lt hsub]
+  constructor
+  · change ((a.msb && b.msb) || ((a.msb || b.msb) && (!r.msb))) = BitVec.uaddOverflow a b
+    have huov : BitVec.uaddOverflow a b = decide (2 ^ w ≤ a.toNat + b.toNat) := by
+      rw [BitVec.uaddOverflow_eq, BitVec.msb_eq_decide, BitVec.toNat_add, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+      have hpow1 : 2 ^ (w + 1) = 2 * 2 ^ w := by rw [Nat.pow_succ, Nat.mul_comm]
+      have ha1 : a.toNat % 2 ^ (w + 1) = a.toNat := Nat.mod_eq_of_lt (by omega)
+      have hb1 : b.toNat % 2 ^ (w + 1) = b.toNat := Nat.mod_eq_of_lt (by omega)
+      rw [ha1, hb1, Nat.mod_eq_of_lt (by omega)]
+      simp
+    rw [huov, ha_m, hb_m, hr_m]
+    by_cases hov : 2 ^ w ≤ a.toNat + b.toNat
+    · have hr := hr_case.2 hov
+      by_cases ha : 2 ^ (w - 1) ≤ a.toNat <;> by_cases hb : 2 ^ (w - 1) ≤ b.toNat <;>
+        by_cases hrp : 2 ^ (w - 1) ≤ r.toNat <;> simp [hov, ha, hb, hrp] <;> omega
+    · have hr := hr_case.1 (by omega)
+      by_cases ha : 2 ^ (w - 1) ≤ a.toNat <;> by_cases hb : 2 ^ (w - 1) ≤ b.toNat <;>
+        by_cases hrp : 2 ^ (w - 1) ≤ r.toNat <;> simp [hov, ha, hb, hrp] <;> omega
+  · change ((!(a.msb != b.msb)) && (a.msb != r.msb)) = BitVec.saddOverflow a b
+    rw [BitVec.saddOverflow_eq]
+    change ((!(a.msb != b.msb)) && (a.msb != r.msb)) =
+      ((a.msb == b.msb) && !(r.msb == a.msb))
+    cases a.msb <;> cases b.msb <;> cases r.msb <;> rfl
+
 end LeafMcRefinement
