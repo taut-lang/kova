@@ -466,21 +466,47 @@ def parse_shard_spec(spec: str) -> tuple[int, int]:
     return k, n
 
 
+# Empirically calibrated LPT scheduling weights (proportional to export + Lean 4 check time).
+# Keeps `MODULES` `min_expected` regression floors untouched while separating the three heaviest
+# units (`rule_prover.taut`, `aarch64.taut`, `KovaMetatheory.lean`) onto distinct shards.
+LPT_COST_WEIGHTS: dict[str, int] = {
+    "verify/rule_prover.taut": 1560,
+    "target/aarch64/aarch64.taut": 1285,
+    "proofs/lean4/KovaMetatheory.lean": 1100,
+    "target/riscv64/riscv64.taut": 565,
+    "backend/obj/proofs/obj_proofs.taut": 395,
+    "proofs/lean4/KovaOptimality.lean": 300,
+    "opt/proofs/opt_proofs.taut": 285,
+    "target/xtensa/xtensa.taut": 230,
+    "opt/proofs/divconst_lean4.lean": 200,
+    "target/arm32/arm32.taut": 195,
+    "target/riscv32/riscv32.taut": 170,
+    "proofs/lean4/LeafMcRefinement.lean": 150,
+    "backend/emit/a64/proofs/uxtw_proofs.taut": 135,
+    "target/x86_64/x86_64.taut": 120,
+    "ir/abstract_proofs.taut": 85,
+    "backend/runtime/proofs/rt_proofs.taut": 36,
+    "mod_wasm/proofs/wasm_proofs.taut": 28,
+}
+
+
 def partition_lpt(
     modules: list[tuple[str, int]],
     standalone: list[tuple[str, str, list[str]]],
     shard_idx: int,
     shard_total: int,
 ) -> tuple[list[tuple[str, int]], list[tuple[str, str, list[str]]]]:
-    """Deterministic LPT bin-packing across `shard_total` shards by expected theorem load.
+    """Deterministic LPT bin-packing across `shard_total` shards by calibrated verification cost.
     Guarantees every module and standalone Lean file is assigned to exactly one shard."""
     if shard_total == 1:
         return list(modules), list(standalone)
     weighted: list[tuple[int, str, int]] = []
-    for i, (_, min_exp) in enumerate(modules):
-        weighted.append((min_exp, "mod", i))
-    for i, (_, _, thms) in enumerate(standalone):
-        weighted.append((max(1, len(thms)), "raw", i))
+    for i, (mod_rel, min_exp) in enumerate(modules):
+        w = LPT_COST_WEIGHTS.get(mod_rel, max(1, min_exp))
+        weighted.append((w, "mod", i))
+    for i, (lean_rel, _, thms) in enumerate(standalone):
+        w = LPT_COST_WEIGHTS.get(lean_rel, max(1, len(thms)))
+        weighted.append((w, "raw", i))
     weighted.sort(key=lambda item: (-item[0], item[1], item[2]))
     loads = [0] * shard_total
     mod_buckets: list[list[int]] = [[] for _ in range(shard_total)]
