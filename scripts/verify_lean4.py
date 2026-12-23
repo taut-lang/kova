@@ -203,6 +203,9 @@ STANDALONE_LEAN_MODULES = [
             "rev1a_xtensa_checked_mem_disp_sound",
             "rev1a_narrow_bv_signed_ovf_and_sdiv_trap_iff",
             "rev1a_leaf_mc_kahn_dag_acyclic_sound",
+            "elf32_r_info_and_thumb_lsb_sound",
+            "rv32_li_hi20_lo12_bv32_exact",
+            "thumb2_movw_movt_and_cbz_bitpack_exact",
         ],
     ),
     (

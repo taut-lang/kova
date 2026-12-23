@@ -4429,4 +4429,106 @@ theorem winarm64_realign_seh_frame_sound
   · omega
   · omega
 
+/-- ELF32 (`backend/obj/elf32.taut::elf32_pack_r_info`, `elf32_thumb_func_value`,
+    `elf32_arm_movwt_addend_valid`):
+    Exact packing & Thumb-2 function symbol LSB=1 contracts for 32-bit ELF objects (`EM_RISCV` / `EM_ARM`):
+    (1) `r_info = sym * 256 + r_type` uniquely roundtrips `(sym, r_type)` via `div 256` / `mod 256`
+        for every `sym < 2^24` and `r_type < 256`;
+    (2) Setting bit 0 on any even Thumb function offset `off = 2 * k` yields `off + 1` (odd) and
+        recovers exact `off` by clearing bit 0;
+    (3) Signed 16-bit MOVW/MOVT addend bounds `[-32768, 32767]` fit losslessly in 16-bit two's complement. -/
+theorem elf32_r_info_and_thumb_lsb_sound
+    (sym r_type k : Nat) (addend : Int)
+    (hSym : sym < 16777216) (hType : r_type < 256)
+    (hAddLo : -32768 ≤ addend) (hAddHi : addend ≤ 32767) :
+    let r_info := sym * 256 + r_type
+    let off := 2 * k
+    let sval := off + 1
+    (r_info / 256 = sym ∧ r_info % 256 = r_type ∧ r_info < 4294967296) ∧
+    (sval % 2 = 1 ∧ sval - 1 = off ∧ (sval / 2) * 2 = off) ∧
+    (0 ≤ addend + 32768 ∧ addend + 32768 < 65536) := by
+  refine ⟨?_, ?_, ?_⟩ <;> omega
+
+/-- RV32 Assembler (`mod_asm/emit_rv32.taut::rv32_li_words`, `rv32_check_shamt5_bounds`,
+    `rv32_check_imm32_bounds`):
+    For EVERY 32-bit value `v : BitVec 32`, splitting `lo12 = signExtend 32 (v[11:0])` and
+    `hi = ((v - lo12) >>> 12) <<< 12` (`LUI rd, hi20`) reconstructs exact `hi + lo12 = v` across
+    ALL `2^32` inputs (including the `0x7FFFF800` carry boundary), and every 5-bit shift amount
+    `sh ≤ 31` is lossless modulo 32. -/
+theorem rv32_li_hi20_lo12_bv32_exact (v : BitVec 32) (sh : Nat) (hSh : sh ≤ 31) :
+    let lo12 : BitVec 32 := BitVec.signExtend 32 (v.setWidth 12)
+    let hi : BitVec 32 := ((v - lo12) >>> 12) <<< 12
+    (hi + lo12 = v) ∧ (sh % 32 = sh) := by
+  intro lo12 hi
+  constructor
+  · have hLoMod : lo12.toNat % 4096 = v.toNat % 4096 := by
+      dsimp only [lo12]
+      rw [BitVec.toNat_signExtend]
+      simp only [BitVec.toNat_setWidth, Nat.reducePow]
+      split <;> omega
+    have hDiffMod : (v - lo12).toNat % 4096 = 0 := by
+      rw [BitVec.toNat_sub]
+      have hv : v.toNat < 4294967296 := v.isLt
+      have hl : lo12.toNat < 4294967296 := lo12.isLt
+      omega
+    have hHiEq : hi = v - lo12 := by
+      apply BitVec.eq_of_toNat_eq
+      dsimp only [hi]
+      rw [BitVec.toNat_shiftLeft, BitVec.toNat_ushiftRight]
+      have hd : (v - lo12).toNat < 4294967296 := (v - lo12).isLt
+      simp only [Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, Nat.reducePow]
+      omega
+    rw [hHiEq]
+    bv_omega
+  · omega
+
+/-- ARMv7-M Thumb-2 Assembler (`mod_asm/emit_arm32.taut::arm32_check_cbz_offset`,
+    `arm32_check_b_rel24`, `arm32_check_bcond_rel20`, `backend/obj/elf32.taut`):
+    (1) Reassembling 16-bit `MOVW` (`lo16`) and `MOVT` (`hi16`) bit-scattered fields
+        `(imm4, i, imm3, imm8)` recovers the exact 32-bit symbol/constant address `addr : BitVec 32`;
+    (2) AAELF32 `SHT_REL` `R_ARM_THM_CALL` implicit addend `-4` (`0xFFFFFFFC#32`) produces the exact
+        Thumb-2 PC-relative displacement `S - (P + 4)` for all `P, S : BitVec 32`;
+    (3) Valid `CBZ`/`CBNZ` even offsets `rel ∈ [0, 126]` roundtrip cleanly through 6-bit halfword
+        `(i : imm5)` packing. -/
+theorem thumb2_movw_movt_and_cbz_bitpack_exact
+    (addr P S : BitVec 32) (rel : Nat)
+    (hRelBound : rel ≤ 126) (hRelEven : rel % 2 = 0) :
+    let lo16 : BitVec 16 := addr.extractLsb' 0 16
+    let hi16 : BitVec 16 := addr.extractLsb' 16 16
+    let reLo : BitVec 16 :=
+      ((lo16.extractLsb' 12 4) ++ (lo16.extractLsb' 11 1) ++ (lo16.extractLsb' 8 3) ++ (lo16.extractLsb' 0 8))
+    let reHi : BitVec 16 :=
+      ((hi16.extractLsb' 12 4) ++ (hi16.extractLsb' 11 1) ++ (hi16.extractLsb' 8 3) ++ (hi16.extractLsb' 0 8))
+    let imm6 := rel / 2
+    let i_bit := imm6 / 32
+    let imm5 := imm6 % 32
+    ((reHi ++ reLo) = addr) ∧
+    ((S + (0xFFFFFFFC#32)) - P = S - (P + (4#32))) ∧
+    (imm6 ≤ 63 ∧ i_bit ≤ 1 ∧ (i_bit * 32 + imm5) * 2 = rel) := by
+  have hSplit16 : ∀ x : BitVec 16,
+      ((x.extractLsb' 12 4) ++ (x.extractLsb' 11 1) ++ (x.extractLsb' 8 3) ++ (x.extractLsb' 0 8)) = x := by
+    intro x
+    ext i hi
+    simp only [BitVec.getElem_append, BitVec.getElem_extractLsb']
+    split
+    · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+    · split
+      · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+      · split
+        · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+        · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+  refine ⟨?_, ?_, ?_⟩
+  · show (((addr.extractLsb' 16 16).extractLsb' 12 4 ++ (addr.extractLsb' 16 16).extractLsb' 11 1 ++
+            (addr.extractLsb' 16 16).extractLsb' 8 3 ++ (addr.extractLsb' 16 16).extractLsb' 0 8) ++
+          ((addr.extractLsb' 0 16).extractLsb' 12 4 ++ (addr.extractLsb' 0 16).extractLsb' 11 1 ++
+            (addr.extractLsb' 0 16).extractLsb' 8 3 ++ (addr.extractLsb' 0 16).extractLsb' 0 8)) = addr
+    rw [hSplit16 (addr.extractLsb' 16 16), hSplit16 (addr.extractLsb' 0 16)]
+    ext i hi
+    simp only [BitVec.getElem_append, BitVec.getElem_extractLsb']
+    split
+    · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+    · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+  · bv_omega
+  · omega
+
 end KovaMetatheory

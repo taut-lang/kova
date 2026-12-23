@@ -5090,6 +5090,165 @@ def build_rev1a_rv32_fp_track_d_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_elf32_and_asm32_obligations() -> List[Tuple[str, str, bool]]:
+    """ELF32 (EM_RISCV / EM_ARM) & 32-bit Assembler (`emit_rv32` / `emit_arm32`) QF_BV obligations + negative controls:
+      1. ELF32 `r_info = (sym << 8) | type` roundtrip (`unsat`) + wrong-shift neg-ctrl (`sat`)
+      2. AAELF32 Thumb `STT_FUNC` LSB=1 bijection (`unsat`)
+      3. RV32 `li` hi20/lo12 32-bit exact reconstruction across ALL 2^32 values (`unsat`) + missing-carry neg-ctrl (`sat`)
+      4. ARMv7-M Thumb-2 `MOVW`/`MOVT` bit-scattering & full 32-bit address recovery (`unsat`) + SHT_REL addend overflow neg-ctrl (`sat`)
+      5. AAELF32 `R_ARM_THM_CALL` (`BL`) SHT_REL `-4` implicit addend + J1/J2 encoding roundtrip (`unsat`) + zero-addend bug neg-ctrl (`sat`)
+      6. Thumb-16 `CBZ`/`CBNZ` & Thumb-2 `B<cond>.W` bitfield roundtrips (`unsat`)
+    """
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1a. ELF32 r_info packing roundtrip (`sym_idx : BV24`, `r_type : BV8`)
+    obs.append(("elf32_r_info_pack_unpack_bv32", """(set-logic QF_BV)
+(declare-const sym (_ BitVec 24))
+(declare-const rtype (_ BitVec 8))
+(define-fun r_info () (_ BitVec 32)
+  (bvor (bvshl ((_ zero_extend 8) sym) (_ bv8 32)) ((_ zero_extend 24) rtype)))
+(define-fun dec_sym () (_ BitVec 24) ((_ extract 31 8) r_info))
+(define-fun dec_type () (_ BitVec 8) ((_ extract 7 0) r_info))
+(assert (or (distinct dec_sym sym) (distinct dec_type rtype)))
+(check-sat)
+""", False))
+
+    # 1b. Negative control: shifting sym by 7 instead of 8 corrupts r_type bit 7 (SAT!)
+    obs.append(("elf32_r_info_wrong_shift_neg_ctrl", """(set-logic QF_BV)
+(declare-const sym (_ BitVec 24))
+(declare-const rtype (_ BitVec 8))
+(define-fun bad_info () (_ BitVec 32)
+  (bvor (bvshl ((_ zero_extend 8) sym) (_ bv7 32)) ((_ zero_extend 24) rtype)))
+(assert (distinct ((_ extract 7 0) bad_info) rtype))
+(check-sat)
+""", True))
+
+    # 2. AAELF32 Thumb STT_FUNC LSB=1 bijection for all even offsets <= 0x7ffffffe
+    obs.append(("elf32_arm_thumb_lsb_bijection_bv32", """(set-logic QF_BV)
+(declare-const off (_ BitVec 32))
+(assert (= (bvand off (_ bv1 32)) (_ bv0 32)))
+(assert (bvule off #x7ffffffe))
+(define-fun sval () (_ BitVec 32) (bvor off (_ bv1 32)))
+(assert (or
+  (distinct (bvand sval (_ bv1 32)) (_ bv1 32))
+  (distinct (bvand sval #xfffffffe) off)
+  (distinct (bvsub sval (_ bv1 32)) off)))
+(check-sat)
+""", False))
+
+    # 3a. RV32 `li` hi20 + lo12 exact reconstruction over ALL 2^32 values (incl. 0x7ffff800 carry boundary!)
+    obs.append(("rv32_li_hi20_lo12_exact_bv32", """(set-logic QF_BV)
+(declare-const v (_ BitVec 32))
+(define-fun lo12 () (_ BitVec 32) ((_ sign_extend 20) ((_ extract 11 0) v)))
+(define-fun hi20 () (_ BitVec 20) ((_ extract 31 12) (bvsub v lo12)))
+(define-fun recon () (_ BitVec 32) (bvadd (concat hi20 #x000) lo12))
+(assert (distinct recon v))
+(check-sat)
+""", False))
+
+    # 3b. Negative control: omitting the lo12 carry subtraction fails when bit 11 == 1 (SAT!)
+    obs.append(("rv32_li_missing_carry_neg_ctrl", """(set-logic QF_BV)
+(declare-const v (_ BitVec 32))
+(define-fun lo12 () (_ BitVec 32) ((_ sign_extend 20) ((_ extract 11 0) v)))
+(define-fun bad_hi20 () (_ BitVec 20) ((_ extract 31 12) v))
+(define-fun bad_recon () (_ BitVec 32) (bvadd (concat bad_hi20 #x000) lo12))
+(assert (distinct bad_recon v))
+(check-sat)
+""", True))
+
+    # 4a. Thumb-2 MOVW/MOVT bit-scattering & full 32-bit address recovery (`addr : BV32`, `rd : BV4`)
+    obs.append(("arm32_t32_movw_movt_bitpack_full32_equiv", """(set-logic QF_BV)
+(declare-const addr (_ BitVec 32))
+(declare-const rd (_ BitVec 4))
+(define-fun lo16 () (_ BitVec 16) ((_ extract 15 0) addr))
+(define-fun hi16 () (_ BitVec 16) ((_ extract 31 16) addr))
+(define-fun pack_movwt ((op6 (_ BitVec 6)) (imm16 (_ BitVec 16))) (_ BitVec 32)
+  (concat #b11110 ((_ extract 11 11) imm16) op6 ((_ extract 15 12) imm16)
+          #b0 ((_ extract 10 8) imm16) rd ((_ extract 7 0) imm16)))
+(define-fun dec_imm16 ((w (_ BitVec 32))) (_ BitVec 16)
+  (concat ((_ extract 19 16) w) ((_ extract 26 26) w) ((_ extract 14 12) w) ((_ extract 7 0) w)))
+(define-fun w_movw () (_ BitVec 32) (pack_movwt #b100100 lo16))
+(define-fun w_movt () (_ BitVec 32) (pack_movwt #b101100 hi16))
+(define-fun recon () (_ BitVec 32) (concat (dec_imm16 w_movt) (dec_imm16 w_movw)))
+(assert (or
+  (distinct recon addr)
+  (distinct ((_ extract 11 8) w_movw) rd)
+  (distinct ((_ extract 11 8) w_movt) rd)))
+(check-sat)
+""", False))
+
+    # 4b. Negative control: out-of-range SHT_REL MOVW/MOVT addend (> 32767) silently wraps if unguarded (SAT!)
+    obs.append(("arm32_t32_movwt_addend_overflow_neg_ctrl", """(set-logic QF_BV)
+(declare-const addend (_ BitVec 32))
+(assert (bvsgt addend (_ bv32767 32)))
+(define-fun trunc_s16 () (_ BitVec 32) ((_ sign_extend 16) ((_ extract 15 0) addend)))
+(assert (distinct trunc_s16 addend))
+(check-sat)
+""", True))
+
+    # 5a. AAELF32 Thumb-2 BL SHT_REL implicit addend `-4` (`rel_hw = -2`) + J1/J2 encoding roundtrip
+    obs.append(("arm32_t32_bl_sht_rel_neg4_addend_exact", """(set-logic QF_BV)
+(declare-const P (_ BitVec 32))
+(declare-const S (_ BitVec 32))
+(declare-const rel_hw (_ BitVec 24))
+(assert (= (bvand P (_ bv1 32)) (_ bv0 32)))
+(assert (= (bvand S (_ bv1 32)) (_ bv0 32)))
+; SHT_REL A = -4: linker writes (S + A) - P = S - (P + 4) (exact Thumb-2 PC-relative displacement!)
+(define-fun A_neg4 () (_ BitVec 32) #xfffffffc)
+(define-fun link_disp () (_ BitVec 32) (bvsub (bvadd S A_neg4) P))
+(define-fun arch_disp () (_ BitVec 32) (bvsub S (bvadd P (_ bv4 32))))
+; Verify Thumb-2 BL 24-bit halfword J1/J2 encoding roundtrip
+(define-fun sb () (_ BitVec 1) ((_ extract 23 23) rel_hw))
+(define-fun i1 () (_ BitVec 1) ((_ extract 22 22) rel_hw))
+(define-fun i2 () (_ BitVec 1) ((_ extract 21 21) rel_hw))
+(define-fun j1 () (_ BitVec 1) (bvxor (bvnot i1) sb))
+(define-fun j2 () (_ BitVec 1) (bvxor (bvnot i2) sb))
+(define-fun dec_i1 () (_ BitVec 1) (bvnot (bvxor j1 sb)))
+(define-fun dec_i2 () (_ BitVec 1) (bvnot (bvxor j2 sb)))
+(define-fun dec_hw () (_ BitVec 24) (concat sb dec_i1 dec_i2 ((_ extract 20 0) rel_hw)))
+(assert (or (distinct link_disp arch_disp) (distinct dec_hw rel_hw)))
+(check-sat)
+""", False))
+
+    # 5b. Negative control: using `A = 0` (`rel_hw = 0`) instead of `A = -4` (`rel_hw = -2`) lands 4 bytes off (SAT!)
+    obs.append(("arm32_t32_bl_zero_addend_bug_neg_ctrl", """(set-logic QF_BV)
+(declare-const P (_ BitVec 32))
+(declare-const S (_ BitVec 32))
+(define-fun bad_disp () (_ BitVec 32) (bvsub (bvadd S (_ bv0 32)) P))
+(define-fun arch_disp () (_ BitVec 32) (bvsub S (bvadd P (_ bv4 32))))
+(assert (distinct bad_disp arch_disp))
+(check-sat)
+""", True))
+
+    # 6. Thumb-16 CBZ/CBNZ and Thumb-2 B<cond>.W bitfield roundtrips
+    obs.append(("arm32_t16_cbz_and_t32_bcond_bitpack_equiv", """(set-logic QF_BV)
+(declare-const is_nz (_ BitVec 1))
+(declare-const rn (_ BitVec 3))
+(declare-const imm6 (_ BitVec 6))
+(define-fun cbz_hw () (_ BitVec 16)
+  (concat #b1011 is_nz #b0 ((_ extract 5 5) imm6) #b1 ((_ extract 4 0) imm6) rn))
+(define-fun dec_imm6 () (_ BitVec 6) (concat ((_ extract 9 9) cbz_hw) ((_ extract 7 3) cbz_hw)))
+(declare-const cond (_ BitVec 4))
+(declare-const rel20 (_ BitVec 20))
+(assert (bvule cond #xd))
+(define-fun bc_w () (_ BitVec 32)
+  (concat #b11110 ((_ extract 19 19) rel20) cond ((_ extract 16 11) rel20)
+          #b10 ((_ extract 17 17) rel20) #b0 ((_ extract 18 18) rel20) ((_ extract 10 0) rel20)))
+(define-fun dec_rel20 () (_ BitVec 20)
+  (concat ((_ extract 26 26) bc_w) ((_ extract 11 11) bc_w) ((_ extract 13 13) bc_w)
+          ((_ extract 21 16) bc_w) ((_ extract 10 0) bc_w)))
+(assert (or
+  (distinct dec_imm6 imm6)
+  (distinct ((_ extract 2 0) cbz_hw) rn)
+  (distinct ((_ extract 11 11) cbz_hw) is_nz)
+  (distinct dec_rel20 rel20)
+  (distinct ((_ extract 25 22) bc_w) cond)))
+(check-sat)
+""", False))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -5114,6 +5273,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("IR-1A-2 ", build_ir1a_step2_obligations()),
         ("K2-K3   ", build_k2_k3_obligations()),
         ("PHASE-B3", build_phase_b3_obligations()),
+        ("ELF32-32", build_elf32_and_asm32_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []
