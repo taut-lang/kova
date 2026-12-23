@@ -123,14 +123,18 @@ pure fn stage2_autovec_loop_fn(
     rodata_lens List[Int32],
     inout lv_stats AutoVecStats
 ) ir.KirFunc {
+    if !t.target_caps.supports_any_v128() {
+        return f
+    }
     let before_p = lv_stats.packs_vectorized
-    let f1 = autovec_counted_loop_func(f, lv_stats)
+    let f1 = autovec_counted_loop_func_caps(f, t.target_caps, lv_stats)
     let f2 = autovec_general_loops_func(f1, lv_stats)
-    let f3 = autovec_reduce_loops_func(f2, lv_stats)
+    let f3 = autovec_store_red_loops_func(f2, t.target_caps, lv_stats)
+    let f4 = autovec_reduce_loops_func_caps(f3, t.target_caps, lv_stats)
     if lv_stats.packs_vectorized <= before_p {
         return f
     }
-    var vf_post = f3
+    var vf_post = f4
     if t.enable_cfg_opt && !t.opt_size {
         let (cf_v, _) = cfg_opt_func_tuned(vf_post, t, pgo)
         vf_post = ir_canonicalize_dom_order_func(cf_v)
@@ -242,13 +246,16 @@ pub pure fn stage3_aegraph_and_post_dom_fn(
             cur_f = ir_canonicalize_dom_order_func(cf_post)
         }
     }
+    // Post-CSE / post-GVN memory forwarding eliminates redundant loads exposed once AEGraph
+    // unifies equivalent index/pointer expressions inside loops (e.g. `w[i-15]` / `w[i-2]`)!
+    let ae_changed = stats.strength_reduced > pre_sr || stats.gvn_hits > pre_gvn
+        || stats.algebraic_rewrites > pre_alg || stats.folded_consts > pre_fold
+    if ae_changed && t.enable_mem_opt && !t.opt_size {
+        cur_f = optimize_mem_func(cur_f)
+    }
     // DEF-155: Post-CSE / post-strength-reduction LICM hoists newly exposed loop-invariant
     // shifts and address adds (e.g. `mul -> shl` + `ptr_add` inside inner loops) to the preheader!
-    if t.enable_licm && len(cur_f.blocks) > 1
-        && (stats.strength_reduced > pre_sr || stats.gvn_hits > pre_gvn
-        || stats.algebraic_rewrites > pre_alg || stats.folded_consts > pre_fold)
-        && ir_func_has_backward_edge(cur_f)
-    {
+    if t.enable_licm && len(cur_f.blocks) > 1 && ae_changed && ir_func_has_backward_edge(cur_f) {
         cur_f = hoist_loop_constants_func_with_rodata(cur_f, t.licm_max_nonconst, rodata_lens)
     }
     Ok(cur_f)
@@ -274,10 +281,15 @@ pure fn optimize_stage2_3_func_inplace(
         if t.enable_licm {
             cur_f = hoist_loop_constants_func_with_rodata(cur_f, t.licm_max_nonconst, rodata_lens)
         }
+        // Sink pure loop-header instructions used only inside the loop body into unique body entry `B`,
+        // unblocking both loop auto-vectorization and bottom-tested loop rotation across all targets.
+        if !t.opt_size {
+            cur_f = sink_loop_header_insts_func(cur_f)
+        }
         // Run bulk memory idiom recognition (`memset`/`memcpy`) BEFORE autovec, and defer small-loop
         // full unrolling until AFTER autovec so 4/8/16-trip vectorizable loops emit straight-line NEON
         // instead of scalar copies!
-        if t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
+        if t.enable_loop_opt && !t.opt_size {
             let (fi_d, _) = stage2_idiom_fn(cur_f, t, pgo)
             cur_f = fi_d
         }
@@ -289,12 +301,19 @@ pure fn optimize_stage2_3_func_inplace(
             let (fu, _) = stage2_full_unroll_fn(cur_f, t, pgo, stats)?
             cur_f = fu
         }
-        if t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
+        if t.enable_loop_opt && !t.opt_size && t.target_caps.preferred_unroll_factor >= 2 {
             cur_f = stage2_unroll4_fn(cur_f, t, pgo, rodata_lens)
+        }
+        if t.enable_loop_opt && !t.opt_size && t.enable_mem_opt {
+            cur_f = promote_loop_single_slots_func(cur_f, t.lsr_max_loop_params)
         }
     }
     if t.enable_loop_opt {
+        let nb_pre_lopt = len(cur_f.blocks)
         cur_f = stage2_loop_opt_fn(cur_f, may_loop, t, pgo, rodata_lens)
+        if may_loop && t.enable_mem_opt && !t.opt_size && len(cur_f.blocks) != nb_pre_lopt {
+            cur_f = optimize_mem_func(cur_f)
+        }
     }
     // K-P3a / K4: Post-rotation pure-call hoisting catches `readnone` & `readonly` calls in rotated loops!
     if may_loop && t.enable_licm && len(attrs.is_readnone) > 0 {
@@ -310,7 +329,20 @@ pure fn optimize_stage2_3_func_inplace(
         cur_f = vf
     }
     cur_f = stage3_aegraph_and_post_dom_fn(cur_f, t, pgo, rodata_lens, stats)?
+    let ni_post_ae = len(cur_f.insts)
+    if !t.opt_size && t.target_caps.has_unaligned_load32 {
+        cur_f = fuse_bswap32_loads_func(cur_f, t.target_caps)
+    }
+    if may_loop && t.enable_loop_opt && !t.opt_size {
+        cur_f = partial_unroll_counted_loops_func(cur_f, t.target_caps, t.opt_size)
+    }
+    if len(cur_f.insts) != ni_post_ae {
+        cur_f = optimize_func_with_rodata(cur_f, t.opt_size, rodata_lens, stats)?
+    }
     cur_f = stage3_range_fold_fn(cur_f, may_loop, t)
+    if t.enable_cfg_opt && !t.opt_size {
+        cur_f = split_guard_and_branches(cur_f)
+    }
     cur_f = mark_in_range_switches(cur_f)
     Ok(cur_f)
 }
@@ -493,6 +525,43 @@ pub pure fn run_opt_stage0_1_inplace(
             }
             if t.verify_each { discard check_stage_gate(cur, "Stage1:post_inline_mem_opt")? }
         }
+        // Multi-level abstraction collapse: once Pass 1 inlining + SROA/mem2reg/cfg_opt shrinks
+        // medium wrappers (e.g. C++20/23 `std::expected`/`std::mdspan` methods) into compact pure
+        // leaves, run ONE bounded follow-up inline sweep + targeted cleanup on newly inlined callers!
+        if inlined_calls > 0 && !t.opt_size && t.inline_max_passes >= 2 {
+            var t_post = t
+            t_post.inline_max_passes = 1
+            let (istats2, inl_mask2) = inline_module_tuned_tracked_inplace(cur, t_post, pgo)?
+            if istats2.inlined_calls > 0 {
+                inlined_calls += istats2.inlined_calls
+                if t.verify_each { discard check_stage_gate(cur, "Stage1:inline_wave2")? }
+                if t.enable_mem2reg {
+                    discard promote_module_subset_inplace(
+                        cur, t.mem2reg_mut_cap_large, t.mem2reg_mut_cap_med, inl_mask2, has_rt
+                    )?
+                }
+                var post_st2 = OptStats {
+                    before_insts = 0, after_insts = 0, folded_consts = 0, gvn_hits = 0,
+                    algebraic_rewrites = 0, strength_reduced = 0, dce_removed = 0, inlined_calls = 0,
+                }
+                var mi2 = 0
+                while mi2 < len(cur.funcs) {
+                    if !has_rt[mi2] && !cur.funcs[mi2].is_extern && inl_mask2[mi2] {
+                        var cf2 = cur.funcs[mi2]
+                        if t.enable_cfg_opt && len(cf2.blocks) > 1 {
+                            let (c_out, _) = cfg_opt_func_tuned(cf2, t, pgo)
+                            cf2 = ir_canonicalize_dom_order_func(c_out)
+                        }
+                        cf2 = optimize_func(cf2, false, post_st2)?
+                        if t.enable_mem_opt {
+                            cf2 = slot_dse_func(optimize_mem_func(cf2))
+                        }
+                        cur.funcs[mi2] = cf2
+                    }
+                    mi2 += 1
+                }
+            }
+        }
     }
     // K-P3a: Re-infer `readonly`/`readnone`/`nounwind` after Stage 1 inlining & `mem_opt`,
     // lowering newly-exposed `nounwind` invokes and CSE/hoisting pure calls before Stage 1.5/2!
@@ -569,9 +638,9 @@ pure fn run_stage2_3_module_inplace(
         i += 1
     }
 
-    // Substage 0..10 matching `optimize_stage2_3_func_inplace` 1:1
+    // Substage 0..15 matching `optimize_stage2_3_func_inplace` 1:1 (zero pass-ordering divergence!)
     var phase = 0
-    while phase < 11 {
+    while phase < 16 {
         var did_work = false
         var lv_stats = AutoVecStats { packs_vectorized = 0, scalar_ops_saved = 0 }
         var tag = ""
@@ -587,36 +656,55 @@ pure fn run_stage2_3_module_inplace(
                     cur.funcs[i] = hoist_loop_constants_func_with_rodata(cur.funcs[i], t.licm_max_nonconst, rodata_lens)
                     did_work = true
                     tag = "Stage2:licm"
-                } else if phase == 2 && ml && t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
+                } else if phase == 2 && ml && !t.opt_size {
+                    let nf_sk = sink_loop_header_insts_func(cur.funcs[i])
+                    if len(nf_sk.insts) != len(cur.funcs[i].insts) || len(nf_sk.blocks) != len(cur.funcs[i].blocks) {
+                        cur.funcs[i] = nf_sk
+                        did_work = true
+                        tag = "Stage2:loop_header_sink"
+                    } else {
+                        cur.funcs[i] = nf_sk
+                    }
+                } else if phase == 3 && ml && t.enable_loop_opt && !t.opt_size {
                     let (fi_d, changed) = stage2_idiom_fn(cur.funcs[i], t, pgo)
                     if changed {
                         cur.funcs[i] = fi_d
                         did_work = true
                         tag = "Stage2:loop_idiom"
                     }
-                } else if phase == 3 && ml && t.enable_autovec {
+                } else if phase == 4 && ml && t.enable_autovec {
                     let before_p = lv_stats.packs_vectorized
                     cur.funcs[i] = stage2_autovec_loop_fn(cur.funcs[i], t, pgo, rodata_lens, lv_stats)
                     if lv_stats.packs_vectorized > before_p {
                         did_work = true
                         tag = "Stage2:autovec_loop"
                     }
-                } else if phase == 4 && ml && t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
+                } else if phase == 5 && ml && t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
                     let (fu, changed) = stage2_full_unroll_fn(cur.funcs[i], t, pgo, stats)?
                     if changed {
                         cur.funcs[i] = fu
                         did_work = true
                         tag = "Stage2:full_unroll"
                     }
-                } else if phase == 5 && ml && t.enable_loop_opt && !t.opt_size && t.unroll_max_insts > 0 {
+                } else if phase == 6 && ml && t.enable_loop_opt && !t.opt_size
+                    && t.target_caps.preferred_unroll_factor >= 2
+                {
                     cur.funcs[i] = stage2_unroll4_fn(cur.funcs[i], t, pgo, rodata_lens)
                     did_work = true
                     tag = "Stage2:loop_unroll4"
-                } else if phase == 6 && t.enable_loop_opt {
+                } else if phase == 7 && ml && t.enable_loop_opt && !t.opt_size && t.enable_mem_opt {
+                    cur.funcs[i] = promote_loop_single_slots_func(cur.funcs[i], t.lsr_max_loop_params)
+                    did_work = true
+                    tag = "Stage2:loop_promote"
+                } else if phase == 8 && t.enable_loop_opt {
+                    let nb_pre_l = len(cur.funcs[i].blocks)
                     cur.funcs[i] = stage2_loop_opt_fn(cur.funcs[i], ml, t, pgo, rodata_lens)
+                    if ml && t.enable_mem_opt && !t.opt_size && len(cur.funcs[i].blocks) != nb_pre_l {
+                        cur.funcs[i] = optimize_mem_func(cur.funcs[i])
+                    }
                     did_work = true
                     tag = "Stage2:loop_opt"
-                } else if phase == 7 && ml && t.enable_licm && len(attrs.is_readnone) > 0 {
+                } else if phase == 9 && ml && t.enable_licm && len(attrs.is_readnone) > 0 {
                     let (hf, nh) = ia_hoist_pure_calls_func(
                         cur.funcs[i], attrs.is_readonly, attrs.is_readnone, attrs.is_nounwind, attrs.is_total
                     )
@@ -625,19 +713,42 @@ pure fn run_stage2_3_module_inplace(
                         did_work = true
                         tag = "Stage2:hoist_pure_calls"
                     }
-                } else if phase == 8 && t.enable_autovec {
+                } else if phase == 10 && t.enable_autovec {
                     let (vf, _) = autovec_func(cur.funcs[i])
                     cur.funcs[i] = vf
                     did_work = true
                     tag = "Stage2:autovec"
-                } else if phase == 9 {
+                } else if phase == 11 {
                     cur.funcs[i] = stage3_aegraph_and_post_dom_fn(cur.funcs[i], t, pgo, rodata_lens, stats)?
                     did_work = true
                     tag = "Stage3:aegraph_post_dom"
-                } else if phase == 10 {
+                } else if phase == 12 && !t.opt_size && t.target_caps.has_unaligned_load32 {
+                    let ni_b = len(cur.funcs[i].insts)
+                    cur.funcs[i] = fuse_bswap32_loads_func(cur.funcs[i], t.target_caps)
+                    if len(cur.funcs[i].insts) != ni_b {
+                        cur.funcs[i] = optimize_func_with_rodata(cur.funcs[i], t.opt_size, rodata_lens, stats)?
+                        did_work = true
+                        tag = "Stage3:mem_bswap"
+                    }
+                } else if phase == 13 && ml && t.enable_loop_opt && !t.opt_size {
+                    let ni_u = len(cur.funcs[i].insts)
+                    cur.funcs[i] = partial_unroll_counted_loops_func(cur.funcs[i], t.target_caps, t.opt_size)
+                    if len(cur.funcs[i].insts) != ni_u {
+                        cur.funcs[i] = optimize_func_with_rodata(cur.funcs[i], t.opt_size, rodata_lens, stats)?
+                        did_work = true
+                        tag = "Stage3:partial_unroll"
+                    }
+                } else if phase == 14 {
                     cur.funcs[i] = stage3_range_fold_fn(cur.funcs[i], ml, t)
                     did_work = true
                     tag = "Stage3:range_fold"
+                } else if phase == 15 {
+                    if t.enable_cfg_opt && !t.opt_size {
+                        cur.funcs[i] = split_guard_and_branches(cur.funcs[i])
+                    }
+                    cur.funcs[i] = mark_in_range_switches(cur.funcs[i])
+                    did_work = true
+                    tag = "Stage3:split_guard_and_switch"
                 }
             }
             i += 1

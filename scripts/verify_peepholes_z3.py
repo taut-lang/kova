@@ -1850,7 +1850,7 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
     "pc_rel": ("enc_adr", "enc_adrp"),
     "alu_imm_or_reg": (
         "enc_add_imm_lsl12_w", "enc_add_imm_lsl12_x", "enc_add_imm_w", "enc_add_imm_x",
-        "enc_add_shl_w", "enc_add_shl_x", "enc_add_sp_uxtx", "enc_add_uxtw_x", "enc_add_w",
+        "enc_add_shl_w", "enc_add_shl_x", "enc_add_sp_uxtx", "enc_add_sxtw_x", "enc_add_uxtw_x", "enc_add_w",
         "enc_add_x", "enc_adds_imm_lsl12_w", "enc_adds_imm_lsl12_x", "enc_adds_imm_w",
         "enc_adds_imm_x", "enc_adds_w", "enc_adds_x", "enc_alu_shifted_w", "enc_alu_shifted_x",
         "enc_and_imm_w", "enc_and_imm_x", "enc_and_x", "enc_cmp_imm_x", "enc_cmp_w", "enc_cmp_x",
@@ -1892,20 +1892,26 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
     ),
     "single_ldr_gpr": (
         "enc_ldr_post_w", "enc_ldr_post_x",
-        "enc_ldr_reg_b", "enc_ldr_reg_h", "enc_ldr_reg_uxtw_b", "enc_ldr_reg_uxtw_h",
+        "enc_ldr_reg_b", "enc_ldr_reg_h", "enc_ldr_reg_sxtw_b", "enc_ldr_reg_sxtw_h",
+        "enc_ldr_reg_sxtw_w", "enc_ldr_reg_sxtw_x", "enc_ldr_reg_uxtw_b", "enc_ldr_reg_uxtw_h",
         "enc_ldr_reg_uxtw_w", "enc_ldr_reg_uxtw_x", "enc_ldr_reg_w", "enc_ldr_reg_x",
         "enc_ldr_w", "enc_ldr_x", "enc_ldrb_post_w", "enc_ldrb_reg", "enc_ldrb_w",
         "enc_ldrh_post_w", "enc_ldrh_w",
-        "enc_ldrsb_reg_x", "enc_ldrsb_uxtw_x", "enc_ldrsh_reg_x", "enc_ldrsh_uxtw_x",
-        "enc_ldrsw_reg", "enc_ldrsw_reg_x", "enc_ldrsw_uxtw_x",
+        "enc_ldrsb_reg_x", "enc_ldrsb_sxtw_x", "enc_ldrsb_uxtw_x",
+        "enc_ldrsh_reg_x", "enc_ldrsh_sxtw_x", "enc_ldrsh_uxtw_x",
+        "enc_ldrsw_reg", "enc_ldrsw_reg_x", "enc_ldrsw_sxtw_x", "enc_ldrsw_uxtw_x",
     ),
     "single_str_or_fp_mem": (
         "enc_ldr_d", "enc_ldr_post_d", "enc_ldr_post_q", "enc_ldr_post_s", "enc_ldr_q",
         "enc_ldr_reg_d", "enc_ldr_reg_q", "enc_ldr_reg_s",
+        "enc_ldr_reg_sxtw_d", "enc_ldr_reg_sxtw_q", "enc_ldr_reg_sxtw_s",
         "enc_ldr_reg_uxtw_d", "enc_ldr_reg_uxtw_q", "enc_ldr_reg_uxtw_s", "enc_ldr_s",
         "enc_prfm_pldl1", "enc_str_d", "enc_str_post_d", "enc_str_post_q", "enc_str_post_s",
         "enc_str_post_w", "enc_str_post_x", "enc_str_q", "enc_str_reg_b", "enc_str_reg_d",
-        "enc_str_reg_h", "enc_str_reg_q", "enc_str_reg_s", "enc_str_reg_uxtw_b",
+        "enc_str_reg_h", "enc_str_reg_q", "enc_str_reg_s",
+        "enc_str_reg_sxtw_b", "enc_str_reg_sxtw_d", "enc_str_reg_sxtw_h", "enc_str_reg_sxtw_q",
+        "enc_str_reg_sxtw_s", "enc_str_reg_sxtw_w", "enc_str_reg_sxtw_x",
+        "enc_str_reg_uxtw_b",
         "enc_str_reg_uxtw_d", "enc_str_reg_uxtw_h", "enc_str_reg_uxtw_q", "enc_str_reg_uxtw_s",
         "enc_str_reg_uxtw_w", "enc_str_reg_uxtw_x", "enc_str_reg_w", "enc_str_reg_x",
         "enc_str_s", "enc_str_w", "enc_str_x", "enc_strb_post_w", "enc_strb_reg", "enc_strb_w",
@@ -1921,11 +1927,11 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "enc_addv_4s", "enc_addv_8b", "enc_aesd", "enc_aese", "enc_aesimc", "enc_aesmc",
         "enc_and_16b", "enc_bif_16b", "enc_bit_16b", "enc_bsl_16b", "enc_cmeq_16b",
         "enc_cmeq_4s", "enc_cmgt_4s", "enc_cnt_8b", "enc_dup_16b_gpr", "enc_dup_16b_w",
-        "enc_dup_2d_d0", "enc_dup_2d_gpr", "enc_dup_2d_x", "enc_dup_4s_w", "enc_eor_16b",
+        "enc_dup_2d_d0", "enc_dup_2d_gpr", "enc_dup_2d_x", "enc_dup_4s_w", "enc_dup_d_v1", "enc_eor_16b",
         "enc_fabs_fp", "enc_fadd_2d", "enc_fadd_4s", "enc_fadd_fp", "enc_faddp_2d",
         "enc_fcmp_fp", "enc_fcsel_fp", "enc_fcvt_d_to_s", "enc_fcvt_s_to_d", "enc_fdiv_fp",
         "enc_fmadd_d", "enc_fmadd_s", "enc_fmax_fp", "enc_fmaxnm_fp", "enc_fmin_fp",
-        "enc_fminnm_fp", "enc_fmla_2d", "enc_fmla_4s", "enc_fmov_d_x", "enc_fmov_s_w",
+        "enc_fminnm_fp", "enc_fmla_2d", "enc_fmla_4s", "enc_fmov_d_d", "enc_fmov_d_x", "enc_fmov_s_w",
         "enc_fmul_2d", "enc_fmul_4s", "enc_fmul_fp", "enc_fneg_fp", "enc_fnmul_fp", "enc_frint_fp",
         "enc_fsqrt_fp", "enc_fsub_2d", "enc_fsub_fp", "enc_ins_d_x", "enc_movi_zero_16b", "enc_mul_4s",
         "enc_orr_16b", "enc_pmull_1q", "enc_scvtf_w_fp", "enc_scvtf_x_fp", "enc_sdot_4s",
@@ -5906,6 +5912,383 @@ def build_mcu32_soft64_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_perf_vec_multiarch_obligations() -> List[Tuple[str, str, bool]]:
+    """Z3 QF_BV / QF_ABV soundness proofs for Multi-Arch Perf/Vectorization passes:
+    - `ae_pow2_minus1_shift`: `x * (2^k - 1) == (x << k) - x` (32b & 64b) + neg-ctrl
+    - `opt/mem_bswap.taut`: 4-byte BE (`bswap32(load_le32)`) & LE (`load_le32`) fusion + neg-ctrl
+    - `backend/codegen/peephole_narrow.taut`: 1B/2B unsigned load + phi `M_ZEXT` elision + neg-ctrl
+    - `opt/cfg_switch_fuse.taut`: `split_guard_and_branches` short-circuit equivalence
+    - `opt/autovec_store_red.taut`: runtime non-overlap alias guard (with wraparound check) +
+      strict-order `v128_extract_f64_lo/hi` lane identity + AArch64 `DUP Dd, Vn.D[1]` bitfield proof
+    """
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. `ae_pow2_minus1_shift`: x * (2^k - 1) == (x << k) - x for k in {3,4,5,6,7}, 32b & 64b
+    for bw in (32, 64):
+        for k in (3, 4, 5, 6, 7):
+            c = (1 << k) - 1
+            obs.append((f"pvm_mul_pow2_minus1_k{k}_i{bw}", f"""(set-logic QF_BV)
+(declare-const x (_ BitVec {bw}))
+(define-fun orig () (_ BitVec {bw}) (bvmul x {bv(c, bw)}))
+(define-fun opt  () (_ BitVec {bw}) (bvsub (bvshl x {bv(k, bw)}) x))
+(assert (distinct orig opt))
+(check-sat)
+""", False))
+    obs.append(("pvm_neg_mul_31_vs_add_refuted", f"""(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(assert (distinct (bvmul x {bv(31, 64)}) (bvadd (bvshl x {bv(5, 64)}) x)))
+(check-sat)
+""", True))
+
+    # 2. `opt/mem_bswap.taut`: 4-byte BE & LE byte-load assembly == load.i32 + [bswap32]
+    bswap32_load = (
+        "(concat (select mem p) "
+        "(concat (select mem (bvadd p (_ bv1 64))) "
+        "(concat (select mem (bvadd p (_ bv2 64))) "
+        "(select mem (bvadd p (_ bv3 64))))))"
+    )
+    le32_raw = f"((_ extract 31 0) {load_le('mem', 'p', 4, False)})"
+    bswap_of_le32 = (
+        f"(concat ((_ extract 7 0) {le32_raw}) "
+        f"(concat ((_ extract 15 8) {le32_raw}) "
+        f"(concat ((_ extract 23 16) {le32_raw}) "
+        f"((_ extract 31 24) {le32_raw}))))"
+    )
+    be_or32 = (
+        "(bvor (bvor (bvshl ((_ zero_extend 24) (select mem p)) (_ bv24 32)) "
+        "(bvshl ((_ zero_extend 24) (select mem (bvadd p (_ bv1 64)))) (_ bv16 32))) "
+        "(bvor (bvshl ((_ zero_extend 24) (select mem (bvadd p (_ bv2 64)))) (_ bv8 32)) "
+        "((_ zero_extend 24) (select mem (bvadd p (_ bv3 64))))))"
+    )
+    le_or32 = (
+        "(bvor (bvor (bvshl ((_ zero_extend 24) (select mem (bvadd p (_ bv3 64)))) (_ bv24 32)) "
+        "(bvshl ((_ zero_extend 24) (select mem (bvadd p (_ bv2 64)))) (_ bv16 32))) "
+        "(bvor (bvshl ((_ zero_extend 24) (select mem (bvadd p (_ bv1 64)))) (_ bv8 32)) "
+        "((_ zero_extend 24) (select mem p))))"
+    )
+    obs.append(("pvm_mem_bswap32_be_exact", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const p (_ BitVec 64))
+(assert (or
+  (distinct {be_or32} {bswap_of_le32})
+  (distinct {be_or32} {bswap32_load})))
+(check-sat)
+""", False))
+    obs.append(("pvm_mem_load32_le_exact", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const p (_ BitVec 64))
+(assert (distinct {le_or32} {le32_raw}))
+(check-sat)
+""", False))
+    # Negative control: signed sext(m[p+2]) << 8 without & 255 corrupts upper bits (SAT!)
+    obs.append(("pvm_neg_mem_bswap32_sext_corrupt", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const p (_ BitVec 64))
+(define-fun bad_be () (_ BitVec 32)
+  (bvor (bvor (bvshl ((_ zero_extend 24) (select mem p)) (_ bv24 32))
+              (bvshl ((_ zero_extend 24) (select mem (bvadd p (_ bv1 64)))) (_ bv16 32)))
+        (bvor (bvshl ((_ sign_extend 24) (select mem (bvadd p (_ bv2 64)))) (_ bv8 32))
+              ((_ zero_extend 24) (select mem (bvadd p (_ bv3 64)))))))
+(assert (distinct bad_be {bswap_of_le32}))
+(check-sat)
+""", True))
+
+    # 3. `peephole_narrow.taut`: 1B/2B unsigned loads + phi join `M_ZEXT(8|16)` elision
+    obs.append(("pvm_narrow_load_phi_zext_elision_exact", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const p1 (_ BitVec 64))
+(declare-const p2 (_ BitVec 64))
+(declare-const cond Bool)
+(define-fun phi8  () (_ BitVec 64) (ite cond {load_le("mem", "p1", 1, False)} {load_le("mem", "p2", 1, False)}))
+(define-fun phi16 () (_ BitVec 64) (ite cond {load_le("mem", "p1", 2, False)} {load_le("mem", "p2", 2, False)}))
+(assert (or
+  (distinct ((_ zero_extend 56) ((_ extract 7 0) phi8)) phi8)
+  (distinct ((_ zero_extend 48) ((_ extract 15 0) phi8)) phi8)
+  (distinct ((_ zero_extend 48) ((_ extract 15 0) phi16)) phi16)))
+(check-sat)
+""", False))
+    obs.append(("pvm_neg_sext_load_zext8_elision_refuted", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const p (_ BitVec 64))
+(define-fun sld () (_ BitVec 64) {load_le("mem", "p", 1, True)})
+(assert (distinct ((_ zero_extend 56) ((_ extract 7 0) sld)) sld))
+(check-sat)
+""", True))
+
+    # 4. `split_guard_and_branches`: short-circuit `br c1, mid, F; mid: br c2, T, F` == `br (c1 & c2), T, F`
+    obs.append(("pvm_split_guard_and_branches_exact", """(set-logic QF_BV)
+(declare-const ch (_ BitVec 64))
+(declare-const mask (_ BitVec 64))
+(declare-const k (_ BitVec 64))
+(define-fun c1 () Bool (bvule ch k))
+(define-fun c2 () Bool (distinct (bvand (bvlshr mask ch) (_ bv1 64)) (_ bv0 64)))
+(define-fun orig_take_t () Bool (and c1 c2))
+(define-fun split_take_t () Bool (ite c1 (ite c2 true false) false))
+(assert (distinct orig_take_t split_take_t))
+(check-sat)
+""", False))
+
+    # 5. `autovec_store_red.taut`: runtime non-overlap alias guard (with wraparound check) proves disjointness
+    obs.append(("pvm_autovec_store_red_alias_guard_exact", """(set-logic QF_BV)
+(declare-const dst_beg (_ BitVec 64))
+(declare-const src_beg (_ BitVec 64))
+(declare-const trip    (_ BitVec 64))
+(declare-const span_ex (_ BitVec 64))
+(declare-const i       (_ BitVec 64))
+(declare-const j       (_ BitVec 64))
+(declare-const d_off   (_ BitVec 64))
+(declare-const b_d     (_ BitVec 64))
+(declare-const b_s     (_ BitVec 64))
+(assert (bvule (_ bv4 64) trip))
+(assert (bvule trip (_ bv1125899906842624 64)))
+(assert (bvule span_ex (_ bv1024 64)))
+(define-fun trip_bytes () (_ BitVec 64) (bvshl trip (_ bv3 64)))
+(define-fun dst_end () (_ BitVec 64) (bvadd dst_beg trip_bytes))
+(define-fun src_len () (_ BitVec 64) (bvadd trip_bytes (bvshl span_ex (_ bv3 64))))
+(define-fun src_end () (_ BitVec 64) (bvadd src_beg src_len))
+(assert (bvule dst_beg dst_end))
+(assert (bvule src_beg src_end))
+(assert (or (bvule dst_end src_beg) (bvule src_end dst_beg)))
+; Arbitrary written byte in dst[i] and read byte in src[j + d_off]
+(assert (bvult i trip))
+(assert (bvult j trip))
+(assert (bvule d_off span_ex))
+(assert (bvult b_d (_ bv8 64)))
+(assert (bvult b_s (_ bv8 64)))
+(define-fun w_addr () (_ BitVec 64) (bvadd dst_beg (bvadd (bvshl i (_ bv3 64)) b_d)))
+(define-fun r_addr () (_ BitVec 64) (bvadd src_beg (bvadd (bvshl (bvadd j d_off) (_ bv3 64)) b_s)))
+(assert (= w_addr r_addr))
+(check-sat)
+""", False))
+    # Negative control: omitting `dst_beg <= dst_end` allows wraparound overlap (SAT!)
+    obs.append(("pvm_neg_alias_guard_missing_nowrap_refuted", """(set-logic QF_BV)
+(declare-const dst_beg (_ BitVec 64))
+(declare-const src_beg (_ BitVec 64))
+(declare-const trip    (_ BitVec 64))
+(declare-const i       (_ BitVec 64))
+(declare-const j       (_ BitVec 64))
+(assert (bvule (_ bv4 64) trip))
+(assert (bvule trip (_ bv1125899906842624 64)))
+(define-fun trip_bytes () (_ BitVec 64) (bvshl trip (_ bv3 64)))
+(define-fun dst_end () (_ BitVec 64) (bvadd dst_beg trip_bytes))
+(define-fun src_end () (_ BitVec 64) (bvadd src_beg trip_bytes))
+(assert (or (bvule dst_end src_beg) (bvule src_end dst_beg)))
+(assert (bvult i trip))
+(assert (bvult j trip))
+(assert (= (bvadd dst_beg (bvshl i (_ bv3 64))) (bvadd src_beg (bvshl j (_ bv3 64)))))
+(check-sat)
+""", True))
+
+    # 6. `v128_extract_f64_lo/hi` lane identity & AArch64 `enc_dup_d_v1` bitfield injectivity
+    obs.append(("pvm_v128_extract_f64_lanes_and_a64_dup_d_v1", """(set-logic QF_BV)
+(declare-const d0 (_ BitVec 64))
+(declare-const d1 (_ BitVec 64))
+(declare-const dd (_ BitVec 5))
+(declare-const vn (_ BitVec 5))
+(define-fun v128 () (_ BitVec 128) (concat d1 d0))
+(define-fun lo () (_ BitVec 64) ((_ extract 63 0) v128))
+(define-fun hi () (_ BitVec 64) ((_ extract 127 64) v128))
+(define-fun enc () (_ BitVec 32)
+  (bvor #x5e180400 (bvor (bvshl ((_ zero_extend 27) vn) (_ bv5 32)) ((_ zero_extend 27) dd))))
+(assert (or
+  (distinct lo d0)
+  (distinct hi d1)
+  (distinct ((_ extract 4 0) enc) dd)
+  (distinct ((_ extract 9 5) enc) vn)
+  (distinct ((_ extract 31 10) enc) #b0101111000011000000001)))
+(check-sat)
+""", False))
+
+    # 7. Wave 2 `mem_bswap`: 4-aligned `i32` (`x = y << 2`) guarantees `sext64(add32(x, k)) == sext64(x) + k`
+    #    for ALL `y : bv32` and ALL `k in {0, 1, 2, 3}` (plus negative control without 4-alignment!).
+    obs.append(("pvm_mbs_4aligned_sext_add_i32_exact", """(set-logic QF_BV)
+(declare-const y (_ BitVec 32))
+(declare-const k (_ BitVec 32))
+(define-fun x () (_ BitVec 32) (bvshl y (_ bv2 32)))
+(assert (bvule k (_ bv3 32)))
+(define-fun lhs () (_ BitVec 64) ((_ sign_extend 32) (bvadd x k)))
+(define-fun rhs () (_ BitVec 64) (bvadd ((_ sign_extend 32) x) ((_ sign_extend 32) k)))
+(assert (distinct lhs rhs))
+(check-sat)
+""", False))
+
+    obs.append(("neg_pvm_mbs_unaligned_sext_add_i32_wraps", """(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(define-fun lhs () (_ BitVec 64) ((_ sign_extend 32) (bvadd x (_ bv1 32))))
+(define-fun rhs () (_ BitVec 64) (bvadd ((_ sign_extend 32) x) (_ bv1 64)))
+(assert (distinct lhs rhs))
+(check-sat)
+""", True))
+
+    # 8. Wave 2 `partial_unroll_counted_loops`: `trip = c_lim - c_init` multiple of 4 guarantees all
+    #    3 intermediate step guards `iv+1 < c_lim`, `iv+2 < c_lim`, `iv+3 < c_lim` hold unconditionally!
+    obs.append(("pvm_partial_unroll_mod4_zero_epilogue", """(set-logic QF_BV)
+(declare-const c_init (_ BitVec 64))
+(declare-const c_lim (_ BitVec 64))
+(declare-const m (_ BitVec 64))
+(assert (bvsge c_init (_ bv0 64)))
+(assert (bvsgt c_lim c_init))
+(assert (bvsle c_lim (_ bv4096 64)))
+(assert (= (bvand (bvsub c_lim c_init) (_ bv3 64)) (_ bv0 64)))
+(assert (bvsge m (_ bv0 64)))
+(define-fun iv () (_ BitVec 64) (bvadd c_init (bvshl m (_ bv2 64))))
+(assert (bvslt iv c_lim))
+(assert (or
+  (not (bvslt (bvadd iv (_ bv1 64)) c_lim))
+  (not (bvslt (bvadd iv (_ bv2 64)) c_lim))
+  (not (bvslt (bvadd iv (_ bv3 64)) c_lim))))
+(check-sat)
+""", False))
+
+    # 9. Wave 2 byte-wrapped IV `zext64(trunc8(iv + 1)) == iv + 1` for all `0 <= iv <= 126` (+ neg ctrl).
+    obs.append(("pvm_partial_unroll_byte_wrap_iv_exact", """(set-logic QF_BV)
+(declare-const iv (_ BitVec 64))
+(assert (bvsge iv (_ bv0 64)))
+(assert (bvslt iv (_ bv127 64)))
+(define-fun nxt () (_ BitVec 64) (bvadd iv (_ bv1 64)))
+(define-fun wrapped () (_ BitVec 64) ((_ zero_extend 56) ((_ extract 7 0) nxt)))
+(assert (distinct wrapped nxt))
+(check-sat)
+""", False))
+
+    obs.append(("neg_pvm_byte_wrap_iv_overflow_255", """(set-logic QF_BV)
+(declare-const iv (_ BitVec 64))
+(assert (bvsge iv (_ bv0 64)))
+(assert (bvslt iv (_ bv256 64)))
+(define-fun nxt () (_ BitVec 64) (bvadd iv (_ bv1 64)))
+(define-fun wrapped () (_ BitVec 64) ((_ zero_extend 56) ((_ extract 7 0) nxt)))
+(assert (distinct wrapped nxt))
+(check-sat)
+""", True))
+
+    # 10. Wave 2 `split_guard_and_branches` commuted `icmp.ne(0, (mask >> x) & 1)` equivalence
+    obs.append(("pvm_split_guard_and_commuted_icmp_exact", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const mask (_ BitVec 64))
+(define-fun c1 () Bool (bvule x (_ bv32 64)))
+(define-fun bit () (_ BitVec 64) (bvand (bvlshr mask (bvand x (_ bv63 64))) (_ bv1 64)))
+(define-fun c2_comm () Bool (distinct (_ bv0 64) bit))
+(define-fun orig () Bool (and c1 c2_comm))
+(define-fun split () Bool (ite c1 c2_comm false))
+(assert (distinct orig split))
+(check-sat)
+""", False))
+
+    # 13. Wave 4: MIR_MEM_IDX_SXTW (bit 10) bit-disjointness & exact roundtrip across ext_mode in {0,1,2}
+    obs.append(("pvm_mir_idx_aux_ext_disjoint_roundtrip", """
+(set-logic QF_BV)
+(declare-const nbytes (_ BitVec 32))
+(declare-const scale (_ BitVec 32))
+(declare-const ext_mode (_ BitVec 32))
+(assert (bvule nbytes (_ bv16 32)))
+(assert (bvule scale (_ bv4 32)))
+(assert (bvule ext_mode (_ bv2 32)))
+(define-fun ub () (_ BitVec 32) (ite (= ext_mode (_ bv1 32)) (_ bv512 32) (_ bv0 32)))
+(define-fun sb () (_ BitVec 32) (ite (= ext_mode (_ bv2 32)) (_ bv1024 32) (_ bv0 32)))
+(define-fun packed () (_ BitVec 32)
+  (bvor sb (bvor ub (bvor (bvshl (bvand nbytes (_ bv31 32)) (_ bv4 32)) (bvand scale (_ bv15 32))))))
+(define-fun dec_scale () (_ BitVec 32) (bvand packed (_ bv15 32)))
+(define-fun dec_nbytes () (_ BitVec 32) (bvand (bvlshr packed (_ bv4 32)) (_ bv31 32)))
+(define-fun dec_uxtw () Bool (distinct (bvand packed (_ bv512 32)) (_ bv0 32)))
+(define-fun dec_sxtw () Bool (distinct (bvand packed (_ bv1024 32)) (_ bv0 32)))
+(assert (or
+  (distinct dec_scale scale)
+  (distinct dec_nbytes nbytes)
+  (distinct dec_uxtw (= ext_mode (_ bv1 32)))
+  (distinct dec_sxtw (= ext_mode (_ bv2 32)))
+  (and dec_uxtw dec_sxtw)))
+(check-sat)
+""", False))
+
+    # 14. Wave 4: AArch64 SXTW scaled address (`base + (sext32_to_64(idx) << scale)`) equivalence
+    obs.append(("pvm_a64_sxtw_scaled_addr_exact", """
+(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const idx32 (_ BitVec 32))
+(declare-const sc (_ BitVec 64))
+(assert (bvule sc (_ bv4 64)))
+(define-fun sx64 () (_ BitVec 64) ((_ sign_extend 32) idx32))
+(define-fun kir_addr () (_ BitVec 64) (bvadd base (bvshl sx64 sc)))
+(define-fun hw_sxtw () (_ BitVec 64) (bvadd base (bvshl ((_ sign_extend 32) idx32) sc)))
+(assert (distinct kir_addr hw_sxtw))
+(check-sat)
+""", False))
+
+    # 15. Wave 4 NEG-CTRL: i16 sext != i32 SXTW (proves `match_sext_i32_to_i64` must reject i8/i16!)
+    obs.append(("pvm_a64_sxtw_neg_i16_not_i32", """
+(set-logic QF_BV)
+(declare-const raw (_ BitVec 32))
+(define-fun sx16 () (_ BitVec 64) ((_ sign_extend 48) ((_ extract 15 0) raw)))
+(define-fun sx32 () (_ BitVec 64) ((_ sign_extend 32) raw))
+(assert (distinct sx16 sx32))
+(check-sat)
+""", True))
+
+    # 16. Wave 4: AArch64 `M_ICMP_SET(raw_rd) + M_ADD(dst, x, raw_rd)` -> `CSINC dst, x, x, inv` (64-bit)
+    obs.append(("pvm_a64_csinc_arb_dst_64", """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const cond Bool)
+(define-fun cset_v () (_ BitVec 64) (ite cond (_ bv1 64) (_ bv0 64)))
+(define-fun orig_add () (_ BitVec 64) (bvadd x cset_v))
+; csinc Rd, Rx, Rx, inv_cond => if !cond then Rx else Rx + 1
+(define-fun csinc_v () (_ BitVec 64) (ite (not cond) x (bvadd x (_ bv1 64))))
+(assert (distinct orig_add csinc_v))
+(check-sat)
+""", False))
+
+    # 17. Wave 4: AArch64 32-bit `M_ICMP_SET + M_ADD(32)` -> `CSINC Wd, Wx, Wx, inv` (zero-extended to 64-bit)
+    obs.append(("pvm_a64_csinc_arb_dst_32", """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const cond Bool)
+(define-fun x32 () (_ BitVec 32) ((_ extract 31 0) x))
+(define-fun cset32 () (_ BitVec 32) (ite cond (_ bv1 32) (_ bv0 32)))
+(define-fun orig_w () (_ BitVec 64) ((_ zero_extend 32) (bvadd x32 cset32)))
+(define-fun csinc_w () (_ BitVec 64) ((_ zero_extend 32) (ite (not cond) x32 (bvadd x32 (_ bv1 32)))))
+(assert (distinct orig_w csinc_w))
+(check-sat)
+""", False))
+
+    # 18. Wave 4 NEG-CTRL: eliding `cset` when `ns0 == ns1 == raw_rd` reads stale `raw_rd`!
+    obs.append(("pvm_a64_csinc_neg_stale_self_add", """
+(set-logic QF_BV)
+(declare-const stale (_ BitVec 64))
+(declare-const cond Bool)
+(define-fun cset_v () (_ BitVec 64) (ite cond (_ bv1 64) (_ bv0 64)))
+(define-fun orig_double () (_ BitVec 64) (bvadd cset_v cset_v))
+(define-fun buggy_csinc () (_ BitVec 64) (ite (not cond) stale (bvadd stale (_ bv1 64))))
+(assert (distinct orig_double buggy_csinc))
+(check-sat)
+""", True))
+
+    # 19. Wave 4: Narrow `M_TRUNC(8|16)` -> `M_ZEXT(8|16)` zero-extension idempotence on AArch64/x86_64
+    obs.append(("pvm_narrow_trunc8_16_zext_idempotent", """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun t8 () (_ BitVec 64) ((_ zero_extend 56) ((_ extract 7 0) x)))
+(define-fun z8 () (_ BitVec 64) ((_ zero_extend 56) ((_ extract 7 0) t8)))
+(define-fun t16 () (_ BitVec 64) ((_ zero_extend 48) ((_ extract 15 0) x)))
+(define-fun z16 () (_ BitVec 64) ((_ zero_extend 48) ((_ extract 15 0) t16)))
+(assert (or (distinct t8 z8) (distinct t16 z16)))
+(check-sat)
+""", False))
+
+    # 20. Wave 4.5: AArch64 `SXTW` peel of `OP_TRUNC(i64 -> i32)` (`sext32(trunc32(x64)) == hw_sxtw(x64)`)
+    obs.append(("pvm_a64_sxtw_peel_trunc32_exact", """
+(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const x64 (_ BitVec 64))
+(define-fun tr32 () (_ BitVec 32) ((_ extract 31 0) x64))
+(define-fun orig () (_ BitVec 64) (bvadd base ((_ sign_extend 32) tr32)))
+(define-fun hw_sxtw () (_ BitVec 64) (bvadd base ((_ sign_extend 32) ((_ extract 31 0) x64))))
+(assert (distinct orig hw_sxtw))
+(check-sat)
+""", False))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -5933,6 +6316,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("ELF32-32", build_elf32_and_asm32_obligations()),
         ("MEM-LEAF", build_mem_leaf_narrow_soundness_obligations()),
         ("SOFT64  ", build_mcu32_soft64_obligations()),
+        ("PVM-OPT ", build_perf_vec_multiarch_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

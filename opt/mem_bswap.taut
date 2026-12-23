@@ -1,0 +1,441 @@
+// opt/mem_bswap.taut — Capability-Driven 4-Byte Big-Endian & Little-Endian Load Fusion
+// Recognizes consecutive 4-byte scalar loads assembled into a 32-bit or 64-bit word via shifts & ORs
+// within a single basic block (with zero intervening memory clobbers):
+//   - Big-Endian:    `(zext(ld[p+0]) << 24) | (zext(ld[p+1]) << 16) | (zext(ld[p+2]) << 8) | zext(ld[p+3])`
+//                    -> `intrin.bswap.i32(load.i32(p, align 1))` (gated strictly on `caps.can_fuse_bswap32_load()`)
+//   - Little-Endian: `(zext(ld[p+3]) << 24) | (zext(ld[p+2]) << 16) | (zext(ld[p+1]) << 8) | zext(ld[p+0])`
+//                    -> `load.i32(p, align 1)` (gated strictly on `caps.has_unaligned_load32`)
+// Activates across AArch64 (`ldr w + rev w, w`), x86_64 (`mov eax + bswap eax`), and Wasm32 (LE);
+// cleanly skipped on strict-alignment targets where `has_unaligned_load32 == false`!
+
+import ir
+import guard
+
+record ByteTerm {
+    ok     Bool
+    ld_idx Int
+    ld_ptr Int
+    base   Int
+    idx_v  Int // -1 for constant-offset-only ptr; otherwise base index SSA ValId
+    off    Int
+    shift  Int // 0, 8, 16, or 24
+}
+
+pure fn mbs_fail() ByteTerm {
+    ByteTerm { ok = false, ld_idx = -1, ld_ptr = -1, base = -1, idx_v = -1, off = 0, shift = -1 }
+}
+
+// Check if `v` is provably a multiple of 4 (`v = shl(_, >= 2)`), so `add.i32(v, k)` for `0 <= k <= 3`
+// can NEVER signed-overflow 32-bit (`max_aligned_i32 = 0x7ffffffc`, `0x7ffffffc + 3 = 0x7fffffff`).
+pure fn mbs_is_4_aligned_i32(f ir.KirFunc, v Int) Bool {
+    if v < 0 || v >= len(f.insts) {
+        return false
+    }
+    let ins = f.insts[v]
+    if ins.op() == ir.OP_SHL && ins.ty() == ir.TY_I32 {
+        let (ok_s, sh) = ir_const_int(f, ins.arg1.as(Int))
+        return ok_s && sh >= 2 && sh < 31
+    }
+    false
+}
+
+// Resolve `ptr` into `(base, idx_v, const_off)` handling BOTH:
+//   - constant-offset chains `ptr_add(p, k)` (`idx_v = -1`)
+//   - indexed chains `ptr_add(base, sext/zext(add.i32(x, k)))` (when `x` is 4-aligned or `nsw`/`nuw`)
+//     and `ptr_add(base, add.i64(x, k))` (for `k in 0..=3`)!
+pure fn mbs_resolve_ptr(f ir.KirFunc, ptr Int) (Int, Int, Int) {
+    if ptr >= 0 && ptr < len(f.insts) && f.insts[ptr].op() == ir.OP_PTR_ADD {
+        let b = f.insts[ptr].arg0.as(Int)
+        let ov = f.insts[ptr].arg1.as(Int)
+        if b >= 0 && ov >= 0 && ov < len(f.insts) {
+            let oins = f.insts[ov]
+            let oop = oins.op()
+            if oop == ir.OP_SEXT || oop == ir.OP_ZEXT {
+                let iv = oins.arg0.as(Int)
+                if iv >= 0 && iv < len(f.insts) && f.insts[iv].ty() == ir.TY_I32 {
+                    let iins = f.insts[iv]
+                    if iins.op() == ir.OP_ADD {
+                        let a0 = iins.arg0.as(Int)
+                        let a1 = iins.arg1.as(Int)
+                        let (ok1, c1) = ir_const_int(f, a1)
+                        let (ok0, c0) = ir_const_int(f, a0)
+                        let (x, k) = if ok1 && c1 >= 0 && c1 <= 3 {
+                            (a0, c1)
+                        } else if ok0 && c0 >= 0 && c0 <= 3 {
+                            (a1, c0)
+                        } else {
+                            (-1, 0)
+                        }
+                        if x >= 0 {
+                            let fl = iins.flags()
+                            let no_wrap = if oop == ir.OP_SEXT {
+                                (fl & ir.FLAG_NSW) != 0 || mbs_is_4_aligned_i32(f, x)
+                            } else {
+                                (fl & ir.FLAG_NUW) != 0 || mbs_is_4_aligned_i32(f, x)
+                            }
+                            if no_wrap {
+                                return (b, x, k)
+                            }
+                        }
+                    } else if mbs_is_4_aligned_i32(f, iv) {
+                        return (b, iv, 0)
+                    }
+                    return (b, iv, 0)
+                }
+            } else if oop == ir.OP_ADD && oins.ty() == ir.TY_I64 {
+                let a0 = oins.arg0.as(Int)
+                let a1 = oins.arg1.as(Int)
+                let (ok1, c1) = ir_const_int(f, a1)
+                let (ok0, c0) = ir_const_int(f, a0)
+                if ok1 && c1 >= 0 && c1 <= 3 {
+                    return (b, a0, c1)
+                } else if ok0 && c0 >= 0 && c0 <= 3 {
+                    return (b, a1, c0)
+                }
+            } else if oop != ir.OP_CONST_INT {
+                return (b, ov, 0)
+            }
+        }
+    }
+    let (rb, ro) = lopt_resolve_const_ptr(f, ptr)
+    (rb, -1, ro)
+}
+
+// Match an unsigned byte extraction `zext(load.i8(ptr))` or `and(zext/sext(load.i8(ptr)), 255)` in `[st, tidx)`.
+pure fn mbs_match_u8_load(f ir.KirFunc, v Int, st Int, tidx Int) (Bool, Int, Int, Int, Int, Int) {
+    var cur = v
+    var depth = 0
+    var unsigned_ok = false
+    while depth < 4 && cur >= st && cur < tidx {
+        let ins = f.insts[cur]
+        let op = ins.op()
+        if op == ir.OP_ZEXT {
+            let src = ins.arg0.as(Int)
+            if src >= st && src < tidx && f.insts[src].ty() == ir.TY_I8 {
+                unsigned_ok = true
+            }
+            cur = src
+            depth += 1
+        } else if op == ir.OP_AND {
+            let (ok1, c1) = ir_const_int(f, ins.arg1.as(Int))
+            let (ok0, c0) = ir_const_int(f, ins.arg0.as(Int))
+            if ok1 && c1 == 255 {
+                unsigned_ok = true
+                cur = ins.arg0.as(Int)
+                depth += 1
+            } else if ok0 && c0 == 255 {
+                unsigned_ok = true
+                cur = ins.arg1.as(Int)
+                depth += 1
+            } else {
+                return (false, -1, -1, -1, -1, 0)
+            }
+        } else if op == ir.OP_SEXT && unsigned_ok {
+            cur = ins.arg0.as(Int)
+            depth += 1
+        } else if op == ir.OP_LOAD && unsigned_ok && ins.ty() == ir.TY_I8
+            && (ins.flags() & ir.FLAG_VOLATILE) == 0
+        {
+            let lptr = ins.arg0.as(Int)
+            let (b, iv, o) = mbs_resolve_ptr(f, lptr)
+            if b >= 0 {
+                return (true, cur, lptr, b, iv, o)
+            }
+            return (false, -1, -1, -1, -1, 0)
+        } else {
+            return (false, -1, -1, -1, -1, 0)
+        }
+    }
+    (false, -1, -1, -1, -1, 0)
+}
+
+// Match `(u8_load << k)` (for `k in {8, 16, 24}`) or unshifted `u8_load` (`k == 0`).
+pure fn mbs_match_shifted_byte(f ir.KirFunc, v Int, st Int, tidx Int) ByteTerm {
+    if v < st || v >= tidx {
+        return mbs_fail()
+    }
+    let ins = f.insts[v]
+    if ins.op() == ir.OP_SHL && (ins.flags() & ir.FLAG_OVF) == 0 {
+        let (ok_s, sh) = ir_const_int(f, ins.arg1.as(Int))
+        if ok_s && sh.match(8 | 16 | 24) {
+            let (ok_l, ld_i, lptr, b, iv, o) = mbs_match_u8_load(f, ins.arg0.as(Int), st, tidx)
+            if ok_l {
+                return ByteTerm { ok = true, ld_idx = ld_i, ld_ptr = lptr, base = b, idx_v = iv, off = o, shift = sh }
+            }
+        }
+        return mbs_fail()
+    }
+    let (ok_l, ld_i, lptr, b, iv, o) = mbs_match_u8_load(f, v, st, tidx)
+    if ok_l {
+        return ByteTerm { ok = true, ld_idx = ld_i, ld_ptr = lptr, base = b, idx_v = iv, off = o, shift = 0 }
+    }
+    mbs_fail()
+}
+
+// Recursively collect up to 4 leaf `ByteTerm`s from an associative `OP_OR` tree in `[st, tidx)`.
+pure fn mbs_collect_or_leaves(
+    f ir.KirFunc,
+    v Int,
+    ty Int,
+    st Int,
+    tidx Int,
+    depth Int,
+    inout leaves List[ByteTerm]
+) Bool {
+    if depth > 4 || len(leaves) > 4 || v < st || v >= tidx {
+        return false
+    }
+    let ins = f.insts[v]
+    if ins.op() == ir.OP_OR && ins.ty() == ty {
+        return mbs_collect_or_leaves(f, ins.arg0.as(Int), ty, st, tidx, depth + 1, leaves)
+            && mbs_collect_or_leaves(f, ins.arg1.as(Int), ty, st, tidx, depth + 1, leaves)
+    }
+    let bt = mbs_match_shifted_byte(f, v, st, tidx)
+    if !bt.ok || len(leaves) >= 4 {
+        return false
+    }
+    leaves.push(bt)
+    true
+}
+
+// Check whether `(idx, leaves)` forms a valid 4-byte contiguous BE (mode=2) or LE (mode=1) word load
+// with zero intervening memory clobbers between `min(ld_idx)` and `idx`.
+// Returns `(mode, ptr_val)` where `mode: 0=none, 1=LE, 2=BE` and `ptr_val` is the exact existing SSA
+// pointer of the lowest-offset byte load (always dominating `idx`, zero extra address arithmetic!).
+pure fn mbs_match_word_load(
+    f ir.KirFunc,
+    idx Int,
+    st Int,
+    tidx Int,
+    caps ir.TargetOptCaps
+) (Int, Int) {
+    let ins = f.insts[idx]
+    let ty = ins.ty()
+    if ins.op() != ir.OP_OR || (ty != ir.TY_I32 && ty != ir.TY_I64) {
+        return (0, -1)
+    }
+    var leaves List[ByteTerm] = []
+    if !mbs_collect_or_leaves(f, idx, ty, st, tidx, 0, leaves) || len(leaves) != 4 {
+        return (0, -1)
+    }
+    let base = leaves[0].base
+    let iv0 = leaves[0].idx_v
+    if base < 0 || ((f.insts[base].ty_extra.as(Int)) & 65535) == ir.TY_PTR_MMIO {
+        return (0, -1)
+    }
+    var min_off = leaves[0].off
+    var min_ptr = leaves[0].ld_ptr
+    var min_ld = leaves[0].ld_idx
+    var i = 1
+    while i < 4 {
+        if leaves[i].base != base || leaves[i].idx_v != iv0 {
+            return (0, -1)
+        }
+        if leaves[i].off < min_off {
+            min_off = leaves[i].off
+            min_ptr = leaves[i].ld_ptr
+        }
+        if leaves[i].ld_idx < min_ld { min_ld = leaves[i].ld_idx }
+        i += 1
+    }
+    if min_ptr < 0 || min_ptr >= idx || ((f.insts[min_ptr].ty_extra.as(Int)) & 65535) == ir.TY_PTR_MMIO {
+        return (0, -1)
+    }
+    // Map byte offset delta `0..3` -> its shift amount (`-1` if missing/duplicate).
+    var sh_at = List.filled(4, -1i32)
+    i = 0
+    while i < 4 {
+        let d = leaves[i].off - min_off
+        if d < 0 || d > 3 || (sh_at[d].as(Int)) >= 0 {
+            return (0, -1)
+        }
+        sh_at[d] = leaves[i].shift.as!(Int32)
+        i += 1
+    }
+    let is_be = (sh_at[0].as(Int)) == 24 && (sh_at[1].as(Int)) == 16
+        && (sh_at[2].as(Int)) == 8 && (sh_at[3].as(Int)) == 0
+    let is_le = (sh_at[0].as(Int)) == 0 && (sh_at[1].as(Int)) == 8
+        && (sh_at[2].as(Int)) == 16 && (sh_at[3].as(Int)) == 24
+    let mode = if is_be && caps.can_fuse_bswap32_load() {
+        2
+    } else if is_le && caps.has_unaligned_load32 {
+        1
+    } else {
+        0
+    }
+    if mode == 0 {
+        return (0, -1)
+    }
+    // Verify ZERO memory clobbers between `min_ld` and `idx` in the same basic block!
+    var k = min_ld + 1
+    while k < idx {
+        if lopt_is_mem_clobber(f.insts[k]) {
+            return (0, -1)
+        }
+        k += 1
+    }
+    (mode, min_ptr)
+}
+
+// Recursively decrement use counts for nodes exclusively inside a fused 4-byte OR tree so dead
+// `load.i8`s (whose exact 4 bytes are now read by `load.i32`) and their `zext`/`shl`/`or` chain
+// are cleanly omitted during emission!
+pure fn mbs_mark_dead_tree(
+    f ir.KirFunc,
+    v Int,
+    root Int,
+    st Int,
+    tidx Int,
+    depth Int,
+    inout rem_uses List[Int32],
+    inout dead List[Bool]
+) {
+    if depth > 6 || v < st || v >= tidx || dead[v] {
+        return
+    }
+    if v != root {
+        let ru = (rem_uses[v].as(Int)) - 1
+        rem_uses[v] = ru.as!(Int32)
+        if ru > 0 {
+            return
+        }
+    }
+    let ins = f.insts[v]
+    let op = ins.op()
+    if op.match(ir.OP_OR | ir.OP_SHL | ir.OP_AND) {
+        if v != root { dead[v] = true }
+        mbs_mark_dead_tree(f, ins.arg0.as(Int), root, st, tidx, depth + 1, rem_uses, dead)
+        mbs_mark_dead_tree(f, ins.arg1.as(Int), root, st, tidx, depth + 1, rem_uses, dead)
+    } else if op.match(ir.OP_ZEXT | ir.OP_SEXT | ir.OP_LOAD) {
+        if v != root { dead[v] = true }
+        mbs_mark_dead_tree(f, ins.arg0.as(Int), root, st, tidx, depth + 1, rem_uses, dead)
+    } else if op == ir.OP_PTR_ADD {
+        if v != root { dead[v] = true }
+    }
+}
+
+@guard.ring0_pass
+pub pure fn fuse_bswap32_loads_func(f ir.KirFunc, caps ir.TargetOptCaps) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if f.is_extern || nb == 0 || ni < 10 || !caps.has_unaligned_load32 || !ir_is_forward_ssa(f) {
+        return f
+    }
+    var match_mode = List.filled(ni, 0i32)
+    var match_ptr = List.filled(ni, -1i32)
+    var any_hit = false
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let tidx = st + ic - 1
+        var k = blk.param_count.as(Int)
+        while k < ic - 1 {
+            let idx = st + k
+            if f.insts[idx].op() == ir.OP_OR {
+                let (mode, lptr) = mbs_match_word_load(f, idx, st, tidx, caps)
+                if mode > 0 && lptr >= 0 {
+                    match_mode[idx] = mode.as!(Int32)
+                    match_ptr[idx] = lptr.as!(Int32)
+                    any_hit = true
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+    if !any_hit {
+        return f
+    }
+
+    // Mark dead `load.i8`s and intermediate shift/zext/or instructions consumed ONLY by fused roots
+    // (preserving `match_ptr[idx]` and any DWARF-referenced value!).
+    var rem_uses = ir_compute_use_counts(f)
+    var di0 = 0
+    while di0 < len(f.dbg_vars) {
+        let dv = f.dbg_vars[di0].val_id.as_int()
+        if dv >= 0 && dv < ni {
+            rem_uses[dv] = ((rem_uses[dv].as(Int)) + 1).as!(Int32)
+        }
+        di0 += 1
+    }
+    var mi = 0
+    while mi < ni {
+        if (match_mode[mi].as(Int)) > 0 {
+            let mp = match_ptr[mi].as(Int)
+            if mp >= 0 && mp < ni {
+                rem_uses[mp] = ((rem_uses[mp].as(Int)) + 1).as!(Int32)
+            }
+        }
+        mi += 1
+    }
+    var dead = List.filled(ni, false)
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let tidx = st + ic - 1
+        var k = ic - 2
+        while k >= blk.param_count.as(Int) {
+            let idx = st + k
+            if (match_mode[idx].as(Int)) > 0 && !dead[idx] {
+                mbs_mark_dead_tree(f, idx, idx, st, tidx, 0, rem_uses, dead)
+            }
+            k -= 1
+        }
+        b += 1
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(ni, -1i32)
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, false)
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let mode = match_mode[idx].as(Int)
+            if dead[idx] {
+                remap[idx] = -1i32
+            } else if mode > 0 {
+                let p_ld = ir_remap_val(remap, match_ptr[idx].as(Int))
+                let raw32 = out.emit6(ir.OP_LOAD, 0, ir.TY_I32, 1, p_ld, 0)
+                let word32 = if mode == 2 {
+                    out.emit_with_args(ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_I32, ir.INTRIN_BSWAP, [raw32.as!(Int32)])
+                } else {
+                    raw32
+                }
+                let dst_ty = f.insts[idx].ty()
+                let res = if dst_ty == ir.TY_I64 {
+                    out.emit6(ir.OP_ZEXT, 0, ir.TY_I64, 0, word32, 0)
+                } else {
+                    word32
+                }
+                remap[idx] = res.as!(Int32)
+            } else {
+                remap[idx] = opt_clone_inst(f, out, idx, remap, []).as!(Int32)
+            }
+            k += 1
+        }
+        b += 1
+    }
+    var di = 0
+    while di < len(out.dbg_vars) {
+        let old_v = out.dbg_vars[di].val_id.as_int()
+        if old_v >= 0 && old_v < ni && (remap[old_v].as(Int)) >= 0 {
+            out.dbg_vars[di].val_id = ir.InstIdx.from_i32(remap[old_v])
+        }
+        di += 1
+    }
+    match out.verify_ssa_cfg() {
+        Ok(_) => out
+        Err(_) => f
+    }
+}

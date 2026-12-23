@@ -1,0 +1,412 @@
+// opt/loop_unroll_partial.taut — Capability-Driven Partial Unrolling of Countable Rotated Loops
+// Target-independent KIR-to-KIR optimization strictly driven by `ir.TargetOptCaps`:
+//   - Unroll factor `U = 4` when `caps.preferred_unroll_factor >= 4 && caps.gpr_count >= 16` (AArch64),
+//     `U = 2` when `caps.preferred_unroll_factor >= 2 && caps.gpr_count >= 12` (x86_64/RV64),
+//     cleanly skipped when `U < 2` or `opt_size`!
+//   - Matches bottom-tested single-block countable loops whose exact constant trip count `trip = lim - init`
+//     is a multiple of `U` (`trip >= 16 && (trip % U) == 0`), requiring ZERO epilogue blocks or extra branches:
+//       1) Multi-phi shift-register / rotation loops (`pc >= 5 && rot_copies >= 4 && body_n <= 56`, e.g.
+//          SHA-256 / ChaCha20 / AES rounds / FIR filters -> eliminates `(U-1)/U` = 75% of parallel-copy `mov`s!)
+//       2) Compact countable scan loops (`body_n <= 20`, e.g. BlockQuicksort 64-iter branchless scans,
+//          bit-scanners, histograms -> cuts loop overhead 4x and unlocks adjacent `ldp`/vector pairing!).
+//   - Fail-closed `verify_ssa_cfg()` gate on every transformed loop.
+
+import ir
+import guard
+
+record PartialUnrollCand {
+    ok           Bool
+    blk_id       Int
+    back_is_true Bool
+    cond_v       Int
+    iv_slot      Int
+    trip         Int
+    u_fac        Int
+}
+
+pure fn pu_fail() PartialUnrollCand {
+    PartialUnrollCand {
+        ok = false,
+        blk_id = -1,
+        back_is_true = false,
+        cond_v = -1,
+        iv_slot = -1,
+        trip = 0,
+        u_fac = 1,
+    }
+}
+
+// Match step-1 IV advancement in `[b_st, b_end)`:
+//   - Standard: `add(.wrap|.nsw|.nuw)(iv_v, 1)` (i32 or i64, no `FLAG_OVF`)
+//   - Byte-wrapped (when `c_lim <= 127` & `c_init >= 0`): `zext.i64(trunc.i8(add(iv_v, 1)))`
+//     (strictly non-wrapping for all `iv in [0, 126]`: `zext(trunc.i8(iv + 1)) == iv + 1`!)
+pure fn pu_is_step1_iv(f ir.KirFunc, next_v Int, iv_v Int, c_init Int, c_lim Int, b_st Int, b_end Int) Bool {
+    if next_v < b_st || next_v >= b_end {
+        return false
+    }
+    let ins = f.insts[next_v]
+    let op = ins.op()
+    let ty = ins.ty()
+    if op == ir.OP_ADD && (ins.flags() & ir.FLAG_OVF) == 0 && (ty == ir.TY_I32 || ty == ir.TY_I64) {
+        let a0 = ins.arg0.as(Int)
+        let a1 = ins.arg1.as(Int)
+        let (ok1, c1) = ir_const_int(f, a1)
+        let (ok0, c0) = ir_const_int(f, a0)
+        return (a0 == iv_v && ok1 && c1 == 1) || (a1 == iv_v && ok0 && c0 == 1)
+    }
+    if op == ir.OP_ZEXT && (ty == ir.TY_I64 || ty == ir.TY_I32) && c_init >= 0 && c_lim <= 127 {
+        let tr = ins.arg0.as(Int)
+        if tr >= b_st && tr < b_end && f.insts[tr].op() == ir.OP_TRUNC && f.insts[tr].ty() == ir.TY_I8 {
+            let add_v = f.insts[tr].arg0.as(Int)
+            if add_v >= b_st && add_v < b_end {
+                let ains = f.insts[add_v]
+                if ains.op() == ir.OP_ADD && (ains.flags() & ir.FLAG_OVF) == 0 {
+                    let a0 = ains.arg0.as(Int)
+                    let a1 = ains.arg1.as(Int)
+                    let (ok1, c1) = ir_const_int(f, a1)
+                    let (ok0, c0) = ir_const_int(f, a0)
+                    return (a0 == iv_v && ok1 && c1 == 1) || (a1 == iv_v && ok0 && c0 == 1)
+                }
+            }
+        }
+    }
+    false
+}
+
+// Extract incoming arg slice from predecessor `pre_bb` to `target_bb` (must be unique edge into `target_bb`).
+pure fn pu_preheader_args_to(f ir.KirFunc, pre_bb Int, target_bb Int, expect_pc Int) (Bool, Int) {
+    if pre_bb < 0 || pre_bb >= len(f.blocks) {
+        return (false, -1)
+    }
+    let pblk = f.blocks[pre_bb]
+    let pic = pblk.inst_count.as(Int)
+    if pic <= 0 {
+        return (false, -1)
+    }
+    let pt = f.insts[(pblk.inst_start.as(Int)) + pic - 1]
+    let pop = pt.op()
+    if pop == ir.OP_JMP {
+        if pt.extra() == target_bb && (pt.arg1.as(Int)) == expect_pc {
+            return (true, pt.arg0.as(Int))
+        }
+        return (false, -1)
+    }
+    if pop == ir.OP_BR {
+        let bp = pt.arg1.as(Int)
+        let tb = f.arg_pool[bp].as(Int)
+        let fb = f.arg_pool[bp + 3].as(Int)
+        if tb == target_bb && fb != target_bb && (f.arg_pool[bp + 2].as(Int)) == expect_pc {
+            return (true, f.arg_pool[bp + 1].as(Int))
+        }
+        if fb == target_bb && tb != target_bb && (f.arg_pool[bp + 5].as(Int)) == expect_pc {
+            return (true, f.arg_pool[bp + 4].as(Int))
+        }
+    }
+    (false, -1)
+}
+
+// Match exit-comparison `icmp` comparing `(next_iv, const c_lim)` for continuing on `back_is_true`.
+// Returns `(ok, next_iv, c_lim)`.
+pure fn pu_match_loop_cmp(f ir.KirFunc, cond_v Int, back_is_true Bool, b_st Int, b_end Int) (Bool, Int, Int) {
+    if cond_v < b_st || cond_v >= b_end {
+        return (false, -1, 0)
+    }
+    let cins = f.insts[cond_v]
+    if cins.op() != ir.OP_ICMP {
+        return (false, -1, 0)
+    }
+    let pr = cins.extra()
+    let a0 = cins.arg0.as(Int)
+    let a1 = cins.arg1.as(Int)
+    let (ok1, c1) = ir_const_int(f, a1)
+    let (ok0, c0) = ir_const_int(f, a0)
+    if back_is_true {
+        if ok1 && (pr == ir.ICMP_SLT || pr == ir.ICMP_ULT) {
+            return (true, a0, c1)
+        }
+        if ok0 && (pr == ir.ICMP_SGT || pr == ir.ICMP_UGT) {
+            return (true, a1, c0)
+        }
+    } else {
+        if ok1 && (pr == ir.ICMP_SGE || pr == ir.ICMP_UGE) {
+            return (true, a0, c1)
+        }
+        if ok0 && (pr == ir.ICMP_SLE || pr == ir.ICMP_ULE) {
+            return (true, a1, c0)
+        }
+    }
+    (false, -1, 0)
+}
+
+pure fn pu_find_candidate(f ir.KirFunc, u_fac Int, done_blks List[Bool]) PartialUnrollCand
+    requires u_fac >= 2
+{
+    let nb = len(f.blocks)
+    let (pcnt, p0, p1) = ir_count_preds_with_p01(f)
+    var b = 1
+    while b < nb {
+        if done_blks[b] || (pcnt[b].as(Int)) != 2 {
+            b += 1
+            continue
+        }
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        let body_n = ic - pc - 1
+        if pc < 1 || pc > 16 || body_n < 3 || body_n > 56 {
+            b += 1
+            continue
+        }
+        let term = f.insts[st + ic - 1]
+        if term.op() != ir.OP_BR {
+            b += 1
+            continue
+        }
+        let bp = term.arg1.as(Int)
+        let tb = f.arg_pool[bp].as(Int)
+        let t_st = f.arg_pool[bp + 1].as(Int)
+        let t_cn = f.arg_pool[bp + 2].as(Int)
+        let fb = f.arg_pool[bp + 3].as(Int)
+        let f_st = f.arg_pool[bp + 4].as(Int)
+        let f_cn = f.arg_pool[bp + 5].as(Int)
+        let back_is_true = tb == b && fb != b && t_cn == pc
+        let back_is_false = fb == b && tb != b && f_cn == pc
+        if !back_is_true && !back_is_false {
+            b += 1
+            continue
+        }
+        let pa = p0[b].as(Int)
+        let pb = p1[b].as(Int)
+        let pre_bb = if pa == b { pb } else if pb == b { pa } else { -1 }
+        let (pre_ok, pre_ast) = pu_preheader_args_to(f, pre_bb, b, pc)
+        if !pre_ok || pre_ast < 0 {
+            b += 1
+            continue
+        }
+        let back_st = if back_is_true { t_st } else { f_st }
+        let cond_v = term.arg0.as(Int)
+        let (cmp_ok, next_iv, c_lim) = pu_match_loop_cmp(f, cond_v, back_is_true, st + pc, st + ic - 1)
+        if !cmp_ok {
+            b += 1
+            continue
+        }
+        // Locate `iv_slot` whose backedge arg equals `next_iv` and whose preheader init is constant `c_init`!
+        var iv_slot = -1
+        var c_init = 0
+        var pi = 0
+        while pi < pc {
+            if (f.arg_pool[back_st + pi].as(Int)) == next_iv {
+                let (iok, iv0) = ir_const_int(f, f.arg_pool[pre_ast + pi].as(Int))
+                if iok && iv0 >= 0 && c_lim > iv0 && c_lim <= 4096
+                    && pu_is_step1_iv(f, next_iv, st + pi, iv0, c_lim, st + pc, st + ic - 1)
+                {
+                    iv_slot = pi
+                    c_init = iv0
+                    break
+                }
+            }
+            pi += 1
+        }
+        if iv_slot < 0 {
+            b += 1
+            continue
+        }
+        let trip = c_lim - c_init
+        // High-param rotation loops (pc >= 8, e.g. 8-word state + IV) suffer register-pressure
+        // remat/spills at 4x unroll; cap them cleanly at 2x so live bases stay in GPRs!
+        let eff_u = if pc >= 8 && u_fac > 2 { 2 } else { u_fac }
+        if trip < 16 || trip > 4096 || (trip % eff_u) != 0 {
+            b += 1
+            continue
+        }
+        // Count shift-register rotation copies (`back_args[j] == param[m]` for `m != j`) for profitability!
+        var rot_copies = 0
+        pi = 0
+        while pi < pc {
+            let ba = f.arg_pool[back_st + pi].as(Int)
+            if ba >= st && ba < st + pc && ba != st + pi {
+                rot_copies += 1
+            }
+            pi += 1
+        }
+        let is_rot_loop = pc >= 5 && rot_copies >= 4 && body_n <= 56
+        let is_compact_loop = body_n <= 20
+        if !is_rot_loop && !is_compact_loop {
+            b += 1
+            continue
+        }
+        // Body safety: no calls, stack slots, atomics, traps, barriers, or impure intrinsics.
+        var body_ok = true
+        var k = pc
+        while k < ic - 1 && body_ok {
+            let ins = f.insts[st + k]
+            let op = ins.op()
+            if op.match(
+                ir.OP_CALL | ir.OP_CALL_INDIRECT | ir.OP_TAILCALL | ir.OP_TAILCALL_INDIRECT
+                | ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT | ir.OP_STACK_SLOT
+                | ir.OP_BARRIER | ir.OP_TARGET_OP | ir.OP_TRAP | ir.OP_ASSERT | ir.OP_UNREACHABLE
+            ) || ir.is_atomic_op(op) || (op == ir.OP_INTRIN && !ir.intrin_is_pure(ins.extra())) {
+                body_ok = false
+            }
+            k += 1
+        }
+        // No block outside `b` may directly reference any value defined inside `b` (exits pass via `exit_args`!).
+        var ob = 0
+        while ob < nb && body_ok {
+            if ob != b {
+                let oblk = f.blocks[ob]
+                let ost = oblk.inst_start.as(Int)
+                let oic = oblk.inst_count.as(Int)
+                var ok_k = oblk.param_count.as(Int)
+                while ok_k < oic && body_ok {
+                    if ir_inst_uses_range(f, ost + ok_k, st, st + ic) {
+                        body_ok = false
+                    }
+                    ok_k += 1
+                }
+            }
+            ob += 1
+        }
+        if body_ok {
+            return PartialUnrollCand {
+                ok = true,
+                blk_id = b,
+                back_is_true = back_is_true,
+                cond_v = cond_v,
+                iv_slot = iv_slot,
+                trip = trip,
+                u_fac = eff_u,
+            }
+        }
+        b += 1
+    }
+    pu_fail()
+}
+
+pure fn partial_unroll_one_loop(
+    f ir.KirFunc,
+    cand PartialUnrollCand
+) (Bool, ir.KirFunc) {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    let target_b = cand.blk_id
+    let uses = ir_compute_use_counts(f)
+    let cond_single_use = (uses[cand.cond_v].as(Int)) == 1
+
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(ni, -1i32)
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        let new_st = len(out.insts)
+        ir_copy_block_params(f, b, out, remap, false)
+
+        if b != target_b {
+            ir_clone_inst_range(f, st, pc, ic, [], true, out, remap)
+        } else {
+            let term = f.insts[st + ic - 1]
+            let bp = term.arg1.as(Int)
+            let tb = f.arg_pool[bp].as(Int)
+            let t_st = f.arg_pool[bp + 1].as(Int)
+            let t_cn = f.arg_pool[bp + 2].as(Int)
+            let fb = f.arg_pool[bp + 3].as(Int)
+            let f_st = f.arg_pool[bp + 4].as(Int)
+            let f_cn = f.arg_pool[bp + 5].as(Int)
+            let back_st = if cand.back_is_true { t_st } else { f_st }
+            let exit_bb = if cand.back_is_true { fb } else { tb }
+            let exit_st = if cand.back_is_true { f_st } else { t_st }
+            let exit_cn = if cand.back_is_true { f_cn } else { t_cn }
+
+            var cur_p List[Int32] = []
+            var pi = 0
+            while pi < pc {
+                cur_p.push((new_st + pi).as!(Int32))
+                pi += 1
+            }
+
+            var r = 0
+            while r < cand.u_fac {
+                pi = 0
+                while pi < pc {
+                    remap[st + pi] = cur_p[pi]
+                    pi += 1
+                }
+                var k = pc
+                while k < ic - 1 {
+                    let idx = st + k
+                    if r < cand.u_fac - 1 && cond_single_use && idx == cand.cond_v {
+                        remap[idx] = -1i32
+                    } else {
+                        remap[idx] = opt_clone_inst(f, out, idx, remap, []).as!(Int32)
+                    }
+                    k += 1
+                }
+                cur_p = ir_remap_args_to_list(f.arg_pool, back_st, pc, remap)
+                r += 1
+            }
+            let rcond = ir_remap_val(remap, cand.cond_v)
+            let n_back_st = out.push_args(cur_p)
+            let n_exit_st = ir_remap_slice(f.arg_pool, exit_st, exit_cn, remap, out)
+            if cand.back_is_true {
+                discard ir_emit_br_desc(out, term.flags(), rcond, target_b, n_back_st, pc, exit_bb, n_exit_st, exit_cn)
+            } else {
+                discard ir_emit_br_desc(out, term.flags(), rcond, exit_bb, n_exit_st, exit_cn, target_b, n_back_st, pc)
+            }
+        }
+        b += 1
+    }
+    var di = 0
+    while di < len(out.dbg_vars) {
+        let old_v = out.dbg_vars[di].val_id.as_int()
+        if old_v >= 0 && old_v < ni && (remap[old_v].as(Int)) >= 0 {
+            out.dbg_vars[di].val_id = ir.InstIdx.from_i32(remap[old_v])
+        }
+        di += 1
+    }
+    match out.verify_ssa_cfg() {
+        Ok(_) => (true, out)
+        Err(_) => (false, f)
+    }
+}
+
+@guard.ring0_pass
+pub pure fn partial_unroll_counted_loops_func(
+    f ir.KirFunc,
+    caps ir.TargetOptCaps,
+    opt_size Bool
+) ir.KirFunc {
+    if opt_size || f.is_extern || len(f.blocks) < 2 {
+        return f
+    }
+    let u_fac = if caps.preferred_unroll_factor >= 4 && caps.gpr_count >= 16 {
+        4
+    } else if caps.preferred_unroll_factor >= 2 && caps.gpr_count >= 12 {
+        2
+    } else {
+        1
+    }
+    if u_fac < 2 {
+        return f
+    }
+    var cur = f
+    var done = List.filled(len(cur.blocks), false)
+    var round = 0
+    while round < 4 {
+        let cand = pu_find_candidate(cur, u_fac, done)
+        if !cand.ok {
+            break
+        }
+        done[cand.blk_id] = true
+        let (ok, nf) = partial_unroll_one_loop(cur, cand)
+        if ok {
+            cur = nf
+        }
+        round += 1
+    }
+    cur
+}

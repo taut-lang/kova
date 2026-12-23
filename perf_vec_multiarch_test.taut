@@ -1,0 +1,588 @@
+// perf_vec_multiarch_test.taut — Multi-Arch Capability Registry, Vectorization & General Scalar Pass Tests
+// Verifies:
+//   1. Declarative `TargetOptCaps` registration across ALL 7 architectures (aarch64, x86_64, riscv64,
+//      riscv32, arm32, xtensa, wasm32) and overlay propagation (`x86_64+avx2/fma`, disabled SIMD128).
+//   2. Capability-driven `autovec_store_red` + `loop_header_sink` emitting verified native SIMD code on
+//      BOTH AArch64 (NEON `fadd.2d`/`fmul.2d`/`dup d, v.d[1]`) AND x86_64 (SSE2 `addpd`/`mulpd`/`pshufd`),
+//      with 0-ULP bit-exact KIR Oracle parity (disjoint AND overlapping alias fallback!) AND clean skip
+//      when a target registers `has_v128_f64x2 == false`!
+//   3. General scalar passes: `loop_promote` (multi-block cursor load elimination), `split_guard_and_branches`,
+//      `mem_bswap` (capability-gated 4-byte BE/LE fusion on AArch64/x86_64, skipped on RV64),
+//      `ae_pow2_minus1_shift` (`x * 31` -> `(x << 5) - x`), and `peephole_narrow` (phi `ldrb -> uxtb` elision).
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import target.riscv32
+import target.arm32
+import target.xtensa
+import mod_wasm
+import backend.mir
+import backend.codegen
+import backend.pipeline
+
+pure fn pvm_compile_o3(
+    m0 ir.KirModule,
+    p target.TargetPack
+) (ir.KirModule, mir.MirModule, mir.EmittedModule) {
+    var base = opt.OptTuning.o3(false)
+    base.verify_each = true
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    let (m, _) = match opt.run_opt_pipeline_tuned(m0, eff_t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"pvm opt failed for {p.name}: {e}") }
+    }
+    let eff_p = match codegen.effective_pack_for_mod(m, p) {
+        Ok(v) => v
+        Err(e) => { panic(f"pvm effective_pack failed for {p.name}: {e}") }
+    }
+    let lm = match codegen.legalize_module(m, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"pvm legalize failed for {p.name}: {e}") }
+    }
+    let sel_mod = match codegen.select_module(lm, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"pvm select failed for {p.name}: {e}") }
+    }
+    let alloc_mod = match codegen.allocate_module(sel_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"pvm allocate failed for {p.name}: {e}") }
+    }
+    let em = match pipeline.emit_mir_module_for_pack(alloc_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"pvm emit failed for {p.name}: {e}") }
+    }
+    (m, alloc_mod, em)
+}
+
+pure fn pvm_eval(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 100000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => { panic(f"pvm_eval @{fn_name} trapped: {msg}") }
+    }
+}
+
+pure fn pvm_count_intrin(f ir.KirFunc, want_iid Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        if ins.op() == ir.OP_INTRIN && ins.extra() == want_iid {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn pvm_count_op(f ir.KirFunc, want_op Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        if f.insts[i].op() == want_op {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn pvm_fn_a64_words(em mir.EmittedModule, fn_name Text) List[Int] {
+    var idx = -1
+    var i = 0
+    while i < len(em.fn_names) {
+        if em.fn_names[i] == fn_name {
+            idx = i
+            break
+        }
+        i += 1
+    }
+    assert idx >= 0
+    let st = em.fn_offsets[idx].as(Int)
+    let en = if idx + 1 < len(em.fn_offsets) { em.fn_offsets[idx + 1].as(Int) } else { em.code.len() }
+    var words List[Int] = []
+    var p = st
+    while p + 4 <= en {
+        words.push((em.code.read_u32_le(p).as(Int)) & 0xffffffff)
+        p += 4
+    }
+    words
+}
+
+pure fn pvm_fn_bytes(em mir.EmittedModule, fn_name Text) Bytes {
+    var idx = -1
+    var i = 0
+    while i < len(em.fn_names) {
+        if em.fn_names[i] == fn_name {
+            idx = i
+            break
+        }
+        i += 1
+    }
+    assert idx >= 0
+    let st = em.fn_offsets[idx].as(Int)
+    let en = if idx + 1 < len(em.fn_offsets) { em.fn_offsets[idx + 1].as(Int) } else { em.code.len() }
+    em.code[st..en]
+}
+
+pure fn pvm_has_x64_seq2(code Bytes, b0 Int, b1 Int) Bool {
+    var i = 0
+    while i + 1 < code.len() {
+        if (code[i].as(Int)) == b0 && (code[i + 1].as(Int)) == b1 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Build a clean 2-param `(energy, j)` 3-tap f64 stencil + strict IEEE-754 reduction loop
+// with `next_iv` stranded in header `bb1` (exercises BOTH `loop_header_sink` and `autovec_store_red`).
+pure fn pvm_build_stencil_red_module() ir.KirModule {
+    let src = """
+fn @stencil_red(ptr<as0>, ptr<as0>, i64) -> (f64) {
+bb0(ptr<as0> %src, ptr<as0> %dst, i64 %n):
+  %c0 = const.f64 0
+  %c1 = const.i64 1
+  %c3 = const.i64 3
+  %c8 = const.i64 8
+  %cm8 = const.i64 -8
+  %half = const.f64 4602678819172646912
+  %lim = sub.wrap.i64 %n, %c1
+  jmp bb1(%c0, %c1)
+bb1(f64 %acc, i64 %j):
+  %jnext = add.wrap.i64 %j, %c1
+  %cond = icmp.slt.i1 %j, %lim
+  br %cond, bb2(), bb3()
+bb2():
+  %off = shl.i64 %j, %c3
+  %pc = ptr_add.ptr<as0> %src, %off
+  %pl = ptr_add.ptr<as0> %pc, %cm8
+  %pr = ptr_add.ptr<as0> %pc, %c8
+  %vl = load.f64 %pl, align 8
+  %vr = load.f64 %pr, align 8
+  %vc = load.f64 %pc, align 8
+  %s1 = fadd.f64 %vl, %vr
+  %s2 = fmul.f64 %s1, %half
+  %v = fadd.f64 %s2, %vc
+  %pd = ptr_add.ptr<as0> %dst, %off
+  store %pd, %v, align 8
+  %sq = fmul.f64 %v, %v
+  %nacc = fadd.f64 %acc, %sq
+  jmp bb1(%nacc, %jnext)
+bb3():
+  ret %acc
+}
+fn @driver(i64) -> (i64) {
+bb0(i64 %alias_mode):
+  %a = stack_slot.ptr<as0> 160, align 8
+  %b = stack_slot.ptr<as0> 160, align 8
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c3 = const.i64 3
+  %c20 = const.i64 20
+  %c8 = const.i64 8
+  jmp bb1(%c0)
+bb1(i64 %i):
+  %ic = icmp.slt.i1 %i, %c20
+  br %ic, bb2(), bb3()
+bb2():
+  %io = shl.i64 %i, %c3
+  %pa = ptr_add.ptr<as0> %a, %io
+  %pb = ptr_add.ptr<as0> %b, %io
+  %fi = sitofp.f64 %i
+  store %pa, %fi, align 8
+  store %pb, %fi, align 8
+  %in = add.wrap.i64 %i, %c1
+  jmp bb1(%in)
+bb3():
+  %z = icmp.eq.i1 %alias_mode, %c0
+  %dst_p = select.ptr<as0> %z, %b, %a
+  %e = call.f64 @stencil_red(%a, %dst_p, %c20)
+  %p5 = ptr_add.ptr<as0> %dst_p, %c8
+  %d1 = load.f64 %p5, align 8
+  %eb = bitcast.i64 %e
+  %db = bitcast.i64 %d1
+  %res = xor.i64 %eb, %db
+  ret %res
+}
+"""
+    match ir.KirModule.parse(src) {
+        Ok(m) => m
+        Err(e) => { panic(f"parse stencil_red failed: {e}") }
+    }
+}
+
+@test
+fn test_pvm_1_declarative_target_opt_caps_all_7_arches() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+    let p_rv32 = riscv32.build_riscv32i_pack()
+    let p_arm32 = arm32.build_arm32_thumbv7m_pack()
+    let p_xt = xtensa.build_xtensa_core_pack()
+    let w_simd = mod_wasm.wasm32_opt_caps(true)
+    let w_nosimd = mod_wasm.wasm32_opt_caps(false)
+
+    // AArch64: full 128-bit NEON + FMA + bswap32 + unaligned32 + SXTW indexed mem + 4x unroll
+    assert p_a64.opt_caps.simd_bytes == 16
+    assert p_a64.opt_caps.has_v128_f64x2
+    assert p_a64.opt_caps.has_v128_fma
+    assert p_a64.opt_caps.has_sext_idx_mem
+    assert p_a64.opt_caps.can_fuse_bswap32_load()
+    assert p_a64.opt_caps.preferred_unroll_factor == 4
+
+    // x86_64 baseline SysV: 128-bit SSE2 (has_v128_f64x2 = true, has_v128_fma = false, has_sext_idx_mem = false!) + bswap32
+    assert p_x64.opt_caps.simd_bytes == 16
+    assert p_x64.opt_caps.has_v128_f64x2
+    assert !p_x64.opt_caps.has_v128_fma
+    assert !p_x64.opt_caps.has_sext_idx_mem
+    assert p_x64.opt_caps.can_fuse_bswap32_load()
+    assert p_x64.opt_caps.preferred_unroll_factor == 2
+
+    // x86_64 + FMA/AVX2 overlay syncs `opt_caps` automatically!
+    let fma_ov = target.TargetOverlay.feat("fma", target.ARCH_X86_64, target.FEAT_FMA | target.FEAT_AVX2, [], [])
+    let Ok(p_x64_fma) = p_x64.apply_overlay(fma_ov) else { panic("x64 fma overlay failed") }
+    assert p_x64_fma.opt_caps.has_v128_fma
+    assert p_x64_fma.opt_caps.simd_bytes == 32
+
+    // Scalar targets register has_v128_f64x2 == false -> tuning disables autovec via capabilities!
+    assert !p_rv64.opt_caps.has_v128_f64x2
+    assert !p_rv32.opt_caps.has_v128_f64x2
+    assert !p_arm32.opt_caps.has_v128_f64x2
+    assert !p_xt.opt_caps.has_v128_f64x2
+    assert !p_rv64.opt_caps.can_fuse_bswap32_load()
+
+    let t_rv64 = pipeline.effective_tuning_for_pack(opt.OptTuning.o3(false), p_rv64)
+    assert !t_rv64.enable_autovec
+    let t_a64 = pipeline.effective_tuning_for_pack(opt.OptTuning.o3(false), p_a64)
+    assert t_a64.enable_autovec && t_a64.target_caps.has_v128_f64x2
+
+    // Wasm32 capability registration
+    assert w_simd.has_v128_f64x2 && !w_simd.has_v128_fma && !w_simd.has_bswap32
+    assert !w_nosimd.supports_any_v128()
+}
+
+@test
+fn test_pvm_2_multiarch_autovec_store_red_a64_x64_skip_parity() {
+    let m0 = pvm_build_stencil_red_module()
+    let ref_disjoint = pvm_eval(m0, "driver", [0])
+    let ref_alias = pvm_eval(m0, "driver", [1])
+
+    // A) AArch64 NEON: vectorizes 2-param stencil+reduction, emits fadd.2d/fmla.2d/dup d, v.d[1], 0-ULP bit-exact!
+    let p_a64 = aarch64.build_aarch64_pack()
+    let (m_a64, _, em_a64) = pvm_compile_o3(m0, p_a64)
+    let f_a64 = m_a64.funcs[0]
+    assert pvm_count_intrin(f_a64, ir.INTRIN_V128_LOAD) >= 2
+    assert pvm_count_intrin(f_a64, ir.INTRIN_V128_STORE) >= 1
+    assert pvm_count_intrin(f_a64, ir.INTRIN_V128_ADD_F64) >= 2
+    assert pvm_count_intrin(f_a64, ir.INTRIN_V128_MUL_F64) >= 2
+    assert pvm_count_intrin(f_a64, ir.INTRIN_V128_EXTRACT_F64_LO) >= 1
+    assert pvm_count_intrin(f_a64, ir.INTRIN_V128_EXTRACT_F64_HI) >= 1
+
+    // Verify 0-ULP bit-exact KIR Oracle parity on BOTH disjoint (vector path) AND aliased (fallback path)!
+    let opt_disjoint = pvm_eval(m_a64, "driver", [0])
+    let opt_alias = pvm_eval(m_a64, "driver", [1])
+    assert opt_disjoint == ref_disjoint
+    assert opt_alias == ref_alias
+
+    // Verify AArch64 machine code actually emits NEON `fadd.2d`, `fmla.2d` (capability-gated FMA fusion!),
+    // and `dup d, v.d[1]` (`0x5e180400`)!
+    let a64_words = pvm_fn_a64_words(em_a64, "stencil_red")
+    var has_fadd2d = false
+    var has_fmla2d = false
+    var has_dup_d1 = false
+    var wi = 0
+    while wi < len(a64_words) {
+        let w = a64_words[wi]
+        if (w & 0xffe0fc00) == 0x4e60d400 { has_fadd2d = true }
+        if (w & 0xffe0fc00) == 0x4e60cc00 { has_fmla2d = true }
+        if (w & 0xfffffc00) == 0x5e180400 { has_dup_d1 = true }
+        wi += 1
+    }
+    assert has_fadd2d
+    assert has_fmla2d
+    assert has_dup_d1
+
+    // B) x86_64 SysV SSE2: emits vectorized KIR + valid SSE2 machine code (`addpd` 0F 58, `mulpd` 0F 59, `pshufd` 0F 70)!
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let (m_x64, _, em_x64) = pvm_compile_o3(m0, p_x64)
+    let f_x64 = m_x64.funcs[0]
+    assert pvm_count_intrin(f_x64, ir.INTRIN_V128_LOAD) >= 2
+    assert pvm_count_intrin(f_x64, ir.INTRIN_V128_STORE) >= 1
+    assert pvm_count_intrin(f_x64, ir.INTRIN_V128_FMA_F64) == 0
+    let x64_code = pvm_fn_bytes(em_x64, "stencil_red")
+    assert pvm_has_x64_seq2(x64_code, 0x0f, 0x58) // addpd
+    assert pvm_has_x64_seq2(x64_code, 0x0f, 0x59) // mulpd
+    assert pvm_has_x64_seq2(x64_code, 0x0f, 0x70) // pshufd (extract hi f64)
+
+    // C) Capability Skip: target with `has_v128_f64x2 == false` cleanly skips vectorization!
+    var p_nof64 = p_a64
+    p_nof64.opt_caps.has_v128_f64x2 = false
+    let (m_nof64, _, _) = pvm_compile_o3(m0, p_nof64)
+    assert pvm_count_intrin(m_nof64.funcs[0], ir.INTRIN_V128_LOAD) == 0
+    assert pvm_count_intrin(m_nof64.funcs[0], ir.INTRIN_V128_STORE) == 0
+    let nof64_res = pvm_eval(m_nof64, "driver", [0])
+    assert nof64_res == ref_disjoint
+
+    // D) RISC-V 64 (`has_v128_f64x2 == false`): skips vectorization and compiles cleanly!
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+    let (m_rv64, _, _) = pvm_compile_o3(m0, p_rv64)
+    assert pvm_count_intrin(m_rv64.funcs[0], ir.INTRIN_V128_LOAD) == 0
+}
+
+@test
+fn test_pvm_3_general_scalar_passes_bswap_split_mul_zext() {
+    // A) 4-byte Big-Endian load fusion -> `intrin.bswap` on AArch64 & x86_64, skipped on RV64!
+    let be_src = """
+fn @load_be32(ptr<as0>) -> (i32) {
+bb0(ptr<as0> %p):
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c3 = const.i64 3
+  %s24 = const.i32 24
+  %s16 = const.i32 16
+  %s8 = const.i32 8
+  %p1 = ptr_add.ptr<as0> %p, %c1
+  %p2 = ptr_add.ptr<as0> %p, %c2
+  %p3 = ptr_add.ptr<as0> %p, %c3
+  %b0 = load.i8 %p, align 1
+  %b1 = load.i8 %p1, align 1
+  %b2 = load.i8 %p2, align 1
+  %b3 = load.i8 %p3, align 1
+  %z0 = zext.i32 %b0
+  %z1 = zext.i32 %b1
+  %z2 = zext.i32 %b2
+  %z3 = zext.i32 %b3
+  %t0 = shl.i32 %z0, %s24
+  %t1 = shl.i32 %z1, %s16
+  %t2 = shl.i32 %z2, %s8
+  %o0 = or.i32 %t0, %t1
+  %o1 = or.i32 %o0, %t2
+  %o2 = or.i32 %o1, %z3
+  ret %o2
+}
+fn @be_driver() -> (i32) {
+bb0():
+  %buf = stack_slot.ptr<as0> 8, align 4
+  %v = const.i32 305419896
+  store %buf, %v, align 4
+  %r = call.i32 @load_be32(%buf)
+  ret %r
+}
+"""
+    let Ok(m_be) = ir.KirModule.parse(be_src) else { panic("parse be_src failed") }
+    let be_ref = pvm_eval(m_be, "be_driver", [])
+
+    let (m_be_a64, _, _) = pvm_compile_o3(m_be, aarch64.build_aarch64_pack())
+    let (m_be_x64, _, _) = pvm_compile_o3(m_be, x86_64.build_x86_64_sysv_pack())
+    let (m_be_rv64, _, _) = pvm_compile_o3(m_be, riscv64.build_riscv64gc_pack())
+    assert pvm_count_intrin(m_be_a64.funcs[0], ir.INTRIN_BSWAP) == 1
+    assert pvm_count_intrin(m_be_x64.funcs[0], ir.INTRIN_BSWAP) == 1
+    assert pvm_count_intrin(m_be_rv64.funcs[0], ir.INTRIN_BSWAP) == 0
+    let be_a64_val = pvm_eval(m_be_a64, "be_driver", [])
+    assert be_a64_val == be_ref
+
+    // B) `ae_pow2_minus1_shift`: `x * 31` -> `(x << 5) - x` (0 `OP_MUL`!)
+    let mul_src = """
+fn @mul31(i64) -> (i64) {
+bb0(i64 %x):
+  %c31 = const.i64 31
+  %r = mul.wrap.i64 %x, %c31
+  ret %r
+}
+"""
+    let Ok(m_mul) = ir.KirModule.parse(mul_src) else { panic("parse mul_src failed") }
+    let (m_mul_opt, _, _) = pvm_compile_o3(m_mul, aarch64.build_aarch64_pack())
+    assert pvm_count_op(m_mul_opt.funcs[0], ir.OP_MUL) == 0
+    let r_m0 = pvm_eval(m_mul, "mul31", [12345])
+    let r_m1 = pvm_eval(m_mul_opt, "mul31", [12345])
+    assert r_m0 == r_m1
+
+    // C) `split_guard_and_branches`: range + bitmask AND split -> 2 branches, 100% bit-exact!
+    let ws_src = """
+fn @is_ws(i64) -> (i64) {
+bb0(i64 %ch):
+  %c32 = const.i64 32
+  %c63 = const.i64 63
+  %mask = const.i64 4294977024
+  %c1 = const.i64 1
+  %c0 = const.i64 0
+  %r1 = icmp.ule.i1 %ch, %c32
+  %sh_amt = and.i64 %ch, %c63
+  %sh = lshr.i64 %mask, %sh_amt
+  %bt = and.i64 %sh, %c1
+  %r2 = icmp.ne.i1 %bt, %c0
+  %both = and.i1 %r1, %r2
+  br %both, bb1(), bb2()
+bb1():
+  ret %c1
+bb2():
+  ret %c0
+}
+"""
+    let Ok(m_ws) = ir.KirModule.parse(ws_src) else { panic("parse ws_src failed") }
+    let f_ws_split = opt.split_guard_and_branches(m_ws.funcs[0])
+    assert len(f_ws_split.blocks) == 4
+    var m_ws_split = m_ws
+    m_ws_split.funcs[0] = f_ws_split
+    var ch = 0
+    while ch < 128 {
+        let v0 = pvm_eval(m_ws, "is_ws", [ch])
+        let v1 = pvm_eval(m_ws_split, "is_ws", [ch])
+        assert v0 == v1
+        ch += 1
+    }
+
+    // D) `peephole_elim_redundant_narrow_load_zext`: 2-path phi of `load.i8` -> `zext.i64` elides `M_ZEXT`!
+    let phi_z_src = """
+fn @phi_u8_zext(ptr<as0>, ptr<as0>, i64) -> (i64) {
+bb0(ptr<as0> %a, ptr<as0> %b, i64 %c):
+  %c0 = const.i64 0
+  %cond = icmp.ne.i1 %c, %c0
+  br %cond, bb1(), bb2()
+bb1():
+  %x = load.i8 %a, align 1
+  jmp bb3(%x)
+bb2():
+  %y = load.i8 %b, align 1
+  jmp bb3(%y)
+bb3(i8 %phi):
+  %z = zext.i64 %phi
+  ret %z
+}
+"""
+    let Ok(m_pz) = ir.KirModule.parse(phi_z_src) else { panic("parse phi_z_src failed") }
+    let (_, mir_a64, _) = pvm_compile_o3(m_pz, aarch64.build_aarch64_pack())
+    let (_, mir_x64, _) = pvm_compile_o3(m_pz, x86_64.build_x86_64_sysv_pack())
+    var z_a64 = 0
+    var zi = 0
+    while zi < len(mir_a64.funcs[0].insts) {
+        if (mir_a64.funcs[0].insts[zi].op.as(Int)) == target.M_ZEXT { z_a64 += 1 }
+        zi += 1
+    }
+    var z_x64 = 0
+    zi = 0
+    while zi < len(mir_x64.funcs[0].insts) {
+        if (mir_x64.funcs[0].insts[zi].op.as(Int)) == target.M_ZEXT { z_x64 += 1 }
+        zi += 1
+    }
+    assert z_a64 == 0
+    assert z_x64 == 0
+}
+
+@test
+fn test_pvm_4_wave4_sxtw_csinc_partial_unroll_multiarch() {
+    // A) Capability-gated `SXTW` indexed load (`has_sext_idx_mem`): AArch64 fuses `ldr w, [x, w, sxtw #2]`
+    //    with 0 `sxtw` instructions; x86_64 (`has_sext_idx_mem == false`) emits clean x86_64 code!
+    let sx_src = """
+fn @sum_i32_idx(ptr<as0>, i32) -> (i32) {
+bb0(ptr<as0> %a, i32 %n):
+  %c0 = const.i32 0
+  %c1 = const.i32 1
+  %c2 = const.i64 2
+  %ok = icmp.slt.i1 %c0, %n
+  br %ok, bb1(%c0, %c0), bb2(%c0)
+bb1(i32 %i, i32 %acc):
+  %se = sext.i64 %i
+  %off = shl.i64 %se, %c2
+  %p = ptr_add.ptr<as0> %a, %off
+  %v = load.i32 %p, align 4
+  %na = add.wrap.i32 %acc, %v
+  %ni = add.wrap.i32 %i, %c1
+  %c = icmp.slt.i1 %ni, %n
+  br %c, bb1(%ni, %na), bb2(%na)
+bb2(i32 %res):
+  ret %res
+}
+"""
+    let Ok(m_sx) = ir.KirModule.parse(sx_src) else { panic("parse sx_src failed") }
+    let (_, _, em_sx_a64) = pvm_compile_o3(m_sx, aarch64.build_aarch64_pack())
+    let (_, _, em_sx_x64) = pvm_compile_o3(m_sx, x86_64.build_x86_64_sysv_pack())
+    let sx_words = pvm_fn_a64_words(em_sx_a64, "sum_i32_idx")
+    var has_ldr_sxtw = false
+    var sxtw_cnt = 0
+    var wi = 0
+    while wi < len(sx_words) {
+        let w = sx_words[wi]
+        if (w & 0xffe0fc00) == 0xb860d800 { has_ldr_sxtw = true }
+        if (w & 0xfffffc00) == 0x93407c00 { sxtw_cnt += 1 }
+        wi += 1
+    }
+    assert has_ldr_sxtw
+    assert sxtw_cnt == 0
+    assert pvm_fn_bytes(em_sx_x64, "sum_i32_idx").len() > 0
+
+    // B) Generalized `M_ICMP_SET + M_ADD -> csinc` when `dst != cset_reg` (dead flag reg)!
+    let ci_src = """
+fn @count_ge(ptr<as0>, i64, i64) -> (i64) {
+bb0(ptr<as0> %a, i64 %n, i64 %piv):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c3 = const.i64 3
+  %ok = icmp.slt.i1 %c0, %n
+  br %ok, bb1(%c0, %c0), bb2(%c0)
+bb1(i64 %i, i64 %cnt):
+  %off = shl.i64 %i, %c3
+  %p = ptr_add.ptr<as0> %a, %off
+  %v = load.i64 %p, align 8
+  %ge = icmp.sge.i1 %v, %piv
+  %z = zext.i64 %ge
+  %nc = add.wrap.i64 %cnt, %z
+  %ni = add.wrap.i64 %i, %c1
+  %c = icmp.slt.i1 %ni, %n
+  br %c, bb1(%ni, %nc), bb2(%nc)
+bb2(i64 %res):
+  ret %res
+}
+"""
+    let Ok(m_ci) = ir.KirModule.parse(ci_src) else { panic("parse ci_src failed") }
+    let (_, _, em_ci_a64) = pvm_compile_o3(m_ci, aarch64.build_aarch64_pack())
+    let ci_words = pvm_fn_a64_words(em_ci_a64, "count_ge")
+    var has_csinc = false
+    wi = 0
+    while wi < len(ci_words) {
+        let w = ci_words[wi]
+        if (w & 0xffe00c00) == 0x9a800400 { has_csinc = true }
+        wi += 1
+    }
+    assert has_csinc
+
+    // C) Capability-driven `partial_unroll_counted_loops_func`: 4x on AArch64, 2x on x86_64, 0 on RV32!
+    let pu_src = """
+fn @sum64(i64) -> (i64) {
+bb0(i64 %seed):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c64 = const.i64 64
+  jmp bb1(%c0, %seed)
+bb1(i64 %i, i64 %acc):
+  %x = xor.i64 %acc, %i
+  %na = add.wrap.i64 %x, %c1
+  %ni = add.wrap.i64 %i, %c1
+  %c = icmp.slt.i1 %ni, %c64
+  br %c, bb1(%ni, %na), bb2(%na)
+bb2(i64 %res):
+  ret %res
+}
+"""
+    let Ok(m_pu) = ir.KirModule.parse(pu_src) else { panic("parse pu_src failed") }
+    let ref_pu = pvm_eval(m_pu, "sum64", [7])
+    let f_pu_a64 = opt.partial_unroll_counted_loops_func(m_pu.funcs[0], aarch64.build_aarch64_pack().opt_caps, false)
+    let f_pu_x64 = opt.partial_unroll_counted_loops_func(m_pu.funcs[0], x86_64.build_x86_64_sysv_pack().opt_caps, false)
+    let f_pu_rv32 = opt.partial_unroll_counted_loops_func(m_pu.funcs[0], riscv32.build_riscv32i_pack().opt_caps, false)
+    assert pvm_count_op(f_pu_a64, ir.OP_XOR) == 4
+    assert pvm_count_op(f_pu_x64, ir.OP_XOR) == 2
+    assert pvm_count_op(f_pu_rv32, ir.OP_XOR) == 1
+    var m_pu_a64 = m_pu
+    m_pu_a64.funcs[0] = f_pu_a64
+    let got_pu_a64 = pvm_eval(m_pu_a64, "sum64", [7])
+    assert got_pu_a64 == ref_pu
+    var m_pu_x64 = m_pu
+    m_pu_x64.funcs[0] = f_pu_x64
+    let got_pu_x64 = pvm_eval(m_pu_x64, "sum64", [7])
+    assert got_pu_x64 == ref_pu
+}
