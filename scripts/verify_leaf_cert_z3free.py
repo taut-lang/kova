@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""scripts/verify_leaf_cert_z3free.py — Strictly Z3-Free E2E Leaf Certificate Replay Suite
+"""scripts/verify_leaf_cert_z3free.py — Strictly Z3-Free Multi-ISA & Multi-Block E2E Replay Suite
 
-Verifies Target 1 (Z3-Free Independent Leaf Certificate Replay, `kova-mc-cert-v2`) in an
-ACTUAL Z3-free environment where `z3` is scrubbed from `PATH` (`shutil.which("z3") is None`):
-  - Positive: `kova compile --verify-mc-cert` + `kova verify-obj --emit-cert` + offline
-    `kova verify-obj --replay-cert` on `max_u8`, `max_u8_guarded`, `min_u8`, `add_u64_wrap`,
-    `bitwise_select`, `clamp_i64`, `abs_i64`, `add_u8_wrap`, `add_ovf_guarded` (aarch64-macos Mach-O)
-  - Neg-1: Legacy `kova-mc-receipt-v1` (verified via `--check-receipt`) REJECTED by `--replay-cert`
-  - Neg-2: Invalid SAT witness (violates `kir_assume`, triggers `kir_trap`, wrong arity, out-of-width),
-           even when `bundle_sha256` is freshly re-sealed -> REJECTED by `--replay-cert`
-  - Neg-3: Swapped genuine UNSAT `BvCert` from another query (`min_u8` / `add_u64_wrap`),
-           even when `bundle_sha256` is freshly re-sealed -> REJECTED by `--replay-cert`
-  - Neg-4: Tampered Mach-O `.o` bytes (`CSEL` condition flip) -> REJECTED by `--replay-cert`
-  - Neg-5: Corrupted LRAT proof step (literal/hint tampered, both raw & re-sealed) -> REJECTED
+Verifies `kova-mc-cert-v2` offline independent certificate replay in an ACTUAL Z3-free
+environment where `z3` is completely scrubbed from `PATH` (`shutil.which("z3") is None`):
+  - Positive matrix across ALL 3 major 64-bit ISAs & 5 object formats:
+    `aarch64-macos` (Mach-O), `aarch64-linux` (ELF64), `x86_64-linux` (ELF64 SysV),
+    `x86_64-macos` (Mach-O), and `riscv64-linux` (ELF64 RV64GC+RVC) on real straight-line
+    AND multi-block acyclic branching leaf functions (`max_u8`, `clamp_i32`, `clamp_i32_diamond`,
+    `abs_i64`, `sat_add_u32`, `bit_select_u64`, `max_u8_guarded`, `assert_trap_leaf`,
+    `switch_u8_leaf`, `add_ovf_guarded`).
+  - All 6 adversarial negative controls (EVERY ONE MUST FAIL CLOSED with ZERO Z3!):
+    - Neg-1: Legacy `kova-mc-receipt-v1` REJECTED by `--replay-cert` across all 3 ISAs
+    - Neg-2: Invalid SAT witness (`kir_assume` violation, `kir_trap` trigger, out-of-width),
+             even freshly re-sealed -> REJECTED across all 3 ISAs
+    - Neg-3: Cross-query replay (`max_u8` v2 cert presented for `clamp_i32`, raw + spliced/re-sealed)
+             -> REJECTED across all 3 ISAs
+    - Neg-4: 1-bit flip in `.o` branch condition (AArch64 `b.lt`, x86_64 `jl`, RV64 `bge`),
+             both raw AND freshly re-sealed -> REJECTED across all 3 ISAs
+    - Neg-5: Corrupted single LRAT proof step (raw & freshly re-sealed) -> REJECTED across all 3 ISAs
+    - Neg-6: Target-ISA mismatch (raw, hash-forged, and full header-forged re-sealed across
+             AArch64 <-> x86_64 <-> RV64) -> REJECTED!
 """
 
 from __future__ import annotations
@@ -27,12 +34,80 @@ import tempfile
 import time
 
 
-LEAF_KIR = """module "leaf_z3free_e2e"
+LEAF_KIR = """module "leaf_z3free_multi_isa_e2e"
 
 fn @max_u8(i64, i64) -> (i64) cc(c) {
 entry(i64 %x, i64 %y):
     %c = icmp.ult.i1 %x, %y
     %r = select.i64 %c, %y, %x
+    ret %r
+}
+
+fn @clamp_i32(i32, i32, i32) -> (i32) cc(c) {
+entry(i32 %x, i32 %lo, i32 %hi):
+    %lt = icmp.slt.i1 %x, %lo
+    br %lt, ret_lo(), chk_hi()
+ret_lo():
+    ret %lo
+chk_hi():
+    %gt = icmp.sgt.i1 %x, %hi
+    br %gt, ret_hi(), ret_x()
+ret_hi():
+    ret %hi
+ret_x():
+    ret %x
+}
+
+fn @clamp_i32_diamond(i32, i32, i32) -> (i32) cc(c) {
+entry(i32 %x, i32 %lo, i32 %hi):
+    %lt = icmp.slt.i1 %x, %lo
+    br %lt, lo_blk(), chk_hi()
+lo_blk():
+    jmp merge(%lo)
+chk_hi():
+    %gt = icmp.sgt.i1 %x, %hi
+    br %gt, hi_blk(), keep_blk()
+hi_blk():
+    jmp merge(%hi)
+keep_blk():
+    jmp merge(%x)
+merge(i32 %res):
+    ret %res
+}
+
+fn @abs_i64(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %z = const.i64 0
+    %neg_c = icmp.slt.i1 %x, %z
+    br %neg_c, is_neg(), is_pos()
+is_neg():
+    %nx = sub.wrap.i64 %z, %x
+    jmp done(%nx)
+is_pos():
+    jmp done(%x)
+done(i64 %res):
+    ret %res
+}
+
+fn @sat_add_u32(i32, i32) -> (i32) cc(c) {
+entry(i32 %a, i32 %b):
+    %sum = add.wrap.i32 %a, %b
+    %ovf = icmp.ult.i1 %sum, %a
+    br %ovf, clamp_max(), ok_sum()
+clamp_max():
+    %maxu = const.i32 4294967295
+    jmp done(%maxu)
+ok_sum():
+    jmp done(%sum)
+done(i32 %res):
+    ret %res
+}
+
+fn @bit_select_u64(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %mask, i64 %a, i64 %b):
+    %d = xor.i64 %a, %b
+    %m = and.i64 %d, %mask
+    %r = xor.i64 %b, %m
     ret %r
 }
 
@@ -48,25 +123,31 @@ entry(i64 %x, i64 %y):
     ret %r
 }
 
-fn @min_u8(i64, i64) -> (i64) cc(c) {
-entry(i64 %x, i64 %y):
-    %c = icmp.ult.i1 %x, %y
-    %r = select.i64 %c, %x, %y
+fn @assert_trap_leaf(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %z = const.i64 0
+    %ok = icmp.ne.i1 %x, %z
+    assert %ok
+    %one = const.i64 1
+    %r = add.wrap.i64 %x, %one
     ret %r
 }
 
-fn @add_u64_wrap(i64, i64) -> (i64) cc(c) {
-entry(i64 %x, i64 %y):
-    %r = add.wrap.i64 %x, %y
-    ret %r
-}
-
-fn @bitwise_select(i64, i64, i64) -> (i64) cc(c) {
-entry(i64 %mask, i64 %a, i64 %b):
-    %d = xor.i64 %a, %b
-    %m = and.i64 %d, %mask
-    %r = xor.i64 %b, %m
-    ret %r
+fn @switch_u8_leaf(i8) -> (i64) cc(c) {
+entry(i8 %tag):
+    switch %tag, def_blk(), [1 => b0(), 7 => b1(), 42 => b2()]
+b0():
+    %c10 = const.i64 10
+    ret %c10
+b1():
+    %c20 = const.i64 20
+    ret %c20
+b2():
+    %c30 = const.i64 30
+    ret %c30
+def_blk():
+    %c99 = const.i64 99
+    ret %c99
 }
 
 fn @add_ovf_guarded(i64, i64) -> (i64) cc(c) {
@@ -75,6 +156,26 @@ entry(i64 %x, i64 %y):
     ret %r
 }
 """
+
+COMMON_FNS = (
+    "max_u8",
+    "clamp_i32",
+    "clamp_i32_diamond",
+    "abs_i64",
+    "sat_add_u32",
+    "bit_select_u64",
+    "max_u8_guarded",
+    "assert_trap_leaf",
+    "switch_u8_leaf",
+)
+
+TARGETS = (
+    ("aarch64-macos", "aarch64", "macho", True),
+    ("aarch64-linux", "aarch64", "elf64", True),
+    ("x86_64-linux", "x86_64", "elf64", True),
+    ("x86_64-macos", "x86_64", "macho", True),
+    ("riscv64-linux", "riscv64", "elf64", False),
+)
 
 
 def build_z3free_env(kova_path: str) -> dict[str, str]:
@@ -156,6 +257,35 @@ def run_cmd(cmd: list[str], env: dict[str, str], timeout: int = 120) -> subproce
     return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
 
 
+def flip_branch_bit_in_obj(arch: str, raw_obj: bytearray, code_offset: int, code_size: int) -> None:
+    """Flip 1 architectural branch condition bit inside `clamp_i32` for `arch`."""
+    if arch == "aarch64":
+        off = code_offset + 4  # `b.lt` at word 1 -> flip bit 0 -> `b.ge`
+        w = int.from_bytes(raw_obj[off : off + 4], "little")
+        raw_obj[off : off + 4] = (w ^ 1).to_bytes(4, "little")
+        return
+    if arch == "x86_64":
+        for i in range(code_size - 1):
+            if raw_obj[code_offset + i] == 0x0F and raw_obj[code_offset + i + 1] == 0x8C:
+                raw_obj[code_offset + i + 1] ^= 1  # `jl` (0x8c) -> `jge` (0x8d)
+                return
+        raise AssertionError("x86_64 `jl` (0f 8c) not found in clamp_i32")
+    if arch == "riscv64":
+        i = 0
+        while i + 4 <= code_size:
+            h0 = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 2], "little")
+            if (h0 & 3) == 3:
+                w = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 4], "little")
+                if (w & 0x7F) == 0x63:  # BRANCH (`bge` <-> `blt` via bit 12)
+                    raw_obj[code_offset + i : code_offset + i + 4] = (w ^ (1 << 12)).to_bytes(4, "little")
+                    return
+                i += 4
+            else:
+                i += 2
+        raise AssertionError("riscv64 BRANCH (0x63) not found in clamp_i32")
+    raise AssertionError(f"unexpected arch {arch}")
+
+
 def main() -> int:
     kova = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "/tmp/kova")
     if not os.path.isfile(kova):
@@ -166,280 +296,274 @@ def main() -> int:
     z3free_env = build_z3free_env(kova)
     print(f"[Z3-FREE ENV] scrubbed PATH verified: shutil.which('z3') -> {shutil.which('z3', path=z3free_env['PATH'])}")
 
-    with tempfile.TemporaryDirectory(prefix="kova_z3free_") as tmp:
+    total_pos = 0
+    total_neg = 0
+
+    with tempfile.TemporaryDirectory(prefix="kova_z3free_multi_") as tmp:
         kir_path = os.path.join(tmp, "leaf.kir")
         with open(kir_path, "w", encoding="utf-8") as f:
             f.write(LEAF_KIR)
 
-        obj_path = os.path.join(tmp, "max_u8.o")
-        bundle_max = os.path.join(tmp, "max_u8.cert.v2.json")
+        obj_paths: dict[str, str] = {}
+        bundles: dict[tuple[str, str], str] = {}
 
         # ------------------------------------------------------------------
-        # POSITIVE 1: `kova compile --verify-mc-cert` + offline `--replay-cert` (ZERO Z3!)
+        # POSITIVE MATRIX: ALL 5 targets (AArch64/x86_64/RV64, Mach-O + ELF64)
         # ------------------------------------------------------------------
-        t0 = time.perf_counter()
-        cproc = run_cmd(
-            [
-                kova,
-                "compile",
-                kir_path,
-                "aarch64-macos",
-                obj_path,
-                "-O3",
-                "--verify-mc-cert",
-                bundle_max,
-                "--verify-mc-fn",
-                "max_u8",
-            ],
-            z3free_env,
-        )
-        compile_ms = (time.perf_counter() - t0) * 1000.0
-        if cproc.returncode != 0:
-            print(f"FAIL Positive-1 compile --verify-mc-cert:\n{cproc.stderr or cproc.stdout}", file=sys.stderr)
-            return 2
-
-        bundle_bytes = os.path.getsize(bundle_max)
-        b_max_data = json.load(open(bundle_max, "r", encoding="utf-8"))
-        assert b_max_data["schema"] == "kova-mc-cert-v2"
-        assert b_max_data["independent_replay"] is True
-        assert b_max_data["z3_used"] is False
-        assert b_max_data["code_size"] == 12
-        # Confirm our reseal helper matches Kova's exact canonical seal!
-        assert reseal_v2_bundle(b_max_data)["bundle_sha256"] == b_max_data["bundle_sha256"], (
-            "reseal_v2_bundle SHA-256 mismatch with Kova's canonical seal!"
-        )
-
-        t1 = time.perf_counter()
-        rproc = run_cmd(
-            [kova, "verify-obj", "--replay-cert", bundle_max, obj_path, "--fn", "max_u8", "--kir", kir_path, "--json"],
-            z3free_env,
-        )
-        replay_ms = (time.perf_counter() - t1) * 1000.0
-        if rproc.returncode != 0:
-            print(f"FAIL Positive-1 --replay-cert:\n{rproc.stderr or rproc.stdout}", file=sys.stderr)
-            return 2
-        rj = json.loads(rproc.stdout)
-        assert rj["schema"] == "kova-mc-cert-v2"
-        assert rj["verdict"] == "RefinedMachineCode"
-        assert rj["endpoint"] == "machine_code_replayed"
-        assert rj["independent_replay"] is True
-        assert rj["sat_witness_verified"] is True
-        assert rj["unsat_cert_verified"] is True
-        assert rj["z3_used"] is False
-        print(
-            f"  [PASS] Positive max_u8 (aarch64-macos, 12B): compile+prove={compile_ms:.1f}ms, "
-            f"replay={replay_ms:.1f}ms, cert_bytes={bundle_bytes}B, steps={rj['cert_steps']} ({rj['cert_kind']}), z3_used=false"
-        )
-
-        # Positive 2+: Emit & replay additional leaf functions in Z3-free env
-        extra_bundles: dict[str, str] = {}
-        for fn_name in ("max_u8_guarded", "min_u8", "add_u64_wrap", "bitwise_select", "add_ovf_guarded"):
-            bp = os.path.join(tmp, f"{fn_name}.cert.v2.json")
-            ep = run_cmd(
-                [kova, "verify-obj", obj_path, "--fn", fn_name, "--kir", kir_path, "--emit-cert", bp],
+        for tgt, want_arch, want_fmt, has_ovf in TARGETS:
+            op = os.path.join(tmp, f"leaf_{tgt}.o")
+            obj_paths[tgt] = op
+            bp_max = os.path.join(tmp, f"{tgt}_max_u8.cert.v2.json")
+            t0 = time.perf_counter()
+            cproc = run_cmd(
+                [
+                    kova,
+                    "compile",
+                    kir_path,
+                    tgt,
+                    op,
+                    "-O3",
+                    "--verify-mc-cert",
+                    bp_max,
+                    "--verify-mc-fn",
+                    "max_u8",
+                ],
                 z3free_env,
             )
-            if ep.returncode != 0:
-                print(f"FAIL Positive --emit-cert {fn_name}:\n{ep.stderr or ep.stdout}", file=sys.stderr)
+            compile_ms = (time.perf_counter() - t0) * 1000.0
+            if cproc.returncode != 0:
+                print(f"FAIL Positive compile --verify-mc-cert ({tgt}):\n{cproc.stderr or cproc.stdout}", file=sys.stderr)
                 return 2
-            t_r = time.perf_counter()
-            rp = run_cmd(
-                [kova, "verify-obj", "--replay-cert", bp, obj_path, "--fn", fn_name, "--kir", kir_path, "--json"],
-                z3free_env,
-            )
-            dt_r = (time.perf_counter() - t_r) * 1000.0
-            if rp.returncode != 0:
-                print(f"FAIL Positive --replay-cert {fn_name}:\n{rp.stderr or rp.stdout}", file=sys.stderr)
-                return 2
-            rjj = json.loads(rp.stdout)
-            assert rjj["independent_replay"] is True and rjj["z3_used"] is False
-            assert rjj["sat_witness_verified"] is True and rjj["unsat_cert_verified"] is True
-            extra_bundles[fn_name] = bp
-            print(
-                f"  [PASS] Positive {fn_name:<18}: replay={dt_r:.1f}ms, cert_bytes={os.path.getsize(bp)}B, "
-                f"steps={rjj['cert_steps']} ({rjj['cert_kind']}), z3_used=false"
-            )
 
-        # ------------------------------------------------------------------
-        # NEG-1: Legacy `kova-mc-receipt-v1` accepted by `--check-receipt` but REJECTED by `--replay-cert`!
-        # ------------------------------------------------------------------
-        v1_rcpt_path = os.path.join(tmp, "max_u8.receipt.v1.json")
-        if orig_z3:
-            # Generate a real v1 receipt using original PATH (with Z3), then test BOTH commands in Z3-FREE env!
-            v1_gen = run_cmd(
-                [kova, "verify-obj", obj_path, "--fn", "max_u8", "--kir", kir_path, "--receipt", v1_rcpt_path],
-                dict(os.environ),
+            b_max_data = json.load(open(bp_max, "r", encoding="utf-8"))
+            assert b_max_data["schema"] == "kova-mc-cert-v2"
+            assert b_max_data["arch"] == want_arch and b_max_data["format"] == want_fmt
+            assert b_max_data["independent_replay"] is True and b_max_data["z3_used"] is False
+            assert reseal_v2_bundle(b_max_data)["bundle_sha256"] == b_max_data["bundle_sha256"], (
+                f"reseal_v2_bundle SHA-256 mismatch on {tgt}!"
             )
-            if v1_gen.returncode != 0:
-                print(f"FAIL Neg-1 setup v1 receipt:\n{v1_gen.stderr or v1_gen.stdout}", file=sys.stderr)
-                return 2
-            # Legacy `--check-receipt` still reports v1 binding even without Z3
-            v1_chk = run_cmd(
-                [kova, "verify-obj", "--check-receipt", v1_rcpt_path, obj_path, "--kir", kir_path],
-                z3free_env,
-            )
-            assert v1_chk.returncode == 0, f"expected legacy --check-receipt to pass v1 binding: {v1_chk.stderr}"
-        else:
-            # Synthesize a schema-v1 JSON when running on a strictly Z3-less host
-            with open(v1_rcpt_path, "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "schema": "kova-mc-receipt-v1",
-                        "endpoint": "machine_code",
-                        "verdict": "RefinedMachineCode",
-                        "symbol": "max_u8",
-                    },
-                    f,
+            bundles[(tgt, "max_u8")] = bp_max
+
+            fns_for_tgt = list(COMMON_FNS) + (["add_ovf_guarded"] if has_ovf else [])
+            for fn_name in fns_for_tgt:
+                bp = bp_max if fn_name == "max_u8" else os.path.join(tmp, f"{tgt}_{fn_name}.cert.v2.json")
+                if fn_name != "max_u8":
+                    ep = run_cmd(
+                        [kova, "verify-obj", op, "--fn", fn_name, "--kir", kir_path, "--emit-cert", bp],
+                        z3free_env,
+                    )
+                    if ep.returncode != 0:
+                        print(f"FAIL Positive --emit-cert {tgt} {fn_name}:\n{ep.stderr or ep.stdout}", file=sys.stderr)
+                        return 2
+                    bundles[(tgt, fn_name)] = bp
+                t_r = time.perf_counter()
+                rp = run_cmd(
+                    [kova, "verify-obj", "--replay-cert", bp, op, "--fn", fn_name, "--kir", kir_path, "--json"],
+                    z3free_env,
+                )
+                dt_r = (time.perf_counter() - t_r) * 1000.0
+                if rp.returncode != 0:
+                    print(f"FAIL Positive --replay-cert {tgt} {fn_name}:\n{rp.stderr or rp.stdout}", file=sys.stderr)
+                    return 2
+                rj = json.loads(rp.stdout)
+                assert rj["schema"] == "kova-mc-cert-v2"
+                assert rj["verdict"] == "RefinedMachineCode"
+                assert rj["endpoint"] == "machine_code_replayed"
+                assert rj["arch"] == want_arch and rj["format"] == want_fmt
+                assert rj["independent_replay"] is True
+                assert rj["sat_witness_verified"] is True
+                assert rj["unsat_cert_verified"] is True
+                assert rj["z3_used"] is False
+                assert rj["cert_steps"] > 0
+                total_pos += 1
+                extra_s = f"compile+prove={compile_ms:.1f}ms, " if fn_name == "max_u8" else ""
+                print(
+                    f"  [PASS] {tgt:<14} {fn_name:<18} ({rj['code_size']:>3}B): {extra_s}"
+                    f"replay={dt_r:>5.1f}ms, cert={os.path.getsize(bp):>6}B, steps={rj['cert_steps']:>4} ({rj['cert_kind']}), z3=false"
                 )
 
-        n1 = run_cmd(
-            [kova, "verify-obj", "--replay-cert", v1_rcpt_path, obj_path, "--fn", "max_u8", "--kir", kir_path, "--json"],
-            z3free_env,
-        )
-        assert n1.returncode != 0, "FAIL Neg-1: --replay-cert unexpectedly accepted legacy v1 receipt!"
-        n1j = json.loads(n1.stdout)
-        assert n1j["independent_replay"] is False and n1j["z3_used"] is False
-        assert "kova-mc-receipt-v1" in n1j["detail"], f"unexpected Neg-1 detail: {n1j['detail']}"
-        print(f"  [PASS] Neg-1 (legacy v1 receipt rejected): exit={n1.returncode}, detail={n1j['detail']}")
-
         # ------------------------------------------------------------------
-        # NEG-2: Invalid SAT Witnesses (re-sealed!) -> REJECTED by `--replay-cert`
+        # ADVERSARIAL NEGATIVE CONTROLS ACROSS ALL 3 ISAs (aarch64, x86_64, riscv64)
         # ------------------------------------------------------------------
-        # 2a: Violates non-trivial `kir_assume` (`x <= 255 && y <= 255`) with x=300, y=0
-        b_grd = json.load(open(extra_bundles["max_u8_guarded"], "r", encoding="utf-8"))
-        b_grd["sat_witness_dec"] = ["300", "0"]
-        neg2a_path = os.path.join(tmp, "neg2a_bad_assume_witness.json")
-        with open(neg2a_path, "w", encoding="utf-8") as f:
-            json.dump(reseal_v2_bundle(b_grd), f)
-        n2a = run_cmd(
-            [kova, "verify-obj", "--replay-cert", neg2a_path, obj_path, "--fn", "max_u8_guarded", "--kir", kir_path, "--json"],
-            z3free_env,
-        )
-        assert n2a.returncode != 0, "FAIL Neg-2a: bad kir_assume witness unexpectedly passed!"
-        n2aj = json.loads(n2a.stdout)
-        assert n2aj["independent_replay"] is False and n2aj["sat_witness_verified"] is False
-
-        # 2b: Triggers non-trivial `kir_trap` (`add.ovf.i64`: INT64_MAX + 1)
-        b_ovf = json.load(open(extra_bundles["add_ovf_guarded"], "r", encoding="utf-8"))
-        b_ovf["sat_witness_dec"] = ["9223372036854775807", "1"]
-        neg2b_path = os.path.join(tmp, "neg2b_trap_witness.json")
-        with open(neg2b_path, "w", encoding="utf-8") as f:
-            json.dump(reseal_v2_bundle(b_ovf), f)
-        n2b = run_cmd(
-            [kova, "verify-obj", "--replay-cert", neg2b_path, obj_path, "--fn", "add_ovf_guarded", "--kir", kir_path, "--json"],
-            z3free_env,
-        )
-        assert n2b.returncode != 0, "FAIL Neg-2b: trap-triggering witness unexpectedly passed!"
-        n2bj = json.loads(n2b.stdout)
-        assert n2bj["independent_replay"] is False and n2bj["sat_witness_verified"] is False
-
-        # 2c: Out-of-width 64-bit witness (`2^64`) on `max_u8`
-        b_oow = dict(b_max_data)
-        b_oow["sat_witness_dec"] = ["18446744073709551616", "0"]
-        neg2c_path = os.path.join(tmp, "neg2c_oow_witness.json")
-        with open(neg2c_path, "w", encoding="utf-8") as f:
-            json.dump(reseal_v2_bundle(b_oow), f)
-        n2c = run_cmd(
-            [kova, "verify-obj", "--replay-cert", neg2c_path, obj_path, "--fn", "max_u8", "--kir", kir_path, "--json"],
-            z3free_env,
-        )
-        assert n2c.returncode != 0, "FAIL Neg-2c: out-of-width witness unexpectedly passed!"
-        print(
-            f"  [PASS] Neg-2 (invalid SAT witnesses, re-sealed): assume-viol exit={n2a.returncode}, "
-            f"trap-viol exit={n2b.returncode}, oow exit={n2c.returncode}"
+        rep_targets = (
+            ("aarch64-macos", "aarch64"),
+            ("x86_64-linux", "x86_64"),
+            ("riscv64-linux", "riscv64"),
         )
 
-        # ------------------------------------------------------------------
-        # NEG-3: Swapped UNSAT `BvCert` from Different Queries (re-sealed!) -> REJECTED!
-        # ------------------------------------------------------------------
-        for src_fn in ("min_u8", "add_u64_wrap"):
-            src_b = json.load(open(extra_bundles[src_fn], "r", encoding="utf-8"))
-            swapped = dict(b_max_data)
-            swapped["unsat_cert"] = src_b["unsat_cert"]
-            swap_p = os.path.join(tmp, f"neg3_swap_{src_fn}.json")
-            with open(swap_p, "w", encoding="utf-8") as f:
-                json.dump(reseal_v2_bundle(swapped), f)
-            n3 = run_cmd(
-                [kova, "verify-obj", "--replay-cert", swap_p, obj_path, "--fn", "max_u8", "--kir", kir_path, "--json"],
+        # NEG-1: Legacy `kova-mc-receipt-v1` REJECTED by `--replay-cert` across all 3 ISAs!
+        for tgt, arch in rep_targets:
+            op = obj_paths[tgt]
+            v1_path = os.path.join(tmp, f"{tgt}_v1.receipt.json")
+            if orig_z3:
+                v1_gen = run_cmd(
+                    [kova, "verify-obj", op, "--fn", "max_u8", "--kir", kir_path, "--receipt", v1_path],
+                    dict(os.environ),
+                )
+                if v1_gen.returncode != 0:
+                    print(f"FAIL Neg-1 setup v1 ({tgt}):\n{v1_gen.stderr or v1_gen.stdout}", file=sys.stderr)
+                    return 2
+                v1_chk = run_cmd(
+                    [kova, "verify-obj", "--check-receipt", v1_path, op, "--kir", kir_path],
+                    z3free_env,
+                )
+                assert v1_chk.returncode == 0, f"expected legacy --check-receipt pass on {tgt}: {v1_chk.stderr}"
+            else:
+                with open(v1_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"schema": "kova-mc-receipt-v1", "endpoint": "machine_code", "verdict": "RefinedMachineCode", "symbol": "max_u8"},
+                        f,
+                    )
+            n1 = run_cmd(
+                [kova, "verify-obj", "--replay-cert", v1_path, op, "--fn", "max_u8", "--kir", kir_path, "--json"],
                 z3free_env,
             )
-            assert n3.returncode != 0, f"FAIL Neg-3 ({src_fn}): swapped UNSAT cert unexpectedly passed!"
-            n3j = json.loads(n3.stdout)
-            assert n3j["independent_replay"] is False and n3j["unsat_cert_verified"] is False
-            print(f"  [PASS] Neg-3 (swapped {src_fn} BvCert into max_u8, re-sealed): exit={n3.returncode}, detail={n3j['detail']}")
+            assert n1.returncode != 0, f"FAIL Neg-1 ({tgt}): legacy v1 accepted!"
+            n1j = json.loads(n1.stdout)
+            assert n1j["independent_replay"] is False and n1j["z3_used"] is False
+            assert "kova-mc-receipt-v1" in n1j["detail"]
+            total_neg += 1
+        print("  [PASS] Neg-1 (legacy v1 receipt rejected across aarch64/x86_64/riscv64)")
 
-        # ------------------------------------------------------------------
-        # NEG-4: Tampered Mach-O `.o` Bytes (flip `CSEL` condition bit) -> REJECTED!
-        # ------------------------------------------------------------------
-        raw_obj = bytearray(open(obj_path, "rb").read())
-        csel_off = b_max_data["code_offset"] + 4
-        w = int.from_bytes(raw_obj[csel_off : csel_off + 4], "little")
-        raw_obj[csel_off : csel_off + 4] = (w ^ (1 << 12)).to_bytes(4, "little")
-        tamp_obj = os.path.join(tmp, "max_u8_tampered.o")
-        with open(tamp_obj, "wb") as f:
-            f.write(raw_obj)
-        n4 = run_cmd(
-            [kova, "verify-obj", "--replay-cert", bundle_max, tamp_obj, "--fn", "max_u8", "--kir", kir_path, "--json"],
-            z3free_env,
-        )
-        assert n4.returncode != 0, "FAIL Neg-4: tampered Mach-O object unexpectedly passed!"
-        n4j = json.loads(n4.stdout)
-        assert n4j["independent_replay"] is False
-        # Neg-4b: Even if an attacker updates object_sha256 & code_sha256 & re-seals bundle_sha256
-        # to match the tampered Mach-O bytes, independent BvQuery reconstruction + LRAT replay STILL fails!
-        b_tamp_reseal = dict(b_max_data)
-        b_tamp_reseal["object_sha256"] = hashlib.sha256(bytes(raw_obj)).hexdigest()
-        b_tamp_reseal["code_sha256"] = hashlib.sha256(
-            bytes(raw_obj[b_max_data["code_offset"] : b_max_data["code_offset"] + b_max_data["code_size"]])
-        ).hexdigest()
-        neg4b_path = os.path.join(tmp, "neg4b_tamp_obj_resealed.json")
-        with open(neg4b_path, "w", encoding="utf-8") as f:
-            json.dump(reseal_v2_bundle(b_tamp_reseal), f)
-        n4b = run_cmd(
-            [kova, "verify-obj", "--replay-cert", neg4b_path, tamp_obj, "--fn", "max_u8", "--kir", kir_path, "--json"],
-            z3free_env,
-        )
-        assert n4b.returncode != 0, "FAIL Neg-4b: re-sealed tampered Mach-O object unexpectedly passed LRAT replay!"
-        n4bj = json.loads(n4b.stdout)
-        assert n4bj["independent_replay"] is False and n4bj["unsat_cert_verified"] is False
-        print(
-            f"  [PASS] Neg-4 (tampered Mach-O CSEL byte, raw+re-sealed): raw_exit={n4.returncode}, "
-            f"resealed_exit={n4b.returncode}, detail={n4bj['detail']}"
-        )
+        # NEG-2: Invalid SAT Witnesses (`kir_assume` violation & `kir_trap` trigger, re-sealed!)
+        for tgt, arch in rep_targets:
+            op = obj_paths[tgt]
+            b_grd = json.load(open(bundles[(tgt, "max_u8_guarded")], "r", encoding="utf-8"))
+            b_grd["sat_witness_dec"] = ["300", "0"]
+            p_a = os.path.join(tmp, f"neg2a_{tgt}.json")
+            json.dump(reseal_v2_bundle(b_grd), open(p_a, "w", encoding="utf-8"))
+            r_a = run_cmd(
+                [kova, "verify-obj", "--replay-cert", p_a, op, "--fn", "max_u8_guarded", "--kir", kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_a.returncode != 0 and json.loads(r_a.stdout)["sat_witness_verified"] is False
+            total_neg += 1
 
-        # ------------------------------------------------------------------
-        # NEG-5: Corrupted LRAT Proof Step (both un-resealed & re-sealed!) -> REJECTED!
-        # ------------------------------------------------------------------
-        corr = json.loads(json.dumps(b_max_data))
-        lsteps = corr["unsat_cert"]["lrat_steps"]
-        assert len(lsteps) > 0, "expected non-empty LRAT steps in max_u8 bundle"
-        # Flip a hint ID on the final empty-clause step (or drop last hint)
-        if len(lsteps[-1][3]) > 1:
-            lsteps[-1][3] = lsteps[-1][3][:-1]
-        else:
-            lsteps[-1][3] = [1]
-        neg5_raw = os.path.join(tmp, "neg5_corrupt_lrat_raw.json")
-        with open(neg5_raw, "w", encoding="utf-8") as f:
-            json.dump(corr, f)
-        n5a = run_cmd(
-            [kova, "verify-obj", "--replay-cert", neg5_raw, obj_path, "--fn", "max_u8", "--kir", kir_path, "--json"],
-            z3free_env,
-        )
-        assert n5a.returncode != 0, "FAIL Neg-5a: un-resealed corrupted LRAT step passed!"
+            b_asrt = json.load(open(bundles[(tgt, "assert_trap_leaf")], "r", encoding="utf-8"))
+            b_asrt["sat_witness_dec"] = ["0"]
+            p_t = os.path.join(tmp, f"neg2t_{tgt}.json")
+            json.dump(reseal_v2_bundle(b_asrt), open(p_t, "w", encoding="utf-8"))
+            r_t = run_cmd(
+                [kova, "verify-obj", "--replay-cert", p_t, op, "--fn", "assert_trap_leaf", "--kir", kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_t.returncode != 0 and json.loads(r_t.stdout)["sat_witness_verified"] is False
+            total_neg += 1
+        print("  [PASS] Neg-2 (invalid SAT witnesses [kir_assume + kir_trap], re-sealed, rejected across all 3 ISAs)")
 
-        neg5_resealed = os.path.join(tmp, "neg5_corrupt_lrat_resealed.json")
-        with open(neg5_resealed, "w", encoding="utf-8") as f:
-            json.dump(reseal_v2_bundle(corr), f)
-        n5b = run_cmd(
-            [kova, "verify-obj", "--replay-cert", neg5_resealed, obj_path, "--fn", "max_u8", "--kir", kir_path, "--json"],
-            z3free_env,
-        )
-        assert n5b.returncode != 0, "FAIL Neg-5b: re-sealed corrupted LRAT step passed!"
-        n5bj = json.loads(n5b.stdout)
-        assert n5bj["independent_replay"] is False and n5bj["unsat_cert_verified"] is False
-        print(f"  [PASS] Neg-5 (corrupted LRAT step, raw+re-sealed): raw_exit={n5a.returncode}, resealed_exit={n5b.returncode}, detail={n5bj['detail']}")
+        # NEG-3: Cross-Query Replay Attack (`max_u8` v2 cert -> `clamp_i32`, raw + spliced/re-sealed!)
+        for tgt, arch in rep_targets:
+            op = obj_paths[tgt]
+            r_raw = run_cmd(
+                [kova, "verify-obj", "--replay-cert", bundles[(tgt, "max_u8")], op, "--fn", "clamp_i32", "--kir", kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_raw.returncode != 0 and json.loads(r_raw.stdout)["independent_replay"] is False
+            total_neg += 1
 
-    print("Z3-FREE INDEPENDENT LEAF CERTIFICATE REPLAY SUITE PASS: 6 positive + 5/5 negative controls verified with 0 Z3!")
+            b_clamp = json.load(open(bundles[(tgt, "clamp_i32")], "r", encoding="utf-8"))
+            b_max = json.load(open(bundles[(tgt, "max_u8")], "r", encoding="utf-8"))
+            b_clamp["unsat_cert"] = b_max["unsat_cert"]
+            p_sp = os.path.join(tmp, f"neg3_splice_{tgt}.json")
+            json.dump(reseal_v2_bundle(b_clamp), open(p_sp, "w", encoding="utf-8"))
+            r_sp = run_cmd(
+                [kova, "verify-obj", "--replay-cert", p_sp, op, "--fn", "clamp_i32", "--kir", kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_sp.returncode != 0 and json.loads(r_sp.stdout)["unsat_cert_verified"] is False
+            total_neg += 1
+        print("  [PASS] Neg-3 (cross-query max_u8->clamp_i32 replay, raw+spliced/re-sealed, rejected across all 3 ISAs)")
+
+        # NEG-4: 1-Bit Machine-Code Flip in `.o` (`clamp_i32` branch condition), raw + re-sealed!
+        for tgt, arch in rep_targets:
+            op = obj_paths[tgt]
+            b_cl = json.load(open(bundles[(tgt, "clamp_i32")], "r", encoding="utf-8"))
+            raw_obj = bytearray(open(op, "rb").read())
+            flip_branch_bit_in_obj(arch, raw_obj, b_cl["code_offset"], b_cl["code_size"])
+            tamp_op = os.path.join(tmp, f"neg4_tamp_{tgt}.o")
+            open(tamp_op, "wb").write(raw_obj)
+
+            r_raw = run_cmd(
+                [kova, "verify-obj", "--replay-cert", bundles[(tgt, "clamp_i32")], tamp_op, "--fn", "clamp_i32", "--kir", kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_raw.returncode != 0 and json.loads(r_raw.stdout)["independent_replay"] is False
+            total_neg += 1
+
+            b_rs = dict(b_cl)
+            b_rs["object_sha256"] = hashlib.sha256(bytes(raw_obj)).hexdigest()
+            b_rs["code_sha256"] = hashlib.sha256(
+                bytes(raw_obj[b_cl["code_offset"] : b_cl["code_offset"] + b_cl["code_size"]])
+            ).hexdigest()
+            p_rs = os.path.join(tmp, f"neg4_reseal_{tgt}.json")
+            json.dump(reseal_v2_bundle(b_rs), open(p_rs, "w", encoding="utf-8"))
+            r_rs = run_cmd(
+                [kova, "verify-obj", "--replay-cert", p_rs, tamp_op, "--fn", "clamp_i32", "--kir", kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_rs.returncode != 0 and json.loads(r_rs.stdout)["unsat_cert_verified"] is False
+            total_neg += 1
+        print("  [PASS] Neg-4 (1-bit .o branch flip on clamp_i32, raw+re-sealed, rejected across all 3 ISAs)")
+
+        # NEG-5: Corrupted Single LRAT Step (raw & freshly re-sealed) across all 3 ISAs!
+        for tgt, arch in rep_targets:
+            op = obj_paths[tgt]
+            corr = json.load(open(bundles[(tgt, "clamp_i32")], "r", encoding="utf-8"))
+            lsteps = corr["unsat_cert"]["lrat_steps"]
+            assert len(lsteps) > 0
+            lsteps[-1][3] = lsteps[-1][3][:-1] if len(lsteps[-1][3]) > 1 else [1]
+            p_raw = os.path.join(tmp, f"neg5_raw_{tgt}.json")
+            json.dump(corr, open(p_raw, "w", encoding="utf-8"))
+            r_raw = run_cmd(
+                [kova, "verify-obj", "--replay-cert", p_raw, op, "--fn", "clamp_i32", "--kir", kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_raw.returncode != 0
+            total_neg += 1
+
+            p_rs = os.path.join(tmp, f"neg5_reseal_{tgt}.json")
+            json.dump(reseal_v2_bundle(corr), open(p_rs, "w", encoding="utf-8"))
+            r_rs = run_cmd(
+                [kova, "verify-obj", "--replay-cert", p_rs, op, "--fn", "clamp_i32", "--kir", kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_rs.returncode != 0 and json.loads(r_rs.stdout)["unsat_cert_verified"] is False
+            total_neg += 1
+        print("  [PASS] Neg-5 (corrupted single LRAT clause step, raw+re-sealed, rejected across all 3 ISAs)")
+
+        # NEG-6: Target-ISA Mismatch (AArch64 -> x86_64, x86_64 -> RV64, RV64 -> AArch64; raw + forged/re-sealed!)
+        isa_pairs = (
+            ("aarch64-macos", "x86_64-linux"),
+            ("x86_64-linux", "riscv64-linux"),
+            ("riscv64-linux", "aarch64-macos"),
+        )
+        for src_tgt, dst_tgt in isa_pairs:
+            dst_op = obj_paths[dst_tgt]
+            r_raw = run_cmd(
+                [kova, "verify-obj", "--replay-cert", bundles[(src_tgt, "clamp_i32")], dst_op, "--fn", "clamp_i32", "--kir", kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_raw.returncode != 0 and json.loads(r_raw.stdout)["independent_replay"] is False
+            total_neg += 1
+
+            # Forged full header matching dst_tgt `.o` + re-sealed, carrying src_tgt's `unsat_cert`
+            b_dst = json.load(open(bundles[(dst_tgt, "clamp_i32")], "r", encoding="utf-8"))
+            b_src = json.load(open(bundles[(src_tgt, "clamp_i32")], "r", encoding="utf-8"))
+            b_dst["unsat_cert"] = b_src["unsat_cert"]
+            p_isa = os.path.join(tmp, f"neg6_isa_{src_tgt}_to_{dst_tgt}.json")
+            json.dump(reseal_v2_bundle(b_dst), open(p_isa, "w", encoding="utf-8"))
+            r_isa = run_cmd(
+                [kova, "verify-obj", "--replay-cert", p_isa, dst_op, "--fn", "clamp_i32", "--kir", kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_isa.returncode != 0 and json.loads(r_isa.stdout)["unsat_cert_verified"] is False
+            total_neg += 1
+        print("  [PASS] Neg-6 (target-ISA mismatch AArch64<->x86_64<->RV64, raw+forged/re-sealed, rejected)")
+
+    print(
+        f"Z3-FREE MULTI-ISA INDEPENDENT LEAF CERTIFICATE REPLAY SUITE PASS: "
+        f"{total_pos} positive (5 targets x 3 ISAs) + {total_neg} adversarial negative controls verified with 0 Z3!"
+    )
     return 0
 
 

@@ -242,6 +242,11 @@ STANDALONE_LEAN_MODULES = [
             "mc_cert_v2_replay_sound_and_fail_closed",
             "bv_sub_flags_ult_and_slt_exact",
             "bv_add_flags_carry_and_ovf_exact",
+            "signExtend_preserves_eq_slt_and_ult",
+            "rv64_sext32_preserves_all_cmp",
+            "zeroExtend_preserves_eq_and_ult",
+            "zeroExtend_does_not_preserve_slt_counterexample",
+            "bv_x64_sub_and_add_flags_exact",
         ],
     ),
 ]

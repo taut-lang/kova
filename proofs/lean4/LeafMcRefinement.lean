@@ -570,4 +570,209 @@ theorem bv_add_flags_carry_and_ovf_exact (w : Nat) (hw : 1 ≤ w) (a b : BitVec 
       ((a.msb == b.msb) && !(r.msb == a.msb))
     cases a.msb <;> cases b.msb <;> cases r.msb <;> rfl
 
+/-!
+  Multi-ISA (`x86_64` + `RISC-V 64`) Bitvector Comparison & Flag Soundness Theorems
+  for `verify/cert/{bv_x64,bv_rv64}.taut` and `backend/emit/rv/emit_rv_stream.taut`.
+-/
+
+private theorem signExtend_toInt_exact (w v : Nat) (hw : 1 ≤ w) (hwv : w ≤ v) (x : BitVec w) :
+    (BitVec.signExtend v x).toInt = x.toInt := by
+  have h1 := BitVec.toInt_signExtend (w := w) (v := v) x
+  have hmin : min v w = w := Nat.min_eq_right hwv
+  rw [hmin] at h1
+  rw [h1]
+  have hlo : -((2 ^ (w - 1) : Nat) : Int) ≤ x.toInt := by
+    have h := BitVec.le_toInt x; rw [int_pow2_eq_ofNat] at h; exact h
+  have hhi : x.toInt < ((2 ^ (w - 1) : Nat) : Int) := by
+    have h : x.toInt < (2 ^ (w - 1) : Int) := BitVec.toInt_lt; rw [int_pow2_eq_ofNat] at h; exact h
+  exact bmod_eq_self_of_range w hw x.toInt hlo hhi
+
+private theorem signExtend_toNat_cases (w v : Nat) (hw : 1 ≤ w) (hwv : w ≤ v) (x : BitVec w) :
+    (x.toNat < 2 ^ (w - 1) → (BitVec.signExtend v x).toNat = x.toNat) ∧
+    (2 ^ (w - 1) ≤ x.toNat → (BitVec.signExtend v x).toNat = 2 ^ v - 2 ^ w + x.toNat) := by
+  have hti : (BitVec.signExtend v x).toInt = x.toInt := signExtend_toInt_exact w v hw hwv x
+  have h2w := pow2_succ_half w hw
+  have hv1 : 1 ≤ v := by omega
+  have h2v := pow2_succ_half v hv1
+  have hpow_le : 2 ^ w ≤ 2 ^ v := Nat.pow_le_pow_right (by omega) hwv
+  have hpow_half : 2 ^ (w - 1) ≤ 2 ^ (v - 1) := Nat.pow_le_pow_right (by omega) (by omega)
+  have hx_lt := x.isLt
+  have hs_lt := (BitVec.signExtend v x).isLt
+  rw [BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond] at hti
+  constructor
+  · intro hlt
+    have hc1 : 2 * x.toNat < 2 ^ w := by omega
+    simp only [hc1, ↓reduceIte] at hti
+    split at hti <;> omega
+  · intro hge
+    have hc1 : ¬ (2 * x.toNat < 2 ^ w) := by omega
+    simp only [hc1, ↓reduceIte] at hti
+    split at hti <;> omega
+
+/-- Width-parametric soundness of `BitVec.signExtend` for ALL 10 RV64 comparisons
+    (`EQ`, `NE`, `SLT`, `SLE`, `SGT`, `SGE`, `ULT`, `ULE`, `UGT`, `UGE`):
+    For EVERY `1 ≤ w ≤ v` and ALL `a, b : BitVec w`, sign-extending both operands to width `v`
+    is strictly order-preserving for equality, signed `<`, AND unsigned `<` simultaneously!
+    Justifies BOTH `backend/emit/rv/emit_rv_stream.taut::rv64_emit_narrow_cmp_prep` (`addw`/`sext.w`)
+    AND `verify/cert/bv_rv64.taut::rv64_bv_cmp` `BvSext` peeling! -/
+theorem signExtend_preserves_eq_slt_and_ult (w v : Nat) (hw : 1 ≤ w) (hwv : w ≤ v) (a b : BitVec w) :
+    (BitVec.signExtend v a = BitVec.signExtend v b ↔ a = b) ∧
+    (BitVec.signExtend v a).slt (BitVec.signExtend v b) = a.slt b ∧
+    (BitVec.signExtend v a).ult (BitVec.signExtend v b) = a.ult b := by
+  have hta := signExtend_toInt_exact w v hw hwv a
+  have htb := signExtend_toInt_exact w v hw hwv b
+  have hna := signExtend_toNat_cases w v hw hwv a
+  have hnb := signExtend_toNat_cases w v hw hwv b
+  have h2w := pow2_succ_half w hw
+  have hpow_le : 2 ^ w ≤ 2 ^ v := Nat.pow_le_pow_right (by omega) hwv
+  have ha_lt := a.isLt
+  have hb_lt := b.isLt
+  refine ⟨?_, ?_, ?_⟩
+  · constructor
+    · intro h
+      apply BitVec.eq_of_toInt_eq
+      have h1 := congrArg BitVec.toInt h
+      rw [hta, htb] at h1
+      exact h1
+    · intro h; rw [h]
+  · change decide ((BitVec.signExtend v a).toInt < (BitVec.signExtend v b).toInt) =
+      decide (a.toInt < b.toInt)
+    rw [hta, htb]
+  · change decide ((BitVec.signExtend v a).toNat < (BitVec.signExtend v b).toNat) =
+      decide (a.toNat < b.toNat)
+    by_cases ha : a.toNat < 2 ^ (w - 1) <;> by_cases hb : b.toNat < 2 ^ (w - 1)
+    · rw [hna.1 ha, hnb.1 hb]
+    · have hnb2 := hnb.2 (by omega)
+      rw [hna.1 ha, hnb2]
+      have h1 : a.toNat < 2 ^ v - 2 ^ w + b.toNat := by omega
+      have h2 : a.toNat < b.toNat := by omega
+      simp [h1, h2]
+    · have hna2 := hna.2 (by omega)
+      rw [hna2, hnb.1 hb]
+      have h1 : ¬ (2 ^ v - 2 ^ w + a.toNat < b.toNat) := by omega
+      have h2 : ¬ (a.toNat < b.toNat) := by omega
+      simp [h1, h2]
+    · have hna2 := hna.2 (by omega)
+      have hnb2 := hnb.2 (by omega)
+      rw [hna2, hnb2]
+      by_cases hlt : a.toNat < b.toNat
+      · have h1 : 2 ^ v - 2 ^ w + a.toNat < 2 ^ v - 2 ^ w + b.toNat := by omega
+        simp [h1, hlt]
+      · have h1 : ¬ (2 ^ v - 2 ^ w + a.toNat < 2 ^ v - 2 ^ w + b.toNat) := by omega
+        simp [h1, hlt]
+
+/-- Concrete RV64 32-bit specialization (`addw`/`sext.w` into `x30`/`x31` for `M_CMP_BR` & `M_ICMP_SET`). -/
+theorem rv64_sext32_preserves_all_cmp (a b : BitVec 32) :
+    (BitVec.signExtend 64 a = BitVec.signExtend 64 b ↔ a = b) ∧
+    (BitVec.signExtend 64 a).slt (BitVec.signExtend 64 b) = a.slt b ∧
+    (BitVec.signExtend 64 a).ult (BitVec.signExtend 64 b) = a.ult b :=
+  signExtend_preserves_eq_slt_and_ult 32 64 (by omega) (by omega) a b
+
+/-- Width-parametric soundness of `BitVec.zeroExtend` peeling for equality and unsigned `<` ONLY. -/
+theorem zeroExtend_preserves_eq_and_ult (w v : Nat) (hwv : w ≤ v) (a b : BitVec w) :
+    (BitVec.zeroExtend v a = BitVec.zeroExtend v b ↔ a = b) ∧
+    (BitVec.zeroExtend v a).ult (BitVec.zeroExtend v b) = a.ult b := by
+  have hpow : 2 ^ w ≤ 2 ^ v := Nat.pow_le_pow_right (by omega) hwv
+  have hza : (BitVec.zeroExtend v a).toNat = a.toNat := by
+    simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
+    exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le a.isLt hpow)
+  have hzb : (BitVec.zeroExtend v b).toNat = b.toNat := by
+    simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
+    exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le b.isLt hpow)
+  constructor
+  · constructor
+    · intro h
+      apply BitVec.eq_of_toNat_eq
+      have h1 := congrArg BitVec.toNat h
+      rw [hza, hzb] at h1
+      exact h1
+    · intro h; rw [h]
+  · change decide ((BitVec.zeroExtend v a).toNat < (BitVec.zeroExtend v b).toNat) =
+      decide (a.toNat < b.toNat)
+    rw [hza, hzb]
+
+/-- Negative control: `zeroExtend` does NOT preserve signed `<` (`0xffffffff#32` is `-1 < 0`,
+    but `zeroExtend 64 0xffffffff#32 = +4294967295 > 0`), proving `BvZext` MUST NEVER be peeled
+    for `SLT`/`BGE`/`BLT` and why RV64 narrow `M_CMP_BR` requires `sext.w` (`addw`). -/
+theorem zeroExtend_does_not_preserve_slt_counterexample :
+    (BitVec.zeroExtend 64 (0xffffffff#32)).slt (BitVec.zeroExtend 64 (0#32)) ≠
+      (0xffffffff#32).slt (0#32) := by
+  decide
+
+/-- Exact soundness of `verify/cert/bv_x64.taut::x64_bv_cond` under `bv_sub_flags`:
+    In x86_64 `SUB`/`CMP`, `CF = borrow = !arm_c = a.ult b`, `ZF = (a == b)`, `SF = (a - b).msb`,
+    `OF = ssubOverflow a b`, so every Intel SDM condition code (`B`, `AE`, `E`, `NE`, `BE`, `A`,
+    `L`, `GE`, `LE`, `G`) is bit-exact for EVERY width `w ≥ 1` (`w ∈ {32, 64}`)! -/
+theorem bv_x64_sub_and_add_flags_exact (w : Nat) (hw : 1 ≤ w) (a b : BitVec w) :
+    let r := a - b
+    let cf := ((!a.msb) && b.msb) || (((!a.msb) || b.msb) && r.msb)
+    let zf := (r == 0#w)
+    let sf := r.msb
+    let of := (a.msb != b.msb) && (a.msb != r.msb)
+    cf = a.ult b ∧
+    (!cf) = !(a.ult b) ∧
+    (cf || zf) = a.ule b ∧
+    ((!cf) && (!zf)) = b.ult a ∧
+    (sf != of) = a.slt b ∧
+    (!(sf != of)) = !(a.slt b) ∧
+    (zf || (sf != of)) = a.sle b ∧
+    ((!zf) && (!(sf != of))) = b.slt a := by
+  intro r cf zf sf of
+  have hsub := bv_sub_flags_ult_and_slt_exact w hw a b
+  have hcf : cf = a.ult b := hsub.1
+  have hslt : (sf != of) = a.slt b := hsub.2.1
+  have hzf : zf = decide (a = b) := by
+    change (a - b == 0#w) = decide (a = b)
+    by_cases h : a = b
+    · subst h; simp
+    · have hne : a - b ≠ 0#w := by
+        intro h0
+        apply h
+        have h1 := congrArg (· + b) h0
+        simpa [BitVec.sub_add_cancel] using h1
+      have hbf : (a - b == 0#w) = false := beq_false_of_ne hne
+      simp [h, hbf]
+  have hule : (a.ult b || decide (a = b)) = a.ule b := by
+    change (decide (a.toNat < b.toNat) || decide (a = b)) = decide (a.toNat ≤ b.toNat)
+    by_cases h : a = b
+    · subst h; simp
+    · have hne : a.toNat ≠ b.toNat := fun heq => h (BitVec.eq_of_toNat_eq heq)
+      by_cases hlt : a.toNat < b.toNat
+      · have hle : a.toNat ≤ b.toNat := by omega
+        simp [h, hlt, hle]
+      · have hnle : ¬ (a.toNat ≤ b.toNat) := by omega
+        simp [h, hlt, hnle]
+  have hugt : ((!(a.ult b)) && (!decide (a = b))) = b.ult a := by
+    change ((!decide (a.toNat < b.toNat)) && (!decide (a = b))) = decide (b.toNat < a.toNat)
+    by_cases h : a = b
+    · subst h; simp
+    · have hne : a.toNat ≠ b.toNat := fun heq => h (BitVec.eq_of_toNat_eq heq)
+      by_cases hlt : b.toNat < a.toNat
+      · have hnot : ¬ (a.toNat < b.toNat) := by omega
+        simp [h, hlt, hnot]
+      · have halt : a.toNat < b.toNat := by omega
+        simp [h, hlt, halt]
+  have hsle : (decide (a = b) || a.slt b) = a.sle b := by
+    change (decide (a = b) || decide (a.toInt < b.toInt)) = decide (a.toInt ≤ b.toInt)
+    by_cases h : a = b
+    · subst h; simp
+    · have hne : a.toInt ≠ b.toInt := fun heq => h (BitVec.eq_of_toInt_eq heq)
+      by_cases hlt : a.toInt < b.toInt
+      · have hle : a.toInt ≤ b.toInt := by omega
+        simp [h, hlt, hle]
+      · have hnle : ¬ (a.toInt ≤ b.toInt) := by omega
+        simp [h, hlt, hnle]
+  have hsgt : ((!decide (a = b)) && (!(a.slt b))) = b.slt a := by
+    change ((!decide (a = b)) && (!decide (a.toInt < b.toInt))) = decide (b.toInt < a.toInt)
+    by_cases h : a = b
+    · subst h; simp
+    · have hne : a.toInt ≠ b.toInt := fun heq => h (BitVec.eq_of_toInt_eq heq)
+      by_cases hlt : b.toInt < a.toInt
+      · have hnot : ¬ (a.toInt < b.toInt) := by omega
+        simp [h, hlt, hnot]
+      · have halt : a.toInt < b.toInt := by omega
+        simp [h, hlt, halt]
+  rw [hcf, hslt, hzf]
+  exact ⟨rfl, rfl, hule, hugt, rfl, rfl, hsle, hsgt⟩
+
 end LeafMcRefinement
