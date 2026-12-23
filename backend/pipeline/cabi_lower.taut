@@ -25,6 +25,8 @@ record LoweredSigPlan {
     has_cabi_ret          Bool
     ret_plan              ir.CabiRetPlan
     param_plans           List[ir.CabiParamPlan]
+    param_pad_counts      List[Int32]
+    param_pad_tys         List[Int32]
     new_param_tys         List[Int32]
     new_param_attrs       List[Int32]
     new_ret_tys           List[Int32]
@@ -59,7 +61,13 @@ pub pure fn cabi_family_for_pack(p target.TargetPack, cc Int) ir.CabiAbiFamily {
                 ir.CabiAbiFamily.SysVAmd64
             }
         }
-        target.ARCH_RISCV64 => ir.CabiAbiFamily.Generic64
+        target.ARCH_RISCV64 => {
+            if len(p.abi.fp_arg_regs) >= 8 && len(p.abi.fp_ret_regs) >= 2 {
+                ir.CabiAbiFamily.Riscv64Lp64d
+            } else {
+                ir.CabiAbiFamily.Generic64
+            }
+        }
         target.ARCH_RISCV32 | target.ARCH_ARM32 | target.ARCH_XTENSA => ir.CabiAbiFamily.Generic32
         _ => if ptr_b == 4 { ir.CabiAbiFamily.Generic32 } else { ir.CabiAbiFamily.Generic64 }
     }
@@ -104,6 +112,21 @@ pure fn func_has_cabi_attrs(param_attrs List[Int32]) Bool {
     false
 }
 
+pure fn sig_has_byval_attr(param_attrs List[Int32]) Bool {
+    var i = 0
+    while i < len(param_attrs) {
+        if ir.attr_is_byval(param_attrs[i].as(Int)) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn sig_needs_retained_cabi(pl LoweredSigPlan) Bool {
+    pl.new_fixed_param_count >= 0 || sig_has_byval_attr(pl.new_param_attrs)
+}
+
 pure fn func_needs_vararg_promo(m ir.KirModule, f ir.KirFunc) Bool {
     if f.is_extern {
         return false
@@ -133,17 +156,53 @@ pure fn func_needs_vararg_promo(m ir.KirModule, f ir.KirFunc) Bool {
                 }
             }
         } else if op == ir.OP_CALL_INDIRECT && (ins.flags() & ir.FLAG_CALL_CABI) != 0 {
-            return true
+            let a1 = ins.arg1.as(Int)
+            let extra = ins.extra()
+            if a1 >= 0 && a1 + extra < len(f.arg_pool) {
+                let sig_id = f.arg_pool[a1 + extra].as(Int)
+                if sig_id >= 0 && sig_id < len(m.cabi_sigs) {
+                    let sg = m.cabi_sigs[sig_id]
+                    if func_has_cabi_attrs(sg.param_attrs) {
+                        return true
+                    }
+                    if sg.fixed_param_count >= 0 {
+                        var ai = sg.fixed_param_count
+                        while ai < extra {
+                            let av = f.arg_pool[a1 + ai].as(Int)
+                            if av >= 0 && av < len(f.insts) {
+                                let aty = f.insts[av].ty()
+                                if ir.promote_c_vararg_ty(aty) != aty {
+                                    return true
+                                }
+                            }
+                            ai += 1
+                        }
+                    } else if !sig_has_byval_attr(sg.param_attrs) {
+                        return true
+                    }
+                }
+            }
         }
         i += 1
     }
     false
 }
 
-// Fast O(N) zero-allocation check: skips lowering entirely for modules with zero C-ABI declarations or vararg promos.
+// Fast O(N) zero-allocation check (100% idempotent after lowering!): skips lowering entirely for modules
+// with zero unlowered C-ABI declarations or unpromoted vararg arguments.
 pub pure fn module_needs_cabi_lowering(m ir.KirModule) Bool {
-    if len(m.cabi_structs) > 0 || len(m.cabi_sigs) > 0 {
+    if len(m.cabi_structs) > 0 {
         return true
+    }
+    var si = 0
+    while si < len(m.cabi_sigs) {
+        let sg = m.cabi_sigs[si]
+        if func_has_cabi_attrs(sg.param_attrs)
+            || (sg.fixed_param_count < 0 && !sig_has_byval_attr(sg.param_attrs))
+        {
+            return true
+        }
+        si += 1
     }
     var fi = 0
     while fi < len(m.funcs) {
@@ -156,9 +215,32 @@ pub pure fn module_needs_cabi_lowering(m ir.KirModule) Bool {
     false
 }
 
+// Pack an overflowing AAPCS64 `f32` HFA (`len >= 2`) into 8B `f64` + optional 4B `f32` stack chunks on
+// Linux/WinARM64 (where NSAA stack slots are 8B-strided), matching AAPCS64 contiguous stack HFA layout!
+pure fn pack_aapcs64_spilled_f32_hfa(chunks List[ir.CabiChunk]) List[ir.CabiChunk] {
+    let n = len(chunks)
+    if n < 2 || chunks[0].kir_ty != ir.TY_F32 {
+        return chunks
+    }
+    var out List[ir.CabiChunk] = []
+    var i = 0
+    while i < n {
+        if i + 1 < n {
+            let off_i = if chunks[i].offset >= 0 { chunks[i].offset } else { 0 }
+            out.push(ir.CabiChunk { offset = off_i, byte_len = 8, kir_ty = ir.TY_F64 })
+            i += 2
+        } else {
+            out.push(chunks[i])
+            i += 1
+        }
+    }
+    out
+}
+
 pure fn plan_sig_lowering(
     structs List[ir.CabiStruct],
     family ir.CabiAbiFamily,
+    is_darwin_a64 Bool,
     ptr_bytes Int where self == 4 || self == 8,
     param_tys List[Int32],
     param_attrs List[Int32],
@@ -170,11 +252,15 @@ pure fn plan_sig_lowering(
     var has_cabi_ret = false
     var ret_plan = cabi_default_ret_plan()
     var param_plans List[ir.CabiParamPlan] = []
+    var param_pad_counts List[Int32] = []
+    var param_pad_tys List[Int32] = []
     var new_ptys List[Int32] = []
     var new_pattrs List[Int32] = []
     var new_rtys List[Int32] = ret_tys
     var new_rattrs List[Int32] = ret_attrs
     var new_fixed = if fixed_param_count >= 0 { 0 } else { -1 }
+    var used_gprs = 0
+    var used_fprs = 0
 
     var pi = 0
     while pi < len(param_tys) {
@@ -188,6 +274,8 @@ pure fn plan_sig_lowering(
             let sid = ir.attr_cabi_struct_id(pa)
             ret_plan = ir.classify_cabi_return(family, structs, sid, ptr_bytes)?
             param_plans.push(cabi_ignore_param_plan())
+            param_pad_counts.push(0i32)
+            param_pad_tys.push(ir.TY_I64.as(Int32))
             match ret_plan.kind {
                 ir.CabiRetKind.Coerce => {
                     new_rtys = []
@@ -202,6 +290,10 @@ pure fn plan_sig_lowering(
                     new_ptys.push(ir.TY_PTR_AS0.as(Int32))
                     new_pattrs.push((ir.PATTR_SRET | keep_noalias).as!(Int32))
                     if in_fixed { new_fixed += 1 }
+                    if family != ir.CabiAbiFamily.Aapcs64 {
+                        used_gprs += 1
+                        if family == ir.CabiAbiFamily.Win64 { used_fprs += 1 }
+                    }
                     if ret_plan.sret_returns_ptr {
                         new_rtys = [ir.TY_PTR_AS0.as(Int32)]
                         new_rattrs = []
@@ -218,8 +310,102 @@ pure fn plan_sig_lowering(
         } else if ir.attr_is_cabi_val(pa) {
             changed = true
             let sid = ir.attr_cabi_struct_id(pa)
-            let pplan = ir.classify_cabi_param(family, structs, sid, ptr_bytes)?
+            var pplan = ir.classify_cabi_param(family, structs, sid, ptr_bytes)?
+            var pad_cnt = 0
+            var pad_ty = ir.TY_I64
+            if pplan.kind == ir.CabiPassKind.Coerce {
+                var need_g = 0
+                var need_f = 0
+                var ci = 0
+                while ci < len(pplan.chunks) {
+                    if ir.is_float_type(pplan.chunks[ci].kir_ty) { need_f += 1 } else { need_g += 1 }
+                    ci += 1
+                }
+                if family == ir.CabiAbiFamily.SysVAmd64 {
+                    // SysV AMD64 §3.2.3: if insufficient GPR/XMM regs remain for ALL eightbytes,
+                    // revert the ENTIRE composite to stack `byval(N)` WITHOUT consuming remaining regs!
+                    if used_gprs + need_g > 6 || used_fprs + need_f > 8 {
+                        pplan = ir.CabiParamPlan {
+                            kind = ir.CabiPassKind.ByVal,
+                            chunks = [],
+                            size = pplan.size,
+                            align = pplan.align,
+                        }
+                    } else {
+                        used_gprs += need_g
+                        used_fprs += need_f
+                    }
+                } else if family == ir.CabiAbiFamily.Aapcs64 {
+                    // AAPCS64 Rules C.2 / C.12: HFA or <=16B composite that does NOT fit in remaining
+                    // V0..V7 / X0..X7 MUST advance NSRN / NGRN to 8 and pass contiguously on stack!
+                    if need_f > 0 {
+                        if used_fprs + need_f > 8 {
+                            if used_fprs < 8 {
+                                pad_cnt = 8 - used_fprs
+                                pad_ty = ir.TY_F64
+                                used_fprs = 8
+                            }
+                            if !is_darwin_a64 {
+                                pplan = ir.CabiParamPlan {
+                                    kind = ir.CabiPassKind.Coerce,
+                                    chunks = pack_aapcs64_spilled_f32_hfa(pplan.chunks),
+                                    size = pplan.size,
+                                    align = pplan.align,
+                                }
+                            }
+                        } else {
+                            used_fprs += need_f
+                        }
+                    } else if need_g > 0 {
+                        if used_gprs + need_g > 8 {
+                            if used_gprs < 8 {
+                                pad_cnt = 8 - used_gprs
+                                pad_ty = ir.TY_I64
+                                used_gprs = 8
+                            }
+                        } else {
+                            used_gprs += need_g
+                        }
+                    }
+                } else if family == ir.CabiAbiFamily.Riscv64Lp64d {
+                    // RISC-V LP64D: FP-classified aggregate reverts to integer calling convention
+                    // when insufficient fa0..fa7 or a0..a7 registers remain!
+                    if need_f > 0 && (used_fprs + need_f > 8 || used_gprs + need_g > 8) {
+                        if pplan.size >= 1 && pplan.size <= 16 {
+                            let gchunks = ir.make_gpr_chunks_64(pplan.size)
+                            pplan = ir.CabiParamPlan {
+                                kind = ir.CabiPassKind.Coerce,
+                                chunks = gchunks,
+                                size = pplan.size,
+                                align = pplan.align,
+                            }
+                            used_gprs += len(gchunks)
+                        }
+                    } else {
+                        used_gprs += need_g
+                        used_fprs += need_f
+                    }
+                } else if family == ir.CabiAbiFamily.Win64 {
+                    used_gprs += 1
+                    used_fprs += 1
+                } else {
+                    used_gprs += need_g
+                    used_fprs += need_f
+                }
+            } else if pplan.kind == ir.CabiPassKind.Indirect || pplan.kind == ir.CabiPassKind.Direct {
+                used_gprs += 1
+                if family == ir.CabiAbiFamily.Win64 { used_fprs += 1 }
+            }
             param_plans.push(pplan)
+            param_pad_counts.push(pad_cnt.as!(Int32))
+            param_pad_tys.push(pad_ty.as(Int32))
+            var pdi = 0
+            while pdi < pad_cnt {
+                new_ptys.push(pad_ty.as(Int32))
+                new_pattrs.push(ir.PATTR_NONE.as(Int32))
+                if in_fixed { new_fixed += 1 }
+                pdi += 1
+            }
             match pplan.kind {
                 ir.CabiPassKind.Coerce => {
                     var ci = 0
@@ -250,9 +436,24 @@ pure fn plan_sig_lowering(
             }
         } else {
             param_plans.push(cabi_direct_param_plan())
+            param_pad_counts.push(0i32)
+            param_pad_tys.push(ir.TY_I64.as(Int32))
             new_ptys.push(pty)
             new_pattrs.push(pa.as!(Int32))
             if in_fixed { new_fixed += 1 }
+            let is_non_reg_attr = (pa & ir.PATTR_HAS_CTX) != 0
+                || ir.attr_is_byval(pa)
+                || (family == ir.CabiAbiFamily.Aapcs64 && ir.attr_is_sret(pa))
+            if !is_non_reg_attr {
+                if family == ir.CabiAbiFamily.Win64 {
+                    used_gprs += 1
+                    used_fprs += 1
+                } else if ir.is_float_type(pty.as(Int)) {
+                    used_fprs += 1
+                } else {
+                    used_gprs += 1
+                }
+            }
         }
         pi += 1
     }
@@ -274,6 +475,8 @@ pure fn plan_sig_lowering(
             has_cabi_ret = has_cabi_ret,
             ret_plan = ret_plan,
             param_plans = param_plans,
+            param_pad_counts = param_pad_counts,
+            param_pad_tys = param_pad_tys,
             new_param_tys = new_ptys,
             new_param_attrs = eff_pattrs,
             new_ret_tys = new_rtys,
@@ -291,12 +494,39 @@ pure fn emit_ptr_off(inout nf ir.KirFunc, base_ptr Int, off Int, ptr_bytes Int) 
     nf.emit6(ir.OP_PTR_ADD, 0, ir.TY_PTR_AS0, 0, base_ptr, v_off)
 }
 
+// Compute exact guaranteed power-of-2 memory alignment of a chunk within a struct of alignment `struct_align`:
+// `min_pow2(chunk_bytes, struct_align, chunk_off)` — never over-claims `align 8` on 1/2/4-byte-aligned structs!
+pure fn cabi_chunk_mem_align(chunk_bytes Int, struct_align Int, chunk_off Int) Int
+    ensures result == 1 || result == 2 || result == 4 || result == 8
+{
+    var al = if chunk_bytes >= 8 { 8 } else if chunk_bytes >= 4 { 4 } else if chunk_bytes >= 2 { 2 } else { 1 }
+    if struct_align > 0 && struct_align < al {
+        al = if struct_align >= 4 { 4 } else if struct_align >= 2 { 2 } else { 1 }
+    }
+    if al == 8 && (chunk_off % 8) != 0 {
+        al = 4
+    }
+    if al == 4 && (chunk_off % 4) != 0 {
+        al = 2
+    }
+    if al == 2 && (chunk_off % 2) != 0 {
+        al = 1
+    }
+    al
+}
+
 // Zero-OOB load of a C-ABI register chunk (`byte_len` in `1..=8`, exact byte-packing for `{3, 5, 6, 7}`).
-pure fn emit_load_chunk(inout nf ir.KirFunc, base_ptr Int, chunk ir.CabiChunk, ptr_bytes Int) Int {
+pure fn emit_load_chunk(
+    inout nf ir.KirFunc,
+    base_ptr Int,
+    chunk ir.CabiChunk,
+    struct_align Int,
+    ptr_bytes Int
+) Int {
     let bl = chunk.byte_len
     if bl == 1 || bl == 2 || bl == 4 || bl == 8 {
         let p = emit_ptr_off(nf, base_ptr, chunk.offset, ptr_bytes)
-        let al = if bl >= 1 && bl <= 8 { bl } else { 1 }
+        let al = cabi_chunk_mem_align(bl, struct_align, chunk.offset)
         return nf.emit6(ir.OP_LOAD, 0, chunk.kir_ty, al, p, 0)
     }
     // Non-power-of-2 integer chunk (`3, 5, 6, 7` bytes): pack little-endian byte-by-byte with zero OOB reads!
@@ -320,11 +550,18 @@ pure fn emit_load_chunk(inout nf ir.KirFunc, base_ptr Int, chunk ir.CabiChunk, p
 }
 
 // Zero-OOB store of a C-ABI register chunk (`byte_len` in `1..=8`, exact byte-unpacking for `{3, 5, 6, 7}`).
-pure fn emit_store_chunk(inout nf ir.KirFunc, base_ptr Int, chunk ir.CabiChunk, val Int, ptr_bytes Int) {
+pure fn emit_store_chunk(
+    inout nf ir.KirFunc,
+    base_ptr Int,
+    chunk ir.CabiChunk,
+    val Int,
+    struct_align Int,
+    ptr_bytes Int
+) {
     let bl = chunk.byte_len
     if bl == 1 || bl == 2 || bl == 4 || bl == 8 {
         let p = emit_ptr_off(nf, base_ptr, chunk.offset, ptr_bytes)
-        let al = if bl >= 1 && bl <= 8 { bl } else { 1 }
+        let al = cabi_chunk_mem_align(bl, struct_align, chunk.offset)
         discard nf.emit6(ir.OP_STORE, 0, ir.TY_VOID, al, p, val)
         return
     }
@@ -414,12 +651,24 @@ pure fn emit_lowered_call_args(
                 _ => {}
             }
         } else if ai < len(cplan.param_plans) {
+            let pad_cnt = if ai < len(cplan.param_pad_counts) { cplan.param_pad_counts[ai].as(Int) } else { 0 }
+            let pad_ty = if ai < len(cplan.param_pad_tys) { cplan.param_pad_tys[ai].as(Int) } else { ir.TY_I64 }
+            var pdi = 0
+            while pdi < pad_cnt {
+                let pv = if ir.is_float_type(pad_ty) {
+                    nf.emit_const_float(cabi_u16_ty(pad_ty), 0)
+                } else {
+                    nf.emit_const_int(cabi_u16_ty(pad_ty), 0)
+                }
+                out_args.push(pv.as!(Int32))
+                pdi += 1
+            }
             let pplan = cplan.param_plans[ai]
             match pplan.kind {
                 ir.CabiPassKind.Coerce => {
                     var ci = 0
                     while ci < len(pplan.chunks) {
-                        let cv = emit_load_chunk(nf, mapped_v, pplan.chunks[ci], ptr_bytes)
+                        let cv = emit_load_chunk(nf, mapped_v, pplan.chunks[ci], pplan.align, ptr_bytes)
                         out_args.push(cv.as!(Int32))
                         ci += 1
                     }
@@ -475,7 +724,7 @@ pure fn emit_unpack_coerced_ret(
     }
     ci = 0
     while ci < nchunks {
-        emit_store_chunk(nf, dst_ret_ptr, ret_plan.chunks[ci], rvals[ci].as(Int), ptr_bytes)
+        emit_store_chunk(nf, dst_ret_ptr, ret_plan.chunks[ci], rvals[ci].as(Int), ret_plan.align, ptr_bytes)
         ci += 1
     }
 }
@@ -486,6 +735,7 @@ pure fn lower_cabi_func(
     my_plan LoweredSigPlan,
     fn_plans List[LoweredSigPlan],
     sig_plans List[LoweredSigPlan],
+    sig_out_idx List[Int32],
     ptr_bytes Int,
     use_a64_x8_sret Bool
 ) Result[ir.KirFunc, Text] {
@@ -544,6 +794,12 @@ pure fn lower_cabi_func(
                         _ => {}
                     }
                 } else if pi < len(my_plan.param_plans) {
+                    let pad_cnt = if pi < len(my_plan.param_pad_counts) {
+                        my_plan.param_pad_counts[pi].as(Int)
+                    } else {
+                        0
+                    }
+                    cur_np += pad_cnt
                     let pplan = my_plan.param_plans[pi]
                     match pplan.kind {
                         ir.CabiPassKind.Coerce => {
@@ -551,7 +807,7 @@ pure fn lower_cabi_func(
                             let pslot = nf.emit6(ir.OP_STACK_SLOT, 0, ir.TY_PTR_AS0, 0, pplan.size, al)
                             var ci = 0
                             while ci < len(pplan.chunks) {
-                                emit_store_chunk(nf, pslot, pplan.chunks[ci], cur_np, ptr_bytes)
+                                emit_store_chunk(nf, pslot, pplan.chunks[ci], cur_np, pplan.align, ptr_bytes)
                                 cur_np += 1
                                 ci += 1
                             }
@@ -612,7 +868,9 @@ pure fn lower_cabi_func(
                                 var rargs List[Int32] = []
                                 var ci = 0
                                 while ci < len(my_plan.ret_plan.chunks) {
-                                    let rv = emit_load_chunk(nf, ret_slot_vid, my_plan.ret_plan.chunks[ci], ptr_bytes)
+                                    let rv = emit_load_chunk(
+                                        nf, ret_slot_vid, my_plan.ret_plan.chunks[ci], my_plan.ret_plan.align, ptr_bytes
+                                    )
                                     rargs.push(rv.as!(Int32))
                                     ci += 1
                                 }
@@ -668,12 +926,21 @@ pure fn lower_cabi_func(
                             nf, f, vmap, splan, orig_sig.fixed_param_count, a1, extra, ptr_bytes
                         )
                         let r0_ty = if len(splan.new_ret_tys) > 0 { cabi_u16_ty(splan.new_ret_tys[0].as(Int)) } else { ir.TY_VOID }
-                        var nflags = flags & (~ir.FLAG_CALL_CABI)
-                        if splan.has_cabi_ret && splan.ret_plan.kind == ir.CabiRetKind.SRet && use_a64_x8_sret {
-                            nflags = nflags | ir.FLAG_CALL_SRET
+                        let out_sid = if sig_id >= 0
+                            && sig_id < len(sig_out_idx) { sig_out_idx[sig_id].as(Int) } else { -1 }
+                        let n_real_args = len(cargs)
+                        var nflags = flags
+                        var pool_args = cargs
+                        if out_sid >= 0 {
+                            pool_args.push(out_sid.as!(Int32))
+                        } else {
+                            nflags = nflags & (~ir.FLAG_CALL_CABI)
+                            if splan.has_cabi_ret && splan.ret_plan.kind == ir.CabiRetKind.SRet && use_a64_x8_sret {
+                                nflags = nflags | ir.FLAG_CALL_SRET
+                            }
                         }
-                        let cst = nf.push_args(cargs)
-                        let cv = nf.emit6(ir.OP_CALL_INDIRECT, nflags & 65535, r0_ty, cabi_u16(len(cargs)), vfp, cst)
+                        let cst = nf.push_args(pool_args)
+                        let cv = nf.emit6(ir.OP_CALL_INDIRECT, nflags & 65535, r0_ty, cabi_u16(n_real_args), vfp, cst)
                         if splan.has_cabi_ret && splan.ret_plan.kind == ir.CabiRetKind.Coerce {
                             emit_unpack_coerced_ret(nf, cv, dst_ret_ptr, splan.ret_plan, ptr_bytes)
                         }
@@ -707,7 +974,9 @@ pure fn lower_cabi_func(
                             var rargs List[Int32] = []
                             var ci = 0
                             while ci < len(my_plan.ret_plan.chunks) {
-                                let rv = emit_load_chunk(nf, ret_slot_vid, my_plan.ret_plan.chunks[ci], ptr_bytes)
+                                let rv = emit_load_chunk(
+                                    nf, ret_slot_vid, my_plan.ret_plan.chunks[ci], my_plan.ret_plan.align, ptr_bytes
+                                )
                                 rargs.push(rv.as!(Int32))
                                 ci += 1
                             }
@@ -932,6 +1201,8 @@ pure fn lower_cabi_module_core(
         8
     }
     let use_a64_x8_sret = !force_wasm32 && (p.arch_id.as(Int)) == target.ARCH_AARCH64
+    let is_darwin_a64 = use_a64_x8_sret && p.is_darwin()
+    let has_ctx2 = !force_wasm32 && len(p.abi.ctx_regs) >= 2
 
     var fn_plans List[LoweredSigPlan] = []
     var fi = 0
@@ -943,14 +1214,19 @@ pure fn lower_cabi_module_core(
             cabi_family_for_pack(p, f.cc)
         }
         let pl = plan_sig_lowering(
-            m.cabi_structs, fam, ptr_bytes,
+            m.cabi_structs, fam, is_darwin_a64, ptr_bytes,
             f.param_tys, f.param_attrs, f.ret_tys, f.ret_attrs, f.fixed_param_count
         )?
         fn_plans.push(pl)
         fi += 1
     }
 
+    var out = ir.KirModule.new_like(m)
+    out.cabi_structs = []
+    out.cabi_sigs = []
+
     var sig_plans List[LoweredSigPlan] = []
+    var sig_out_idx List[Int32] = []
     var si = 0
     while si < len(m.cabi_sigs) {
         let sig = m.cabi_sigs[si]
@@ -960,21 +1236,31 @@ pure fn lower_cabi_module_core(
             cabi_family_for_pack(p, sig.cc)
         }
         let pl = plan_sig_lowering(
-            m.cabi_structs, fam, ptr_bytes,
+            m.cabi_structs, fam, is_darwin_a64, ptr_bytes,
             sig.param_tys, sig.param_attrs, sig.ret_tys, sig.ret_attrs, sig.fixed_param_count
         )?
         sig_plans.push(pl)
+        if has_ctx2 && sig_needs_retained_cabi(pl) {
+            let new_id = out.add_cabi_sig(ir.CabiSig {
+                    name = sig.name,
+                    cc = sig.cc,
+                    param_tys = pl.new_param_tys,
+                    param_attrs = pl.new_param_attrs,
+                    ret_tys = pl.new_ret_tys,
+                    ret_attrs = pl.new_ret_attrs,
+                    fixed_param_count = pl.new_fixed_param_count,
+            })
+            sig_out_idx.push(new_id.as!(Int32))
+        } else {
+            sig_out_idx.push(-1i32)
+        }
         si += 1
     }
-
-    var out = ir.KirModule.new_like(m)
-    out.cabi_structs = []
-    out.cabi_sigs = []
 
     fi = 0
     while fi < len(m.funcs) {
         let lf = lower_cabi_func(
-            m, m.funcs[fi], fn_plans[fi], fn_plans, sig_plans, ptr_bytes, use_a64_x8_sret
+            m, m.funcs[fi], fn_plans[fi], fn_plans, sig_plans, sig_out_idx, ptr_bytes, use_a64_x8_sret
         )?
         discard out.add_func(lf)
         fi += 1

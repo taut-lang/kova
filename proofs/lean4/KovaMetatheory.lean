@@ -4342,4 +4342,91 @@ theorem gate_p2_static_frame_and_budget_contracts
     simp [hgt]
   · exact ⟨Nat.min_le_right _ _, Nat.min_le_right _ _⟩
 
+/-- Windows ARM64 SEH Realigned Frame Soundness Theorem (`backend/emit/a64/emit_a64_stream.taut`,
+    `backend/obj/coff_seh.taut`):
+    For ANY 16B-aligned callee-save area `saveArea ≤ 496` (0 for no-CSR frames, or 16..496B for CSR saves),
+    ANY power-of-2 realignment `2^k` (`5 ≤ k ≤ 12`, i.e., `32..4096`), ANY `bodyBytes` & `localBase`
+    divisible by `2^k`, ANY `slotOff` divisible by `2^k`, and ANY 16B-aligned entry stack pointer `spIn`
+    (`spIn % 16 = 0`, covering ALL entry parities modulo 32..4096!):
+    (1) `topFpOff = saveArea` satisfies `topFpOff % 8 = 0 ∧ topFpOff / 8 ≤ 63` (fits 6-bit ARM64 `.xdata`
+        `save_fplr`, 8-bit `add_fp`, and 7-bit `stp`/`ldp` with zero truncation);
+    (2) `topAlloc = 16 + saveArea` satisfies `topAlloc / 16 ≤ 32` (single-instruction `sub sp, #topAlloc`
+        matching ARM64 `.xdata` `alloc_s`/`alloc_m`);
+    (3) Setting `x29 := spFixed + topFpOff` yields `x29 = spIn - 16`, so Windows ARM64 SEH epilogue / unwind
+        (`set_fp` / `add_fp`) recovers exact `x29 - topFpOff = spFixed` and `M_STACK_ARG_IN` at `[x29, #(16 + a0)]`
+        reads exact caller stack arguments `[spIn + a0]`;
+    (4) After dynamic `sub sp, #bodyBytes; and sp, xTmp, -(2^k)`, the aligned stack pointer `sp'` satisfies:
+        - `sp' % 2^k = 0` AND `(sp' + localBase + slotOff) % 2^k = 0` (100% entry-parity invariant!),
+        - `sp' + bodyBytes ≤ spFixed` (aligned body strictly disjoint from saved CSRs & `(x29, x30)`!),
+        - `spFixed - sp' ≤ bodyBytes + (2^k - 16)` (exact `win_a64_realign_max_dyn_drop` 4KB probe bound!). -/
+theorem winarm64_realign_seh_frame_sound
+    (spIn saveArea bodyBytes localBase slotOff k : Nat)
+    (hk5 : 5 ≤ k) (hk12 : k ≤ 12)
+    (hSpIn16 : spIn % 16 = 0)
+    (hSave16 : saveArea % 16 = 0)
+    (hSaveCap : saveArea ≤ 496)
+    (hBodyAlign : bodyBytes % 2 ^ k = 0)
+    (hLocAlign : localBase % 2 ^ k = 0)
+    (hSlotAlign : slotOff % 2 ^ k = 0)
+    (hNoUnderflow : 16 + saveArea + bodyBytes + 2 ^ k ≤ spIn) :
+    let topAlloc := 16 + saveArea
+    let topFpOff := saveArea
+    let spFixed := spIn - topAlloc
+    let x29 := spFixed + topFpOff
+    let preMask := spFixed - bodyBytes
+    let sp' := (preMask / 2 ^ k) * 2 ^ k
+    (topFpOff % 8 = 0 ∧ topFpOff / 8 ≤ 63) ∧
+    (topAlloc % 16 = 0 ∧ topAlloc / 16 ≤ 32) ∧
+    (x29 = spIn - 16 ∧ x29 - topFpOff = spFixed ∧ x29 + 16 = spIn) ∧
+    sp' % 2 ^ k = 0 ∧
+    (sp' + localBase + slotOff) % 2 ^ k = 0 ∧
+    sp' + bodyBytes ≤ spFixed ∧
+    spFixed - sp' ≤ bodyBytes + (2 ^ k - 16) := by
+  intro topAlloc topFpOff spFixed x29 preMask sp'
+  have h16dvd : 16 ∣ 2 ^ k := by
+    have hk4 : 4 ≤ k := by omega
+    have hpow : 2 ^ 4 ∣ 2 ^ k := Nat.pow_dvd_pow 2 hk4
+    simpa using hpow
+  have hPowGe32 : 32 ≤ 2 ^ k := by
+    have hpow : 2 ^ 5 ≤ 2 ^ k := Nat.pow_le_pow_right (by decide) hk5
+    simpa using hpow
+  have hPowPos : 0 < 2 ^ k := by omega
+  have hBodyDvd16 : 16 ∣ bodyBytes := Nat.dvd_trans h16dvd (Nat.dvd_of_mod_eq_zero hBodyAlign)
+  have hBody16 : bodyBytes % 16 = 0 := Nat.mod_eq_zero_of_dvd hBodyDvd16
+  have hFixed16 : spFixed % 16 = 0 := by
+    dsimp only [spFixed, topAlloc]
+    omega
+  have hPre16 : preMask % 16 = 0 := by
+    dsimp only [preMask]
+    omega
+  have hRemLt : preMask % 2 ^ k < 2 ^ k := Nat.mod_lt preMask hPowPos
+  have hRemDvd16 : 16 ∣ (preMask % 2 ^ k) := by
+    have h1 : 16 ∣ preMask := Nat.dvd_of_mod_eq_zero hPre16
+    have h2 : 16 ∣ (preMask / 2 ^ k) * 2 ^ k := Nat.dvd_mul_left_of_dvd h16dvd _
+    have h3 : (preMask / 2 ^ k) * 2 ^ k + preMask % 2 ^ k = preMask := by
+      rw [Nat.mul_comm]; exact Nat.div_add_mod preMask (2 ^ k)
+    exact (Nat.dvd_add_right h2).mp (h3.symm ▸ h1)
+  have hRemBound : preMask % 2 ^ k ≤ 2 ^ k - 16 := by
+    obtain ⟨a, ha⟩ := hRemDvd16
+    obtain ⟨b, hb⟩ := h16dvd
+    omega
+  have hSpEq : sp' + preMask % 2 ^ k = preMask := by
+    dsimp only [sp']
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod preMask (2 ^ k)
+  have hSpMod : sp' % 2 ^ k = 0 := by
+    dsimp only [sp']
+    exact Nat.mul_mod_left (preMask / 2 ^ k) (2 ^ k)
+  have hEffMod : (sp' + localBase + slotOff) % 2 ^ k = 0 := by
+    have d1 : 2 ^ k ∣ sp' := Nat.dvd_of_mod_eq_zero hSpMod
+    have d2 : 2 ^ k ∣ localBase := Nat.dvd_of_mod_eq_zero hLocAlign
+    have d3 : 2 ^ k ∣ slotOff := Nat.dvd_of_mod_eq_zero hSlotAlign
+    exact Nat.mod_eq_zero_of_dvd (Nat.dvd_add (Nat.dvd_add d1 d2) d3)
+  refine ⟨?_, ?_, ?_, hSpMod, hEffMod, ?_, ?_⟩
+  · dsimp only [topFpOff]; omega
+  · dsimp only [topAlloc]; omega
+  · dsimp only [x29, spFixed, topAlloc, topFpOff]; omega
+  · omega
+  · omega
+
 end KovaMetatheory

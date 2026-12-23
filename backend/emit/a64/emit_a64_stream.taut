@@ -157,7 +157,7 @@ pub pure fn a64_stream_emit_func(
     if !f.is_extern {
         st.fn_sections.push(f.section_name)
         let spill_base = f.out_arg_bytes
-        let local_base = spill_base + align16(f.total_spill_bytes(8))
+        let local_base = a64_local_base(f, st.p.is_windows())
         let dvs = mir.resolve_dbg_vars_for_arch(f, target.ARCH_AARCH64, spill_base, local_base, 8)
         st.fn_dbg_vars.push(dvs)
     }
@@ -513,9 +513,75 @@ pure fn record_a64_func_eh_and_unwind(
     })
 }
 
+// Pure formal helpers (pinned & Lean 4 verified: `KovaMetatheory.winarm64_realign_seh_frame_sound`):
+// Both Darwin/Linux AAPCS64 and Windows ARM64 guarantee only 16-byte SP alignment at function entry
+// (`sp_in % 16 == 0`), so ANY `max_slot_align > 16` MUST trigger dynamic `and sp, xTmp, #-realign`
+// on BOTH non-Windows AND Windows ARM64!
+pub pure fn a64_realign_for_align(max_slot_align Int, is_win_arm64 Bool) Int
+    ensures result == mir.mir_stack_realign_bytes(max_slot_align)
+    ensures max_slot_align <= 16 || result >= 32
+    ensures max_slot_align != 16 || result == 0
+    ensures max_slot_align != 32 || result == 32
+    ensures max_slot_align != 64 || result == 64
+    ensures max_slot_align != 4096 || result == 4096
+{
+    if is_win_arm64 {
+        mir.mir_stack_realign_bytes(max_slot_align)
+    } else {
+        mir.mir_stack_realign_bytes(max_slot_align)
+    }
+}
+
+// Exact worst-case dynamic SP drop (`sp_fixed - sp_aligned`) below the fixed SEH prologue area:
+// since `sp_fixed % 16 == 0` and `body_bytes % realign == 0`, masking `pre_mask = sp_fixed - body_bytes`
+// down to a multiple of `realign` subtracts at most `realign - 16` additional bytes!
+pub pure fn win_a64_realign_max_dyn_drop(body_bytes Int, realign Int) Int
+    requires body_bytes >= 0 && realign >= 32 && realign <= 4096
+    ensures result == body_bytes + (realign - 16)
+    ensures result >= body_bytes + 16
+{
+    body_bytes + (realign - 16)
+}
+
+// Formal ABI Stack-Slot Alignment Invariant (proved by `taut check` / Z3 across ALL entry parities!):
+//   `forall sp_in. sp_in % 16 == 0 ==> effective_slot_addr(sp_in) % slot_align == 0`
+// for `slot_align in {16, 32, 64, 256, 4096}` on BOTH AAPCS64 (`is_win_arm64 = false`) AND Windows ARM64
+// (`is_win_arm64 = true`). Any regression disabling dynamic realignment on WinARM64 fails `taut check`!
+pub pure fn a64_effective_slot_addr_abi_contract(
+    sp_in Int,
+    is_win_arm64 Bool,
+    slot_align Int,
+    top_alloc Int,
+    body_bytes Int,
+    local_base Int,
+    slot_off Int
+) Int
+    requires sp_in >= 65536 && (sp_in % 16) == 0
+    requires slot_align == 16 || slot_align == 32 || slot_align == 64 || slot_align == 256 || slot_align == 4096
+    requires top_alloc >= 16 && top_alloc <= 512 && (top_alloc % 16) == 0
+    requires body_bytes >= 0 && body_bytes <= 16384 && (body_bytes % slot_align) == 0
+    requires local_base >= 0 && local_base <= 16384 && (local_base % slot_align) == 0
+    requires slot_off >= 0 && slot_off <= 16384 && (slot_off % slot_align) == 0
+    ensures (result % slot_align) == 0
+{
+    let realign = a64_realign_for_align(slot_align, is_win_arm64)
+    let fixed_base = sp_in - top_alloc
+    let pre_mask = fixed_base - body_bytes
+    let sp_post = if realign > 16 {
+        pre_mask - (pre_mask % realign)
+    } else {
+        pre_mask
+    }
+    sp_post + local_base + slot_off
+}
+
 // R3 P1-09: Canonical Windows ARM64 SEH 1:1 Prologue & Epilogue matching `coff_seh.taut` instruction-for-instruction!
-// Layout: `sub sp, #top_alloc` -> `stp x29, x30, [sp, #top_fp_off]` -> paired `stp x_lo/d_lo, x_hi/d_hi, [sp, #off]`
-// -> `sub sp, #loc_alloc` (<=4080B chunks) -> [optional >=4KB probe] -> [optional `add x29, sp, #(fsz-16)`].
+// Non-realigned layout: `sub sp, #top_alloc` -> `stp x29, x30, [sp, #top_fp_off]` -> paired `stp` saves
+//   -> `add x29, sp, #top_fp_off` -> `sub sp, #loc_alloc` (<=4080B chunks) -> [optional >=4KB probe].
+// Dynamically realigned layout (`align > 16`): SEH prologue saves `(x29, x30)` + callee saves and establishes
+//   `x29 == SP_in - 16` (`set_fp` / `add_fp`), followed OUTSIDE SEH prologue by dynamic body allocation
+//   + [optional >=4KB guard-page probe] + `and sp, x16|x17, #-realign`. Epilogue restores `sp` from `x29`
+//   (`add sp, x29, #0` / `sub sp, x29, #top_fp_off`) so Windows SEH unwind stays 100% intact!
 pure fn win_a64_frame_split(fsz Int, used_callee_regs List[mir.PhysReg]) (Int, Int, Int, Int) {
     let callee_bytes = align16(len(used_callee_regs) * 8)
     let pair_mask = mir.a64_compact_unwind_pair_mask(used_callee_regs, callee_bytes)
@@ -535,21 +601,28 @@ pure fn win_a64_frame_split(fsz Int, used_callee_regs List[mir.PhysReg]) (Int, I
     (pair_mask, top_alloc, loc_alloc, top_fp_off)
 }
 
-pure fn emit_win_arm64_prologue(inout code Bytes, f mir.MirFunc) {
-    let fsz = f.frame_size
-    if fsz == 16 && len(f.used_callee_regs) == 0 {
-        emit_u32(code, aarch64.enc_stp_pre_x(29, 30, 31, -2))
-        emit_u32(code, aarch64.enc_add_imm_x(29, 31, 0))
-        return
+pure fn win_a64_realign_top_alloc(used_callee_regs List[mir.PhysReg]) (Int, Int, Int) {
+    let callee_bytes = align16(len(used_callee_regs) * 8)
+    let pair_mask = mir.a64_compact_unwind_pair_mask(used_callee_regs, callee_bytes)
+    var save_area = 0
+    if pair_mask > 0 {
+        var b = 0
+        while b < 12 {
+            if ((pair_mask >> b) & 1) != 0 { save_area += 16 }
+            b += 1
+        }
+    } else if pair_mask < 0 {
+        save_area = callee_bytes
     }
-    let (pair_mask, top_alloc, loc_alloc, top_fp_off) = win_a64_frame_split(fsz, f.used_callee_regs)
-    // 1. `sub sp, sp, #top_alloc` (1 inst <-> `alloc_s(top_alloc/16)`)
-    emit_sp_adjust(code, top_alloc, true)
-    // 2. `stp x29, x30, [sp, #top_fp_off]` (1 inst <-> `save_fplr(top_fp_off/8)`)
-    if top_alloc >= 16 && top_fp_off >= 0 && top_fp_off <= 504 {
-        emit_u32(code, aarch64.enc_stp_off_x(29, 30, 31, top_fp_off / 8))
-    }
-    // 3. Save callee-saved pairs/regs at `[sp, #off]` (1 inst per `STP`/`STR` <-> `save_regp`/`save_fregp`/`save_reg`/`save_freg`)
+    (pair_mask, 16 + save_area, save_area)
+}
+
+pure fn emit_win_arm64_save_csrs(
+    inout code Bytes,
+    used_callee_regs List[mir.PhysReg],
+    pair_mask Int,
+    top_fp_off Int
+) {
     if pair_mask > 0 {
         var off = top_fp_off
         let gpr_bits = [0x001, 0x002, 0x004, 0x008, 0x010]
@@ -576,8 +649,8 @@ pure fn emit_win_arm64_prologue(inout code Bytes, f mir.MirFunc) {
         }
     } else if pair_mask < 0 {
         var c = 0
-        while c < len(f.used_callee_regs) {
-            let raw = f.used_callee_regs[c].as_int()
+        while c < len(used_callee_regs) {
+            let raw = used_callee_regs[c].as_int()
             let off = c * 8
             if raw >= target.FPR_REG_BASE {
                 emit_sp_store_d(code, clamp_reg5(raw - target.FPR_REG_BASE), off)
@@ -587,54 +660,14 @@ pure fn emit_win_arm64_prologue(inout code Bytes, f mir.MirFunc) {
             c += 1
         }
     }
-    // 4. R4 P1-09: ALWAYS establish `x29` pointing to saved `(x29, x30)` at `[sp + top_fp_off]`
-    //    (= `sp_final + (fsz - 16)`) BEFORE allocating `loc_alloc`! Because `top_fp_off <= 256 <= 2040`,
-    //    this ALWAYS encodes in 1 instruction (`set_fp` or `add_fp`) even for >2040B / 256 KiB frames!
-    if top_alloc >= 16 && top_fp_off >= 0 && top_fp_off <= 2040 && (top_fp_off % 8) == 0 {
-        emit_u32(code, aarch64.enc_add_imm_x(29, 31, top_fp_off))
-    }
-    // 5. `sub sp, sp, #loc_alloc` in `<= 4080`B chunks (1 inst per chunk <-> 1 `alloc_s`/`alloc_m`)
-    emit_sp_adjust(code, loc_alloc, true)
-    // 6. Optional >=4KB guard-page stack probe walking down from `sp + fsz` to `sp` (`nop` unwind ops, never reads < sp!)
-    if fsz >= 4096 && loc_alloc > 0 {
-        emit_u32(code, aarch64.enc_add_imm_x(16, 31, 0))
-        emit_mov_imm64(code, 17, fsz)
-        emit_u32(code, aarch64.enc_add_x(16, 16, 17))
-        emit_u32(code, 0xd1400610u32) // sub x16, x16, #4096
-        emit_u32(code, 0xf940021fu32) // ldr xzr, [x16]
-        emit_u32(code, 0xd1400631u32) // sub x17, x17, #4096
-        emit_u32(code, 0xf140063fu32) // cmp x17, #4096
-        emit_u32(code, aarch64.enc_b_cond(8, -4)) // b.hi -16
-        emit_u32(code, aarch64.enc_ldr_x(31, 31, 0)) // ldr xzr, [sp]
-    }
 }
 
-pure fn emit_win_arm64_epilogue(inout code Bytes, f mir.MirFunc) {
-    let fsz = f.frame_size
-    if fsz == 16 && len(f.used_callee_regs) == 0 {
-        emit_u32(code, aarch64.enc_ldp_post_x(29, 30, 31, 2))
-        return
-    }
-    let (pair_mask, top_alloc, loc_alloc, top_fp_off) = win_a64_frame_split(fsz, f.used_callee_regs)
-    // 1. Reverse of step 4: `add sp, sp, #step` in exact reverse chunk order!
-    if loc_alloc > 0 {
-        var chunks List[Int] = []
-        var rem = loc_alloc
-        while rem > 0 {
-            let step = if rem > 4080 { 4080 } else { rem }
-            chunks.push(step)
-            rem -= step
-        }
-        var ci = len(chunks) - 1
-        while ci >= 0 {
-            let ch = chunks[ci]
-            if ch >= 0 && ch <= 4095 {
-                emit_u32(code, aarch64.enc_add_imm_x(31, 31, ch))
-            }
-            ci -= 1
-        }
-    }
-    // 2. Reverse of step 3: restore callee-saved pairs/regs in exact reverse order!
+pure fn emit_win_arm64_restore_csrs(
+    inout code Bytes,
+    used_callee_regs List[mir.PhysReg],
+    pair_mask Int,
+    top_fp_off Int
+) {
     if pair_mask > 0 {
         var sv_is_fp List[Bool] = []
         var sv_lo List[Int] = []
@@ -672,9 +705,9 @@ pure fn emit_win_arm64_epilogue(inout code Bytes, f mir.MirFunc) {
             si -= 1
         }
     } else if pair_mask < 0 {
-        var c = len(f.used_callee_regs) - 1
+        var c = len(used_callee_regs) - 1
         while c >= 0 {
-            let raw = f.used_callee_regs[c].as_int()
+            let raw = used_callee_regs[c].as_int()
             let off = c * 8
             if raw >= target.FPR_REG_BASE {
                 emit_sp_load_d(code, clamp_reg5(raw - target.FPR_REG_BASE), off)
@@ -684,10 +717,278 @@ pure fn emit_win_arm64_epilogue(inout code Bytes, f mir.MirFunc) {
             c -= 1
         }
     }
+}
+
+pure fn emit_win_arm64_prologue(inout code Bytes, f mir.MirFunc) {
+    let realign = a64_realign_bytes(f, true)
+    if realign > 16 {
+        // 1. Windows ARM64 SEH-covered fixed prologue: save (x29, x30) + CSRs and anchor `x29 = SP_in - 16`.
+        if len(f.used_callee_regs) == 0 {
+            emit_u32(code, aarch64.enc_stp_pre_x(29, 30, 31, -2))
+            emit_u32(code, aarch64.enc_add_imm_x(29, 31, 0))
+        } else {
+            let (pair_mask, top_alloc, top_fp_off) = win_a64_realign_top_alloc(f.used_callee_regs)
+            emit_sp_adjust(code, top_alloc, true)
+            if top_fp_off >= 0 && top_fp_off <= 504 && (top_fp_off % 8) == 0 {
+                emit_u32(code, aarch64.enc_stp_off_x(29, 30, 31, top_fp_off / 8))
+            }
+            emit_win_arm64_save_csrs(code, f.used_callee_regs, pair_mask, top_fp_off)
+            if top_fp_off >= 0 && top_fp_off <= 2040 && (top_fp_off % 8) == 0 {
+                emit_u32(code, aarch64.enc_add_imm_x(29, 31, top_fp_off))
+            }
+        }
+        // 2. Post-SEH-prologue dynamic realignment body (unwound via `set_fp`/`add_fp` from `x29`!).
+        let body_bytes = a64_realign_body_bytes(f, realign)
+        let eff_body = if body_bytes >= 0 { body_bytes } else { 0 }
+        let eff_ra = if realign >= 32 && realign <= 4096 { realign } else { 32 }
+        let max_dyn_drop = win_a64_realign_max_dyn_drop(eff_body, eff_ra)
+        let mask_enc = target.a64_encode_logical_imm64(0 - realign)
+        if max_dyn_drop >= 4096 {
+            // Zero-CRT Windows ARM64 >=4KB guard-page stack probe BEFORE dropping SP below unprobed pages!
+            // Walks `x16` down from `sp_fixed` by 4096B strictly above `x17 = (sp_fixed - body_bytes) & -realign`.
+            emit_u32(code, aarch64.enc_add_imm_x(16, 31, 0))
+            emit_mov_imm64(code, 17, body_bytes)
+            emit_u32(code, aarch64.enc_sub_x(17, 16, 17))
+            if mask_enc >= 0 {
+                let n_bit = (mask_enc >> 12) & 1
+                let immr = clamp_sh6((mask_enc >> 6) & 63)
+                let imms = clamp_sh6(mask_enc & 63)
+                emit_u32(code, aarch64.enc_log_imm_x(n_bit, 17, 17, immr, imms))
+            } else {
+                emit_mov_imm64(code, 16, 0 - realign)
+                emit_u32(code, aarch64.enc_and_x(17, 17, 16))
+                emit_u32(code, aarch64.enc_add_imm_x(16, 31, 0))
+            }
+            emit_u32(code, aarch64.enc_sub_imm_lsl12_x(16, 16, 1)) // sub x16, x16, #4096
+            emit_u32(code, aarch64.enc_cmp_x(16, 17))              // cmp x16, x17
+            emit_u32(code, aarch64.enc_b_cond(9, 3))               // b.ls +12 (done when x16 <=u x17)
+            emit_u32(code, aarch64.enc_ldr_x(31, 16, 0))           // ldr xzr, [x16]
+            emit_u32(code, aarch64.enc_b(-4))                      // b -16
+            if mask_enc >= 0 {
+                let n_bit = (mask_enc >> 12) & 1
+                let immr = clamp_sh6((mask_enc >> 6) & 63)
+                let imms = clamp_sh6(mask_enc & 63)
+                emit_u32(code, aarch64.enc_log_imm_x(n_bit, 31, 17, immr, imms)) // and sp, x17, #-realign
+            } else {
+                emit_u32(code, aarch64.enc_add_imm_x(31, 17, 0))
+            }
+            emit_u32(code, aarch64.enc_ldr_x(31, 31, 0)) // ldr xzr, [sp]
+        } else {
+            emit_sp_adjust(code, body_bytes, true)
+            emit_u32(code, aarch64.enc_add_imm_x(16, 31, 0))
+            if mask_enc >= 0 {
+                let n_bit = (mask_enc >> 12) & 1
+                let immr = clamp_sh6((mask_enc >> 6) & 63)
+                let imms = clamp_sh6(mask_enc & 63)
+                emit_u32(code, aarch64.enc_log_imm_x(n_bit, 31, 16, immr, imms)) // and sp, x16, #-realign
+            } else {
+                emit_mov_imm64(code, 17, 0 - realign)
+                emit_u32(code, aarch64.enc_and_x(16, 16, 17))
+                emit_u32(code, aarch64.enc_add_imm_x(31, 16, 0))
+            }
+        }
+        return
+    }
+    let fsz = f.frame_size
+    if fsz == 16 && len(f.used_callee_regs) == 0 {
+        emit_u32(code, aarch64.enc_stp_pre_x(29, 30, 31, -2))
+        emit_u32(code, aarch64.enc_add_imm_x(29, 31, 0))
+        return
+    }
+    let (pair_mask, top_alloc, loc_alloc, top_fp_off) = win_a64_frame_split(fsz, f.used_callee_regs)
+    // 1. `sub sp, sp, #top_alloc` (1 inst <-> `alloc_s(top_alloc/16)`)
+    emit_sp_adjust(code, top_alloc, true)
+    // 2. `stp x29, x30, [sp, #top_fp_off]` (1 inst <-> `save_fplr(top_fp_off/8)`)
+    if top_alloc >= 16 && top_fp_off >= 0 && top_fp_off <= 504 {
+        emit_u32(code, aarch64.enc_stp_off_x(29, 30, 31, top_fp_off / 8))
+    }
+    // 3. Save callee-saved pairs/regs at `[sp, #off]` (1 inst per `STP`/`STR` <-> `save_regp`/`save_fregp`/`save_reg`/`save_freg`)
+    emit_win_arm64_save_csrs(code, f.used_callee_regs, pair_mask, top_fp_off)
+    // 4. R4 P1-09: ALWAYS establish `x29` pointing to saved `(x29, x30)` at `[sp + top_fp_off]`
+    //    (= `sp_final + (fsz - 16)`) BEFORE allocating `loc_alloc`! Because `top_fp_off <= 256 <= 2040`,
+    //    this ALWAYS encodes in 1 instruction (`set_fp` or `add_fp`) even for >2040B / 256 KiB frames!
+    if top_alloc >= 16 && top_fp_off >= 0 && top_fp_off <= 2040 && (top_fp_off % 8) == 0 {
+        emit_u32(code, aarch64.enc_add_imm_x(29, 31, top_fp_off))
+    }
+    // 5. `sub sp, sp, #loc_alloc` in `<= 4080`B chunks (1 inst per chunk <-> 1 `alloc_s`/`alloc_m`)
+    emit_sp_adjust(code, loc_alloc, true)
+    // 6. Optional >=4KB guard-page stack probe walking down from `sp + fsz` to `sp` (`nop` unwind ops, never reads < sp!)
+    if fsz >= 4096 && loc_alloc > 0 {
+        emit_u32(code, aarch64.enc_add_imm_x(16, 31, 0))
+        emit_mov_imm64(code, 17, fsz)
+        emit_u32(code, aarch64.enc_add_x(16, 16, 17))
+        emit_u32(code, 0xd1400610u32) // sub x16, x16, #4096
+        emit_u32(code, 0xf940021fu32) // ldr xzr, [x16]
+        emit_u32(code, 0xd1400631u32) // sub x17, x17, #4096
+        emit_u32(code, 0xf140063fu32) // cmp x17, #4096
+        emit_u32(code, aarch64.enc_b_cond(8, -4)) // b.hi -16
+        emit_u32(code, aarch64.enc_ldr_x(31, 31, 0)) // ldr xzr, [sp]
+    }
+}
+
+pure fn emit_win_arm64_epilogue(inout code Bytes, f mir.MirFunc) {
+    let realign = a64_realign_bytes(f, true)
+    if realign > 16 {
+        // Exact mirror of SEH prologue: restore `sp` from `x29` (`set_fp`/`add_fp`), restore CSRs, pop (x29, x30)!
+        if len(f.used_callee_regs) == 0 {
+            emit_u32(code, aarch64.enc_add_imm_x(31, 29, 0))     // mov sp, x29 <-> `set_fp`
+            emit_u32(code, aarch64.enc_ldp_post_x(29, 30, 31, 2)) // ldp x29, x30, [sp], #16 <-> `save_fplr_x(1)`
+        } else {
+            let (pair_mask, top_alloc, top_fp_off) = win_a64_realign_top_alloc(f.used_callee_regs)
+            if top_fp_off >= 0 && top_fp_off <= 2040 && (top_fp_off % 8) == 0 {
+                emit_u32(code, aarch64.enc_sub_imm_x(31, 29, top_fp_off)) // sub sp, x29, #top_fp_off <-> `add_fp`
+            }
+            emit_win_arm64_restore_csrs(code, f.used_callee_regs, pair_mask, top_fp_off)
+            if top_fp_off >= 0 && top_fp_off <= 504 && (top_fp_off % 8) == 0 {
+                emit_u32(code, aarch64.enc_ldp_off_x(29, 30, 31, top_fp_off / 8))
+            }
+            emit_sp_adjust(code, top_alloc, false)
+        }
+        return
+    }
+    let fsz = f.frame_size
+    if fsz == 16 && len(f.used_callee_regs) == 0 {
+        emit_u32(code, aarch64.enc_ldp_post_x(29, 30, 31, 2))
+        return
+    }
+    let (pair_mask, top_alloc, loc_alloc, top_fp_off) = win_a64_frame_split(fsz, f.used_callee_regs)
+    // 1. Reverse of step 4: `add sp, sp, #step` in exact reverse chunk order!
+    if loc_alloc > 0 {
+        var chunks List[Int] = []
+        var rem = loc_alloc
+        while rem > 0 {
+            let step = if rem > 4080 { 4080 } else { rem }
+            chunks.push(step)
+            rem -= step
+        }
+        var ci = len(chunks) - 1
+        while ci >= 0 {
+            let ch = chunks[ci]
+            if ch >= 0 && ch <= 4095 {
+                emit_u32(code, aarch64.enc_add_imm_x(31, 31, ch))
+            }
+            ci -= 1
+        }
+    }
+    // 2. Reverse of step 3: restore callee-saved pairs/regs in exact reverse order!
+    emit_win_arm64_restore_csrs(code, f.used_callee_regs, pair_mask, top_fp_off)
     // 3. Reverse of step 2: `ldp x29, x30, [sp, #top_fp_off]`
     if top_alloc >= 16 && top_fp_off >= 0 && top_fp_off <= 504 {
         emit_u32(code, aarch64.enc_ldp_off_x(29, 30, 31, top_fp_off / 8))
     }
     // 4. Reverse of step 1: `add sp, sp, #top_alloc`
     emit_sp_adjust(code, top_alloc, false)
+}
+
+// Fail-closed post-emit machine-code verifier for Windows ARM64 dynamically realigned (`align > 16`) frames:
+//   1. Verifies SEH prologue establishes `x29` BEFORE dynamic realignment (`set_fp` or `add_fp`),
+//   2. Verifies exact `and sp, x16|x17, #-realign` instruction is emitted in `[fn_start, fn_start + prologue_len)`,
+//   3. Verifies >=4KB guard-page stack probe (`sub x16, x16, #4096`, `ldr xzr, [x16]`, `ldr xzr, [sp]`) when
+//      `win_a64_realign_max_dyn_drop(body_bytes, realign) >= 4096`,
+//   4. Verifies every emitted epilogue restores `sp` directly from `x29` (`add sp, x29, #0` or `sub sp, x29, #top_fp_off`).
+pub pure fn verify_win_arm64_realign_emitted(
+    code Bytes,
+    fn_start Int,
+    fn_end Int,
+    prologue_len Int,
+    epilog_offsets List[Int32],
+    f mir.MirFunc
+) Result[Bool, Text] {
+    let realign = a64_realign_bytes(f, true)
+    if realign <= 16 || (f.sym_flags & ir.SYM_NAKED) != 0 {
+        return Ok(true)
+    }
+    if fn_start < 0 || fn_end > code.len() || prologue_len < 12 || fn_start + prologue_len > fn_end {
+        return Err(f"VF-13 post-emit WinARM64 @{f.name}: realigned prologue bounds invalid ({prologue_len}B)")
+    }
+    let mask_enc = target.a64_encode_logical_imm64(0 - realign)
+    if mask_enc < 0 {
+        return Err(f"VF-13 post-emit WinARM64 @{f.name}: unsupported realign mask -{realign}")
+    }
+    let n_bit = (mask_enc >> 12) & 1
+    let immr = clamp_sh6((mask_enc >> 6) & 63)
+    let imms = clamp_sh6(mask_enc & 63)
+    let want_and16 = aarch64.enc_log_imm_x(n_bit, 31, 16, immr, imms)
+    let want_and17 = aarch64.enc_log_imm_x(n_bit, 31, 17, immr, imms)
+
+    let no_saves = len(f.used_callee_regs) == 0
+    let (_, top_alloc, top_fp_off) = win_a64_realign_top_alloc(f.used_callee_regs)
+    let want_fp_set = if no_saves {
+        aarch64.enc_add_imm_x(29, 31, 0)
+    } else if top_fp_off >= 0 && top_fp_off <= 2040 {
+        aarch64.enc_add_imm_x(29, 31, top_fp_off)
+    } else {
+        return Err(f"VF-13 post-emit WinARM64 @{f.name}: top_fp_off={top_fp_off} exceeds add_fp limit")
+    }
+    let want_epi_sp = if no_saves {
+        aarch64.enc_add_imm_x(31, 29, 0)
+    } else {
+        aarch64.enc_sub_imm_x(31, 29, top_fp_off)
+    }
+    if no_saves {
+        if code.read_u32_le(fn_start) != aarch64.enc_stp_pre_x(29, 30, 31, -2)
+            || code.read_u32_le(fn_start + 4) != want_fp_set
+        {
+            return Err(
+                f"VF-13 post-emit WinARM64 @{f.name}: missing SEH `stp x29, x30, [sp, #-16]!; mov x29, sp` entry!"
+            )
+        }
+    } else {
+        if top_alloc < 16 || top_alloc > 4095 || top_fp_off < 16 || top_fp_off > 504 {
+            return Err(f"VF-13 post-emit WinARM64 @{f.name}: invalid SEH top_alloc={top_alloc} top_fp_off={top_fp_off}")
+        }
+        if code.read_u32_le(fn_start) != aarch64.enc_sub_imm_x(31, 31, top_alloc)
+            || code.read_u32_le(fn_start + 4) != aarch64.enc_stp_off_x(29, 30, 31, top_fp_off / 8)
+        {
+            return Err(
+                f"VF-13 post-emit WinARM64 @{f.name}: missing SEH `sub sp, #{top_alloc}; stp x29, x30, [sp, #{top_fp_off}]`!"
+            )
+        }
+    }
+
+    let prol_end = fn_start + prologue_len
+    var fp_set_pos = -1
+    var and_sp_pos = -1
+    var saw_probe_sub = false
+    var saw_probe_ldr16 = false
+    var saw_probe_ldrsp = false
+    let want_probe_sub = aarch64.enc_sub_imm_lsl12_x(16, 16, 1)
+    let want_probe_ldr16 = aarch64.enc_ldr_x(31, 16, 0)
+    let want_probe_ldrsp = aarch64.enc_ldr_x(31, 31, 0)
+    var pos = fn_start
+    while pos + 4 <= prol_end {
+        let w = code.read_u32_le(pos)
+        if fp_set_pos < 0 && w == want_fp_set { fp_set_pos = pos }
+        if w == want_and16 || w == want_and17 { and_sp_pos = pos }
+        if w == want_probe_sub { saw_probe_sub = true }
+        if w == want_probe_ldr16 { saw_probe_ldr16 = true }
+        if w == want_probe_ldrsp { saw_probe_ldrsp = true }
+        pos += 4
+    }
+    if fp_set_pos < 0 || and_sp_pos < 0 || fp_set_pos >= and_sp_pos {
+        return Err(
+            f"VF-13 post-emit WinARM64 @{f.name}: max_slot_align={f.max_slot_align} requires SEH `x29` setup before dynamic `and sp, xTmp, -{realign}`!"
+        )
+    }
+    let body_bytes = a64_realign_body_bytes(f, realign)
+    let eff_body = if body_bytes >= 0 { body_bytes } else { 0 }
+    let eff_ra = if realign >= 32 && realign <= 4096 { realign } else { 32 }
+    if win_a64_realign_max_dyn_drop(eff_body, eff_ra) >= 4096
+        && !(saw_probe_sub && saw_probe_ldr16 && saw_probe_ldrsp)
+    {
+        return Err(
+            f"VF-13 post-emit WinARM64 @{f.name}: dynamic realignment drop >= 4096B requires guard-page stack probe!"
+        )
+    }
+    var ei = 0
+    while ei < len(epilog_offsets) {
+        let epos = fn_start + (epilog_offsets[ei].as(Int))
+        if epos < fn_start || epos + 4 > fn_end || code.read_u32_le(epos) != want_epi_sp {
+            return Err(
+                f"VF-13 post-emit WinARM64 @{f.name}: epilogue #{ei} missing FP-based SP restore (`set_fp`/`add_fp`)!"
+            )
+        }
+        ei += 1
+    }
+    Ok(true)
 }

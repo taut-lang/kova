@@ -2383,10 +2383,10 @@ RV_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "riscv32.rv_fdiv_s", "riscv32.rv_feq_s", "riscv32.rv_fle_s", "riscv32.rv_flt_s",
         "riscv32.rv_fmul_s", "riscv32.rv_fmv_w_x", "riscv32.rv_fmv_x_w",
         "riscv32.rv_fsgnjn_s", "riscv32.rv_fsub_s",
-        "riscv64.rv64_fcvt_d_s", "riscv64.rv64_fcvt_s_d", "riscv64.rv64_fld",
+        "riscv64.rv64_fcvt_d_s", "riscv64.rv64_fcvt_s_d", "riscv64.rv64_fld", "riscv64.rv64_flw",
         "riscv64.rv64_fmv_d", "riscv64.rv64_fmv_d_x", "riscv64.rv64_fmv_w_x",
         "riscv64.rv64_fmv_x_d", "riscv64.rv64_fmv_x_w", "riscv64.rv64_fneg_d",
-        "riscv64.rv64_fsd", "riscv64.rv64_vsetvli",
+        "riscv64.rv64_fsd", "riscv64.rv64_fsw", "riscv64.rv64_vsetvli",
     ),
     "rvc_compressed_16b": (
         "riscv64.rvc_add", "riscv64.rvc_addi", "riscv64.rvc_jr", "riscv64.rvc_ldsp",
@@ -4367,6 +4367,75 @@ def build_ir1a_obligations() -> List[Tuple[str, str, bool]]:
 (declare-const rsp_in (_ BitVec 64))
 (assert (= (bvand rsp_in {bv(15)}) {bv(8)}))
 (define-fun eff32_buggy () (_ BitVec 64) (bvsub rsp_in {bv(8)}))
+(assert (distinct (bvand eff32_buggy {bv(31)}) {bv(0)}))
+(check-sat)
+""", True))
+
+    # 2d. WinARM64/AAPCS64 entry ABI invariant: forall sp_in with (sp_in & 15) == 0,
+    #     sub sp, top_alloc -> sub sp, body_bytes -> and sp, -realign guarantees
+    #     effective_slot_addr % slot_align == 0 for slot_align in {16, 32, 64, 256, 4096} on ALL entry parities!
+    obs.append(("winarm64_realign_entry_sp_parity_invariance_bv64", f"""
+(set-logic QF_BV)
+(declare-const sp_in (_ BitVec 64))
+(declare-const top_alloc (_ BitVec 64))
+(declare-const body16 (_ BitVec 64))
+(declare-const body32 (_ BitVec 64))
+(declare-const body64 (_ BitVec 64))
+(declare-const body256 (_ BitVec 64))
+(declare-const body4096 (_ BitVec 64))
+(declare-const loc16 (_ BitVec 64))
+(declare-const loc32 (_ BitVec 64))
+(declare-const loc64 (_ BitVec 64))
+(declare-const loc256 (_ BitVec 64))
+(declare-const loc4096 (_ BitVec 64))
+(declare-const off16 (_ BitVec 64))
+(declare-const off32 (_ BitVec 64))
+(declare-const off64 (_ BitVec 64))
+(declare-const off256 (_ BitVec 64))
+(declare-const off4096 (_ BitVec 64))
+(assert (= (bvand sp_in {bv(15)}) {bv(0)}))
+(assert (= (bvand top_alloc {bv(15)}) {bv(0)}))
+(assert (= (bvand body16 {bv(15)}) {bv(0)}))
+(assert (= (bvand body32 {bv(31)}) {bv(0)}))
+(assert (= (bvand body64 {bv(63)}) {bv(0)}))
+(assert (= (bvand body256 {bv(255)}) {bv(0)}))
+(assert (= (bvand body4096 {bv(4095)}) {bv(0)}))
+(assert (= (bvand loc16 {bv(15)}) {bv(0)}))
+(assert (= (bvand loc32 {bv(31)}) {bv(0)}))
+(assert (= (bvand loc64 {bv(63)}) {bv(0)}))
+(assert (= (bvand loc256 {bv(255)}) {bv(0)}))
+(assert (= (bvand loc4096 {bv(4095)}) {bv(0)}))
+(assert (= (bvand off16 {bv(15)}) {bv(0)}))
+(assert (= (bvand off32 {bv(31)}) {bv(0)}))
+(assert (= (bvand off64 {bv(63)}) {bv(0)}))
+(assert (= (bvand off256 {bv(255)}) {bv(0)}))
+(assert (= (bvand off4096 {bv(4095)}) {bv(0)}))
+(define-fun sp_fixed () (_ BitVec 64) (bvsub sp_in top_alloc))
+(define-fun sp16 () (_ BitVec 64) (bvsub sp_fixed body16))
+(define-fun sp32 () (_ BitVec 64) (bvand (bvsub sp_fixed body32) (bvneg {bv(32)})))
+(define-fun sp64 () (_ BitVec 64) (bvand (bvsub sp_fixed body64) (bvneg {bv(64)})))
+(define-fun sp256 () (_ BitVec 64) (bvand (bvsub sp_fixed body256) (bvneg {bv(256)})))
+(define-fun sp4096 () (_ BitVec 64) (bvand (bvsub sp_fixed body4096) (bvneg {bv(4096)})))
+(define-fun eff16 () (_ BitVec 64) (bvadd (bvadd sp16 loc16) off16))
+(define-fun eff32 () (_ BitVec 64) (bvadd (bvadd sp32 loc32) off32))
+(define-fun eff64 () (_ BitVec 64) (bvadd (bvadd sp64 loc64) off64))
+(define-fun eff256 () (_ BitVec 64) (bvadd (bvadd sp256 loc256) off256))
+(define-fun eff4096 () (_ BitVec 64) (bvadd (bvadd sp4096 loc4096) off4096))
+(assert (or
+  (distinct (bvand eff16 {bv(15)}) {bv(0)})
+  (distinct (bvand eff32 {bv(31)}) {bv(0)})
+  (distinct (bvand eff64 {bv(63)}) {bv(0)})
+  (distinct (bvand eff256 {bv(255)}) {bv(0)})
+  (distinct (bvand eff4096 {bv(4095)}) {bv(0)})))
+(check-sat)
+""", False))
+
+    # 2e. Negative control: omitting `and sp, -32` on WinARM64 (`realign=0`) fails 32B alignment when sp_in%32==16 (SAT!)
+    obs.append(("winarm64_neg_missing_realign32_refuted", f"""
+(set-logic QF_BV)
+(declare-const sp_in (_ BitVec 64))
+(assert (= (bvand sp_in {bv(15)}) {bv(0)}))
+(define-fun eff32_buggy () (_ BitVec 64) (bvsub sp_in {bv(16)}))
 (assert (distinct (bvand eff32_buggy {bv(31)}) {bv(0)}))
 (check-sat)
 """, True))
