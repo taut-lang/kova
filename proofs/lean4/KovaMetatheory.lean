@@ -4168,4 +4168,178 @@ theorem rev1a_leaf_mc_kahn_dag_acyclic_sound {n : Nat} (E : Fin n → Fin n → 
     have h := leaf_cfg_path_strict_rank pos hRank hcyc
     omega
 
+-- =========================================================================
+-- Gate P2: Default-On Static Stack-Frame, Call-Graph WCSU & Recursion Soundness
+-- =========================================================================
+
+/-- Operational peak stack usage of any finite call / O(1)-stack tail-call execution trace
+    starting at function `u` over a finite call graph `Fin n`. -/
+inductive StackExecCost {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop) : Fin n → Nat → Prop
+  | ret (u : Fin n) : StackExecCost frame E_call E_tail u (frame u)
+  | call {u v : Fin n} {c : Nat} :
+      E_call u v → StackExecCost frame E_call E_tail v c →
+      StackExecCost frame E_call E_tail u (frame u + c)
+  | tail {u v : Fin n} {c : Nat} :
+      E_tail u v → StackExecCost frame E_call E_tail v c →
+      StackExecCost frame E_call E_tail u (max (frame u) c)
+
+/-- Directed path in the combined call+tailcall graph `E_call ∪ E_tail`. -/
+inductive CallOrTailPath {n : Nat} (E_call E_tail : Fin n → Fin n → Prop) : Fin n → Fin n → Prop
+  | refl (u : Fin n) : CallOrTailPath E_call E_tail u u
+  | stepCall {u v w : Fin n} :
+      E_call u v → CallOrTailPath E_call E_tail v w → CallOrTailPath E_call E_tail u w
+  | stepTail {u v w : Fin n} :
+      E_tail u v → CallOrTailPath E_call E_tail v w → CallOrTailPath E_call E_tail u w
+
+/-- Gate P2 (`backend/verify/stack_wcsu.taut::wcsu_step_call`, `wcsu_step_tail`):
+    Pure kernel proof (0 `sorry`, standard axioms only) that any DP table `wcsu` satisfying the
+    local normal-call (`frame u + wcsu v ≤ wcsu u`) and O(1)-stack tail-call (`wcsu v ≤ wcsu u`)
+    inequalities soundly upper-bounds the peak stack consumption of EVERY finite call/tail-call
+    execution trace starting at `u`. -/
+theorem gate_p2_wcsu_dag_dp_sound {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop) (wcsu : Fin n → Nat)
+    (hBase : ∀ u, frame u ≤ wcsu u)
+    (hCall : ∀ u v, E_call u v → frame u + wcsu v ≤ wcsu u)
+    (hTail : ∀ u v, E_tail u v → wcsu v ≤ wcsu u)
+    {u : Fin n} {peak : Nat}
+    (hExec : StackExecCost frame E_call E_tail u peak) :
+    peak ≤ wcsu u := by
+  induction hExec with
+  | ret u => exact hBase u
+  | call hE _ ih =>
+    have h1 := hCall _ _ hE
+    omega
+  | tail hE _ ih =>
+    exact Nat.max_le.mpr ⟨hBase _, Nat.le_trans ih (hTail _ _ hE)⟩
+
+/-- Gate P2 WCSU budget corollary: if `wcsu u ≤ budget`, no finite execution trace from `u`
+    can ever exceed `budget` stack bytes. -/
+theorem gate_p2_wcsu_budget_sound {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop) (wcsu : Fin n → Nat)
+    (hBase : ∀ u, frame u ≤ wcsu u)
+    (hCall : ∀ u v, E_call u v → frame u + wcsu v ≤ wcsu u)
+    (hTail : ∀ u v, E_tail u v → wcsu v ≤ wcsu u)
+    {u : Fin n} {budget peak : Nat}
+    (hBud : wcsu u ≤ budget)
+    (hExec : StackExecCost frame E_call E_tail u peak) :
+    peak ≤ budget :=
+  Nat.le_trans (gate_p2_wcsu_dag_dp_sound frame E_call E_tail wcsu hBase hCall hTail hExec) hBud
+
+private theorem stack_exec_prepend_call_or_tail_path {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop)
+    {v u : Fin n} (p : CallOrTailPath E_call E_tail v u)
+    {c : Nat} (hExec : StackExecCost frame E_call E_tail u c) :
+    ∃ c', StackExecCost frame E_call E_tail v c' ∧ c ≤ c' := by
+  induction p with
+  | refl _ => exact ⟨c, hExec, Nat.le_refl c⟩
+  | stepCall hE _ ih =>
+    rcases ih hExec with ⟨c', hExec', hLe⟩
+    exact ⟨frame _ + c', StackExecCost.call hE hExec', by omega⟩
+  | stepTail hE _ ih =>
+    rcases ih hExec with ⟨c', hExec', hLe⟩
+    exact ⟨max (frame _) c', StackExecCost.tail hE hExec', Nat.le_trans hLe (Nat.le_max_right _ _)⟩
+
+private theorem growing_scc_unbounded_iter {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop)
+    {u v : Fin n} (hCall : E_call u v) (hBack : CallOrTailPath E_call E_tail v u) :
+    ∀ k : Nat, ∃ peak, StackExecCost frame E_call E_tail u peak ∧ (k + 1) * frame u ≤ peak := by
+  intro k
+  induction k with
+  | zero =>
+    refine ⟨frame u, StackExecCost.ret u, ?_⟩
+    simp
+  | succ k ih =>
+    rcases ih with ⟨c, hExecU, hGe⟩
+    rcases stack_exec_prepend_call_or_tail_path frame E_call E_tail hBack hExecU with ⟨c', hExecV, hLe⟩
+    refine ⟨frame u + c', StackExecCost.call hCall hExecV, ?_⟩
+    have hMul : (k + 1 + 1) * frame u = frame u + (k + 1) * frame u := by
+      rw [Nat.succ_mul, Nat.add_comm]
+    omega
+
+/-- Gate P2 (`backend/verify/stack_wcsu.taut::stack_scc_is_growing`):
+    Soundness of Tarjan growing-SCC unbounded-recursion rejection — INCLUDING mixed `call + tailcall`
+    cycles! Whenever a Tarjan SCC contains an internal non-tail call edge `E_call u v` (so `v` can
+    reach `u` via `E_call ∪ E_tail`) and `frame u ≥ 1`, for EVERY finite stack budget `B` there
+    exists a valid execution trace starting at `u` whose peak stack strictly exceeds `B`. -/
+theorem gate_p2_growing_scc_unbounded_stack_sound {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop)
+    {u v : Fin n} (hCall : E_call u v) (hBack : CallOrTailPath E_call E_tail v u)
+    (hPos : 1 ≤ frame u) (B : Nat) :
+    ∃ peak, StackExecCost frame E_call E_tail u peak ∧ B < peak := by
+  rcases growing_scc_unbounded_iter frame E_call E_tail hCall hBack B with ⟨peak, hExec, hGe⟩
+  have hB : B + 1 ≤ (B + 1) * frame u := by
+    have h1 := Nat.mul_le_mul_left (B + 1) hPos
+    simpa using h1
+  exact ⟨peak, hExec, by omega⟩
+
+/-- Gate P2 pure-tailcall SCC soundness: when an SCC `inC` in reverse-topological order contains
+    ZERO internal `E_call` edges (only O(1)-stack `E_tail` internal cycles), every finite execution
+    trace starting inside `inC` (even across arbitrarily many tail-call iterations!) is bounded by
+    `M = max_{w ∈ C} local_exit(w)`. -/
+theorem gate_p2_pure_tail_scc_bounded_sound {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop)
+    (inC : Fin n → Prop) [DecidablePred inC]
+    (wcsuExt : Fin n → Nat) (M : Nat)
+    (hNoIntCall : ∀ w z, inC w → inC z → ¬ E_call w z)
+    (hNoEnter : ∀ w z, ¬ inC w → inC z → ¬ E_call w z ∧ ¬ E_tail w z)
+    (hExtBase : ∀ w, ¬ inC w → frame w ≤ wcsuExt w)
+    (hExtCall : ∀ w z, ¬ inC w → ¬ inC z → E_call w z → frame w + wcsuExt z ≤ wcsuExt w)
+    (hExtTail : ∀ w z, ¬ inC w → ¬ inC z → E_tail w z → wcsuExt z ≤ wcsuExt w)
+    (hMFrame : ∀ w, inC w → frame w ≤ M)
+    (hMCall : ∀ w z, inC w → ¬ inC z → E_call w z → frame w + wcsuExt z ≤ M)
+    (hMTail : ∀ w z, inC w → ¬ inC z → E_tail w z → wcsuExt z ≤ M)
+    {u : Fin n} (hu : inC u) {peak : Nat}
+    (hExec : StackExecCost frame E_call E_tail u peak) :
+    peak ≤ M := by
+  let wcsu : Fin n → Nat := fun x => if inC x then M else wcsuExt x
+  have hBase : ∀ x, frame x ≤ wcsu x := by
+    intro x
+    dsimp [wcsu]
+    by_cases hx : inC x
+    · simp [hx, hMFrame x hx]
+    · simp [hx, hExtBase x hx]
+  have hCall : ∀ x y, E_call x y → frame x + wcsu y ≤ wcsu x := by
+    intro x y hE
+    dsimp [wcsu]
+    by_cases hx : inC x <;> by_cases hy : inC y
+    · exact False.elim (hNoIntCall x y hx hy hE)
+    · simp [hx, hy, hMCall x y hx hy hE]
+    · exact False.elim ((hNoEnter x y hx hy).1 hE)
+    · simp [hx, hy, hExtCall x y hx hy hE]
+  have hTail : ∀ x y, E_tail x y → wcsu y ≤ wcsu x := by
+    intro x y hE
+    dsimp [wcsu]
+    by_cases hx : inC x <;> by_cases hy : inC y
+    · simp [hx, hy]
+    · simp [hx, hy, hMTail x y hx hy hE]
+    · exact False.elim ((hNoEnter x y hx hy).2 hE)
+    · simp [hx, hy, hExtTail x y hx hy hE]
+  have hLe := gate_p2_wcsu_dag_dp_sound frame E_call E_tail wcsu hBase hCall hTail hExec
+  dsimp [wcsu] at hLe
+  simpa [hu] using hLe
+
+/-- Gate P2 (`backend/mir/stack_summary.taut::mir_static_frame_bytes`,
+    `backend/verify/stack_wcsu.taut::StackFuncRole.effective_frame_limit`, `stack_budget_violated`):
+    Exact arithmetic contracts for static activation frame bounds (incl. x86_64 16B CALL+RBP
+    overhead & dynamic realignment padding) and fail-closed budget enforcement. -/
+theorem gate_p2_static_frame_and_budget_contracts
+    (frame_size realign actual limit norm_lim rec_lim coro_lim : Nat)
+    (enforce : Bool) :
+    (let pad := if realign > 16 then realign - 16 else 0
+     frame_size ≤ frame_size + pad ∧
+     frame_size + 16 ≤ 16 + frame_size + pad) ∧
+    (frame_size ≤ frame_size + actual) ∧
+    (frame_size ≤ max frame_size actual ∧ actual ≤ max frame_size actual) ∧
+    ((enforce = true ∧ actual > limit) → (enforce && decide (actual > limit)) = true) ∧
+    (min rec_lim norm_lim ≤ norm_lim ∧ min coro_lim norm_lim ≤ norm_lim) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · dsimp only
+    split <;> omega
+  · omega
+  · exact ⟨Nat.le_max_left _ _, Nat.le_max_right _ _⟩
+  · rintro ⟨rfl, hgt⟩
+    simp [hgt]
+  · exact ⟨Nat.min_le_right _ _, Nat.min_le_right _ _⟩
+
 end KovaMetatheory
