@@ -1,0 +1,997 @@
+// winarm64_realign_and_cabi_pack_test.taut — FTDD Verification & Regression Suite
+// Covers Boundary ④ #3:
+//   1. WinARM64 (`aarch64-windows`) dynamic stack realignment (`align > 16`: 32, 64, 256, 4096),
+//      SEH `.pdata`/`.xdata` (`set_fp`/`add_fp`/`save_fplr_x`/`save_fplr`, expanded `Flag=0`),
+//      >=4KB guard-page probe, ABI slot-alignment contract, and fail-closed post-emit verifier.
+//   2. Sub-64-bit C-ABI struct packing, nested structs, SRET passing, multi-register overflow
+//      (SysV AMD64, AAPCS64 macOS/Linux/WinARM64, RV64 LP64D), RV64 `flw`/`fsw`/`fmv.w.x`,
+//      indirect `call_indirect.cabi` `byval(24)` lowering, `abi.classify_func_abi` & C99 headers,
+//      and live Apple Silicon `MAP_JIT` execution.
+//   3. Gate P2 `extract_stack_summary` / WCSU interaction with WinARM64 realignment padding,
+//      SRET frames, and fail-closed `IndirectCallUnbounded` on synthetic `call_indirect.sret`/`.cabi`.
+
+import ir
+import abi
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.emit.a64
+import backend.pipeline
+import backend.obj
+import backend.verify as bverify
+
+pure fn b43_u16_le(b Bytes, off Int) Int {
+    (b[off].as(Int)) | ((b[off + 1].as(Int)) << 8)
+}
+
+pure fn b43_u32_le(b Bytes, off Int) Int {
+    let b0 = b[off].as(Int)
+    let b1 = (b[off + 1].as(Int)) << 8
+    let b2 = (b[off + 2].as(Int)) << 16
+    let b3 = (b[off + 3].as(Int)) << 24
+    b0 | b1 | b2 | b3
+}
+
+pure fn b43_code_has_u32(b Bytes, want UInt32) Bool {
+    var i = 0
+    while i + 4 <= b.len() {
+        if b.read_u32_le(i) == want {
+            return true
+        }
+        i += 4
+    }
+    false
+}
+
+pure fn b43_find_coff_sec(cf Bytes, want_name Text) (Bool, Int, Int) {
+    let nsecs = b43_u16_le(cf, 2)
+    let wb = want_name.to_bytes()
+    var i = 0
+    while i < nsecs {
+        let s = 20 + i * 40
+        var matched = wb.len() <= 8
+        var j = 0
+        while matched && j < wb.len() {
+            if cf[s + j] != wb[j] { matched = false }
+            j += 1
+        }
+        if matched && (wb.len() == 8 || cf[s + wb.len()] == 0u8) {
+            let sz = b43_u32_le(cf, s + 16)
+            let raw_off = b43_u32_le(cf, s + 20)
+            return (true, raw_off, sz)
+        }
+        i += 1
+    }
+    (false, 0, 0)
+}
+
+pure fn b43_parse_ok(src Text) ir.KirModule {
+    match ir.KirModule.parse(src) {
+        Ok(m) => {
+            match m.verify() {
+                Ok(_) => m
+                Err(ve) => { panic(f"b43 KIR verify error in @{ve.fn_name}: {ve.message}") }
+            }
+        }
+        Err(e) => { panic(f"b43 KIR parse error: {e}") }
+    }
+}
+
+// =============================================================================
+// 1. WinARM64 (`aarch64-windows`) Dynamic Stack Realignment & SEH `.pdata`/`.xdata`
+// =============================================================================
+
+@test
+fn test_winarm64_overaligned_stack_realign_seh_and_abi_contract() {
+    // (a) Formal ABI contract runtime witness across entry SP parities mod 32/64/256/4096
+    let parities = [65536, 65552, 65568, 65584, 65600, 65792, 69616]
+    let aligns = [16, 32, 64, 256, 4096]
+    var pi = 0
+    while pi < len(parities) {
+        let sp_in = parities[pi]
+        var ai = 0
+        while ai < len(aligns) {
+            let al = aligns[ai]
+            let eff_win = a64.a64_effective_slot_addr_abi_contract(sp_in, true, al, 64, al * 2, al, al)
+            let eff_a64 = a64.a64_effective_slot_addr_abi_contract(sp_in, false, al, 64, al * 2, al, al)
+            assert (eff_win % al) == 0
+            assert (eff_a64 % al) == 0
+            ai += 1
+        }
+        pi += 1
+    }
+    assert a64.a64_realign_for_align(16, true) == 0
+    assert a64.a64_realign_for_align(32, true) == 32
+    assert a64.a64_realign_for_align(64, true) == 64
+    assert a64.a64_realign_for_align(256, true) == 256
+    assert a64.a64_realign_for_align(4096, true) == 4096
+    assert a64.win_a64_realign_max_dyn_drop(4096, 4096) == 8176
+
+    // (b) Real `aarch64-windows` PE-COFF `.obj` emission covering:
+    //     - align 32 (no callee saves -> `set_fp` + `save_fplr_x(1)`)
+    //     - align 64 (callee saves + 10 args with stack args `[x29, #16+off]` -> `add_fp` + CSR saves)
+    //     - align 256
+    //     - align 4096 (with >=4KB guard-page stack probe!)
+    let win_a64_src = """
+module "b43_winarm64_realign"
+extern fn @ext_touch_ptr(ptr<as0>, i64) -> (i64) cc(c)
+extern fn @ext_bump_f64(f64) -> (f64) cc(c)
+
+fn @winarm64_al32_nosaves(i64) -> (i64) cc(c) {
+entry(i64 %v):
+    %s32 = stack_slot.ptr<as0> 32, align 32
+    store %s32, %v, align 8
+    %p = bitcast.i64 %s32
+    %m = const.i64 31
+    %rem = and.i64 %p, %m
+    %lv = load.i64 %s32, align 8
+    %res = add.wrap.i64 %lv, %rem
+    ret %res
+}
+
+fn @winarm64_al64_csrs_stackargs(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f64, f64) -> (i64) cc(c) {
+entry(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %a7, i64 %a8, i64 %a9, f64 %f0, f64 %f1):
+    %s64 = stack_slot.ptr<as0> 64, align 64
+    %b0 = call.f64 @ext_bump_f64(%f0)
+    %b1 = call.f64 @ext_bump_f64(%f1)
+    %fs0 = fadd.f64 %b0, %b1
+    %fs1 = fadd.f64 %fs0, %f0
+    %fs2 = fadd.f64 %fs1, %f1
+    %fi = fptosi.i64 %fs2
+    %t0 = call.i64 @ext_touch_ptr(%s64, %a8)
+    %t1 = call.i64 @ext_touch_ptr(%s64, %a9)
+    %s0 = add.wrap.i64 %t0, %t1
+    %s1 = add.wrap.i64 %s0, %fi
+    %s2 = add.wrap.i64 %s1, %a0
+    ret %s2
+}
+
+fn @winarm64_al256(i64) -> (i64) cc(c) {
+entry(i64 %v):
+    %s256 = stack_slot.ptr<as0> 64, align 256
+    store %s256, %v, align 8
+    %p = bitcast.i64 %s256
+    %m = const.i64 255
+    %rem = and.i64 %p, %m
+    %lv = load.i64 %s256, align 8
+    %res = add.wrap.i64 %lv, %rem
+    ret %res
+}
+
+fn @winarm64_al4096_probe(i64) -> (i64) cc(c) {
+entry(i64 %v):
+    %s4k = stack_slot.ptr<as0> 64, align 4096
+    store %s4k, %v, align 8
+    %p = bitcast.i64 %s4k
+    %m = const.i64 4095
+    %rem = and.i64 %p, %m
+    %lv = load.i64 %s4k, align 8
+    %res = add.wrap.i64 %lv, %rem
+    ret %res
+}
+"""
+    let m_wa = b43_parse_ok(win_a64_src)
+    let tp_wa = match pipeline.build_named_target_pack("aarch64-windows") {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let (em_wa, _) = match pipeline.compile_module_for_target(m_wa, "aarch64-windows", true, false) {
+        Ok(v) => v
+        Err(e) => { panic(f"aarch64-windows realign compile failed: {e}") }
+    }
+    assert len(em_wa.fn_unwind) == 4
+    assert (em_wa.fn_unwind[0].stack_realign.as(Int)) == 32
+    assert (em_wa.fn_unwind[1].stack_realign.as(Int)) == 64
+    assert (em_wa.fn_unwind[2].stack_realign.as(Int)) == 256
+    assert (em_wa.fn_unwind[3].stack_realign.as(Int)) == 4096
+
+    // Check exact `and sp, x16/x17, #-realign` encodings in emitted machine code for 32, 64, 256, 4096!
+    let ra_vals = [32, 64, 256, 4096]
+    var ri = 0
+    while ri < len(ra_vals) {
+        let ra = ra_vals[ri]
+        let enc = target.a64_encode_logical_imm64(0 - ra)
+        assert enc >= 0
+        let nb = (enc >> 12) & 1
+        let ir_v = (enc >> 6) & 63
+        let is_v = enc & 63
+        let w16 = aarch64.enc_log_imm_x(nb, 31, 16, ir_v, is_v)
+        let w17 = aarch64.enc_log_imm_x(nb, 31, 17, ir_v, is_v)
+        assert b43_code_has_u32(em_wa.code, w16) || b43_code_has_u32(em_wa.code, w17)
+        ri += 1
+    }
+    // Check 4KB guard-page stack probe instructions emitted for align 4096
+    assert b43_code_has_u32(em_wa.code, aarch64.enc_sub_imm_lsl12_x(16, 16, 1))
+    assert b43_code_has_u32(em_wa.code, aarch64.enc_ldr_x(31, 16, 0))
+    assert b43_code_has_u32(em_wa.code, aarch64.enc_ldr_x(31, 31, 0))
+
+    // Emit PE-COFF `.obj` (plain & debug) and verify `.pdata` / `.xdata` structure!
+    let (coff_plain, _) = match pipeline.emit_object_for_pack(
+        em_wa, tp_wa, "win_a64_realign.kir", m_wa, false, false, false, "win_a64_realign.obj", ""
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(f"winarm64 plain coff emit failed: {e}") }
+    }
+    let (coff_dbg, _) = match pipeline.emit_object_for_pack(
+        em_wa, tp_wa, "win_a64_realign.kir", m_wa, true, false, false, "win_a64_realign_dbg.obj", ""
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(f"winarm64 debug coff emit failed: {e}") }
+    }
+    assert obj.verify_coff_debug_section_parity(coff_plain, coff_dbg).is_ok()
+    let coff_seh = match obj.write_coff_object_with_seh_checked(em_wa, obj.IMAGE_FILE_MACHINE_ARM64) {
+        Ok(v) => v
+        Err(e) => { panic(f"winarm64 seh coff emit failed: {e}") }
+    }
+
+    // Verify `.pdata` has 4 expanded entries (`Flag == 0`, NEVER packed `Flag == 1`!) in BOTH SEH & debug COFF!
+    let (pd_ok, pd_off, pd_sz) = b43_find_coff_sec(coff_seh, ".pdata")
+    assert pd_ok && pd_sz == 32
+    var fi = 0
+    while fi < 4 {
+        let w1 = b43_u32_le(coff_seh, pd_off + fi * 8 + 4)
+        assert (w1 & 3) == 0 // Flag == 0 -> expanded `.xdata` RVA
+        fi += 1
+    }
+
+    // Verify `.xdata` unwind codes:
+    //   fn 0 (no CSR saves): `[0xE1 (set_fp), 0x81 (save_fplr_x 1), 0xE4 (end)]` with epilog scope index 0!
+    //   fn 1 (with CSR saves): starts with `0xE2 (add_fp)` with epilog scope index 0!
+    let (xd_ok, xd_off, xd_sz) = b43_find_coff_sec(coff_seh, ".xdata")
+    assert xd_ok && xd_sz >= 24
+    let xd0_off = xd_off + b43_u32_le(coff_seh, pd_off + 4)
+    let hdr0 = b43_u32_le(coff_seh, xd0_off)
+    let ep_cnt0 = (hdr0 >> 22) & 31
+    assert ep_cnt0 >= 1
+    let scope0 = b43_u32_le(coff_seh, xd0_off + 4)
+    assert ((scope0 >> 22) & 1023) == 0 // epi_start_idx == 0!
+    let uc0_off = xd0_off + 4 + ep_cnt0 * 4
+    assert (coff_seh[uc0_off].as(Int)) == 0xe1
+    assert (coff_seh[uc0_off + 1].as(Int)) == 0x81
+    assert (coff_seh[uc0_off + 2].as(Int)) == 0xe4
+
+    let xd1_off = xd_off + b43_u32_le(coff_seh, pd_off + 12)
+    let hdr1 = b43_u32_le(coff_seh, xd1_off)
+    let ep_cnt1 = (hdr1 >> 22) & 31
+    assert ep_cnt1 >= 1
+    let scope1 = b43_u32_le(coff_seh, xd1_off + 4)
+    assert ((scope1 >> 22) & 1023) == 0 // epi_start_idx == 0!
+    let uc1_off = xd1_off + 4 + ep_cnt1 * 4
+    assert (coff_seh[uc1_off].as(Int)) == 0xe2 // `add_fp`!
+
+    let (pd_dbg_ok, _, pd_dbg_sz) = b43_find_coff_sec(coff_dbg, ".pdata")
+    assert pd_dbg_ok && pd_dbg_sz == 32
+
+    // (c) Fail-closed Negative Control on `verify_win_arm64_realign_emitted`:
+    //     A WinARM64 function with `max_slot_align = 32` omitting `and sp, x16, #-32` MUST fail!
+    var bad_code = Bytes.new(24)
+    bad_code.push_u32_le(aarch64.enc_stp_pre_x(29, 30, 31, -2).as(Int))
+    bad_code.push_u32_le(aarch64.enc_add_imm_x(29, 31, 0).as(Int))
+    bad_code.push_u32_le(aarch64.enc_sub_imm_x(31, 31, 64).as(Int))
+    bad_code.push_u32_le(aarch64.enc_add_imm_x(31, 29, 0).as(Int))
+    bad_code.push_u32_le(aarch64.enc_ldp_post_x(29, 30, 31, 2).as(Int))
+    bad_code.push_u32_le(aarch64.enc_ret().as(Int))
+    var bad_f = mir.MirFunc.new("missing_winarm64_realign", ir.CC_C, 0, 0)
+    bad_f.max_slot_align = 32
+    bad_f.local_stack_bytes = 32
+    bad_f.frame_size = 64
+    assert a64.verify_win_arm64_realign_emitted(bad_code, 0, bad_code.len(), 12, [12i32], bad_f).is_err()
+}
+
+// =============================================================================
+// 2. Sub-64-Bit C-ABI Packing, Nested Structs, SRET & Multi-Target Verification
+// =============================================================================
+
+pure fn b43_sub64_cabi_kir() Text {
+    "module \"b43_sub64_cabi\"\n"
+        ++ "cabi_struct @M1 = { i8, i16, i32, i64 }\n"
+        ++ "cabi_struct @M2 = { i32, i8, i16 }\n"
+        ++ "cabi_struct @B8 = { i8, i8, i8, i8, i8, i8, i8, i8 }\n"
+        ++ "cabi_struct @S6 = { i16, i16, i16 }\n"
+        ++ "cabi_struct @F64F32 = { f64, f32 }\n"
+        ++ "cabi_struct @I32F32 = { i32, f32 }\n"
+        ++ "cabi_struct @I8F64 = { i8, f64 }\n"
+        ++ "cabi_struct @Inner = { i8, i16 }\n"
+        ++ "cabi_struct @NestedSmall = { @Inner, i32 }\n"
+        ++ "cabi_struct @NestedSret = { @M1, i64, i64 }\n"
+        ++ "\n"
+        ++ "fn @fn_m1(cabi_ret(@M1) ptr<as0>, cabi(@M1) ptr<as0>) -> () cc(c) {\n"
+        ++ "  bb0(ptr<as0> %out, ptr<as0> %in):\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %c4 = const.i64 4\n"
+        ++ "    %c8 = const.i64 8\n"
+        ++ "    %a = load.i8 %in, align 1\n"
+        ++ "    %p1 = ptr_add.ptr<as0> %in, %c2\n"
+        ++ "    %b = load.i16 %p1, align 2\n"
+        ++ "    %p2 = ptr_add.ptr<as0> %in, %c4\n"
+        ++ "    %c = load.i32 %p2, align 4\n"
+        ++ "    %p3 = ptr_add.ptr<as0> %in, %c8\n"
+        ++ "    %d = load.i64 %p3, align 8\n"
+        ++ "    %k1 = const.i8 1\n"
+        ++ "    %k2 = const.i16 2\n"
+        ++ "    %k3 = const.i32 3\n"
+        ++ "    %k4 = const.i64 4\n"
+        ++ "    %ra = add.wrap.i8 %a, %k1\n"
+        ++ "    %rb = add.wrap.i16 %b, %k2\n"
+        ++ "    %rc = add.wrap.i32 %c, %k3\n"
+        ++ "    %rd = add.wrap.i64 %d, %k4\n"
+        ++ "    store %out, %ra, align 1\n"
+        ++ "    %o1 = ptr_add.ptr<as0> %out, %c2\n"
+        ++ "    store %o1, %rb, align 2\n"
+        ++ "    %o2 = ptr_add.ptr<as0> %out, %c4\n"
+        ++ "    store %o2, %rc, align 4\n"
+        ++ "    %o3 = ptr_add.ptr<as0> %out, %c8\n"
+        ++ "    store %o3, %rd, align 8\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @fn_m2(cabi_ret(@M2) ptr<as0>, cabi(@M2) ptr<as0>) -> () cc(c) {\n"
+        ++ "  bb0(ptr<as0> %out, ptr<as0> %in):\n"
+        ++ "    %c4 = const.i64 4\n"
+        ++ "    %c6 = const.i64 6\n"
+        ++ "    %a = load.i32 %in, align 4\n"
+        ++ "    %p1 = ptr_add.ptr<as0> %in, %c4\n"
+        ++ "    %b = load.i8 %p1, align 1\n"
+        ++ "    %p2 = ptr_add.ptr<as0> %in, %c6\n"
+        ++ "    %c = load.i16 %p2, align 2\n"
+        ++ "    %k1 = const.i32 10\n"
+        ++ "    %k2 = const.i8 5\n"
+        ++ "    %k3 = const.i16 7\n"
+        ++ "    %ra = add.wrap.i32 %a, %k1\n"
+        ++ "    %rb = add.wrap.i8 %b, %k2\n"
+        ++ "    %rc = add.wrap.i16 %c, %k3\n"
+        ++ "    store %out, %ra, align 4\n"
+        ++ "    %o1 = ptr_add.ptr<as0> %out, %c4\n"
+        ++ "    store %o1, %rb, align 1\n"
+        ++ "    %o2 = ptr_add.ptr<as0> %out, %c6\n"
+        ++ "    store %o2, %rc, align 2\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @fn_b8(cabi_ret(@B8) ptr<as0>, cabi(@B8) ptr<as0>) -> () cc(c) {\n"
+        ++ "  bb0(ptr<as0> %out, ptr<as0> %in):\n"
+        ++ "    %v = load.i64 %in, align 1\n"
+        ++ "    store %out, %v, align 1\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @fn_s6(cabi_ret(@S6) ptr<as0>, cabi(@S6) ptr<as0>) -> () cc(c) {\n"
+        ++ "  bb0(ptr<as0> %out, ptr<as0> %in):\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %c4 = const.i64 4\n"
+        ++ "    %a = load.i16 %in, align 2\n"
+        ++ "    %p1 = ptr_add.ptr<as0> %in, %c2\n"
+        ++ "    %b = load.i16 %p1, align 2\n"
+        ++ "    %p2 = ptr_add.ptr<as0> %in, %c4\n"
+        ++ "    %c = load.i16 %p2, align 2\n"
+        ++ "    %k1 = const.i16 1\n"
+        ++ "    %ra = add.wrap.i16 %a, %k1\n"
+        ++ "    %rb = add.wrap.i16 %b, %k1\n"
+        ++ "    %rc = add.wrap.i16 %c, %k1\n"
+        ++ "    store %out, %ra, align 2\n"
+        ++ "    %o1 = ptr_add.ptr<as0> %out, %c2\n"
+        ++ "    store %o1, %rb, align 2\n"
+        ++ "    %o2 = ptr_add.ptr<as0> %out, %c4\n"
+        ++ "    store %o2, %rc, align 2\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @fn_f64f32(cabi_ret(@F64F32) ptr<as0>, cabi(@F64F32) ptr<as0>) -> () cc(c) {\n"
+        ++ "  bb0(ptr<as0> %out, ptr<as0> %in):\n"
+        ++ "    %c8 = const.i64 8\n"
+        ++ "    %a = load.f64 %in, align 8\n"
+        ++ "    %p1 = ptr_add.ptr<as0> %in, %c8\n"
+        ++ "    %b = load.f32 %p1, align 4\n"
+        ++ "    %kd = const.f64 0x3ff0000000000000\n"
+        ++ "    %kf = const.f32 0x40000000\n"
+        ++ "    %ra = fadd.f64 %a, %kd\n"
+        ++ "    %rb = fadd.f32 %b, %kf\n"
+        ++ "    store %out, %ra, align 8\n"
+        ++ "    %o1 = ptr_add.ptr<as0> %out, %c8\n"
+        ++ "    store %o1, %rb, align 4\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @fn_i32f32(cabi_ret(@I32F32) ptr<as0>, cabi(@I32F32) ptr<as0>) -> () cc(c) {\n"
+        ++ "  bb0(ptr<as0> %out, ptr<as0> %in):\n"
+        ++ "    %c4 = const.i64 4\n"
+        ++ "    %a = load.i32 %in, align 4\n"
+        ++ "    %p1 = ptr_add.ptr<as0> %in, %c4\n"
+        ++ "    %b = load.f32 %p1, align 4\n"
+        ++ "    %ki = const.i32 3\n"
+        ++ "    %kf = const.f32 0x3f800000\n"
+        ++ "    %ra = add.wrap.i32 %a, %ki\n"
+        ++ "    %rb = fadd.f32 %b, %kf\n"
+        ++ "    store %out, %ra, align 4\n"
+        ++ "    %o1 = ptr_add.ptr<as0> %out, %c4\n"
+        ++ "    store %o1, %rb, align 4\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @fn_i8f64(cabi_ret(@I8F64) ptr<as0>, cabi(@I8F64) ptr<as0>) -> () cc(c) {\n"
+        ++ "  bb0(ptr<as0> %out, ptr<as0> %in):\n"
+        ++ "    %c8 = const.i64 8\n"
+        ++ "    %a = load.i8 %in, align 1\n"
+        ++ "    %p1 = ptr_add.ptr<as0> %in, %c8\n"
+        ++ "    %b = load.f64 %p1, align 8\n"
+        ++ "    %ki = const.i8 2\n"
+        ++ "    %kd = const.f64 0x4000000000000000\n"
+        ++ "    %ra = add.wrap.i8 %a, %ki\n"
+        ++ "    %rb = fadd.f64 %b, %kd\n"
+        ++ "    store %out, %ra, align 1\n"
+        ++ "    %o1 = ptr_add.ptr<as0> %out, %c8\n"
+        ++ "    store %o1, %rb, align 8\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @fn_nested_sret(cabi_ret(@NestedSret) ptr<as0>, cabi(@NestedSret) ptr<as0>) -> () cc(c) {\n"
+        ++ "  bb0(ptr<as0> %out, ptr<as0> %in):\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %c4 = const.i64 4\n"
+        ++ "    %c8 = const.i64 8\n"
+        ++ "    %c16 = const.i64 16\n"
+        ++ "    %c24 = const.i64 24\n"
+        ++ "    %a = load.i8 %in, align 1\n"
+        ++ "    %p1 = ptr_add.ptr<as0> %in, %c2\n"
+        ++ "    %b = load.i16 %p1, align 2\n"
+        ++ "    %p2 = ptr_add.ptr<as0> %in, %c4\n"
+        ++ "    %c = load.i32 %p2, align 4\n"
+        ++ "    %p3 = ptr_add.ptr<as0> %in, %c8\n"
+        ++ "    %d = load.i64 %p3, align 8\n"
+        ++ "    %p4 = ptr_add.ptr<as0> %in, %c16\n"
+        ++ "    %e = load.i64 %p4, align 8\n"
+        ++ "    %p5 = ptr_add.ptr<as0> %in, %c24\n"
+        ++ "    %f = load.i64 %p5, align 8\n"
+        ++ "    %k1 = const.i8 1\n"
+        ++ "    %k2 = const.i16 2\n"
+        ++ "    %k3 = const.i32 3\n"
+        ++ "    %k4 = const.i64 10\n"
+        ++ "    %ra = add.wrap.i8 %a, %k1\n"
+        ++ "    %rb = add.wrap.i16 %b, %k2\n"
+        ++ "    %rc = add.wrap.i32 %c, %k3\n"
+        ++ "    %rd = add.wrap.i64 %d, %k4\n"
+        ++ "    %re = add.wrap.i64 %e, %k4\n"
+        ++ "    %rf = add.wrap.i64 %f, %k4\n"
+        ++ "    store %out, %ra, align 1\n"
+        ++ "    %o1 = ptr_add.ptr<as0> %out, %c2\n"
+        ++ "    store %o1, %rb, align 2\n"
+        ++ "    %o2 = ptr_add.ptr<as0> %out, %c4\n"
+        ++ "    store %o2, %rc, align 4\n"
+        ++ "    %o3 = ptr_add.ptr<as0> %out, %c8\n"
+        ++ "    store %o3, %rd, align 8\n"
+        ++ "    %o4 = ptr_add.ptr<as0> %out, %c16\n"
+        ++ "    store %o4, %re, align 8\n"
+        ++ "    %o5 = ptr_add.ptr<as0> %out, %c24\n"
+        ++ "    store %o5, %rf, align 8\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @driver() -> (i64) cc(c) {\n"
+        ++ "  bb0():\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %c4 = const.i64 4\n"
+        ++ "    %c6 = const.i64 6\n"
+        ++ "    %c8 = const.i64 8\n"
+        ++ "    %c16 = const.i64 16\n"
+        ++ "    %c24 = const.i64 24\n"
+    // M1: (10+1) + (20+2) + (30+3) + (40+4) = 110
+        ++ "    %m1_in = stack_slot.ptr<as0> 16, align 8\n"
+        ++ "    %m1_out = stack_slot.ptr<as0> 16, align 8\n"
+        ++ "    %m1a = const.i8 10\n"
+        ++ "    %m1b = const.i16 20\n"
+        ++ "    %m1c = const.i32 30\n"
+        ++ "    %m1d = const.i64 40\n"
+        ++ "    store %m1_in, %m1a, align 1\n"
+        ++ "    %m1i1 = ptr_add.ptr<as0> %m1_in, %c2\n"
+        ++ "    store %m1i1, %m1b, align 2\n"
+        ++ "    %m1i2 = ptr_add.ptr<as0> %m1_in, %c4\n"
+        ++ "    store %m1i2, %m1c, align 4\n"
+        ++ "    %m1i3 = ptr_add.ptr<as0> %m1_in, %c8\n"
+        ++ "    store %m1i3, %m1d, align 8\n"
+        ++ "    call.void @fn_m1(%m1_out, %m1_in)\n"
+        ++ "    %r1a = load.i8 %m1_out, align 1\n"
+        ++ "    %m1o1 = ptr_add.ptr<as0> %m1_out, %c2\n"
+        ++ "    %r1b = load.i16 %m1o1, align 2\n"
+        ++ "    %m1o2 = ptr_add.ptr<as0> %m1_out, %c4\n"
+        ++ "    %r1c = load.i32 %m1o2, align 4\n"
+        ++ "    %m1o3 = ptr_add.ptr<as0> %m1_out, %c8\n"
+        ++ "    %r1d = load.i64 %m1o3, align 8\n"
+        ++ "    %z1a = zext.i64 %r1a\n"
+        ++ "    %z1b = zext.i64 %r1b\n"
+        ++ "    %z1c = zext.i64 %r1c\n"
+        ++ "    %t1a = add.wrap.i64 %z1a, %z1b\n"
+        ++ "    %t1b = add.wrap.i64 %t1a, %z1c\n"
+        ++ "    %s_m1 = add.wrap.i64 %t1b, %r1d\n"
+    // M2: (100+10) + (5+5) + (13+7) = 140
+        ++ "    %m2_in = stack_slot.ptr<as0> 8, align 4\n"
+        ++ "    %m2_out = stack_slot.ptr<as0> 8, align 4\n"
+        ++ "    %m2a = const.i32 100\n"
+        ++ "    %m2b = const.i8 5\n"
+        ++ "    %m2c = const.i16 13\n"
+        ++ "    store %m2_in, %m2a, align 4\n"
+        ++ "    %m2i1 = ptr_add.ptr<as0> %m2_in, %c4\n"
+        ++ "    store %m2i1, %m2b, align 1\n"
+        ++ "    %m2i2 = ptr_add.ptr<as0> %m2_in, %c6\n"
+        ++ "    store %m2i2, %m2c, align 2\n"
+        ++ "    call.void @fn_m2(%m2_out, %m2_in)\n"
+        ++ "    %r2a = load.i32 %m2_out, align 4\n"
+        ++ "    %m2o1 = ptr_add.ptr<as0> %m2_out, %c4\n"
+        ++ "    %r2b = load.i8 %m2o1, align 1\n"
+        ++ "    %m2o2 = ptr_add.ptr<as0> %m2_out, %c6\n"
+        ++ "    %r2c = load.i16 %m2o2, align 2\n"
+        ++ "    %z2a = zext.i64 %r2a\n"
+        ++ "    %z2b = zext.i64 %r2b\n"
+        ++ "    %z2c = zext.i64 %r2c\n"
+        ++ "    %t2a = add.wrap.i64 %z2a, %z2b\n"
+        ++ "    %s_m2 = add.wrap.i64 %t2a, %z2c\n"
+    // S6: (10+1) + (20+1) + (30+1) = 63
+        ++ "    %s6_in = stack_slot.ptr<as0> 6, align 2\n"
+        ++ "    %s6_out = stack_slot.ptr<as0> 6, align 2\n"
+        ++ "    %s6a = const.i16 10\n"
+        ++ "    %s6b = const.i16 20\n"
+        ++ "    %s6c = const.i16 30\n"
+        ++ "    store %s6_in, %s6a, align 2\n"
+        ++ "    %s6i1 = ptr_add.ptr<as0> %s6_in, %c2\n"
+        ++ "    store %s6i1, %s6b, align 2\n"
+        ++ "    %s6i2 = ptr_add.ptr<as0> %s6_in, %c4\n"
+        ++ "    store %s6i2, %s6c, align 2\n"
+        ++ "    call.void @fn_s6(%s6_out, %s6_in)\n"
+        ++ "    %r6a = load.i16 %s6_out, align 2\n"
+        ++ "    %s6o1 = ptr_add.ptr<as0> %s6_out, %c2\n"
+        ++ "    %r6b = load.i16 %s6o1, align 2\n"
+        ++ "    %s6o2 = ptr_add.ptr<as0> %s6_out, %c4\n"
+        ++ "    %r6c = load.i16 %s6o2, align 2\n"
+        ++ "    %z6a = zext.i64 %r6a\n"
+        ++ "    %z6b = zext.i64 %r6b\n"
+        ++ "    %z6c = zext.i64 %r6c\n"
+        ++ "    %t6a = add.wrap.i64 %z6a, %z6b\n"
+        ++ "    %s_s6 = add.wrap.i64 %t6a, %z6c\n"
+    // NestedSret (32B): (1+1)+(2+2)+(3+3)+(4+10)+(5+10)+(6+10) = 57
+        ++ "    %ns_in = stack_slot.ptr<as0> 32, align 8\n"
+        ++ "    %ns_out = stack_slot.ptr<as0> 32, align 8\n"
+        ++ "    %nsa = const.i8 1\n"
+        ++ "    %nsb = const.i16 2\n"
+        ++ "    %nsc = const.i32 3\n"
+        ++ "    %nsd = const.i64 4\n"
+        ++ "    %nse = const.i64 5\n"
+        ++ "    %nsf = const.i64 6\n"
+        ++ "    store %ns_in, %nsa, align 1\n"
+        ++ "    %nsi1 = ptr_add.ptr<as0> %ns_in, %c2\n"
+        ++ "    store %nsi1, %nsb, align 2\n"
+        ++ "    %nsi2 = ptr_add.ptr<as0> %ns_in, %c4\n"
+        ++ "    store %nsi2, %nsc, align 4\n"
+        ++ "    %nsi3 = ptr_add.ptr<as0> %ns_in, %c8\n"
+        ++ "    store %nsi3, %nsd, align 8\n"
+        ++ "    %nsi4 = ptr_add.ptr<as0> %ns_in, %c16\n"
+        ++ "    store %nsi4, %nse, align 8\n"
+        ++ "    %nsi5 = ptr_add.ptr<as0> %ns_in, %c24\n"
+        ++ "    store %nsi5, %nsf, align 8\n"
+        ++ "    call.void @fn_nested_sret(%ns_out, %ns_in)\n"
+        ++ "    %rna = load.i8 %ns_out, align 1\n"
+        ++ "    %nso1 = ptr_add.ptr<as0> %ns_out, %c2\n"
+        ++ "    %rnb = load.i16 %nso1, align 2\n"
+        ++ "    %nso2 = ptr_add.ptr<as0> %ns_out, %c4\n"
+        ++ "    %rnc = load.i32 %nso2, align 4\n"
+        ++ "    %nso3 = ptr_add.ptr<as0> %ns_out, %c8\n"
+        ++ "    %rnd = load.i64 %nso3, align 8\n"
+        ++ "    %nso4 = ptr_add.ptr<as0> %ns_out, %c16\n"
+        ++ "    %rne = load.i64 %nso4, align 8\n"
+        ++ "    %nso5 = ptr_add.ptr<as0> %ns_out, %c24\n"
+        ++ "    %rnf = load.i64 %nso5, align 8\n"
+        ++ "    %zna = zext.i64 %rna\n"
+        ++ "    %znb = zext.i64 %rnb\n"
+        ++ "    %znc = zext.i64 %rnc\n"
+        ++ "    %tn1 = add.wrap.i64 %zna, %znb\n"
+        ++ "    %tn2 = add.wrap.i64 %tn1, %znc\n"
+        ++ "    %tn3 = add.wrap.i64 %tn2, %rnd\n"
+        ++ "    %tn4 = add.wrap.i64 %tn3, %rne\n"
+        ++ "    %s_ns = add.wrap.i64 %tn4, %rnf\n"
+    // Total = 110 + 140 + 63 + 57 = 370
+        ++ "    %u0 = add.wrap.i64 %s_m1, %s_m2\n"
+        ++ "    %u1 = add.wrap.i64 %u0, %s_s6\n"
+        ++ "    %tot = add.wrap.i64 %u1, %s_ns\n"
+        ++ "    ret %tot\n"
+        ++ "}\n"
+}
+
+@test
+fn test_cabi_sub64_packing_nested_sret_and_multi_target_audit() {
+    let m = b43_parse_ok(b43_sub64_cabi_kir())
+
+    // 1. Exact C struct layout audit (`offsetof` / `sizeof` / `_Alignof`)
+    let lay_m1 = match ir.compute_cabi_layout(m.cabi_structs, m.find_cabi_struct("M1"), 8) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert lay_m1.total_size == 16 && lay_m1.total_align == 8
+    assert lay_m1.fields[0].offset == 0 && lay_m1.fields[1].offset == 2
+    assert lay_m1.fields[2].offset == 4 && lay_m1.fields[3].offset == 8
+
+    let lay_m2 = match ir.compute_cabi_layout(m.cabi_structs, m.find_cabi_struct("M2"), 8) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert lay_m2.total_size == 8 && lay_m2.total_align == 4
+    assert lay_m2.fields[0].offset == 0 && lay_m2.fields[1].offset == 4 && lay_m2.fields[2].offset == 6
+
+    let lay_ns = match ir.compute_cabi_layout(m.cabi_structs, m.find_cabi_struct("NestedSret"), 8) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert lay_ns.total_size == 32 && lay_ns.total_align == 8
+    assert lay_ns.fields[4].offset == 16 && lay_ns.fields[5].offset == 24
+
+    // 2. SysV AMD64: `{f64, f32}` eightbyte 1 MUST be 4-byte `f32` (zero OOB padding load!),
+    //    AND `B8` (`align 1`) / `M2` (`align 4`) chunk loads/stores MUST respect struct alignment!
+    let p_sysv = x86_64.build_x86_64_sysv_pack()
+    let m_sysv = match pipeline.lower_cabi_module(m, p_sysv) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let sf_f64f32 = m_sysv.funcs[m_sysv.find_func("fn_f64f32")]
+    assert len(sf_f64f32.param_tys) == 2
+    assert (sf_f64f32.param_tys[0].as(Int)) == ir.TY_F64
+    assert (sf_f64f32.param_tys[1].as(Int)) == ir.TY_F32
+    assert len(sf_f64f32.ret_tys) == 2
+    assert (sf_f64f32.ret_tys[1].as(Int)) == ir.TY_F32
+
+    let sf_b8 = m_sysv.funcs[m_sysv.find_func("fn_b8")]
+    var bi = 0
+    while bi < len(sf_b8.insts) {
+        let ins = sf_b8.insts[bi]
+        if ins.op() == ir.OP_LOAD || ins.op() == ir.OP_STORE {
+            assert ins.extra() == 1 // NEVER over-claimed `align 8` on 1-byte-aligned `{i8 x 8}`!
+        }
+        bi += 1
+    }
+    let sf_m2 = m_sysv.funcs[m_sysv.find_func("fn_m2")]
+    var mi = 0
+    while mi < len(sf_m2.insts) {
+        let ins = sf_m2.insts[mi]
+        if (ins.op() == ir.OP_LOAD || ins.op() == ir.OP_STORE) && ins.ty() == ir.TY_I64 {
+            assert ins.extra() <= 4 // NEVER over-claimed `align 8` on 4-byte-aligned `{i32,i8,i16}`!
+        }
+        mi += 1
+    }
+
+    // 3. RV64 LP64D: hardware FP aggregate classification for `{f64,f32}`, `{i32,f32}`, `{i8,f64}`!
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+    let m_rv64 = match pipeline.lower_cabi_module(m, p_rv64) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let rf_f64f32 = m_rv64.funcs[m_rv64.find_func("fn_f64f32")]
+    assert len(rf_f64f32.param_tys) == 2
+    assert (rf_f64f32.param_tys[0].as(Int)) == ir.TY_F64 && (rf_f64f32.param_tys[1].as(Int)) == ir.TY_F32
+    assert len(rf_f64f32.ret_tys) == 2 && (rf_f64f32.ret_tys[1].as(Int)) == ir.TY_F32
+    let rf_i32f32 = m_rv64.funcs[m_rv64.find_func("fn_i32f32")]
+    assert len(rf_i32f32.param_tys) == 2
+    assert (rf_i32f32.param_tys[0].as(Int)) == ir.TY_I32 && (rf_i32f32.param_tys[1].as(Int)) == ir.TY_F32
+    let rf_i8f64 = m_rv64.funcs[m_rv64.find_func("fn_i8f64")]
+    assert len(rf_i8f64.param_tys) == 2
+    assert (rf_i8f64.param_tys[0].as(Int)) == ir.TY_I8 && (rf_i8f64.param_tys[1].as(Int)) == ir.TY_F64
+    let rf_ns = m_rv64.funcs[m_rv64.find_func("fn_nested_sret")]
+    assert len(rf_ns.param_tys) == 2 && ir.attr_is_sret(rf_ns.param_attr(0)) && len(rf_ns.ret_tys) == 0
+
+    // 4. Full -O2 codegen across ALL 6 native targets!
+    let tgts = [
+        "x86_64-linux", "x86_64-windows", "aarch64-macos", "aarch64-linux", "aarch64-windows", "riscv64-linux",
+    ]
+    var ti = 0
+    while ti < len(tgts) {
+        let tname = tgts[ti]
+        let (em, _) = match pipeline.compile_module_for_target(m, tname, true, false) {
+            Ok(v) => v
+            Err(e) => { panic(f"sub64 cabi codegen failed on {tname}: {e}") }
+        }
+        assert em.code.len() > 0
+        ti += 1
+    }
+
+    // 4b. Dedicated RV64 `f32` memory + NaN-boxing audit: MUST emit 4B `flw`/`fsw` + `fmv.w.x` (ZERO `fld`/`fsd`!)
+    let rv_f32_src = """
+module "b43_rv64_f32_mem"
+fn @rv64_f32_bump(ptr<as0>, ptr<as0>) -> () cc(c) {
+entry(ptr<as0> %in, ptr<as0> %out):
+    %a = load.f32 %in, align 4
+    %k = const.f32 0x3f800000
+    %r = fadd.f32 %a, %k
+    store %out, %r, align 4
+    ret
+}
+"""
+    let m_rvf = b43_parse_ok(rv_f32_src)
+    let (em_rvf, _) = match pipeline.compile_module_for_target(m_rvf, "riscv64-linux", true, false) {
+        Ok(v) => v
+        Err(e) => { panic(f"rv64 f32 mem compile failed: {e}") }
+    }
+    var saw_flw = false
+    var saw_fsw = false
+    var saw_fmv_w_x = false
+    var saw_fld_or_fsd = false
+    var rci = 0
+    while rci + 2 <= em_rvf.code.len() {
+        let lo16 = b43_u16_le(em_rvf.code, rci)
+        if (lo16 & 3) != 3 {
+            rci += 2 // 16-bit RVC compressed instruction
+            continue
+        }
+        if rci + 4 > em_rvf.code.len() {
+            break
+        }
+        let w = em_rvf.code.read_u32_le(rci).as(Int)
+        let opc = w & 127
+        let f3 = (w >> 12) & 7
+        let f7 = (w >> 25) & 127
+        if opc == 0x07 && f3 == 2 { saw_flw = true }
+        if opc == 0x27 && f3 == 2 { saw_fsw = true }
+        if (opc == 0x07 || opc == 0x27) && f3 == 3 { saw_fld_or_fsd = true }
+        if opc == 0x53 && f7 == 0x78 { saw_fmv_w_x = true }
+        rci += 4
+    }
+    assert saw_flw && saw_fsw && saw_fmv_w_x && !saw_fld_or_fsd
+
+    // 5. Live Apple Silicon `MAP_JIT` execution verifying exact sub-64-bit & nested SRET arithmetic!
+    if pipeline.host_is_aarch64() {
+        match pipeline.jit_exec_aarch64(m, "driver", []) {
+            Ok(rets) => {
+                assert len(rets) == 1
+                assert rets[0] == 370
+            }
+            Err(e) => { panic(f"aarch64 MAP_JIT sub64 driver failed: {e}") }
+        }
+    }
+
+    // 6. `abi.classify_func_abi` sub-64-bit `sret_struct_bytes` alignment & `kir_ty_to_c99` float checks!
+    let p_a64 = aarch64.build_aarch64_pack()
+    let f_3i8 = ir.KirFunc.new_extern(
+        "ret_3i8", ir.CC_C, [], [ir.TY_I8.as(Int32), ir.TY_I8.as(Int32), ir.TY_I8.as(Int32)]
+    )
+    let pl_3i8 = abi.classify_func_abi(f_3i8, p_a64)
+    assert pl_3i8.needs_sret && pl_3i8.sret_struct_bytes == 3
+    let f_3i32 = ir.KirFunc.new_extern(
+        "ret_3i32", ir.CC_C, [], [ir.TY_I32.as(Int32), ir.TY_I32.as(Int32), ir.TY_I32.as(Int32)]
+    )
+    let pl_3i32 = abi.classify_func_abi(f_3i32, p_a64)
+    assert pl_3i32.needs_sret && pl_3i32.sret_struct_bytes == 12
+    assert abi.kir_ty_to_c99(ir.TY_F32) == "float"
+    assert abi.kir_ty_to_c99(ir.TY_F64) == "double"
+}
+
+// =============================================================================
+// 3. Multi-Register Composite Overflow & Indirect `byval(24)` C-ABI Lowering
+// =============================================================================
+
+@test
+fn test_cabi_multi_reg_overflow_and_indirect_byval_sret() {
+    let ovf_src = """
+module "b43_cabi_overflow_and_ind"
+cabi_struct @M16 = { i64, i64 }
+cabi_struct @F2  = { f32, f32 }
+cabi_struct @IF8 = { i32, f32 }
+cabi_struct @L3  = { i64, i64, i64 }
+cabi_sig @SigL3 = (cabi_ret(@L3) ptr<as0>, cabi(@L3) ptr<as0>) -> () cc(c)
+
+fn @ovf_sysv(i64, i64, i64, i64, i64, cabi(@M16) ptr<as0>, i64) -> (i64) cc(c) {
+  bb0(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, ptr<as0> %s, i64 %tail):
+    %v0 = load.i64 %s, align 8
+    %c8 = const.i64 8
+    %p1 = ptr_add.ptr<as0> %s, %c8
+    %v1 = load.i64 %p1, align 8
+    %s0 = add.wrap.i64 %v0, %v1
+    %s1 = add.wrap.i64 %s0, %tail
+    %s2 = add.wrap.i64 %s1, %a0
+    ret %s2
+}
+
+fn @ovf_a64_gpr(i64, i64, i64, i64, i64, i64, i64, cabi(@M16) ptr<as0>, i64) -> (i64) cc(c) {
+  bb0(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, ptr<as0> %s, i64 %tail):
+    %v0 = load.i64 %s, align 8
+    %c8 = const.i64 8
+    %p1 = ptr_add.ptr<as0> %s, %c8
+    %v1 = load.i64 %p1, align 8
+    %s0 = add.wrap.i64 %v0, %v1
+    %s1 = add.wrap.i64 %s0, %tail
+    ret %s1
+}
+
+fn @ovf_a64_hfa(f64, f64, f64, f64, f64, f64, f64, cabi(@F2) ptr<as0>) -> (f32) cc(c) {
+  bb0(f64 %d0, f64 %d1, f64 %d2, f64 %d3, f64 %d4, f64 %d5, f64 %d6, ptr<as0> %s):
+    %a = load.f32 %s, align 4
+    %c4 = const.i64 4
+    %p1 = ptr_add.ptr<as0> %s, %c4
+    %b = load.f32 %p1, align 4
+    %r = fadd.f32 %a, %b
+    ret %r
+}
+
+fn @ovf_rv_fp(f64, f64, f64, f64, f64, f64, f64, f64, cabi(@IF8) ptr<as0>) -> (i32) cc(c) {
+  bb0(f64 %d0, f64 %d1, f64 %d2, f64 %d3, f64 %d4, f64 %d5, f64 %d6, f64 %d7, ptr<as0> %s):
+    %a = load.i32 %s, align 4
+    ret %a
+}
+
+fn @callee_l3(cabi_ret(@L3) ptr<as0>, cabi(@L3) ptr<as0>) -> () cc(c) {
+  bb0(ptr<as0> %out, ptr<as0> %in):
+    %a = load.i64 %in, align 8
+    store %out, %a, align 8
+    ret
+}
+
+fn @call_l3_ind() -> (i64) cc(c) {
+  bb0():
+    %in = stack_slot.ptr<as0> 24, align 8
+    %out = stack_slot.ptr<as0> 24, align 8
+    %k = const.i64 42
+    store %in, %k, align 8
+    %fp = sym_addr.ptr<as0> @callee_l3
+    call_indirect.cabi.void @SigL3 %fp(%out, %in)
+    %r = load.i64 %out, align 8
+    ret %r
+}
+"""
+    let m = b43_parse_ok(ovf_src)
+
+    // (a) SysV AMD64: `@ovf_sysv` downgrades `@M16` to `byval(16)` AND keeps trailing `i64` in `%r9`!
+    //     AND `@SigL3` is retained with `byval(24)` so `call_l3_ind` emits `M_BYVAL_COPY_OUT`!
+    let p_sysv = x86_64.build_x86_64_sysv_pack()
+    let m_sysv = match pipeline.lower_cabi_module(m, p_sysv) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert !pipeline.module_needs_cabi_lowering(m_sysv) // 100% idempotent!
+    let f_sysv = m_sysv.funcs[m_sysv.find_func("ovf_sysv")]
+    assert len(f_sysv.param_tys) == 7
+    assert ir.attr_is_byval(f_sysv.param_attr(5)) && ir.attr_byval_size(f_sysv.param_attr(5)) == 16
+    assert (f_sysv.param_tys[6].as(Int)) == ir.TY_I64
+    assert len(m_sysv.cabi_sigs) == 1
+    assert ir.attr_is_byval(m_sysv.cabi_sigs[0].param_attrs[1].as(Int))
+    assert ir.attr_byval_size(m_sysv.cabi_sigs[0].param_attrs[1].as(Int)) == 24
+
+    // Verify `x86_64-linux` codegen emits `M_BYVAL_COPY_OUT` for `call_l3_ind`!
+    let lir_sysv = match codegen.legalize_module(m_sysv, p_sysv) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let mir_sysv = match codegen.select_module(lir_sysv, p_sysv) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let alloc_sysv = match codegen.allocate_module_with_ind_sigs_cabi(mir_sysv, m_sysv.cabi_sigs, p_sysv) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let af_ind = alloc_sysv.funcs[m_sysv.find_func("call_l3_ind")]
+    var saw_byval_copy = false
+    var ii = 0
+    while ii < len(af_ind.insts) {
+        if (af_ind.insts[ii].op.as(Int)) == mir.M_BYVAL_COPY_OUT {
+            saw_byval_copy = true
+        }
+        ii += 1
+    }
+    assert saw_byval_copy
+
+    // (b) AAPCS64 Linux: `@ovf_a64_gpr` inserts 1 `i64` pad for `x7` (`len == 10`),
+    //     `@ovf_a64_hfa` inserts 1 `f64` pad for `d7` AND packs `{f32,f32}` into 8B `f64` chunk (`len == 9`)!
+    let p_a64l = match pipeline.build_named_target_pack("aarch64-linux") {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let m_a64l = match pipeline.lower_cabi_module(m, p_a64l) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert len(m_a64l.cabi_sigs) == 0 // non-variadic AAPCS64 SRET uses `FLAG_CALL_SRET`, zero retained sigs!
+    let f_a64g = m_a64l.funcs[m_a64l.find_func("ovf_a64_gpr")]
+    assert len(f_a64g.param_tys) == 11 // 7 i64 + 1 i64 pad (x7) + 2 M16 chunks + 1 tail i64
+    let f_a64h = m_a64l.funcs[m_a64l.find_func("ovf_a64_hfa")]
+    assert len(f_a64h.param_tys) == 9 // 7 f64 + 1 f64 pad + 1 packed 8B f64 chunk
+    assert (f_a64h.param_tys[8].as(Int)) == ir.TY_F64
+
+    // (c) RV64 LP64D: `@ovf_rv_fp` reverts `@IF8` to single `i64` in `a0` when all 8 FPRs are used!
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+    let m_rv64 = match pipeline.lower_cabi_module(m, p_rv64) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let f_rvfp = m_rv64.funcs[m_rv64.find_func("ovf_rv_fp")]
+    assert len(f_rvfp.param_tys) == 9
+    assert (f_rvfp.param_tys[8].as(Int)) == ir.TY_I64
+
+    // Full -O2 emission across x86_64-linux, aarch64-macos, aarch64-linux, aarch64-windows, riscv64-linux!
+    let tgts = ["x86_64-linux", "aarch64-macos", "aarch64-linux", "aarch64-windows", "riscv64-linux"]
+    var ti = 0
+    while ti < len(tgts) {
+        let tn = tgts[ti]
+        let (em, _) = match pipeline.compile_module_for_target(m, tn, true, false) {
+            Ok(v) => v
+            Err(e) => { panic(f"overflow/ind cabi compile failed on {tn}: {e}") }
+        }
+        assert em.code.len() > 0
+        ti += 1
+    }
+}
+
+// =============================================================================
+// 4. Gate P2 Stack Summary & WCSU Interaction with WinARM64 Realignment & SRET
+// =============================================================================
+
+@test
+fn test_gate_p2_winarm64_realign_and_sret_indirect_stack_summary() {
+    // (a) WinARM64 realigned frame stack summary MUST include exact `realign - 16` padding!
+    let wa_src = """
+module "b43_p2_winarm64"
+fn @wa_realign_256(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %s = stack_slot.ptr<as0> 64, align 256
+    store %s, %x, align 8
+    %v = load.i64 %s, align 8
+    ret %v
+}
+"""
+    let m_wa = b43_parse_ok(wa_src)
+    let tp_wa = match pipeline.build_named_target_pack("aarch64-windows") {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let (em_wa, _) = match pipeline.compile_module_for_target(m_wa, "aarch64-windows", false, false) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert len(em_wa.fn_stack) == 1
+    let sum0 = em_wa.fn_stack[0]
+    assert sum0.max_slot_align == 256
+    assert sum0.static_stack_bytes == sum0.frame_size + (256 - 16)
+    let pol_wa = bverify.StackBudgetPolicy.for_target(tp_wa)
+    assert bverify.verify_emitted_module_stack(em_wa, tp_wa, pol_wa).passed()
+
+    // Fail-closed when budget is 1 byte below `static_stack_bytes`!
+    var tight_opts = bverify.StackCliOpts.defaults()
+    tight_opts.max_frame_override = sum0.static_stack_bytes - 1
+    assert !bverify.verify_emitted_module_stack(em_wa, tp_wa, pol_wa.with_cli_opts(tight_opts)).passed()
+
+    // (b) Synthetic indirect SRET (`call_indirect.sret` on AAPCS64) & indirect C-ABI (`call_indirect.cabi`
+    //     `byval(24)` on SysV x64) MUST be detected as indirect calls and rejected under `--no-unbounded-recursion`!
+    let ind_sret_src = """
+module "b43_p2_ind_sret"
+cabi_struct @L3 = { i64, i64, i64 }
+cabi_sig @SigL3 = (cabi_ret(@L3) ptr<as0>, cabi(@L3) ptr<as0>) -> () cc(c)
+
+fn @target_l3(cabi_ret(@L3) ptr<as0>, cabi(@L3) ptr<as0>) -> () cc(c) {
+  bb0(ptr<as0> %out, ptr<as0> %in):
+    %v = load.i64 %in, align 8
+    store %out, %v, align 8
+    ret
+}
+
+fn @caller_ind_sret() -> (i64) cc(c) {
+  bb0():
+    %in = stack_slot.ptr<as0> 24, align 8
+    %out = stack_slot.ptr<as0> 24, align 8
+    %k = const.i64 99
+    store %in, %k, align 8
+    %fp = sym_addr.ptr<as0> @target_l3
+    call_indirect.cabi.void @SigL3 %fp(%out, %in)
+    %r = load.i64 %out, align 8
+    ret %r
+}
+"""
+    let m_ind = b43_parse_ok(ind_sret_src)
+    let ind_tgts = ["aarch64-macos", "aarch64-windows", "x86_64-linux"]
+    var ii = 0
+    while ii < len(ind_tgts) {
+        let tn = ind_tgts[ii]
+        let tp = match pipeline.build_named_target_pack(tn) {
+            Ok(v) => v
+            Err(e) => { panic(e) }
+        }
+        let (em, _) = match pipeline.compile_module_for_target(m_ind, tn, false, false) {
+            Ok(v) => v
+            Err(e) => { panic(f"p2 ind_sret compile failed on {tn}: {e}") }
+        }
+        var no_rec_opts = bverify.StackCliOpts.defaults()
+        no_rec_opts.no_unbounded_recursion = true
+        let pol = bverify.StackBudgetPolicy.for_target(tp).with_cli_opts(no_rec_opts)
+        let rep = bverify.verify_emitted_module_stack(em, tp, pol)
+        assert !rep.passed()
+        assert len(rep.indirect_call_fns) == 1
+        assert rep.indirect_call_fns[0] == "caller_ind_sret"
+        ii += 1
+    }
+}

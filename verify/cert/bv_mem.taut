@@ -1,0 +1,1060 @@
+// verify/cert/bv_mem.taut — Pure-Bitvector Bounded Byte-Window Memory Model (Zero-Z3)
+//
+// Provides a strictly sound, little-endian byte-addressed memory state (`MemState`) and
+// static KIR memory layout analyzer (`KirMemLayout.analyze`) for `kova-mc-cert-v2`.
+//
+// Soundness guarantees:
+//   - Byte-level little-endian reads & writes (`1B / 2B / 4B / 8B`): overlapping narrow/wide
+//     accesses (e.g., 32-bit store at `p+0` followed by 8-bit overwrite at `p+1` and 32-bit
+//     reload at `p+0`) reduce directly to exact bitvector `concat`/`extract` wire sharing.
+//   - Multi-pointer aliasing (`K >= 2` pointer parameters): NEVER assumes disjointness!
+//     Enforces no-wrap window preconditions (`p_r <=u MAX - (W_r - 1)`), initial overlapping-byte
+//     consistency (`p_a + i == p_b + j => init_a[i] == init_b[j]`), and exact conditional
+//     byte-mux forwarding on every caller-region store via a shared `MemAliasTable`.
+//   - Function-private `stack_slot` windows are strictly disjoint from caller memory, track
+//     per-byte initialization/poison, and never leak into caller post-state observations.
+//   - Fail-closed (`Err`): rejects volatile/atomic/bulk-mem ops, symbolic/untracked pointer
+//     offsets, negative net offsets, out-of-window accesses (`> 32B` caller / `> 64B` stack),
+//     or unsupported pointer casts.
+
+import std.ffi
+import ir
+import verify
+import taut_lean.formal_core.{BvTermId}
+
+pub const MEM_MAX_WINDOW_BYTES Int = 32
+pub const MEM_MAX_STACK_BYTES  Int = 64
+pub const MEM_MAX_PTR_PARAMS   Int = 4
+pub const MEM_MAX_STACK_SLOTS  Int = 4
+
+@derive(Eq, FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum MemOriginKind {
+    NonPtr = 0
+    CallerPtr = 1
+    StackSlot = 2
+    Unknown = 3
+}
+
+pub record PtrOrigin {
+    pub kind   MemOriginKind
+    pub region Int
+    pub off    Int
+}
+
+impl PtrOrigin {
+    pub pure fn non_ptr() PtrOrigin {
+        PtrOrigin { kind = MemOriginKind.NonPtr, region = -1, off = 0 }
+    }
+
+    pub pure fn caller(region Int, off Int) PtrOrigin {
+        PtrOrigin { kind = MemOriginKind.CallerPtr, region, off }
+    }
+
+    pub pure fn stack(region Int, off Int) PtrOrigin {
+        PtrOrigin { kind = MemOriginKind.StackSlot, region, off }
+    }
+
+    pub pure fn unknown() PtrOrigin {
+        PtrOrigin { kind = MemOriginKind.Unknown, region = -1, off = 0 }
+    }
+
+    pub pure fn same_as(self, other PtrOrigin) Bool {
+        self.kind == other.kind && self.region == other.region && self.off == other.off
+    }
+
+    pub pure fn add_off(self, delta Int) PtrOrigin {
+        match self.kind {
+            MemOriginKind.CallerPtr => PtrOrigin.caller(self.region, self.off + delta)
+            MemOriginKind.StackSlot => PtrOrigin.stack(self.region, self.off + delta)
+            MemOriginKind.NonPtr | MemOriginKind.Unknown => PtrOrigin.unknown()
+        }
+    }
+    pub pure fn merge(self, other PtrOrigin) PtrOrigin {
+        if self.same_as(other) { self } else { PtrOrigin.unknown() }
+    }
+}
+
+/// Deterministic static memory layout extracted SOLELY from `ir.KirFunc` and target architecture.
+/// Both the prover and offline Z3-free verifier reconstruct the exact same `KirMemLayout`.
+pub record KirMemLayout {
+    pub ptr_bits           Int where self == 32 || self == 64
+    pub uses_mem           Bool
+    pub param_is_ptr       List[Bool]
+    pub param_region       List[Int]
+    pub caller_param_idx   List[Int]
+    pub caller_window      List[Int]
+    pub stack_slot_sizes   List[Int]
+    pub inst_slot_id       List[Int]
+    pub total_caller_bytes Int
+}
+
+/// Sign-extend an integer value from `bw` bits (`1..64`) to a host 64-bit `Int`.
+pub pure fn mem_sext_int(val Int, bw Int) Int {
+    if bw <= 0 || bw >= 64 {
+        return val
+    }
+    let mask = ir.width_mask(bw)
+    let v = val & mask
+    let sign = 1 << (bw - 1)
+    if (v & sign) != 0 { v - (1 << bw) } else { v }
+}
+
+/// Mask an integer value to unsigned `bw` bits (`1..64`).
+pub pure fn mem_zext_int(val Int, bw Int) Int {
+    if bw <= 0 || bw >= 64 {
+        return val
+    }
+    val & ir.width_mask(bw)
+}
+
+/// Formally pinned bounded little-endian memory access bounds checker.
+/// Returns `true` iff `[off, off + nbytes)` is a valid 1/2/4/8-byte access completely inside `[0, win_len)`.
+pub pure fn mem_window_access_valid(off Int, nbytes Int, win_len Int) Bool {
+    nbytes.match(1 | 2 | 4 | 8)
+        && win_len >= 0
+        && win_len <= MEM_MAX_STACK_BYTES
+        && off >= 0
+        && off + nbytes <= win_len
+}
+
+impl KirMemLayout {
+    pub pure fn analyze(
+        arch verify.McTargetArch,
+        fmt verify.McObjFormat,
+        f ir.KirFunc
+    ) Result[KirMemLayout, Text] {
+        let max_args = verify.LeafMcRefiner.max_args_for(arch, fmt)
+        let max_bits = verify.LeafMcRefiner.max_int_bits_for(arch)
+        if max_args <= 0 || (max_bits != 32 && max_bits != 64) {
+            return Err(f"leaf-mem: unsupported target `{arch.label()}/{fmt.label()}`")
+        }
+        let ptr_bits = if max_bits == 32 { 32 } else { 64 }
+        let max_elem_bytes = ptr_bits / 8
+        if f.is_extern {
+            return Err(f"leaf-mem: extern function @{f.name} has no body")
+        }
+        if verify.func_uses_volatile(f) {
+            return Err(f"leaf-mem: @{f.name} uses volatile memory ops (outside pure leaf scope)")
+        }
+        let np = len(f.param_tys)
+        if np > max_args {
+            return Err(f"leaf-mem: @{f.name} has {np} params > {arch.label()}/{fmt.label()} ABI limit {max_args}")
+        }
+
+        var param_is_ptr List[Bool] = []
+        var param_region List[Int] = []
+        var caller_param_idx List[Int] = []
+        var caller_window List[Int] = []
+        var uses_mem = false
+
+        var pi = 0
+        while pi < np {
+            let pty = f.param_tys[pi].as(Int)
+            if pty == ir.TY_PTR_AS0 {
+                if len(caller_param_idx) >= MEM_MAX_PTR_PARAMS {
+                    return Err(f"leaf-mem: @{f.name} exceeds max {MEM_MAX_PTR_PARAMS} pointer parameters")
+                }
+                let rid = len(caller_param_idx)
+                param_is_ptr.push(true)
+                param_region.push(rid)
+                caller_param_idx.push(pi)
+                caller_window.push(0)
+                uses_mem = true
+            } else if ir.is_int_type(pty) {
+                param_is_ptr.push(false)
+                param_region.push(-1)
+            } else {
+                return Err(f"leaf-mem: @{f.name} param {pi} has unsupported non-int/non-ptr type {pty}")
+            }
+            pi += 1
+        }
+
+        let order = verify.topo_sort_acyclic_blocks(f)?
+        let nb = len(f.blocks)
+        let ni = len(f.insts)
+        var inst_slot_id = List.filled(ni, -1)
+        var stack_slot_sizes List[Int] = []
+        var total_stack_bytes = 0
+
+        // Abstract constant & pointer-origin tracking in topological order
+        var val_ptr = List.filled(ni, PtrOrigin.unknown())
+        var val_c_ok = List.filled(ni, false)
+        var val_c_v = List.filled(ni, 0)
+        var inc_arg_starts List[List[Int]] = []
+        var bi = 0
+        while bi < nb {
+            inc_arg_starts.push([])
+            bi += 1
+        }
+
+        var oi = 0
+        while oi < len(order) {
+            let blk_id = order[oi]
+            let blk = f.blocks[blk_id]
+            let st = blk.inst_start.as(Int)
+            let ic = blk.inst_count.as(Int)
+            let pc = blk.param_count.as(Int)
+
+            var p_i = 0
+            while p_i < pc {
+                let pidx = st + p_i
+                if blk_id == 0 {
+                    if p_i >= np {
+                        return Err(f"leaf-mem: entry param {p_i} exceeds declared arg count {np}")
+                    }
+                    if param_is_ptr[p_i] {
+                        val_ptr[pidx] = PtrOrigin.caller(param_region[p_i], 0)
+                    } else {
+                        val_ptr[pidx] = PtrOrigin.non_ptr()
+                    }
+                } else {
+                    let starts = inc_arg_starts[blk_id]
+                    if len(starts) > 0 {
+                        let first_v = f.arg_pool[starts[0] + p_i].as(Int)
+                        var same_p = true
+                        var same_c = val_c_ok[first_v]
+                        let p0 = val_ptr[first_v]
+                        let c0 = val_c_v[first_v]
+                        var ei = 1
+                        while ei < len(starts) {
+                            let ev = f.arg_pool[starts[ei] + p_i].as(Int)
+                            if !val_ptr[ev].same_as(p0) { same_p = false }
+                            if !val_c_ok[ev] || val_c_v[ev] != c0 { same_c = false }
+                            ei += 1
+                        }
+                        val_ptr[pidx] = if same_p { p0 } else { PtrOrigin.unknown() }
+                        val_c_ok[pidx] = same_c
+                        val_c_v[pidx] = if same_c { c0 } else { 0 }
+                    }
+                }
+                p_i += 1
+            }
+
+            var k = pc
+            while k < ic {
+                let idx = st + k
+                let ins = f.insts[idx]
+                let op = ins.op()
+                let flags = ins.flags()
+                let ty = ins.ty()
+                let extra = ins.extra()
+                let a0 = ins.arg0.as(Int)
+                let a1 = ins.arg1.as(Int)
+
+                if (flags & ir.FLAG_VOLATILE) != 0 {
+                    return Err(f"leaf-mem: volatile op at @{f.name}:%v{idx} rejected fail-closed")
+                }
+
+                match op {
+                    ir.OP_CONST_INT => {
+                        let bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
+                        val_ptr[idx] = PtrOrigin.non_ptr()
+                        val_c_ok[idx] = true
+                        val_c_v[idx] = mem_zext_int(f.consts[a0], bw)
+                    }
+                    ir.OP_STACK_SLOT => {
+                        if len(stack_slot_sizes) >= MEM_MAX_STACK_SLOTS {
+                            return Err(f"leaf-mem: @{f.name} exceeds max {MEM_MAX_STACK_SLOTS} stack slots")
+                        }
+                        let sz = a0
+                        if sz <= 0 || sz > MEM_MAX_STACK_BYTES || total_stack_bytes + sz > MEM_MAX_STACK_BYTES {
+                            return Err(f"leaf-mem: stack_slot size {sz} exceeds bounded limit {MEM_MAX_STACK_BYTES}B")
+                        }
+                        let sid = len(stack_slot_sizes)
+                        stack_slot_sizes.push(sz)
+                        total_stack_bytes += sz
+                        inst_slot_id[idx] = sid
+                        val_ptr[idx] = PtrOrigin.stack(sid, 0)
+                        uses_mem = true
+                    }
+                    ir.OP_PTR_ADD => {
+                        uses_mem = true
+                        if a0 < 0 || a0 >= ni || a1 < 0 || a1 >= ni || !val_c_ok[a1] {
+                            val_ptr[idx] = PtrOrigin.unknown()
+                        } else {
+                            let off_ty = f.insts[a1].ty()
+                            let off_bw = if ir.is_int_type(off_ty) { ir.int_bit_width(off_ty) } else { ptr_bits }
+                            let delta = mem_sext_int(val_c_v[a1], off_bw)
+                            val_ptr[idx] = val_ptr[a0].add_off(delta)
+                        }
+                    }
+                    ir.OP_LOAD => {
+                        uses_mem = true
+                        if !ir.is_int_type(ty) {
+                            return Err(f"leaf-mem: @{f.name}:%v{idx} non-integer load type {ty} unsupported")
+                        }
+                        let nb_ld = ir.type_byte_size(ty)
+                        if !nb_ld.match(1 | 2 | 4 | 8) || nb_ld > max_elem_bytes {
+                            return Err(f"leaf-mem: @{f.name}:%v{idx} unsupported load width {nb_ld}B for {arch.label()}")
+                        }
+                        if a0 < 0 || a0 >= ni {
+                            return Err(f"leaf-mem: @{f.name}:%v{idx} malformed load pointer")
+                        }
+                        let orig = val_ptr[a0]
+                        match orig.kind {
+                            MemOriginKind.CallerPtr => {
+                                let end_off = orig.off + nb_ld
+                                if orig.off < 0 || end_off > MEM_MAX_WINDOW_BYTES {
+                                    return Err(
+                                        f"leaf-mem: @{f.name}:%v{idx} load [{orig.off}..{end_off}) outside caller window [0..{MEM_MAX_WINDOW_BYTES})"
+                                    )
+                                }
+                                if end_off > caller_window[orig.region] {
+                                    caller_window[orig.region] = end_off
+                                }
+                            }
+                            MemOriginKind.StackSlot => {
+                                let ssz = stack_slot_sizes[orig.region]
+                                if !mem_window_access_valid(orig.off, nb_ld, ssz) {
+                                    return Err(
+                                        f"leaf-mem: @{f.name}:%v{idx} stack load [{orig.off}..{orig.off + nb_ld}) outside slot [0..{ssz})"
+                                    )
+                                }
+                            }
+                            MemOriginKind.NonPtr | MemOriginKind.Unknown => {
+                                return Err(
+                                    f"leaf-mem: @{f.name}:%v{idx} load from symbolic/untracked pointer rejected fail-closed"
+                                )
+                            }
+                        }
+                        val_ptr[idx] = PtrOrigin.non_ptr()
+                    }
+                    ir.OP_STORE => {
+                        uses_mem = true
+                        if a0 < 0 || a0 >= ni || a1 < 0 || a1 >= ni {
+                            return Err(f"leaf-mem: @{f.name}:%v{idx} malformed store operands")
+                        }
+                        let vty = f.insts[a1].ty()
+                        if !ir.is_int_type(vty) {
+                            return Err(f"leaf-mem: @{f.name}:%v{idx} non-integer store value type {vty} unsupported")
+                        }
+                        let nb_st = ir.type_byte_size(vty)
+                        if !nb_st.match(1 | 2 | 4 | 8) || nb_st > max_elem_bytes {
+                            return Err(f"leaf-mem: @{f.name}:%v{idx} unsupported store width {nb_st}B for {arch.label()}")
+                        }
+                        let orig = val_ptr[a0]
+                        match orig.kind {
+                            MemOriginKind.CallerPtr => {
+                                let end_off = orig.off + nb_st
+                                if orig.off < 0 || end_off > MEM_MAX_WINDOW_BYTES {
+                                    return Err(
+                                        f"leaf-mem: @{f.name}:%v{idx} store [{orig.off}..{end_off}) outside caller window [0..{MEM_MAX_WINDOW_BYTES})"
+                                    )
+                                }
+                                if end_off > caller_window[orig.region] {
+                                    caller_window[orig.region] = end_off
+                                }
+                            }
+                            MemOriginKind.StackSlot => {
+                                let ssz = stack_slot_sizes[orig.region]
+                                if !mem_window_access_valid(orig.off, nb_st, ssz) {
+                                    return Err(
+                                        f"leaf-mem: @{f.name}:%v{idx} stack store [{orig.off}..{orig.off + nb_st}) outside slot [0..{ssz})"
+                                    )
+                                }
+                            }
+                            MemOriginKind.NonPtr | MemOriginKind.Unknown => {
+                                return Err(
+                                    f"leaf-mem: @{f.name}:%v{idx} store to symbolic/untracked pointer rejected fail-closed"
+                                )
+                            }
+                        }
+                    }
+                    ir.OP_ADD | ir.OP_SUB | ir.OP_SHL | ir.OP_ZEXT | ir.OP_SEXT | ir.OP_TRUNC => {
+                        val_ptr[idx] = PtrOrigin.non_ptr()
+                        let bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
+                        if op == ir.OP_ZEXT && a0 >= 0 && a0 < ni && val_c_ok[a0] {
+                            let sw = ir.int_bit_width(f.insts[a0].ty())
+                            val_c_ok[idx] = true
+                            val_c_v[idx] = mem_zext_int(val_c_v[a0], sw)
+                        } else if op == ir.OP_SEXT && a0 >= 0 && a0 < ni && val_c_ok[a0] {
+                            let sw = ir.int_bit_width(f.insts[a0].ty())
+                            val_c_ok[idx] = true
+                            val_c_v[idx] = mem_zext_int(mem_sext_int(val_c_v[a0], sw), bw)
+                        } else if op == ir.OP_TRUNC && a0 >= 0 && a0 < ni && val_c_ok[a0] {
+                            val_c_ok[idx] = true
+                            val_c_v[idx] = mem_zext_int(val_c_v[a0], bw)
+                        } else if op == ir.OP_ADD && a0 >= 0 && a0 < ni && a1 >= 0 && a1 < ni
+                            && val_c_ok[a0] && val_c_ok[a1]
+                        {
+                            val_c_ok[idx] = true
+                            val_c_v[idx] = mem_zext_int(val_c_v[a0] + val_c_v[a1], bw)
+                        } else if op == ir.OP_SUB && a0 >= 0 && a0 < ni && a1 >= 0 && a1 < ni
+                            && val_c_ok[a0] && val_c_ok[a1]
+                        {
+                            val_c_ok[idx] = true
+                            val_c_v[idx] = mem_zext_int(val_c_v[a0] - val_c_v[a1], bw)
+                        } else if op == ir.OP_SHL && a0 >= 0 && a0 < ni && a1 >= 0 && a1 < ni
+                            && val_c_ok[a0] && val_c_ok[a1]
+                        {
+                            let sh = val_c_v[a1]
+                            if sh >= 0 && sh < bw {
+                                val_c_ok[idx] = true
+                                val_c_v[idx] = mem_zext_int(val_c_v[a0] << sh, bw)
+                            }
+                        }
+                    }
+                    ir.OP_BITCAST => {
+                        if a0 >= 0 && a0 < ni && ir.is_ptr_type(ty) && ir.is_ptr_type(f.insts[a0].ty()) {
+                            val_ptr[idx] = val_ptr[a0]
+                        } else {
+                            val_ptr[idx] = PtrOrigin.non_ptr()
+                        }
+                    }
+                    ir.OP_FREEZE => {
+                        if a0 >= 0 && a0 < ni {
+                            val_ptr[idx] = val_ptr[a0]
+                        }
+                    }
+                    ir.OP_JMP => {
+                        let dst = extra
+                        if dst >= 0 && dst < nb && a1 > 0 {
+                            var es = inc_arg_starts[dst]
+                            es.push(a0)
+                            inc_arg_starts[dst] = es
+                        }
+                    }
+                    ir.OP_BR => {
+                        let bp = a1
+                        let t_blk = f.arg_pool[bp].as(Int)
+                        let t_st = f.arg_pool[bp + 1].as(Int)
+                        let t_n = f.arg_pool[bp + 2].as(Int)
+                        let f_blk = f.arg_pool[bp + 3].as(Int)
+                        let f_st = f.arg_pool[bp + 4].as(Int)
+                        let f_n = f.arg_pool[bp + 5].as(Int)
+                        if t_blk >= 0 && t_blk < nb && t_n > 0 {
+                            var es = inc_arg_starts[t_blk]
+                            es.push(t_st)
+                            inc_arg_starts[t_blk] = es
+                        }
+                        if f_blk >= 0 && f_blk < nb && f_n > 0 {
+                            var es = inc_arg_starts[f_blk]
+                            es.push(f_st)
+                            inc_arg_starts[f_blk] = es
+                        }
+                    }
+                    ir.OP_POISON
+                        | ir.OP_NEG
+                        | ir.OP_AND
+                        | ir.OP_OR
+                        | ir.OP_XOR
+                        | ir.OP_LSHR
+                        | ir.OP_ASHR
+                        | ir.OP_ICMP
+                        | ir.OP_SELECT
+                        | ir.OP_ASSUME
+                        | ir.OP_ASSERT
+                        | ir.OP_TRAP
+                        | ir.OP_UNREACHABLE
+                        | ir.OP_RESUME
+                        | ir.OP_SWITCH
+                        | ir.OP_RET => {
+                        val_ptr[idx] = PtrOrigin.non_ptr()
+                    }
+                    // @allow(wildcard_match: fail-closed whitelist over integer ir.OP_* constants)
+                    _ => {
+                        return Err(f"leaf-mem: unsupported KIR opcode {op} at @{f.name}:%v{idx} rejected fail-closed")
+                    }
+                }
+                k += 1
+            }
+            oi += 1
+        }
+
+        var total_cb = 0
+        var ri = 0
+        while ri < len(caller_window) {
+            total_cb += caller_window[ri]
+            ri += 1
+        }
+
+        Ok(KirMemLayout {
+                ptr_bits,
+                uses_mem,
+                param_is_ptr,
+                param_region,
+                caller_param_idx,
+                caller_window,
+                stack_slot_sizes,
+                inst_slot_id,
+                total_caller_bytes = total_cb,
+        })
+    }
+}
+
+// =========================================================================
+// 2. Shared Exact Byte-Aliasing Table (`MemAliasTable`) & Memory State (`MemState`)
+// =========================================================================
+
+pub record MemAliasTable {
+    pub ptr_bits       Int
+    pub caller_windows List[Int]
+    pub pair_base      List[Int]      // For pair (a, b) with 0 <= a < b < K: starting offset in `eq_terms`
+    pub eq_terms       List[BvTermId] // `eq_terms[base + (delta + (W_a - 1))]` = `(p_a - p_b == delta)`
+    pub precond_ok     BvTermId
+}
+
+impl MemAliasTable {
+    /// Allocate initial caller byte variables (`mk_var(8)`) for all bounded caller windows,
+    /// build shared pointer-difference equality terms `(p_a - p_b == delta)`, and assemble
+    /// exact no-wrap + initial overlapping-byte consistency preconditions.
+    pub pure fn build(
+        inout b LeafBvBuilder,
+        layout KirMemLayout,
+        reg_args List[BvTermId]
+    ) (MemAliasTable, List[List[BvTermId]], List[Int]) {
+        let k = len(layout.caller_window)
+        let pb = layout.ptr_bits
+        var init_bytes List[List[BvTermId]] = []
+        var byte_var_widths List[Int] = []
+        var caller_ptrs List[BvTermId] = []
+        var preconds List[BvTermId] = []
+
+        var r = 0
+        while r < k {
+            let p_idx = layout.caller_param_idx[r]
+            let p_raw = reg_args[p_idx]
+            let p_addr = if pb < 64 { b.bv_extract_lo(p_raw, pb) } else { p_raw }
+            caller_ptrs.push(p_addr)
+
+            let w_r = layout.caller_window[r]
+            var bs List[BvTermId] = []
+            var bi = 0
+            while bi < w_r {
+                bs.push(b.q.mk_var(8))
+                byte_var_widths.push(8)
+                bi += 1
+            }
+            init_bytes.push(bs)
+
+            // Window no-wrap precondition: `p_r <=u (2^pb - w_r)` iff `!(limit <u p_r)`.
+            // Guarantees `p_r + 0 .. p_r + (w_r - 1)` never wrap around the address space.
+            if w_r > 1 {
+                let limit = b.const_w(pb, 0 - w_r)
+                let wraps = b.bv_ult(limit, p_addr)
+                preconds.push(b.b_not(wraps))
+            }
+            r += 1
+        }
+
+        var pair_base List[Int] = []
+        var eq_terms List[BvTermId] = []
+        var pa = 0
+        while pa < k {
+            var pb_i = pa + 1
+            while pb_i < k {
+                let wa = layout.caller_window[pa]
+                let wb = layout.caller_window[pb_i]
+                pair_base.push(len(eq_terms))
+                if wa > 0 && wb > 0 {
+                    // `p_a + i == p_b + j`  <=>  `p_a - p_b == (j - i)` in `BitVec pb`.
+                    let diff_ab = b.q.mk_sub(caller_ptrs[pa], caller_ptrs[pb_i])
+                    let d_min = 1 - wa
+                    let d_max = wb - 1
+                    var delta = d_min
+                    while delta <= d_max {
+                        let d_const = b.const_w(pb, delta)
+                        let eq_d = b.bv_eq(diff_ab, d_const)
+                        eq_terms.push(eq_d)
+                        // Enforce initial memory consistency on every colliding byte pair `(i, i + delta)`
+                        var bi = 0
+                        while bi < wa {
+                            let bj = bi + delta
+                            if bj >= 0 && bj < wb {
+                                let bytes_eq = b.bv_eq(init_bytes[pa][bi], init_bytes[pb_i][bj])
+                                preconds.push(b.b_implies(eq_d, bytes_eq))
+                            }
+                            bi += 1
+                        }
+                        delta += 1
+                    }
+                }
+                pb_i += 1
+            }
+            pa += 1
+        }
+
+        let tbl = MemAliasTable {
+            ptr_bits = pb,
+            caller_windows = layout.caller_window,
+            pair_base,
+            eq_terms,
+            precond_ok = b.b_and_list(preconds),
+        }
+        (tbl, init_bytes, byte_var_widths)
+    }
+
+    pure fn pair_slot(self, a Int, b_idx Int) Int {
+        let k = len(self.caller_windows)
+        var slot = 0
+        var i = 0
+        while i < a {
+            slot += k - 1 - i
+            i += 1
+        }
+        slot + (b_idx - a - 1)
+    }
+
+    /// Return the shared 1-bit `BvTermId` for `(p_r1 + off1 == p_r2 + off2)` (with `r1 != r2`).
+    pub pure fn eq_addr(self, f1 BvTermId, r1 Int, off1 Int, r2 Int, off2 Int) BvTermId {
+        if r1 == r2 {
+            return f1
+        }
+        if r1 < r2 {
+            let wa = self.caller_windows[r1]
+            let wb = self.caller_windows[r2]
+            if wa <= 0 || wb <= 0 { return f1 }
+            let delta = off2 - off1
+            let idx = delta + (wa - 1)
+            if idx < 0 || idx >= wa + wb - 1 { return f1 }
+            let base = self.pair_base[self.pair_slot(r1, r2)]
+            self.eq_terms[base + idx]
+        } else {
+            let wa = self.caller_windows[r2]
+            let wb = self.caller_windows[r1]
+            if wa <= 0 || wb <= 0 { return f1 }
+            let delta = off1 - off2
+            let idx = delta + (wa - 1)
+            if idx < 0 || idx >= wa + wb - 1 { return f1 }
+            let base = self.pair_base[self.pair_slot(r2, r1)]
+            self.eq_terms[base + idx]
+        }
+    }
+}
+
+pub record MemState {
+    pub caller_bytes List[List[BvTermId]]
+    pub caller_pois  List[List[BvTermId]]
+    pub stack_bytes  List[List[BvTermId]]
+    pub stack_pois   List[List[BvTermId]]
+    pub stack_init   List[List[Bool]]
+}
+
+pure fn mem_clone_2d_terms(xs List[List[BvTermId]]) List[List[BvTermId]] {
+    var out List[List[BvTermId]] = []
+    var i = 0
+    while i < len(xs) {
+        var row List[BvTermId] = []
+        var j = 0
+        while j < len(xs[i]) {
+            row.push(xs[i][j])
+            j += 1
+        }
+        out.push(row)
+        i += 1
+    }
+    out
+}
+
+pure fn mem_clone_2d_bools(xs List[List[Bool]]) List[List[Bool]] {
+    var out List[List[Bool]] = []
+    var i = 0
+    while i < len(xs) {
+        var row List[Bool] = []
+        var j = 0
+        while j < len(xs[i]) {
+            row.push(xs[i][j])
+            j += 1
+        }
+        out.push(row)
+        i += 1
+    }
+    out
+}
+
+impl MemState {
+    pub pure fn init_kir(
+        inout b LeafBvBuilder,
+        init_caller List[List[BvTermId]],
+        slot_sizes List[Int]
+    ) MemState {
+        let zero8 = b.const_w(8, 0)
+        var c_pois List[List[BvTermId]] = []
+        var i = 0
+        while i < len(init_caller) {
+            c_pois.push(List.filled(len(init_caller[i]), b.f1))
+            i += 1
+        }
+        var s_bytes List[List[BvTermId]] = []
+        var s_pois List[List[BvTermId]] = []
+        var s_init List[List[Bool]] = []
+        i = 0
+        while i < len(slot_sizes) {
+            let sz = slot_sizes[i]
+            s_bytes.push(List.filled(sz, zero8))
+            s_pois.push(List.filled(sz, b.t1))
+            s_init.push(List.filled(sz, false))
+            i += 1
+        }
+        MemState {
+            caller_bytes = mem_clone_2d_terms(init_caller),
+            caller_pois = c_pois,
+            stack_bytes = s_bytes,
+            stack_pois = s_pois,
+            stack_init = s_init,
+        }
+    }
+
+    pub pure fn init_mc(
+        inout b LeafBvBuilder,
+        init_caller List[List[BvTermId]],
+        local_frame_bytes Int
+    ) MemState {
+        let zero8 = b.const_w(8, 0)
+        var c_pois List[List[BvTermId]] = []
+        var i = 0
+        while i < len(init_caller) {
+            c_pois.push(List.filled(len(init_caller[i]), b.f1))
+            i += 1
+        }
+        var s_bytes List[List[BvTermId]] = []
+        var s_pois List[List[BvTermId]] = []
+        var s_init List[List[Bool]] = []
+        if local_frame_bytes > 0 {
+            s_bytes.push(List.filled(local_frame_bytes, zero8))
+            s_pois.push(List.filled(local_frame_bytes, b.f1))
+            s_init.push(List.filled(local_frame_bytes, false))
+        }
+        MemState {
+            caller_bytes = mem_clone_2d_terms(init_caller),
+            caller_pois = c_pois,
+            stack_bytes = s_bytes,
+            stack_pois = s_pois,
+            stack_init = s_init,
+        }
+    }
+
+    pub pure fn clone_state(self) MemState {
+        MemState {
+            caller_bytes = mem_clone_2d_terms(self.caller_bytes),
+            caller_pois = mem_clone_2d_terms(self.caller_pois),
+            stack_bytes = mem_clone_2d_terms(self.stack_bytes),
+            stack_pois = mem_clone_2d_terms(self.stack_pois),
+            stack_init = mem_clone_2d_bools(self.stack_init),
+        }
+    }
+
+    /// Merge multiple incoming CFG edge memory states via `bv_ite`/`b_ite`, short-circuiting
+    /// whenever all incoming edges hold the identical `BvTermId` for a byte!
+    pub pure fn merge_edges(
+        inout b LeafBvBuilder,
+        conds List[BvTermId],
+        states List[MemState]
+    ) MemState {
+        let m = len(states)
+        if m == 0 {
+            return MemState {
+                caller_bytes = [], caller_pois = [], stack_bytes = [], stack_pois = [], stack_init = [],
+            }
+        }
+        if m == 1 {
+            return states[0].clone_state()
+        }
+        var out = states[0].clone_state()
+        var r = 0
+        while r < len(out.caller_bytes) {
+            var j = 0
+            while j < len(out.caller_bytes[r]) {
+                let first_b = states[0].caller_bytes[r][j]
+                let first_p = states[0].caller_pois[r][j]
+                var same_b = true
+                var same_p = true
+                var ei = 1
+                while ei < m {
+                    if states[ei].caller_bytes[r][j] != first_b { same_b = false }
+                    if states[ei].caller_pois[r][j] != first_p { same_p = false }
+                    ei += 1
+                }
+                if !same_b {
+                    var acc_b = states[m - 1].caller_bytes[r][j]
+                    var ki = m - 2
+                    while ki >= 0 {
+                        acc_b = b.bv_ite(conds[ki], states[ki].caller_bytes[r][j], acc_b)
+                        ki -= 1
+                    }
+                    out.caller_bytes[r][j] = acc_b
+                }
+                if !same_p {
+                    var acc_p = states[m - 1].caller_pois[r][j]
+                    var ki = m - 2
+                    while ki >= 0 {
+                        acc_p = b.b_ite(conds[ki], states[ki].caller_pois[r][j], acc_p)
+                        ki -= 1
+                    }
+                    out.caller_pois[r][j] = acc_p
+                }
+                j += 1
+            }
+            r += 1
+        }
+        var s = 0
+        while s < len(out.stack_bytes) {
+            var j = 0
+            while j < len(out.stack_bytes[s]) {
+                let first_b = states[0].stack_bytes[s][j]
+                let first_p = states[0].stack_pois[s][j]
+                var same_b = true
+                var same_p = true
+                var all_init = states[0].stack_init[s][j]
+                var ei = 1
+                while ei < m {
+                    if states[ei].stack_bytes[s][j] != first_b { same_b = false }
+                    if states[ei].stack_pois[s][j] != first_p { same_p = false }
+                    if !states[ei].stack_init[s][j] { all_init = false }
+                    ei += 1
+                }
+                out.stack_init[s][j] = all_init
+                if !same_b {
+                    var acc_b = states[m - 1].stack_bytes[s][j]
+                    var ki = m - 2
+                    while ki >= 0 {
+                        acc_b = b.bv_ite(conds[ki], states[ki].stack_bytes[s][j], acc_b)
+                        ki -= 1
+                    }
+                    out.stack_bytes[s][j] = acc_b
+                }
+                if !same_p {
+                    var acc_p = states[m - 1].stack_pois[s][j]
+                    var ki = m - 2
+                    while ki >= 0 {
+                        acc_p = b.b_ite(conds[ki], states[ki].stack_pois[s][j], acc_p)
+                        ki -= 1
+                    }
+                    out.stack_pois[s][j] = acc_p
+                }
+                j += 1
+            }
+            s += 1
+        }
+        out
+    }
+
+    /// Little-endian byte load of `nbytes in {1, 2, 4, 8}` bytes at `orig`, extended first
+    /// to `mid_w` (signed if `is_signed`, else unsigned) and then zero-extended to `target_w`.
+    /// When `require_stack_init` is true (machine-code lifters), reading an uninitialized
+    /// local stack frame byte fails closed (`Err`).
+    pub pure fn load_le(
+        self,
+        inout b LeafBvBuilder,
+        orig PtrOrigin,
+        nbytes Int,
+        is_signed Bool,
+        mid_w Int,
+        target_w Int,
+        require_stack_init Bool,
+        tag Text
+    ) Result[(BvTermId, BvTermId), Text] {
+        if !nbytes.match(1 | 2 | 4 | 8) {
+            return Err(f"{tag}: unsupported memory load width {nbytes}B")
+        }
+        let (reg_bytes, reg_pois, is_stack) = match orig.kind {
+            MemOriginKind.CallerPtr => {
+                if orig.region < 0 || orig.region >= len(self.caller_bytes) {
+                    return Err(f"{tag}: invalid caller memory region {orig.region}")
+                }
+                (self.caller_bytes[orig.region], self.caller_pois[orig.region], false)
+            }
+            MemOriginKind.StackSlot => {
+                if orig.region < 0 || orig.region >= len(self.stack_bytes) {
+                    return Err(f"{tag}: invalid stack slot region {orig.region}")
+                }
+                (self.stack_bytes[orig.region], self.stack_pois[orig.region], true)
+            }
+            MemOriginKind.NonPtr | MemOriginKind.Unknown => {
+                return Err(f"{tag}: memory load from non-pointer/symbolic address rejected fail-closed")
+            }
+        }
+        let win_len = len(reg_bytes)
+        if !mem_window_access_valid(orig.off, nbytes, win_len) {
+            return Err(f"{tag}: memory load [{orig.off}..{orig.off + nbytes}) out of verified window [0..{win_len})")
+        }
+        if is_stack && require_stack_init {
+            var ci = 0
+            while ci < nbytes {
+                if !self.stack_init[orig.region][orig.off + ci] {
+                    return Err(f"{tag}: read of uninitialized stack byte at +{orig.off + ci}")
+                }
+                ci += 1
+            }
+        }
+        let off = orig.off
+        let raw = if nbytes == 1 {
+            reg_bytes[off]
+        } else if nbytes == 2 {
+            b.q.mk_concat(reg_bytes[off + 1], reg_bytes[off])
+        } else if nbytes == 4 {
+            let lo16 = b.q.mk_concat(reg_bytes[off + 1], reg_bytes[off])
+            let hi16 = b.q.mk_concat(reg_bytes[off + 3], reg_bytes[off + 2])
+            b.q.mk_concat(hi16, lo16)
+        } else {
+            let b01 = b.q.mk_concat(reg_bytes[off + 1], reg_bytes[off])
+            let b23 = b.q.mk_concat(reg_bytes[off + 3], reg_bytes[off + 2])
+            let b45 = b.q.mk_concat(reg_bytes[off + 5], reg_bytes[off + 4])
+            let b67 = b.q.mk_concat(reg_bytes[off + 7], reg_bytes[off + 6])
+            let lo32 = b.q.mk_concat(b23, b01)
+            let hi32 = b.q.mk_concat(b67, b45)
+            b.q.mk_concat(hi32, lo32)
+        }
+        var p_acc = b.f1
+        var pi = 0
+        while pi < nbytes {
+            p_acc = b.b_or(p_acc, reg_pois[off + pi])
+            pi += 1
+        }
+        let raw_w = nbytes * 8
+        let mid_v = if raw_w < mid_w {
+            if is_signed { b.q.mk_sext(raw, mid_w) } else { b.q.mk_zext(raw, mid_w) }
+        } else if raw_w > mid_w {
+            b.q.mk_extract(raw, mid_w - 1, 0)
+        } else {
+            raw
+        }
+        let out_v = if mid_w < target_w {
+            b.q.mk_zext(mid_v, target_w)
+        } else if mid_w > target_w {
+            b.q.mk_extract(mid_v, target_w - 1, 0)
+        } else {
+            mid_v
+        }
+        Ok((out_v, p_acc))
+    }
+
+    /// Little-endian byte store of `nbytes in {1, 2, 4, 8}` bytes from the low bits of `val`
+    /// into `orig`. For caller regions with `K >= 2`, applies exact conditional byte-mux
+    /// aliasing to EVERY other caller window via `alias`.
+    pub pure fn store_le(
+        inout self,
+        inout b LeafBvBuilder,
+        alias MemAliasTable,
+        orig PtrOrigin,
+        nbytes Int,
+        val BvTermId,
+        val_pois BvTermId,
+        tag Text
+    ) Result[Bool, Text] {
+        if !nbytes.match(1 | 2 | 4 | 8) {
+            return Err(f"{tag}: unsupported memory store width {nbytes}B")
+        }
+        let need_bits = nbytes * 8
+        let vw = b.q.term_width(val)
+        let norm_val = if vw < need_bits { b.q.mk_zext(val, need_bits) } else { val }
+        var store_bytes List[BvTermId] = []
+        var bi = 0
+        while bi < nbytes {
+            let lo = bi * 8
+            let hi = lo + 7
+            let b_term = if b.q.term_width(norm_val) == 8 && lo == 0 {
+                norm_val
+            } else {
+                b.q.mk_extract(norm_val, hi, lo)
+            }
+            store_bytes.push(b_term)
+            bi += 1
+        }
+
+        match orig.kind {
+            MemOriginKind.StackSlot => {
+                if orig.region < 0 || orig.region >= len(self.stack_bytes) {
+                    return Err(f"{tag}: invalid stack slot region {orig.region}")
+                }
+                let win_len = len(self.stack_bytes[orig.region])
+                if !mem_window_access_valid(orig.off, nbytes, win_len) {
+                    return Err(
+                        f"{tag}: stack store [{orig.off}..{orig.off + nbytes}) out of slot window [0..{win_len})"
+                    )
+                }
+                var k = 0
+                while k < nbytes {
+                    self.stack_bytes[orig.region][orig.off + k] = store_bytes[k]
+                    self.stack_pois[orig.region][orig.off + k] = val_pois
+                    self.stack_init[orig.region][orig.off + k] = true
+                    k += 1
+                }
+                Ok(true)
+            }
+            MemOriginKind.CallerPtr => {
+                if orig.region < 0 || orig.region >= len(self.caller_bytes) {
+                    return Err(f"{tag}: invalid caller memory region {orig.region}")
+                }
+                let r = orig.region
+                let win_len = len(self.caller_bytes[r])
+                if !mem_window_access_valid(orig.off, nbytes, win_len) {
+                    return Err(
+                        f"{tag}: caller store [{orig.off}..{orig.off + nbytes}) out of verified window [0..{win_len})"
+                    )
+                }
+                var k = 0
+                while k < nbytes {
+                    let off_k = orig.off + k
+                    let bk = store_bytes[k]
+                    self.caller_bytes[r][off_k] = bk
+                    self.caller_pois[r][off_k] = val_pois
+                    // Exact byte-mux aliasing into EVERY other caller pointer window `c != r`!
+                    var c = 0
+                    while c < len(self.caller_bytes) {
+                        if c != r {
+                            let wc = len(self.caller_bytes[c])
+                            var j = 0
+                            while j < wc {
+                                let eq = alias.eq_addr(b.f1, r, off_k, c, j)
+                                if !b.is_false(eq) {
+                                    self.caller_bytes[c][j] = b.bv_ite(eq, bk, self.caller_bytes[c][j])
+                                    self.caller_pois[c][j] = b.b_ite(eq, val_pois, self.caller_pois[c][j])
+                                }
+                                j += 1
+                            }
+                        }
+                        c += 1
+                    }
+                    k += 1
+                }
+                Ok(true)
+            }
+            MemOriginKind.NonPtr | MemOriginKind.Unknown => {
+                Err(f"{tag}: memory store to non-pointer/symbolic address rejected fail-closed")
+            }
+        }
+    }
+
+    /// Conditionally merge a store-updated state `after` with `before` under 1-bit guard `cond`
+    /// (used for Thumb-2 IT-predicated stores!).
+    pub pure fn select_state(
+        inout b LeafBvBuilder,
+        cond BvTermId,
+        t_st MemState,
+        f_st MemState
+    ) MemState {
+        if b.is_true(cond) { return t_st }
+        if b.is_false(cond) { return f_st }
+        let nc = b.b_not(cond)
+        MemState.merge_edges(b, [cond, nc], [t_st, f_st])
+    }
+}
+
+/// Shared register-pointer & constant-tracking helpers used across all 5 ISA BV lifters.
+pub pure fn mc_clone_ptrs(xs List[PtrOrigin]) List[PtrOrigin] {
+    var out List[PtrOrigin] = []
+    var i = 0
+    while i < len(xs) {
+        out.push(xs[i])
+        i += 1
+    }
+    out
+}
+
+pub pure fn mc_clone_ints(xs List[Int]) List[Int] {
+    var out List[Int] = []
+    var i = 0
+    while i < len(xs) {
+        out.push(xs[i])
+        i += 1
+    }
+    out
+}
+
+pub record McBvLowerResult {
+    pub ret_val   BvTermId
+    pub trap      BvTermId
+    pub mem_bytes List[List[BvTermId]]
+}

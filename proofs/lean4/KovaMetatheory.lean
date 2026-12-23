@@ -4168,4 +4168,367 @@ theorem rev1a_leaf_mc_kahn_dag_acyclic_sound {n : Nat} (E : Fin n → Fin n → 
     have h := leaf_cfg_path_strict_rank pos hRank hcyc
     omega
 
+-- =========================================================================
+-- Gate P2: Default-On Static Stack-Frame, Call-Graph WCSU & Recursion Soundness
+-- =========================================================================
+
+/-- Operational peak stack usage of any finite call / O(1)-stack tail-call execution trace
+    starting at function `u` over a finite call graph `Fin n`. -/
+inductive StackExecCost {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop) : Fin n → Nat → Prop
+  | ret (u : Fin n) : StackExecCost frame E_call E_tail u (frame u)
+  | call {u v : Fin n} {c : Nat} :
+      E_call u v → StackExecCost frame E_call E_tail v c →
+      StackExecCost frame E_call E_tail u (frame u + c)
+  | tail {u v : Fin n} {c : Nat} :
+      E_tail u v → StackExecCost frame E_call E_tail v c →
+      StackExecCost frame E_call E_tail u (max (frame u) c)
+
+/-- Directed path in the combined call+tailcall graph `E_call ∪ E_tail`. -/
+inductive CallOrTailPath {n : Nat} (E_call E_tail : Fin n → Fin n → Prop) : Fin n → Fin n → Prop
+  | refl (u : Fin n) : CallOrTailPath E_call E_tail u u
+  | stepCall {u v w : Fin n} :
+      E_call u v → CallOrTailPath E_call E_tail v w → CallOrTailPath E_call E_tail u w
+  | stepTail {u v w : Fin n} :
+      E_tail u v → CallOrTailPath E_call E_tail v w → CallOrTailPath E_call E_tail u w
+
+/-- Gate P2 (`backend/verify/stack_wcsu.taut::wcsu_step_call`, `wcsu_step_tail`):
+    Pure kernel proof (0 `sorry`, standard axioms only) that any DP table `wcsu` satisfying the
+    local normal-call (`frame u + wcsu v ≤ wcsu u`) and O(1)-stack tail-call (`wcsu v ≤ wcsu u`)
+    inequalities soundly upper-bounds the peak stack consumption of EVERY finite call/tail-call
+    execution trace starting at `u`. -/
+theorem gate_p2_wcsu_dag_dp_sound {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop) (wcsu : Fin n → Nat)
+    (hBase : ∀ u, frame u ≤ wcsu u)
+    (hCall : ∀ u v, E_call u v → frame u + wcsu v ≤ wcsu u)
+    (hTail : ∀ u v, E_tail u v → wcsu v ≤ wcsu u)
+    {u : Fin n} {peak : Nat}
+    (hExec : StackExecCost frame E_call E_tail u peak) :
+    peak ≤ wcsu u := by
+  induction hExec with
+  | ret u => exact hBase u
+  | call hE _ ih =>
+    have h1 := hCall _ _ hE
+    omega
+  | tail hE _ ih =>
+    exact Nat.max_le.mpr ⟨hBase _, Nat.le_trans ih (hTail _ _ hE)⟩
+
+/-- Gate P2 WCSU budget corollary: if `wcsu u ≤ budget`, no finite execution trace from `u`
+    can ever exceed `budget` stack bytes. -/
+theorem gate_p2_wcsu_budget_sound {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop) (wcsu : Fin n → Nat)
+    (hBase : ∀ u, frame u ≤ wcsu u)
+    (hCall : ∀ u v, E_call u v → frame u + wcsu v ≤ wcsu u)
+    (hTail : ∀ u v, E_tail u v → wcsu v ≤ wcsu u)
+    {u : Fin n} {budget peak : Nat}
+    (hBud : wcsu u ≤ budget)
+    (hExec : StackExecCost frame E_call E_tail u peak) :
+    peak ≤ budget :=
+  Nat.le_trans (gate_p2_wcsu_dag_dp_sound frame E_call E_tail wcsu hBase hCall hTail hExec) hBud
+
+private theorem stack_exec_prepend_call_or_tail_path {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop)
+    {v u : Fin n} (p : CallOrTailPath E_call E_tail v u)
+    {c : Nat} (hExec : StackExecCost frame E_call E_tail u c) :
+    ∃ c', StackExecCost frame E_call E_tail v c' ∧ c ≤ c' := by
+  induction p with
+  | refl _ => exact ⟨c, hExec, Nat.le_refl c⟩
+  | stepCall hE _ ih =>
+    rcases ih hExec with ⟨c', hExec', hLe⟩
+    exact ⟨frame _ + c', StackExecCost.call hE hExec', by omega⟩
+  | stepTail hE _ ih =>
+    rcases ih hExec with ⟨c', hExec', hLe⟩
+    exact ⟨max (frame _) c', StackExecCost.tail hE hExec', Nat.le_trans hLe (Nat.le_max_right _ _)⟩
+
+private theorem growing_scc_unbounded_iter {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop)
+    {u v : Fin n} (hCall : E_call u v) (hBack : CallOrTailPath E_call E_tail v u) :
+    ∀ k : Nat, ∃ peak, StackExecCost frame E_call E_tail u peak ∧ (k + 1) * frame u ≤ peak := by
+  intro k
+  induction k with
+  | zero =>
+    refine ⟨frame u, StackExecCost.ret u, ?_⟩
+    simp
+  | succ k ih =>
+    rcases ih with ⟨c, hExecU, hGe⟩
+    rcases stack_exec_prepend_call_or_tail_path frame E_call E_tail hBack hExecU with ⟨c', hExecV, hLe⟩
+    refine ⟨frame u + c', StackExecCost.call hCall hExecV, ?_⟩
+    have hMul : (k + 1 + 1) * frame u = frame u + (k + 1) * frame u := by
+      rw [Nat.succ_mul, Nat.add_comm]
+    omega
+
+/-- Gate P2 (`backend/verify/stack_wcsu.taut::stack_scc_is_growing`):
+    Soundness of Tarjan growing-SCC unbounded-recursion rejection — INCLUDING mixed `call + tailcall`
+    cycles! Whenever a Tarjan SCC contains an internal non-tail call edge `E_call u v` (so `v` can
+    reach `u` via `E_call ∪ E_tail`) and `frame u ≥ 1`, for EVERY finite stack budget `B` there
+    exists a valid execution trace starting at `u` whose peak stack strictly exceeds `B`. -/
+theorem gate_p2_growing_scc_unbounded_stack_sound {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop)
+    {u v : Fin n} (hCall : E_call u v) (hBack : CallOrTailPath E_call E_tail v u)
+    (hPos : 1 ≤ frame u) (B : Nat) :
+    ∃ peak, StackExecCost frame E_call E_tail u peak ∧ B < peak := by
+  rcases growing_scc_unbounded_iter frame E_call E_tail hCall hBack B with ⟨peak, hExec, hGe⟩
+  have hB : B + 1 ≤ (B + 1) * frame u := by
+    have h1 := Nat.mul_le_mul_left (B + 1) hPos
+    simpa using h1
+  exact ⟨peak, hExec, by omega⟩
+
+/-- Gate P2 pure-tailcall SCC soundness: when an SCC `inC` in reverse-topological order contains
+    ZERO internal `E_call` edges (only O(1)-stack `E_tail` internal cycles), every finite execution
+    trace starting inside `inC` (even across arbitrarily many tail-call iterations!) is bounded by
+    `M = max_{w ∈ C} local_exit(w)`. -/
+theorem gate_p2_pure_tail_scc_bounded_sound {n : Nat} (frame : Fin n → Nat)
+    (E_call E_tail : Fin n → Fin n → Prop)
+    (inC : Fin n → Prop) [DecidablePred inC]
+    (wcsuExt : Fin n → Nat) (M : Nat)
+    (hNoIntCall : ∀ w z, inC w → inC z → ¬ E_call w z)
+    (hNoEnter : ∀ w z, ¬ inC w → inC z → ¬ E_call w z ∧ ¬ E_tail w z)
+    (hExtBase : ∀ w, ¬ inC w → frame w ≤ wcsuExt w)
+    (hExtCall : ∀ w z, ¬ inC w → ¬ inC z → E_call w z → frame w + wcsuExt z ≤ wcsuExt w)
+    (hExtTail : ∀ w z, ¬ inC w → ¬ inC z → E_tail w z → wcsuExt z ≤ wcsuExt w)
+    (hMFrame : ∀ w, inC w → frame w ≤ M)
+    (hMCall : ∀ w z, inC w → ¬ inC z → E_call w z → frame w + wcsuExt z ≤ M)
+    (hMTail : ∀ w z, inC w → ¬ inC z → E_tail w z → wcsuExt z ≤ M)
+    {u : Fin n} (hu : inC u) {peak : Nat}
+    (hExec : StackExecCost frame E_call E_tail u peak) :
+    peak ≤ M := by
+  let wcsu : Fin n → Nat := fun x => if inC x then M else wcsuExt x
+  have hBase : ∀ x, frame x ≤ wcsu x := by
+    intro x
+    dsimp [wcsu]
+    by_cases hx : inC x
+    · simp [hx, hMFrame x hx]
+    · simp [hx, hExtBase x hx]
+  have hCall : ∀ x y, E_call x y → frame x + wcsu y ≤ wcsu x := by
+    intro x y hE
+    dsimp [wcsu]
+    by_cases hx : inC x <;> by_cases hy : inC y
+    · exact False.elim (hNoIntCall x y hx hy hE)
+    · simp [hx, hy, hMCall x y hx hy hE]
+    · exact False.elim ((hNoEnter x y hx hy).1 hE)
+    · simp [hx, hy, hExtCall x y hx hy hE]
+  have hTail : ∀ x y, E_tail x y → wcsu y ≤ wcsu x := by
+    intro x y hE
+    dsimp [wcsu]
+    by_cases hx : inC x <;> by_cases hy : inC y
+    · simp [hx, hy]
+    · simp [hx, hy, hMTail x y hx hy hE]
+    · exact False.elim ((hNoEnter x y hx hy).2 hE)
+    · simp [hx, hy, hExtTail x y hx hy hE]
+  have hLe := gate_p2_wcsu_dag_dp_sound frame E_call E_tail wcsu hBase hCall hTail hExec
+  dsimp [wcsu] at hLe
+  simpa [hu] using hLe
+
+/-- Gate P2 (`backend/mir/stack_summary.taut::mir_static_frame_bytes`,
+    `backend/verify/stack_wcsu.taut::StackFuncRole.effective_frame_limit`, `stack_budget_violated`):
+    Exact arithmetic contracts for static activation frame bounds (incl. x86_64 16B CALL+RBP
+    overhead & dynamic realignment padding) and fail-closed budget enforcement. -/
+theorem gate_p2_static_frame_and_budget_contracts
+    (frame_size realign actual limit norm_lim rec_lim coro_lim : Nat)
+    (enforce : Bool) :
+    (let pad := if realign > 16 then realign - 16 else 0
+     frame_size ≤ frame_size + pad ∧
+     frame_size + 16 ≤ 16 + frame_size + pad) ∧
+    (frame_size ≤ frame_size + actual) ∧
+    (frame_size ≤ max frame_size actual ∧ actual ≤ max frame_size actual) ∧
+    ((enforce = true ∧ actual > limit) → (enforce && decide (actual > limit)) = true) ∧
+    (min rec_lim norm_lim ≤ norm_lim ∧ min coro_lim norm_lim ≤ norm_lim) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · dsimp only
+    split <;> omega
+  · omega
+  · exact ⟨Nat.le_max_left _ _, Nat.le_max_right _ _⟩
+  · rintro ⟨rfl, hgt⟩
+    simp [hgt]
+  · exact ⟨Nat.min_le_right _ _, Nat.min_le_right _ _⟩
+
+/-- Windows ARM64 SEH Realigned Frame Soundness Theorem (`backend/emit/a64/emit_a64_stream.taut`,
+    `backend/obj/coff_seh.taut`):
+    For ANY 16B-aligned callee-save area `saveArea ≤ 496` (0 for no-CSR frames, or 16..496B for CSR saves),
+    ANY power-of-2 realignment `2^k` (`5 ≤ k ≤ 12`, i.e., `32..4096`), ANY `bodyBytes` & `localBase`
+    divisible by `2^k`, ANY `slotOff` divisible by `2^k`, and ANY 16B-aligned entry stack pointer `spIn`
+    (`spIn % 16 = 0`, covering ALL entry parities modulo 32..4096!):
+    (1) `topFpOff = saveArea` satisfies `topFpOff % 8 = 0 ∧ topFpOff / 8 ≤ 63` (fits 6-bit ARM64 `.xdata`
+        `save_fplr`, 8-bit `add_fp`, and 7-bit `stp`/`ldp` with zero truncation);
+    (2) `topAlloc = 16 + saveArea` satisfies `topAlloc / 16 ≤ 32` (single-instruction `sub sp, #topAlloc`
+        matching ARM64 `.xdata` `alloc_s`/`alloc_m`);
+    (3) Setting `x29 := spFixed + topFpOff` yields `x29 = spIn - 16`, so Windows ARM64 SEH epilogue / unwind
+        (`set_fp` / `add_fp`) recovers exact `x29 - topFpOff = spFixed` and `M_STACK_ARG_IN` at `[x29, #(16 + a0)]`
+        reads exact caller stack arguments `[spIn + a0]`;
+    (4) After dynamic `sub sp, #bodyBytes; and sp, xTmp, -(2^k)`, the aligned stack pointer `sp'` satisfies:
+        - `sp' % 2^k = 0` AND `(sp' + localBase + slotOff) % 2^k = 0` (100% entry-parity invariant!),
+        - `sp' + bodyBytes ≤ spFixed` (aligned body strictly disjoint from saved CSRs & `(x29, x30)`!),
+        - `spFixed - sp' ≤ bodyBytes + (2^k - 16)` (exact `win_a64_realign_max_dyn_drop` 4KB probe bound!). -/
+theorem winarm64_realign_seh_frame_sound
+    (spIn saveArea bodyBytes localBase slotOff k : Nat)
+    (hk5 : 5 ≤ k) (hk12 : k ≤ 12)
+    (hSpIn16 : spIn % 16 = 0)
+    (hSave16 : saveArea % 16 = 0)
+    (hSaveCap : saveArea ≤ 496)
+    (hBodyAlign : bodyBytes % 2 ^ k = 0)
+    (hLocAlign : localBase % 2 ^ k = 0)
+    (hSlotAlign : slotOff % 2 ^ k = 0)
+    (hNoUnderflow : 16 + saveArea + bodyBytes + 2 ^ k ≤ spIn) :
+    let topAlloc := 16 + saveArea
+    let topFpOff := saveArea
+    let spFixed := spIn - topAlloc
+    let x29 := spFixed + topFpOff
+    let preMask := spFixed - bodyBytes
+    let sp' := (preMask / 2 ^ k) * 2 ^ k
+    (topFpOff % 8 = 0 ∧ topFpOff / 8 ≤ 63) ∧
+    (topAlloc % 16 = 0 ∧ topAlloc / 16 ≤ 32) ∧
+    (x29 = spIn - 16 ∧ x29 - topFpOff = spFixed ∧ x29 + 16 = spIn) ∧
+    sp' % 2 ^ k = 0 ∧
+    (sp' + localBase + slotOff) % 2 ^ k = 0 ∧
+    sp' + bodyBytes ≤ spFixed ∧
+    spFixed - sp' ≤ bodyBytes + (2 ^ k - 16) := by
+  intro topAlloc topFpOff spFixed x29 preMask sp'
+  have h16dvd : 16 ∣ 2 ^ k := by
+    have hk4 : 4 ≤ k := by omega
+    have hpow : 2 ^ 4 ∣ 2 ^ k := Nat.pow_dvd_pow 2 hk4
+    simpa using hpow
+  have hPowGe32 : 32 ≤ 2 ^ k := by
+    have hpow : 2 ^ 5 ≤ 2 ^ k := Nat.pow_le_pow_right (by decide) hk5
+    simpa using hpow
+  have hPowPos : 0 < 2 ^ k := by omega
+  have hBodyDvd16 : 16 ∣ bodyBytes := Nat.dvd_trans h16dvd (Nat.dvd_of_mod_eq_zero hBodyAlign)
+  have hBody16 : bodyBytes % 16 = 0 := Nat.mod_eq_zero_of_dvd hBodyDvd16
+  have hFixed16 : spFixed % 16 = 0 := by
+    dsimp only [spFixed, topAlloc]
+    omega
+  have hPre16 : preMask % 16 = 0 := by
+    dsimp only [preMask]
+    omega
+  have hRemLt : preMask % 2 ^ k < 2 ^ k := Nat.mod_lt preMask hPowPos
+  have hRemDvd16 : 16 ∣ (preMask % 2 ^ k) := by
+    have h1 : 16 ∣ preMask := Nat.dvd_of_mod_eq_zero hPre16
+    have h2 : 16 ∣ (preMask / 2 ^ k) * 2 ^ k := Nat.dvd_mul_left_of_dvd h16dvd _
+    have h3 : (preMask / 2 ^ k) * 2 ^ k + preMask % 2 ^ k = preMask := by
+      rw [Nat.mul_comm]; exact Nat.div_add_mod preMask (2 ^ k)
+    exact (Nat.dvd_add_right h2).mp (h3.symm ▸ h1)
+  have hRemBound : preMask % 2 ^ k ≤ 2 ^ k - 16 := by
+    obtain ⟨a, ha⟩ := hRemDvd16
+    obtain ⟨b, hb⟩ := h16dvd
+    omega
+  have hSpEq : sp' + preMask % 2 ^ k = preMask := by
+    dsimp only [sp']
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod preMask (2 ^ k)
+  have hSpMod : sp' % 2 ^ k = 0 := by
+    dsimp only [sp']
+    exact Nat.mul_mod_left (preMask / 2 ^ k) (2 ^ k)
+  have hEffMod : (sp' + localBase + slotOff) % 2 ^ k = 0 := by
+    have d1 : 2 ^ k ∣ sp' := Nat.dvd_of_mod_eq_zero hSpMod
+    have d2 : 2 ^ k ∣ localBase := Nat.dvd_of_mod_eq_zero hLocAlign
+    have d3 : 2 ^ k ∣ slotOff := Nat.dvd_of_mod_eq_zero hSlotAlign
+    exact Nat.mod_eq_zero_of_dvd (Nat.dvd_add (Nat.dvd_add d1 d2) d3)
+  refine ⟨?_, ?_, ?_, hSpMod, hEffMod, ?_, ?_⟩
+  · dsimp only [topFpOff]; omega
+  · dsimp only [topAlloc]; omega
+  · dsimp only [x29, spFixed, topAlloc, topFpOff]; omega
+  · omega
+  · omega
+
+/-- ELF32 (`backend/obj/elf32.taut::elf32_pack_r_info`, `elf32_thumb_func_value`,
+    `elf32_arm_movwt_addend_valid`):
+    Exact packing & Thumb-2 function symbol LSB=1 contracts for 32-bit ELF objects (`EM_RISCV` / `EM_ARM`):
+    (1) `r_info = sym * 256 + r_type` uniquely roundtrips `(sym, r_type)` via `div 256` / `mod 256`
+        for every `sym < 2^24` and `r_type < 256`;
+    (2) Setting bit 0 on any even Thumb function offset `off = 2 * k` yields `off + 1` (odd) and
+        recovers exact `off` by clearing bit 0;
+    (3) Signed 16-bit MOVW/MOVT addend bounds `[-32768, 32767]` fit losslessly in 16-bit two's complement. -/
+theorem elf32_r_info_and_thumb_lsb_sound
+    (sym r_type k : Nat) (addend : Int)
+    (hSym : sym < 16777216) (hType : r_type < 256)
+    (hAddLo : -32768 ≤ addend) (hAddHi : addend ≤ 32767) :
+    let r_info := sym * 256 + r_type
+    let off := 2 * k
+    let sval := off + 1
+    (r_info / 256 = sym ∧ r_info % 256 = r_type ∧ r_info < 4294967296) ∧
+    (sval % 2 = 1 ∧ sval - 1 = off ∧ (sval / 2) * 2 = off) ∧
+    (0 ≤ addend + 32768 ∧ addend + 32768 < 65536) := by
+  refine ⟨?_, ?_, ?_⟩ <;> omega
+
+/-- RV32 Assembler (`mod_asm/emit_rv32.taut::rv32_li_words`, `rv32_check_shamt5_bounds`,
+    `rv32_check_imm32_bounds`):
+    For EVERY 32-bit value `v : BitVec 32`, splitting `lo12 = signExtend 32 (v[11:0])` and
+    `hi = ((v - lo12) >>> 12) <<< 12` (`LUI rd, hi20`) reconstructs exact `hi + lo12 = v` across
+    ALL `2^32` inputs (including the `0x7FFFF800` carry boundary), and every 5-bit shift amount
+    `sh ≤ 31` is lossless modulo 32. -/
+theorem rv32_li_hi20_lo12_bv32_exact (v : BitVec 32) (sh : Nat) (hSh : sh ≤ 31) :
+    let lo12 : BitVec 32 := BitVec.signExtend 32 (v.setWidth 12)
+    let hi : BitVec 32 := ((v - lo12) >>> 12) <<< 12
+    (hi + lo12 = v) ∧ (sh % 32 = sh) := by
+  intro lo12 hi
+  constructor
+  · have hLoMod : lo12.toNat % 4096 = v.toNat % 4096 := by
+      dsimp only [lo12]
+      rw [BitVec.toNat_signExtend]
+      simp only [BitVec.toNat_setWidth, Nat.reducePow]
+      split <;> omega
+    have hDiffMod : (v - lo12).toNat % 4096 = 0 := by
+      rw [BitVec.toNat_sub]
+      have hv : v.toNat < 4294967296 := v.isLt
+      have hl : lo12.toNat < 4294967296 := lo12.isLt
+      omega
+    have hHiEq : hi = v - lo12 := by
+      apply BitVec.eq_of_toNat_eq
+      dsimp only [hi]
+      rw [BitVec.toNat_shiftLeft, BitVec.toNat_ushiftRight]
+      have hd : (v - lo12).toNat < 4294967296 := (v - lo12).isLt
+      simp only [Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, Nat.reducePow]
+      omega
+    rw [hHiEq]
+    bv_omega
+  · omega
+
+/-- ARMv7-M Thumb-2 Assembler (`mod_asm/emit_arm32.taut::arm32_check_cbz_offset`,
+    `arm32_check_b_rel24`, `arm32_check_bcond_rel20`, `backend/obj/elf32.taut`):
+    (1) Reassembling 16-bit `MOVW` (`lo16`) and `MOVT` (`hi16`) bit-scattered fields
+        `(imm4, i, imm3, imm8)` recovers the exact 32-bit symbol/constant address `addr : BitVec 32`;
+    (2) AAELF32 `SHT_REL` `R_ARM_THM_CALL` implicit addend `-4` (`0xFFFFFFFC#32`) produces the exact
+        Thumb-2 PC-relative displacement `S - (P + 4)` for all `P, S : BitVec 32`;
+    (3) Valid `CBZ`/`CBNZ` even offsets `rel ∈ [0, 126]` roundtrip cleanly through 6-bit halfword
+        `(i : imm5)` packing. -/
+theorem thumb2_movw_movt_and_cbz_bitpack_exact
+    (addr P S : BitVec 32) (rel : Nat)
+    (hRelBound : rel ≤ 126) (hRelEven : rel % 2 = 0) :
+    let lo16 : BitVec 16 := addr.extractLsb' 0 16
+    let hi16 : BitVec 16 := addr.extractLsb' 16 16
+    let reLo : BitVec 16 :=
+      ((lo16.extractLsb' 12 4) ++ (lo16.extractLsb' 11 1) ++ (lo16.extractLsb' 8 3) ++ (lo16.extractLsb' 0 8))
+    let reHi : BitVec 16 :=
+      ((hi16.extractLsb' 12 4) ++ (hi16.extractLsb' 11 1) ++ (hi16.extractLsb' 8 3) ++ (hi16.extractLsb' 0 8))
+    let imm6 := rel / 2
+    let i_bit := imm6 / 32
+    let imm5 := imm6 % 32
+    ((reHi ++ reLo) = addr) ∧
+    ((S + (0xFFFFFFFC#32)) - P = S - (P + (4#32))) ∧
+    (imm6 ≤ 63 ∧ i_bit ≤ 1 ∧ (i_bit * 32 + imm5) * 2 = rel) := by
+  have hSplit16 : ∀ x : BitVec 16,
+      ((x.extractLsb' 12 4) ++ (x.extractLsb' 11 1) ++ (x.extractLsb' 8 3) ++ (x.extractLsb' 0 8)) = x := by
+    intro x
+    ext i hi
+    simp only [BitVec.getElem_append, BitVec.getElem_extractLsb']
+    split
+    · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+    · split
+      · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+      · split
+        · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+        · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+  refine ⟨?_, ?_, ?_⟩
+  · show (((addr.extractLsb' 16 16).extractLsb' 12 4 ++ (addr.extractLsb' 16 16).extractLsb' 11 1 ++
+            (addr.extractLsb' 16 16).extractLsb' 8 3 ++ (addr.extractLsb' 16 16).extractLsb' 0 8) ++
+          ((addr.extractLsb' 0 16).extractLsb' 12 4 ++ (addr.extractLsb' 0 16).extractLsb' 11 1 ++
+            (addr.extractLsb' 0 16).extractLsb' 8 3 ++ (addr.extractLsb' 0 16).extractLsb' 0 8)) = addr
+    rw [hSplit16 (addr.extractLsb' 16 16), hSplit16 (addr.extractLsb' 0 16)]
+    ext i hi
+    simp only [BitVec.getElem_append, BitVec.getElem_extractLsb']
+    split
+    · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+    · rw [BitVec.getLsbD_eq_getElem (by omega)]; congr 1; omega
+  · bv_omega
+  · omega
+
 end KovaMetatheory

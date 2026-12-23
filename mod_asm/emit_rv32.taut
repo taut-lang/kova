@@ -1,0 +1,732 @@
+// mod_asm/emit_rv32.taut — Verified Two-Pass RISC-V 32 (`RV32IMA` + Zicsr/Privileged) Assembler
+// Reuses Kova's L0Fast-verified `target.riscv32` bitfield encoders (`riscv32.taut`) and shared
+// Zicsr/privileged encoders (`ext_rv_sys.taut`), emitting pure RV32I `li` (NEVER RV64 `addiw`),
+// 5-bit shift bounds (`[0, 31]`), `%hi`/`%lo` relocations, and paired `la` (`R_RISCV_PCREL_HI20` +
+// local-anchor `R_RISCV_PCREL_LO12_I`) verified fail-closed by `elf32_verify.taut`.
+
+import asm_parse.{
+    AsmByteOff,
+    AsmInst,
+    AsmItemKind,
+    AsmModule,
+    AsmOpKind,
+    AsmOperand,
+    AsmRelocMod,
+    AsmSecIdx,
+    AsmSecKind,
+    REG_BANK_GPR,
+    asm_to_lower,
+    eval_asm_expr,
+}
+import ir
+import target.riscv32
+import target.riscv64
+import backend.mir
+import backend.obj
+
+// =========================================================================
+// 1. Fail-Closed RV32 Bounds & Register Validators (Z3 + Lean 4 Pinned)
+// =========================================================================
+
+pub pure fn rv32_check_shamt5_bounds(v Int) Bool
+    ensures result == (v >= 0 && v <= 31)
+{
+    v >= 0 && v <= 31
+}
+
+pub pure fn rv32_check_imm32_bounds(v Int) Bool
+    ensures result == (v >= -2147483648 && v <= 4294967295)
+{
+    v >= -2147483648 && v <= 4294967295
+}
+
+pure fn rv32_require_reg(op AsmOperand, line Int, mn Text) Result[Int, Text] {
+    if op.kind != AsmOpKind.Reg || !op.reg.is_valid() || op.reg_bank != REG_BANK_GPR {
+        return Err(f"rv32 line {line}: `{mn}` expected valid GPR register operand")
+    }
+    let r = op.reg.as_int()
+    if r < 0 || r > 31 {
+        return Err(f"rv32 line {line}: `{mn}` register index {r} out of range 0..31")
+    }
+    Ok(r)
+}
+
+pure fn rv32_require_mem_base(op AsmOperand, line Int, mn Text) Result[Int, Text] {
+    if op.kind != AsmOpKind.Mem || !op.reg.is_valid() || op.reg_bank != REG_BANK_GPR {
+        return Err(f"rv32 line {line}: `{mn}` memory base must be a valid GPR register")
+    }
+    let r = op.reg.as_int()
+    if r < 0 || r > 31 {
+        return Err(f"rv32 line {line}: `{mn}` memory base index {r} out of range 0..31")
+    }
+    Ok(r)
+}
+
+pure fn rv32_lookup_csr(raw Text) Int {
+    let base = rv64_lookup_csr(raw)
+    if base >= 0 { return base }
+    match asm_to_lower(raw) {
+        "mcycle" => 0xb00
+        "minstret" => 0xb02
+        "mcycleh" => 0xb80
+        "minstreth" => 0xb82
+        "cycleh" => 0xc80
+        "timeh" => 0xc81
+        "instreth" => 0xc82
+        _ => -1
+    }
+}
+
+pure fn rv32_resolve_csr(op AsmOperand, equ_keys List[Text], equ_vals List[Int]) Result[riscv64.Rv64Csr, Text] {
+    if op.kind == AsmOpKind.Imm {
+        let v = op.imm_val
+        if v >= 0 && v <= 4095 { return Ok(v) }
+        return Err(f"rv32: CSR number {v} out of 12-bit range")
+    }
+    let c = rv32_lookup_csr(op.sym_name)
+    if c >= 0 && c <= 4095 { return Ok(c) }
+    match eval_asm_expr(op.sym_name, equ_keys, equ_vals, [], []) {
+        Ok(v) => {
+            if v >= 0 && v <= 4095 { Ok(v) } else { Err(f"rv32: CSR `{op.sym_name}` out of range") }
+        }
+        Err(_) => Err(f"rv32: unknown RISC-V CSR `{op.sym_name}`")
+    }
+}
+
+// Pure RV32I `li rd, imm32` expansion (NEVER emits RV64 `addiw`!). Shared by Pass 1 & Pass 2!
+pub pure fn rv32_li_words(rd_in Int, val Int) List[UInt32] {
+    let rd = rv32_reg(rd_in)
+    let s32 = ((val & 4294967295) << 32) >> 32
+    var out List[UInt32] = []
+    if s32 >= -2048 && s32 <= 2047 {
+        out.push(riscv32.enc_i(rv32_imm12(s32), 0, 0, rd, 0x13))
+        return out
+    }
+    let lo12 = ((s32 & 4095) << 52) >> 52
+    let hi20 = ((s32 - lo12) >> 12) & 1048575
+    out.push(riscv32.enc_u(hi20, rd, 0x37)) // lui rd, hi20
+    if lo12 != 0 {
+        out.push(riscv32.enc_i(rv32_imm12(lo12), rd, 0, rd, 0x13)) // addi rd, rd, lo12
+    }
+    out
+}
+
+pure fn rv32_inst_word_count(inst AsmInst) Int {
+    let mn = inst.mnemonic
+    if mn.match("la" | "call" | "tail") {
+        return 2
+    }
+    if mn == "li" && len(inst.ops) == 2 {
+        if inst.ops[1].has_expr {
+            return 2
+        }
+        return len(rv32_li_words(inst.ops[0].reg.as_int(), inst.ops[1].imm_val))
+    }
+    1
+}
+
+// =========================================================================
+// 2. RV32IMA + Zicsr Instruction Family Emitters
+// =========================================================================
+
+pure fn rv32_emit_branch(
+    inout buf Bytes,
+    m AsmModule,
+    cur_sec Int,
+    cur_off Int,
+    rs1 Int,
+    rs2 Int,
+    funct3 Int,
+    sym Text,
+    line Int
+) Result[Bool, Text] {
+    let (ok, rel) = rv64_resolve_rel(m, cur_sec, cur_off, sym)
+    if !ok { return Err(f"rv32 line {line}: branch target `{sym}` not found in same section") }
+    if (rel % 2) != 0 || rel < -4096 || rel > 4094 {
+        return Err(f"rv32 line {line}: branch offset {rel} to `{sym}` out of B-type range [-4096, 4094]")
+    }
+    let f3 = if funct3 >= 0 && funct3 <= 7 { funct3 } else { 0 }
+    buf.push_u32_le(riscv32.enc_b(rel, rv32_reg(rs2), rv32_reg(rs1), f3).as(Int))
+    Ok(true)
+}
+
+pure fn rv32_emit_pseudo_inst(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    m AsmModule,
+    cur_off Int,
+    sec_id obj.SecIdx,
+    inst AsmInst,
+    lbl_keys List[Text],
+    lbl_vals List[Int]
+) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let ops = inst.ops
+    let nops = len(ops)
+    if mn == "li" {
+        if nops != 2 || ops[1].kind != AsmOpKind.Imm {
+            return Err(f"rv32 line {inst.line}: `li` expects `rd, imm32`")
+        }
+        let rd = rv32_require_reg(ops[0], inst.line, mn)?
+        let val = if ops[1].has_expr {
+            eval_asm_expr(ops[1].expr_text, m.equ_keys, m.equ_vals, lbl_keys, lbl_vals)?
+        } else {
+            ops[1].imm_val
+        }
+        if !rv32_check_imm32_bounds(val) {
+            return Err(f"rv32 line {inst.line}: `li` immediate {val} overflows 32-bit RV32 range")
+        }
+        if ops[1].has_expr {
+            // Fixed 2-word expansion matching Pass-1 prediction for deferred label expressions
+            let s32 = ((val & 4294967295) << 32) >> 32
+            let lo12 = ((s32 & 4095) << 52) >> 52
+            let hi20 = ((s32 - lo12) >> 12) & 1048575
+            let rd32 = rv32_reg(rd)
+            buf.push_u32_le(riscv32.enc_u(hi20, rd32, 0x37).as(Int))
+            buf.push_u32_le(riscv32.enc_i(rv32_imm12(lo12), rd32, 0, rd32, 0x13).as(Int))
+            return Ok(true)
+        }
+        let ws = rv32_li_words(rd, val)
+        var wi = 0
+        while wi < len(ws) {
+            buf.push_u32_le(ws[wi].as(Int))
+            wi += 1
+        }
+        return Ok(true)
+    }
+    if mn == "la" {
+        if nops != 2 || ops[1].sym_name.len() == 0 {
+            return Err(f"rv32 line {inst.line}: `la` expects `rd, sym`")
+        }
+        let rd = rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+        buf.push_u32_le(riscv32.enc_u(0, rd, 0x17).as(Int))
+        buf.push_u32_le(riscv32.enc_i(0, rd, 0, rd, 0x13).as(Int))
+        relocs.push(AsmPendingReloc {
+                sec_idx = sec_id,
+                byte_off = ir.RelocOff.from_int(cur_off),
+                sym_name = ops[1].sym_name,
+                kind = ASM_REL_PC_ADDR,
+                addend = ops[1].imm_val,
+        })
+        return Ok(true)
+    }
+    if nops != 2 { return Err(f"rv32 line {inst.line}: `{mn}` expects `rd, rs`") }
+    let r0 = rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+    let r1 = rv32_reg(rv32_require_reg(ops[1], inst.line, mn)?)
+    let w = if mn == "mv" { riscv32.enc_i(0, r1, 0, r0, 0x13) }
+    else if mn == "not" { riscv32.enc_i(-1, r1, 4, r0, 0x13) }
+    else if mn == "neg" { riscv32.enc_r(0x20, r1, 0, 0, r0, 0x33) }
+    else if mn == "seqz" { riscv32.enc_i(1, r1, 3, r0, 0x13) }
+    else if mn == "snez" { riscv32.enc_r(0, r1, 0, 3, r0, 0x33) }
+    else if mn == "sltz" { riscv32.enc_r(0, 0, r1, 2, r0, 0x33) }
+    else { riscv32.enc_r(0, r1, 0, 2, r0, 0x33) }
+    buf.push_u32_le(w.as(Int))
+    Ok(true)
+}
+
+pure fn rv32_emit_csr_inst(inout buf Bytes, m AsmModule, inst AsmInst) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let ops = inst.ops
+    let nops = len(ops)
+    if mn == "csrr" {
+        if nops != 2 { return Err(f"rv32 line {inst.line}: `csrr` expects `rd, csr`") }
+        let rd = rv_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+        let csr = rv32_resolve_csr(ops[1], m.equ_keys, m.equ_vals)?
+        buf.push_u32_le(riscv64.rv64_csrrs(rd, csr, 0).as(Int))
+        return Ok(true)
+    }
+    if mn.match("csrw" | "csrs" | "csrc") {
+        if nops != 2 { return Err(f"rv32 line {inst.line}: `{mn}` expects `csr, rs`") }
+        let csr = rv32_resolve_csr(ops[0], m.equ_keys, m.equ_vals)?
+        let rs = rv_reg(rv32_require_reg(ops[1], inst.line, mn)?)
+        let w = if mn == "csrw" { riscv64.rv64_csrrw(0, csr, rs) }
+        else if mn == "csrs" { riscv64.rv64_csrrs(0, csr, rs) }
+        else { riscv64.rv64_csrrc(0, csr, rs) }
+        buf.push_u32_le(w.as(Int))
+        return Ok(true)
+    }
+    if mn.match("csrrw" | "csrrs" | "csrrc") {
+        if nops != 3 { return Err(f"rv32 line {inst.line}: `{mn}` expects `rd, csr, rs`") }
+        let rd = rv_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+        let csr = rv32_resolve_csr(ops[1], m.equ_keys, m.equ_vals)?
+        let rs = rv_reg(rv32_require_reg(ops[2], inst.line, mn)?)
+        let w = if mn == "csrrw" { riscv64.rv64_csrrw(rd, csr, rs) }
+        else if mn == "csrrs" { riscv64.rv64_csrrs(rd, csr, rs) }
+        else { riscv64.rv64_csrrc(rd, csr, rs) }
+        buf.push_u32_le(w.as(Int))
+        return Ok(true)
+    }
+    if nops != 3 { return Err(f"rv32 line {inst.line}: `{mn}` expects `rd, csr, zimm5`") }
+    let rd = rv_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+    let csr = rv32_resolve_csr(ops[1], m.equ_keys, m.equ_vals)?
+    let zraw = ops[2].imm_val
+    if !rv64_check_uimm5_bounds(zraw) {
+        return Err(f"rv32 line {inst.line}: `{mn}` zimm {zraw} out of u5 range [0, 31]")
+    }
+    let w = if mn == "csrrwi" { riscv64.rv64_csrrwi(rd, csr, zraw) }
+    else if mn == "csrrsi" { riscv64.rv64_csrrsi(rd, csr, zraw) }
+    else { riscv64.rv64_csrrci(rd, csr, zraw) }
+    buf.push_u32_le(w.as(Int))
+    Ok(true)
+}
+
+pure fn rv32_emit_jump_inst(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    m AsmModule,
+    cur_sec Int,
+    cur_off Int,
+    sec_id obj.SecIdx,
+    inst AsmInst
+) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let ops = inst.ops
+    let nops = len(ops)
+    if mn == "call" || mn == "tail" {
+        if nops < 1 || ops[0].sym_name.len() == 0 {
+            return Err(f"rv32 line {inst.line}: `{mn}` expects target symbol")
+        }
+        let sym = ops[0].sym_name
+        if mn == "call" {
+            buf.push_u32_le(riscv32.enc_u(0, 1, 0x17).as(Int))
+            buf.push_u32_le(riscv32.enc_i(0, 1, 0, 1, 0x67).as(Int))
+        } else {
+            buf.push_u32_le(riscv32.enc_u(0, 6, 0x17).as(Int))
+            buf.push_u32_le(riscv32.enc_i(0, 6, 0, 0, 0x67).as(Int))
+        }
+        relocs.push(AsmPendingReloc {
+                sec_idx = sec_id,
+                byte_off = ir.RelocOff.from_int(cur_off),
+                sym_name = sym,
+                kind = if mn == "call" { ASM_REL_CALL } else { ASM_REL_TAIL },
+                addend = 0,
+        })
+        return Ok(true)
+    }
+    if mn == "j" || mn == "jal" {
+        if (mn == "j" && nops != 1) || (mn == "jal" && nops != 1 && nops != 2) {
+            return Err(f"rv32 line {inst.line}: `{mn}` invalid operand count")
+        }
+        let rd = if mn == "j" { 0 } else if nops == 2 { rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?) } else { 1 }
+        let sym = if nops == 2 { ops[1].sym_name } else { ops[0].sym_name }
+        let (ok, rel) = rv64_resolve_rel(m, cur_sec, cur_off, sym)
+        if !ok || (rel % 2) != 0 || rel < -1048576 || rel > 1048574 {
+            return Err(f"rv32 line {inst.line}: `{mn}` target `{sym}` out of JAL range or external")
+        }
+        buf.push_u32_le(riscv32.enc_j(rel, rd).as(Int))
+        return Ok(true)
+    }
+    if mn == "jr" {
+        if nops != 1 { return Err(f"rv32 line {inst.line}: `jr` expects `rs1`") }
+        let rs1 = rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+        buf.push_u32_le(riscv32.enc_i(0, rs1, 0, 0, 0x67).as(Int))
+        return Ok(true)
+    }
+    if nops == 1 {
+        let rs1 = rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+        buf.push_u32_le(riscv32.enc_i(0, rs1, 0, 1, 0x67).as(Int))
+        return Ok(true)
+    }
+    if nops < 2 || nops > 3 { return Err(f"rv32 line {inst.line}: `jalr` invalid operand count") }
+    let rd = rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+    if ops[1].kind == AsmOpKind.Mem {
+        if !rv64_check_imm12_bounds(ops[1].imm_val) {
+            return Err(f"rv32 line {inst.line}: `jalr` offset {ops[1].imm_val} out of imm12 range [-2048, 2047]")
+        }
+        let base_r = rv32_reg(rv32_require_mem_base(ops[1], inst.line, mn)?)
+        buf.push_u32_le(riscv32.enc_i(rv32_imm12(ops[1].imm_val), base_r, 0, rd, 0x67).as(Int))
+    } else {
+        let imm = if nops >= 3 { ops[2].imm_val } else { 0 }
+        if !rv64_check_imm12_bounds(imm) {
+            return Err(f"rv32 line {inst.line}: `jalr` offset {imm} out of imm12 range [-2048, 2047]")
+        }
+        let rs1 = rv32_reg(rv32_require_reg(ops[1], inst.line, mn)?)
+        buf.push_u32_le(riscv32.enc_i(rv32_imm12(imm), rs1, 0, rd, 0x67).as(Int))
+    }
+    Ok(true)
+}
+
+pure fn rv32_emit_cond_br_inst(
+    inout buf Bytes,
+    m AsmModule,
+    cur_sec Int,
+    cur_off Int,
+    inst AsmInst
+) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let ops = inst.ops
+    let nops = len(ops)
+    if mn.match("beqz" | "bnez" | "blez" | "bgez" | "bltz" | "bgtz") {
+        if nops != 2 { return Err(f"rv32 line {inst.line}: `{mn}` expects `rs, label`") }
+        let rs = rv32_require_reg(ops[0], inst.line, mn)?
+        if mn == "beqz" { return rv32_emit_branch(buf, m, cur_sec, cur_off, rs, 0, 0, ops[1].sym_name, inst.line) }
+        if mn == "bnez" { return rv32_emit_branch(buf, m, cur_sec, cur_off, rs, 0, 1, ops[1].sym_name, inst.line) }
+        if mn == "blez" { return rv32_emit_branch(buf, m, cur_sec, cur_off, 0, rs, 5, ops[1].sym_name, inst.line) }
+        if mn == "bgez" { return rv32_emit_branch(buf, m, cur_sec, cur_off, rs, 0, 5, ops[1].sym_name, inst.line) }
+        if mn == "bltz" { return rv32_emit_branch(buf, m, cur_sec, cur_off, rs, 0, 4, ops[1].sym_name, inst.line) }
+        return rv32_emit_branch(buf, m, cur_sec, cur_off, 0, rs, 4, ops[1].sym_name, inst.line)
+    }
+    if nops != 3 { return Err(f"rv32 line {inst.line}: `{mn}` expects `rs1, rs2, label`") }
+    let r0 = rv32_require_reg(ops[0], inst.line, mn)?
+    let r1 = rv32_require_reg(ops[1], inst.line, mn)?
+    if mn == "beq" { return rv32_emit_branch(buf, m, cur_sec, cur_off, r0, r1, 0, ops[2].sym_name, inst.line) }
+    if mn == "bne" { return rv32_emit_branch(buf, m, cur_sec, cur_off, r0, r1, 1, ops[2].sym_name, inst.line) }
+    if mn == "blt" { return rv32_emit_branch(buf, m, cur_sec, cur_off, r0, r1, 4, ops[2].sym_name, inst.line) }
+    if mn == "bge" { return rv32_emit_branch(buf, m, cur_sec, cur_off, r0, r1, 5, ops[2].sym_name, inst.line) }
+    if mn == "bltu" { return rv32_emit_branch(buf, m, cur_sec, cur_off, r0, r1, 6, ops[2].sym_name, inst.line) }
+    if mn == "bgeu" { return rv32_emit_branch(buf, m, cur_sec, cur_off, r0, r1, 7, ops[2].sym_name, inst.line) }
+    if mn == "bgt" { return rv32_emit_branch(buf, m, cur_sec, cur_off, r1, r0, 4, ops[2].sym_name, inst.line) }
+    if mn == "ble" { return rv32_emit_branch(buf, m, cur_sec, cur_off, r1, r0, 5, ops[2].sym_name, inst.line) }
+    if mn == "bgtu" { return rv32_emit_branch(buf, m, cur_sec, cur_off, r1, r0, 6, ops[2].sym_name, inst.line) }
+    rv32_emit_branch(buf, m, cur_sec, cur_off, r1, r0, 7, ops[2].sym_name, inst.line)
+}
+
+pure fn rv32_emit_utype_atomic_inst(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    m AsmModule,
+    cur_off Int,
+    sec_id obj.SecIdx,
+    inst AsmInst,
+    lbl_keys List[Text],
+    lbl_vals List[Int]
+) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let ops = inst.ops
+    let nops = len(ops)
+    if mn == "lui" || mn == "auipc" {
+        if nops != 2 { return Err(f"rv32 line {inst.line}: `{mn}` expects `rd, imm20` or `rd, %hi(sym)`") }
+        let rd = rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+        if mn == "lui" && ops[1].kind == AsmOpKind.Sym && ops[1].reloc_mod == AsmRelocMod.Hi20 {
+            buf.push_u32_le(riscv32.enc_u(0, rd, 0x37).as(Int))
+            relocs.push(AsmPendingReloc {
+                    sec_idx = sec_id,
+                    byte_off = ir.RelocOff.from_int(cur_off),
+                    sym_name = ops[1].sym_name,
+                    kind = ASM_REL_PAGE21,
+                    addend = ops[1].imm_val,
+            })
+            return Ok(true)
+        }
+        if ops[1].kind != AsmOpKind.Imm || ops[1].reloc_mod != AsmRelocMod.None || ops[1].sym_name.len() > 0 {
+            return Err(f"rv32 line {inst.line}: `{mn}` expects constant imm20 or `lui rd, %hi(sym)`")
+        }
+        let raw_i20 = if ops[1].has_expr {
+            eval_asm_expr(ops[1].expr_text, m.equ_keys, m.equ_vals, lbl_keys, lbl_vals)?
+        } else {
+            ops[1].imm_val
+        }
+        if !rv64_check_uimm20_bounds(raw_i20) {
+            return Err(f"rv32 line {inst.line}: `{mn}` immediate {raw_i20} out of u20 range [0, 1048575]")
+        }
+        buf.push_u32_le(riscv32.enc_u(raw_i20, rd, if mn == "lui" { 0x37 } else { 0x17 }).as(Int))
+        return Ok(true)
+    }
+    if mn == "lr.w" || mn == "lr.w.aqrl" {
+        if nops != 2 || ops[1].kind != AsmOpKind.Mem || ops[1].imm_val != 0 || ops[1].sym_name.len() > 0 {
+            return Err(f"rv32 line {inst.line}: `{mn}` expects `rd, (rs1)`")
+        }
+        let rd = rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+        let rs1 = rv32_reg(rv32_require_mem_base(ops[1], inst.line, mn)?)
+        buf.push_u32_le(riscv32.rv_lr_w(rd, rs1).as(Int))
+        return Ok(true)
+    }
+    if nops != 3 || ops[2].kind != AsmOpKind.Mem || ops[2].imm_val != 0 || ops[2].sym_name.len() > 0 {
+        return Err(f"rv32 line {inst.line}: `{mn}` expects `rd, rs2, (rs1)`")
+    }
+    let rd = rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+    let rs2 = rv32_reg(rv32_require_reg(ops[1], inst.line, mn)?)
+    let rs1 = rv32_reg(rv32_require_mem_base(ops[2], inst.line, mn)?)
+    let w = if mn == "sc.w" || mn == "sc.w.aqrl" { riscv32.rv_sc_w(rd, rs1, rs2) }
+    else if mn == "amoadd.w" || mn == "amoadd.w.aqrl" { riscv32.rv_amoadd_w(rd, rs1, rs2) }
+    else if mn == "amoswap.w" || mn == "amoswap.w.aqrl" { riscv32.rv_amoswap_w(rd, rs1, rs2) }
+    else if mn == "amoand.w" || mn == "amoand.w.aqrl" { riscv32.rv_amoand_w(rd, rs1, rs2) }
+    else { riscv32.rv_amoor_w(rd, rs1, rs2) }
+    buf.push_u32_le(w.as(Int))
+    Ok(true)
+}
+
+pure fn rv32_emit_load_store_inst(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    cur_off Int,
+    sec_id obj.SecIdx,
+    inst AsmInst
+) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let ops = inst.ops
+    if len(ops) != 2 {
+        return Err(f"rv32 line {inst.line}: `{mn}` expects `reg, off(base)`")
+    }
+    let r0 = rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+    let base = rv32_reg(rv32_require_mem_base(ops[1], inst.line, mn)?)
+    let has_lo12 = ops[1].reloc_mod == AsmRelocMod.Lo12S && ops[1].sym_name.len() > 0
+    let off = if has_lo12 { 0 } else { ops[1].imm_val }
+    if !rv64_check_imm12_bounds(off) {
+        return Err(f"rv32 line {inst.line}: `{mn}` offset {off} out of imm12 range [-2048, 2047]")
+    }
+    let i12 = rv32_imm12(off)
+    let w = match mn {
+        "lb" => riscv32.rv_lb(r0, base, i12)
+        "lh" => riscv32.rv_lh(r0, base, i12)
+        "lw" => riscv32.rv_lw(r0, base, i12)
+        "lbu" => riscv32.rv_lbu(r0, base, i12)
+        "lhu" => riscv32.rv_lhu(r0, base, i12)
+        "sb" => riscv32.rv_sb(r0, base, i12)
+        "sh" => riscv32.rv_sh(r0, base, i12)
+        _ => riscv32.rv_sw(r0, base, i12)
+    }
+    buf.push_u32_le(w.as(Int))
+    if has_lo12 {
+        relocs.push(AsmPendingReloc {
+                sec_idx = sec_id,
+                byte_off = ir.RelocOff.from_int(cur_off),
+                sym_name = ops[1].sym_name,
+                kind = ASM_REL_PAGEOFF12,
+                addend = 0,
+        })
+    }
+    Ok(true)
+}
+
+pure fn rv32_emit_imm_alu_shift_inst(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    m AsmModule,
+    cur_off Int,
+    sec_id obj.SecIdx,
+    inst AsmInst,
+    lbl_keys List[Text],
+    lbl_vals List[Int]
+) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let ops = inst.ops
+    if len(ops) != 3 { return Err(f"rv32 line {inst.line}: `{mn}` expects `rd, rs1, imm`") }
+    let rd = rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+    let rs1 = rv32_reg(rv32_require_reg(ops[1], inst.line, mn)?)
+    if mn.match("addi" | "slti" | "sltiu" | "xori" | "ori" | "andi") {
+        if mn == "addi" && ops[2].kind == AsmOpKind.Sym && ops[2].reloc_mod == AsmRelocMod.Lo12S {
+            buf.push_u32_le(riscv32.enc_i(0, rs1, 0, rd, 0x13).as(Int))
+            relocs.push(AsmPendingReloc {
+                    sec_idx = sec_id,
+                    byte_off = ir.RelocOff.from_int(cur_off),
+                    sym_name = ops[2].sym_name,
+                    kind = ASM_REL_PAGEOFF12,
+                    addend = ops[2].imm_val,
+            })
+            return Ok(true)
+        }
+        let imm = if ops[2].has_expr {
+            eval_asm_expr(ops[2].expr_text, m.equ_keys, m.equ_vals, lbl_keys, lbl_vals)?
+        } else {
+            ops[2].imm_val
+        }
+        if !rv64_check_imm12_bounds(imm) {
+            return Err(f"rv32 line {inst.line}: `{mn}` imm {imm} out of imm12 range [-2048, 2047]")
+        }
+        let f3 = if mn == "addi" { 0 } else if mn == "slti" { 2 } else if mn == "sltiu" { 3 }
+        else if mn == "xori" { 4 } else if mn == "ori" { 6 } else { 7 }
+        buf.push_u32_le(riscv32.enc_i(rv32_imm12(imm), rs1, f3, rd, 0x13).as(Int))
+        return Ok(true)
+    }
+    let sh = ops[2].imm_val
+    if !rv32_check_shamt5_bounds(sh) {
+        return Err(f"rv32 line {inst.line}: `{mn}` shift amount {sh} out of RV32 u5 range [0, 31]")
+    }
+    let w = if mn == "slli" { riscv32.rv_slli(rd, rs1, sh) }
+    else if mn == "srli" { riscv32.rv_srli(rd, rs1, sh) }
+    else { riscv32.rv_srai(rd, rs1, sh) }
+    buf.push_u32_le(w.as(Int))
+    Ok(true)
+}
+
+pure fn rv32_emit_rtype_inst(inout buf Bytes, inst AsmInst) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let ops = inst.ops
+    if len(ops) != 3 { return Err(f"rv32 line {inst.line}: `{mn}` expects `rd, rs1, rs2`") }
+    let rd = rv32_reg(rv32_require_reg(ops[0], inst.line, mn)?)
+    let r1 = rv32_reg(rv32_require_reg(ops[1], inst.line, mn)?)
+    let r2 = rv32_reg(rv32_require_reg(ops[2], inst.line, mn)?)
+    let w = match mn {
+        "add" => riscv32.enc_r(0x00, r2, r1, 0, rd, 0x33)
+        "sub" => riscv32.enc_r(0x20, r2, r1, 0, rd, 0x33)
+        "sll" => riscv32.enc_r(0x00, r2, r1, 1, rd, 0x33)
+        "slt" => riscv32.enc_r(0x00, r2, r1, 2, rd, 0x33)
+        "sltu" => riscv32.enc_r(0x00, r2, r1, 3, rd, 0x33)
+        "xor" => riscv32.enc_r(0x00, r2, r1, 4, rd, 0x33)
+        "srl" => riscv32.enc_r(0x00, r2, r1, 5, rd, 0x33)
+        "sra" => riscv32.enc_r(0x20, r2, r1, 5, rd, 0x33)
+        "or" => riscv32.enc_r(0x00, r2, r1, 6, rd, 0x33)
+        "and" => riscv32.enc_r(0x00, r2, r1, 7, rd, 0x33)
+        "mul" => riscv32.enc_r(0x01, r2, r1, 0, rd, 0x33)
+        "mulh" => riscv32.enc_r(0x01, r2, r1, 1, rd, 0x33)
+        "mulhsu" => riscv32.enc_r(0x01, r2, r1, 2, rd, 0x33)
+        "mulhu" => riscv32.enc_r(0x01, r2, r1, 3, rd, 0x33)
+        "div" => riscv32.enc_r(0x01, r2, r1, 4, rd, 0x33)
+        "divu" => riscv32.enc_r(0x01, r2, r1, 5, rd, 0x33)
+        "rem" => riscv32.enc_r(0x01, r2, r1, 6, rd, 0x33)
+        _ => riscv32.enc_r(0x01, r2, r1, 7, rd, 0x33)
+    }
+    buf.push_u32_le(w.as(Int))
+    Ok(true)
+}
+
+pure fn rv32_emit_one_inst(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    m AsmModule,
+    cur_sec Int,
+    inst AsmInst,
+    lbl_keys List[Text],
+    lbl_vals List[Int]
+) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let cur_off = buf.len()
+    let sec_id = obj.SecIdx.from_int(cur_sec)
+    match mn {
+        "nop" | "ret" | "ecall" | "ebreak" | "sret" | "mret" | "wfi" | "fence.i" | "fence" | "sfence.vma" => {
+            rv64_emit_sys_inst(buf, inst)
+        }
+        "li" | "la" | "mv" | "not" | "neg" | "seqz" | "snez" | "sltz" | "sgtz" => {
+            rv32_emit_pseudo_inst(buf, relocs, m, cur_off, sec_id, inst, lbl_keys, lbl_vals)
+        }
+        "csrr" | "csrw" | "csrs" | "csrc" | "csrrw" | "csrrs" | "csrrc" | "csrrwi" | "csrrsi" | "csrrci" => {
+            rv32_emit_csr_inst(buf, m, inst)
+        }
+        "call" | "tail" | "j" | "jal" | "jr" | "jalr" => {
+            rv32_emit_jump_inst(buf, relocs, m, cur_sec, cur_off, sec_id, inst)
+        }
+        "beqz" | "bnez" | "blez" | "bgez" | "bltz" | "bgtz" | "beq" | "bne" | "blt" | "bge" | "bltu" | "bgeu"
+            | "bgt" | "ble" | "bgtu" | "bleu" => rv32_emit_cond_br_inst(buf, m, cur_sec, cur_off, inst)
+        "lui" | "auipc" | "lr.w" | "lr.w.aqrl" | "sc.w" | "sc.w.aqrl" | "amoadd.w" | "amoadd.w.aqrl"
+            | "amoswap.w" | "amoswap.w.aqrl" | "amoand.w" | "amoand.w.aqrl" | "amoor.w" | "amoor.w.aqrl" => {
+            rv32_emit_utype_atomic_inst(buf, relocs, m, cur_off, sec_id, inst, lbl_keys, lbl_vals)
+        }
+        "lw" | "lh" | "lhu" | "lb" | "lbu" | "sw" | "sh" | "sb" => {
+            rv32_emit_load_store_inst(buf, relocs, cur_off, sec_id, inst)
+        }
+        "addi" | "slti" | "sltiu" | "xori" | "ori" | "andi" | "slli" | "srli" | "srai" => {
+            rv32_emit_imm_alu_shift_inst(buf, relocs, m, cur_off, sec_id, inst, lbl_keys, lbl_vals)
+        }
+        "add" | "sub" | "sll" | "slt" | "sltu" | "xor" | "srl" | "sra" | "or" | "and" | "mul" | "mulh"
+            | "mulhsu" | "mulhu" | "div" | "divu" | "rem" | "remu" => rv32_emit_rtype_inst(buf, inst)
+        _ => Err(f"rv32 line {inst.line}: unsupported RV32 instruction `{mn}`")
+    }
+}
+
+// =========================================================================
+// 3. Two-Pass RV32IMA Assembler (`AsmModule` -> `mir.EmittedModule`)
+// =========================================================================
+
+pub pure fn assemble_rv32(m_in AsmModule) Result[mir.EmittedModule, Text] {
+    var m = m_in
+    let n_sec = len(m.sections)
+
+    // Pass 1: Compute exact byte offsets & per-item predicted lengths
+    var sec_bss_sizes = List.filled(n_sec, 0)
+    var sec_pass1_lens = List.filled(n_sec, 0)
+    var sec_item_lens List[List[Int]] = []
+    var si = 0
+    while si < n_sec {
+        let sec = m.sections[si]
+        var cur = 0
+        var item_lens List[Int] = []
+        var ii = 0
+        while ii < len(sec.items) {
+            let it = sec.items[ii]
+            let before = cur
+            match it.kind {
+                AsmItemKind.Label => {
+                    let sid = m.ensure_sym(it.label_name)
+                    var sym = m.symbols[sid.as_int()]
+                    sym.sec_idx = AsmSecIdx.from_int(si)
+                    sym.offset = AsmByteOff.from_int(cur)
+                    sym.defined = true
+                    m.symbols[sid.as_int()] = sym
+                }
+                AsmItemKind.Inst => {
+                    cur += rv32_inst_word_count(it.inst) * 4
+                }
+                AsmItemKind.Align | AsmItemKind.DataBytes | AsmItemKind.DataZero | AsmItemKind.DataSym64
+                    | AsmItemKind.DataSym32 | AsmItemKind.DataExpr | AsmItemKind.TextHeader | AsmItemKind.GloblDecl
+                    | AsmItemKind.FuncData | AsmItemKind.PcData | AsmItemKind.NoLocalPtrs => {
+                    cur = asm_data_item_advance(cur, it)
+                }
+            }
+            item_lens.push(cur - before)
+            ii += 1
+        }
+        sec_pass1_lens[si] = cur
+        sec_item_lens.push(item_lens)
+        if sec.kind == AsmSecKind.Bss {
+            sec_bss_sizes[si] = cur
+        }
+        si += 1
+    }
+
+    // Pass 2: Emit RV32IMA machine code & relocations with fail-closed Pass-1 == Pass-2 verification
+    var sec_bytes List[Bytes] = []
+    var relocs List[AsmPendingReloc] = []
+    let rv_nop = riscv32.enc_i(0, 0, 0, 0, 0x13)
+    si = 0
+    while si < n_sec {
+        let sec = m.sections[si]
+        let item_lens = sec_item_lens[si]
+        var buf = Bytes.new(0)
+        let is_text = sec.kind == AsmSecKind.Text
+        let is_bss = sec.kind == AsmSecKind.Bss
+        let (lbl_keys, lbl_vals) = asm_collect_section_labels(m, si)
+        var ii = 0
+        while ii < len(sec.items) {
+            let it = sec.items[ii]
+            let pred_len = item_lens[ii]
+            let before = buf.len()
+            match it.kind {
+                AsmItemKind.Label => {
+                    if !is_bss {
+                        let sid = m.find_sym(it.label_name)
+                        if sid.is_valid() {
+                            discard asm_verify_pass2_label_off(
+                                "rv32", it.label_name, m.symbols[sid.as_int()].offset.as_int(), before
+                            )?
+                        }
+                    }
+                }
+                AsmItemKind.Inst => {
+                    discard rv32_emit_one_inst(buf, relocs, m, si, it.inst, lbl_keys, lbl_vals)?
+                    discard asm_verify_pass2_item_len(
+                        "rv32", it.inst.line, it.inst.mnemonic, pred_len, buf.len() - before
+                    )?
+                }
+                AsmItemKind.Align | AsmItemKind.DataBytes | AsmItemKind.DataZero | AsmItemKind.DataSym64
+                    | AsmItemKind.DataSym32 | AsmItemKind.DataExpr | AsmItemKind.TextHeader | AsmItemKind.GloblDecl
+                    | AsmItemKind.FuncData | AsmItemKind.PcData | AsmItemKind.NoLocalPtrs => {
+                    discard asm_emit_data_item(
+                        buf,
+                        relocs,
+                        obj.SecIdx.from_int(si),
+                        is_bss,
+                        it,
+                        m.equ_keys,
+                        m.equ_vals,
+                        lbl_keys,
+                        lbl_vals,
+                        rv_nop,
+                        is_text
+                    )?
+                    if !is_bss {
+                        discard asm_verify_pass2_item_len("rv32", it.line, ".data", pred_len, buf.len() - before)?
+                    }
+                }
+            }
+            ii += 1
+        }
+        if !is_bss {
+            discard asm_verify_pass2_sec_len("rv32", sec.name, sec_pass1_lens[si], buf.len())?
+        }
+        sec_bytes.push(buf)
+        si += 1
+    }
+
+    asm_build_emitted_module(m, sec_bytes, sec_bss_sizes, relocs)
+}

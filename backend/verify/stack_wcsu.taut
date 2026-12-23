@@ -1,0 +1,1313 @@
+// backend/verify/stack_wcsu.taut — Gate P2: Default-On Static Stack-Frame, Call-Graph WCSU & Recursion Verifier
+//
+// Mechanically verifies stack-frame bounds and worst-case call-graph stack usage (WCSU) directly on
+// post-RA `mir.FuncStackSummary` / `mir.MirModule` / `mir.EmittedModule` in strictly O(V + E) time
+// with ZERO recursion inside the verifier itself:
+//   1. Exact static activation stack bytes per function (post-RA aligned frame + ABI call overhead
+//      + conservative dynamic SP realignment upper bound).
+//   2. Default-on safe target profiles (zero per-function annotation boilerplate!):
+//        - Host 64-bit : 8 KiB normal / 4 KiB coro poll / 2 KiB recursive SCC / 256 KiB WCSU
+//        - 32-bit MCU  : 512 B per-frame / 4 KiB WCSU / `--no-unbounded-recursion` ON BY DEFAULT!
+//   3. Iterative O(V + E) Tarjan SCC over `E_call U E_tail`:
+//        - Growing SCC (any SCC containing an internal non-tail `M_CALL`/`M_INVOKE` edge, including
+//          mixed `call + tailcall` cycles!): exact cycle witness (`@a -> @b -> @a`), rejected
+//          fail-closed under `--no-unbounded-recursion` / MCU32, and strictly capped at `2 KiB`
+//          per-frame on host builds.
+//        - Pure-tailcall SCC (ZERO internal `M_CALL`/`M_INVOKE` edges; only O(1)-stack `M_TAILCALL`):
+//          provably bounded O(1) stack (`wcsu = max_{w in SCC} local_exit(w)`), passes cleanly!
+//   4. Exact reverse-topological condensation-DAG Longest-Path DP with witness call chain, plus
+//      explicit fail-closed handling of indirect calls (`M_CALL_INDIRECT`/`M_TAILCALL_INDIRECT`).
+//   5. Formal soundness proved in `proofs/lean4/KovaMetatheory.lean` (`gate_p2_wcsu_dag_dp_sound`,
+//      `gate_p2_growing_scc_unbounded_stack_sound`, `gate_p2_pure_tail_scc_bounded_sound`,
+//      `gate_p2_static_frame_and_budget_contracts`).
+
+import std.ffi
+import std.text
+import ir
+import target
+import backend.mir
+
+// Safe default static stack budgets (bytes)
+pub const DEFAULT_HOST64_MAX_FRAME           Int = 8192   // 8 KiB normal host function
+pub const DEFAULT_HOST64_MAX_RECURSIVE_FRAME Int = 2048   // 2 KiB growing recursive SCC member
+pub const DEFAULT_HOST64_MAX_CORO_FRAME      Int = 4096   // 4 KiB coroutine poll/state-machine frame
+pub const DEFAULT_HOST64_MAX_WCSU            Int = 262144 // 256 KiB acyclic whole-module WCSU
+pub const DEFAULT_MCU32_MAX_FRAME            Int = 512    // 512 B MCU32 / bare-metal per-frame
+pub const DEFAULT_MCU32_MAX_WCSU             Int = 4096   // 4 KiB MCU32 / bare-metal total WCSU
+
+@derive(Eq, Ord, Hash, Display)
+pub type StackBytes = Int where self >= 0
+
+@derive(FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum StackProfileKind {
+    Host64 = 1
+    Mcu32 = 2
+}
+
+@derive(FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum StackFuncRole {
+    Normal = 1
+    RecursiveScc = 2
+    CoroPoll = 3
+}
+
+@derive(FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum StackViolationKind {
+    SingleFrameExceeded = 1
+    RecursiveFrameExceeded = 2
+    CoroFrameExceeded = 3
+    WcsuExceeded = 4
+    UnboundedRecursion = 5
+    IndirectCallUnbounded = 6
+}
+
+impl StackProfileKind {
+    @deny(wildcard_match)
+    pub pure fn label(self) Text {
+        match self {
+            StackProfileKind.Host64 => "host64"
+            StackProfileKind.Mcu32 => "mcu32"
+        }
+    }
+}
+
+impl StackFuncRole {
+    @deny(wildcard_match)
+    pub pure fn label(self) Text {
+        match self {
+            StackFuncRole.Normal => "normal"
+            StackFuncRole.RecursiveScc => "recursive_scc"
+            StackFuncRole.CoroPoll => "coro_poll"
+        }
+    }
+
+    // Total exhaustive per-role frame budget lookup (pinned & Lean 4 verified; zero wildcards).
+    @deny(wildcard_match)
+    pub pure fn effective_frame_limit(
+        self,
+        normal_lim Int,
+        rec_lim Int,
+        coro_lim Int
+    ) Int
+        requires normal_lim >= 0 && rec_lim >= 0 && coro_lim >= 0
+        ensures result >= 0
+    {
+        match self {
+            StackFuncRole.Normal => normal_lim
+            StackFuncRole.RecursiveScc => rec_lim
+            StackFuncRole.CoroPoll => coro_lim
+        }
+    }
+
+    @deny(wildcard_match)
+    pure fn violation_kind(self) StackViolationKind {
+        match self {
+            StackFuncRole.Normal => StackViolationKind.SingleFrameExceeded
+            StackFuncRole.RecursiveScc => StackViolationKind.RecursiveFrameExceeded
+            StackFuncRole.CoroPoll => StackViolationKind.CoroFrameExceeded
+        }
+    }
+}
+
+impl StackViolationKind {
+    @deny(wildcard_match)
+    pub pure fn code(self) Text {
+        match self {
+            StackViolationKind.SingleFrameExceeded => "E_STACK_FRAME_LIMIT"
+            StackViolationKind.RecursiveFrameExceeded => "E_RECURSIVE_STACK_FRAME_LIMIT"
+            StackViolationKind.CoroFrameExceeded => "E_CORO_STACK_FRAME_LIMIT"
+            StackViolationKind.WcsuExceeded => "E_STACK_WCSU_LIMIT"
+            StackViolationKind.UnboundedRecursion => "E_UNBOUNDED_RECURSION"
+            StackViolationKind.IndirectCallUnbounded => "E_INDIRECT_CALL_UNBOUNDED"
+        }
+    }
+}
+
+// =========================================================================
+// 1. Pinned Pure Formal Helpers (Lean 4 Verified in `KovaMetatheory.lean`)
+// =========================================================================
+
+// Exact DP transition for a stack-growing normal call edge `u --call--> v`.
+pub pure fn wcsu_step_call(caller_frame Int, callee_wcsu Int) Int
+    requires caller_frame >= 0 && callee_wcsu >= 0
+    ensures result == caller_frame + callee_wcsu
+    ensures result >= caller_frame && result >= callee_wcsu
+{
+    caller_frame + callee_wcsu
+}
+
+// Exact DP transition for an O(1)-stack tail-call edge `u --tail--> v`.
+pub pure fn wcsu_step_tail(caller_frame Int, callee_wcsu Int) Int
+    requires caller_frame >= 0 && callee_wcsu >= 0
+    ensures result >= caller_frame && result >= callee_wcsu
+{
+    if caller_frame >= callee_wcsu { caller_frame } else { callee_wcsu }
+}
+
+// Sound Tarjan SCC classification predicate: an SCC in `E_call U E_tail` has unbounded stack growth
+// iff it contains at least one internal stack-growing `M_CALL`/`M_INVOKE` edge.
+pub pure fn stack_scc_is_growing(has_internal_call_edge Bool) Bool
+    ensures result == has_internal_call_edge
+{
+    has_internal_call_edge
+}
+
+// Fail-closed static stack budget predicate.
+pub pure fn stack_budget_violated(actual Int, limit Int, enforce Bool) Bool
+    requires actual >= 0 && limit >= 0
+    ensures result == (enforce && actual > limit)
+{
+    enforce && actual > limit
+}
+
+// =========================================================================
+// 2. Policy, CLI Options & Report Data Types
+// =========================================================================
+
+pub record StackCliOpts {
+    pub max_frame_override      Int  // -1 = use profile default
+    pub max_wcsu_override       Int  // -1 = use profile default
+    pub no_unbounded_recursion  Bool
+    pub strict_stack            Bool
+    pub allow_large_stack       Bool
+    pub report_human            Bool
+    pub report_json             Bool
+}
+
+impl StackCliOpts {
+    pub pure fn defaults() StackCliOpts {
+        StackCliOpts {
+            max_frame_override = -1,
+            max_wcsu_override = -1,
+            no_unbounded_recursion = false,
+            strict_stack = false,
+            allow_large_stack = false,
+            report_human = false,
+            report_json = false,
+        }
+    }
+}
+
+pub record StackBudgetPolicy {
+    pub profile                    StackProfileKind
+    pub max_normal_frame           StackBytes
+    pub max_recursive_frame        StackBytes
+    pub max_coro_frame             StackBytes
+    pub max_wcsu                   StackBytes
+    pub forbid_unbounded_recursion Bool
+    pub enforce_frame_limits       Bool
+    pub enforce_wcsu_limit         Bool
+}
+
+pub pure fn stack_profile_for_target(p target.TargetPack) StackProfileKind {
+    let aid = p.arch_id.as(Int)
+    let os_abi = p.os_abi.as(Int)
+    let ptr_b = p.caps.ptr_bytes.as(Int)
+    if aid.match(target.ARCH_RISCV32 | target.ARCH_ARM32 | target.ARCH_XTENSA)
+        || (os_abi == target.OS_ABI_NONE && ptr_b <= 4)
+    {
+        StackProfileKind.Mcu32
+    } else {
+        StackProfileKind.Host64
+    }
+}
+
+pub pure fn is_coro_poll_func_name(name Text) Bool {
+    name.ends_with("__poll")
+        || name.contains("__coro_")
+        || name.ends_with("_poll_frame")
+        || name.ends_with("__resume")
+}
+
+pure fn stack_min_nonneg(a Int, b Int) Int
+    requires a >= 0 && b >= 0
+    ensures result >= 0 && result <= a && result <= b
+{
+    if a <= b { a } else { b }
+}
+
+impl StackBudgetPolicy {
+    @deny(wildcard_match)
+    pub pure fn for_profile(prof StackProfileKind) StackBudgetPolicy {
+        match prof {
+            StackProfileKind.Host64 => StackBudgetPolicy {
+                profile = StackProfileKind.Host64,
+                max_normal_frame = StackBytes.from(DEFAULT_HOST64_MAX_FRAME),
+                max_recursive_frame = StackBytes.from(DEFAULT_HOST64_MAX_RECURSIVE_FRAME),
+                max_coro_frame = StackBytes.from(DEFAULT_HOST64_MAX_CORO_FRAME),
+                max_wcsu = StackBytes.from(DEFAULT_HOST64_MAX_WCSU),
+                forbid_unbounded_recursion = false,
+                enforce_frame_limits = true,
+                enforce_wcsu_limit = true,
+            }
+            StackProfileKind.Mcu32 => StackBudgetPolicy {
+                profile = StackProfileKind.Mcu32,
+                max_normal_frame = StackBytes.from(DEFAULT_MCU32_MAX_FRAME),
+                max_recursive_frame = StackBytes.from(DEFAULT_MCU32_MAX_FRAME),
+                max_coro_frame = StackBytes.from(DEFAULT_MCU32_MAX_FRAME),
+                max_wcsu = StackBytes.from(DEFAULT_MCU32_MAX_WCSU),
+                forbid_unbounded_recursion = true,
+                enforce_frame_limits = true,
+                enforce_wcsu_limit = true,
+            }
+        }
+    }
+
+    pub pure fn for_target(p target.TargetPack) StackBudgetPolicy {
+        StackBudgetPolicy.for_profile(stack_profile_for_target(p))
+    }
+
+    pub pure fn with_cli_opts(self, opts StackCliOpts) StackBudgetPolicy {
+        var pol = self
+        if opts.allow_large_stack {
+            pol.enforce_frame_limits = false
+            pol.enforce_wcsu_limit = false
+            pol.forbid_unbounded_recursion = false
+        }
+        if opts.max_frame_override >= 0 {
+            let ov = opts.max_frame_override
+            let ov_sb = StackBytes.from(ov)
+            pol.max_normal_frame = ov_sb
+            pol.max_recursive_frame = StackBytes.from(stack_min_nonneg(pol.max_recursive_frame.raw(), ov))
+            pol.max_coro_frame = StackBytes.from(stack_min_nonneg(pol.max_coro_frame.raw(), ov))
+            pol.enforce_frame_limits = true
+        }
+        if opts.max_wcsu_override >= 0 {
+            pol.max_wcsu = StackBytes.from(opts.max_wcsu_override)
+            pol.enforce_wcsu_limit = true
+        }
+        if opts.no_unbounded_recursion {
+            pol.forbid_unbounded_recursion = true
+        }
+        if opts.strict_stack {
+            pol.enforce_frame_limits = true
+            pol.enforce_wcsu_limit = true
+        }
+        pol
+    }
+}
+
+pure fn parse_nonneg_stack_arg(flag Text, raw Text) Result[Int, Text] {
+    match raw.parse_int() {
+        Ok(v) if v >= 0 => Ok(v)
+        Ok(v) => Err(f"{flag}: byte limit must be >= 0 (got {v})")
+        Err(_) => Err(f"{flag}: invalid integer byte limit `{raw}`")
+    }
+}
+
+// Parse Gate P2 stack-verifier CLI flags (`kova compile` / `kova exe`).
+// Returns `Ok(0)` if `args[idx]` is not a stack flag, `Ok(1)` or `Ok(2)` for consumed tokens.
+pub pure fn parse_stack_cli_arg(
+    args List[Text],
+    idx Int,
+    inout opts StackCliOpts
+) Result[Int, Text] {
+    if idx < 0 || idx >= len(args) {
+        return Ok(0)
+    }
+    let a = args[idx]
+    if a == "--max-stack-frame" {
+        if idx + 1 >= len(args) {
+            return Err("--max-stack-frame requires a `<bytes>` argument")
+        }
+        opts.max_frame_override = parse_nonneg_stack_arg("--max-stack-frame", args[idx + 1])?
+        return Ok(2)
+    }
+    let al = a.len()
+    if a.starts_with("--max-stack-frame=") && al >= 18 {
+        let val = a.slice(18, al)
+        opts.max_frame_override = parse_nonneg_stack_arg("--max-stack-frame", val)?
+        return Ok(1)
+    }
+    if a == "--max-wcsu" {
+        if idx + 1 >= len(args) {
+            return Err("--max-wcsu requires a `<bytes>` argument")
+        }
+        opts.max_wcsu_override = parse_nonneg_stack_arg("--max-wcsu", args[idx + 1])?
+        return Ok(2)
+    }
+    if a.starts_with("--max-wcsu=") && al >= 11 {
+        let val = a.slice(11, al)
+        opts.max_wcsu_override = parse_nonneg_stack_arg("--max-wcsu", val)?
+        return Ok(1)
+    }
+    if a == "--no-unbounded-recursion" {
+        opts.no_unbounded_recursion = true
+        return Ok(1)
+    }
+    if a == "--strict-stack" {
+        opts.strict_stack = true
+        return Ok(1)
+    }
+    if a == "--allow-large-stack" {
+        opts.allow_large_stack = true
+        return Ok(1)
+    }
+    if a == "--report-stack" || a == "--report-stack=human" {
+        opts.report_human = true
+        return Ok(1)
+    }
+    if a == "--report-stack-json" || a == "--report-stack=json" {
+        opts.report_json = true
+        return Ok(1)
+    }
+    if a == "--report-stack=both" {
+        opts.report_human = true
+        opts.report_json = true
+        return Ok(1)
+    }
+    Ok(0)
+}
+
+pub record StackReportEntry {
+    pub fn_name            Text
+    pub role               StackFuncRole
+    pub static_stack_bytes Int
+    pub frame_size         Int
+    pub local_stack_bytes  Int
+    pub spill_bytes        Int
+    pub out_arg_bytes      Int
+    pub frame_limit        Int
+    pub wcsu_bytes         Int
+    pub is_unbounded       Bool
+    pub has_indirect_call  Bool
+    pub reaches_indirect   Bool
+    pub has_extern_call    Bool
+    pub witness_chain      Text
+}
+
+pub record StackSccWitness {
+    pub scc_id          Int
+    pub members         List[Text]
+    pub cycle_witness   Text
+    pub max_frame_bytes Int
+}
+
+pub record StackViolation {
+    pub kind     StackViolationKind
+    pub fn_name  Text
+    pub actual   Int
+    pub limit    Int
+    pub witness  Text
+    pub detail   Text
+}
+
+pub record StackWcsuReport {
+    pub target_name          Text
+    pub policy               StackBudgetPolicy
+    pub defined_func_count   Int
+    pub max_single_frame     Int
+    pub max_single_frame_fn  Text
+    pub max_bounded_wcsu     Int
+    pub max_bounded_wcsu_fn  Text
+    pub top_paths            List[StackReportEntry]
+    pub recursive_sccs       List[StackSccWitness]
+    pub indirect_call_fns    List[Text]
+    pub violations           List[StackViolation]
+}
+
+impl StackWcsuReport {
+    pub pure fn passed(self) Bool {
+        len(self.violations) == 0
+    }
+
+    pub pure fn has_violation_kind(self, kind StackViolationKind) Bool {
+        var i = 0
+        while i < len(self.violations) {
+            if self.violations[i].kind == kind {
+                return true
+            }
+            i += 1
+        }
+        false
+    }
+
+    pub pure fn format_human(self) Text {
+        let tb = text.TextBuilder.new()
+        let status = if self.passed() { "PASS" } else { "FAIL" }
+        let prof = self.policy.profile.label()
+        let rec_mode = if self.policy.forbid_unbounded_recursion { "forbid" } else { "limit-2KiB" }
+        tb.push(
+            f"STACK-WCSU [{status}] target={self.target_name} profile={prof} fns={self.defined_func_count} max_frame={self.max_single_frame}B(@{self.max_single_frame_fn}) max_wcsu={self.max_bounded_wcsu}B(@{self.max_bounded_wcsu_fn}) recursive_sccs={len(self.recursive_sccs)} indirect_fns={len(self.indirect_call_fns)}\n"
+        )
+        tb.push(
+            f"  budgets: normal_frame<={self.policy.max_normal_frame.raw()}B rec_frame<={self.policy.max_recursive_frame.raw()}B coro_frame<={self.policy.max_coro_frame.raw()}B wcsu<={self.policy.max_wcsu.raw()}B recursion={rec_mode}\n"
+        )
+        if len(self.top_paths) > 0 {
+            tb.push(f"  top-{len(self.top_paths)} worst-case call paths:\n")
+            var ti = 0
+            while ti < len(self.top_paths) {
+                let e = self.top_paths[ti]
+                let wc_s = if e.is_unbounded { f"UNBOUNDED(floor>={e.wcsu_bytes}B)" } else { f"{e.wcsu_bytes}B" }
+                let ind_s = if e.reaches_indirect { " [indirect]" } else { "" }
+                let ext_s = if e.has_extern_call { " [extern]" } else { "" }
+                tb.push(
+                    f"    #{ti + 1} @{e.fn_name} [{e.role.label()}]: frame={e.static_stack_bytes}B wcsu={wc_s}{ind_s}{ext_s} | {e.witness_chain}\n"
+                )
+                ti += 1
+            }
+        }
+        if len(self.recursive_sccs) > 0 {
+            tb.push(f"  recursive SCCs ({len(self.recursive_sccs)}):\n")
+            var si = 0
+            while si < len(self.recursive_sccs) {
+                let s = self.recursive_sccs[si]
+                tb.push(
+                    f"    SCC#{s.scc_id} (size={len(s.members)}, max_frame={s.max_frame_bytes}B): {s.cycle_witness}\n"
+                )
+                si += 1
+            }
+        }
+        if len(self.indirect_call_fns) > 0 {
+            tb.push("  indirect-call functions:")
+            var ii = 0
+            while ii < len(self.indirect_call_fns) {
+                tb.push(f" @{self.indirect_call_fns[ii]}")
+                ii += 1
+            }
+            tb.push("\n")
+        }
+        if len(self.violations) > 0 {
+            tb.push(f"  violations ({len(self.violations)}):\n")
+            var vi = 0
+            while vi < len(self.violations) {
+                let v = self.violations[vi]
+                tb.push(f"    [{v.kind.code()}] @{v.fn_name}: {v.detail}\n")
+                vi += 1
+            }
+        }
+        tb.finish()
+    }
+
+    pub pure fn format_json(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{\n")
+        tb.push("  \"schema\": \"kova-stack-wcsu-v1\",\n")
+        tb.push(f"  \"target\": {cost_json_str(self.target_name)},\n")
+        tb.push(f"  \"profile\": {cost_json_str(self.policy.profile.label())},\n")
+        tb.push(f"  \"passed\": {if self.passed() { "true" } else { "false" }},\n")
+        tb.push(f"  \"defined_func_count\": {self.defined_func_count},\n")
+        tb.push(f"  \"max_single_frame_bytes\": {self.max_single_frame},\n")
+        tb.push(f"  \"max_single_frame_fn\": {cost_json_str(self.max_single_frame_fn)},\n")
+        tb.push(f"  \"max_bounded_wcsu_bytes\": {self.max_bounded_wcsu},\n")
+        tb.push(f"  \"max_bounded_wcsu_fn\": {cost_json_str(self.max_bounded_wcsu_fn)},\n")
+        tb.push("  \"budgets\": {")
+        tb.push(f"\"normal_frame_bytes\": {self.policy.max_normal_frame.raw()}, ")
+        tb.push(f"\"recursive_frame_bytes\": {self.policy.max_recursive_frame.raw()}, ")
+        tb.push(f"\"coro_frame_bytes\": {self.policy.max_coro_frame.raw()}, ")
+        tb.push(f"\"wcsu_bytes\": {self.policy.max_wcsu.raw()}, ")
+        let f_rec = if self.policy.forbid_unbounded_recursion { "true" } else { "false" }
+        let e_fr = if self.policy.enforce_frame_limits { "true" } else { "false" }
+        let e_wc = if self.policy.enforce_wcsu_limit { "true" } else { "false" }
+        tb.push(f"\"forbid_unbounded_recursion\": {f_rec}, \"enforce_frame_limits\": {e_fr}, \"enforce_wcsu_limit\": {e_wc}")
+        tb.push("},\n")
+
+        tb.push("  \"top_paths\": [\n")
+        var ti = 0
+        while ti < len(self.top_paths) {
+            let e = self.top_paths[ti]
+            let comma = if ti + 1 < len(self.top_paths) { "," } else { "" }
+            tb.push("    {")
+            tb.push(f"\"fn\": {cost_json_str(e.fn_name)}, ")
+            tb.push(f"\"role\": {cost_json_str(e.role.label())}, ")
+            tb.push(f"\"frame_bytes\": {e.static_stack_bytes}, ")
+            tb.push(f"\"frame_limit_bytes\": {e.frame_limit}, ")
+            tb.push(f"\"wcsu_bytes\": {e.wcsu_bytes}, ")
+            tb.push(f"\"is_unbounded\": {if e.is_unbounded { "true" } else { "false" }}, ")
+            tb.push(f"\"has_indirect_call\": {if e.has_indirect_call { "true" } else { "false" }}, ")
+            tb.push(f"\"reaches_indirect\": {if e.reaches_indirect { "true" } else { "false" }}, ")
+            tb.push(f"\"has_extern_call\": {if e.has_extern_call { "true" } else { "false" }}, ")
+            tb.push(f"\"witness_chain\": {cost_json_str(e.witness_chain)}")
+            tb.push(f"}}{comma}\n")
+            ti += 1
+        }
+        tb.push("  ],\n")
+
+        tb.push("  \"recursive_sccs\": [\n")
+        var si = 0
+        while si < len(self.recursive_sccs) {
+            let s = self.recursive_sccs[si]
+            let comma = if si + 1 < len(self.recursive_sccs) { "," } else { "" }
+            tb.push("    {")
+            tb.push(f"\"scc_id\": {s.scc_id}, \"max_frame_bytes\": {s.max_frame_bytes}, ")
+            tb.push(f"\"cycle_witness\": {cost_json_str(s.cycle_witness)}, \"members\": [")
+            var mi = 0
+            while mi < len(s.members) {
+                if mi > 0 { tb.push(", ") }
+                tb.push(cost_json_str(s.members[mi]))
+                mi += 1
+            }
+            tb.push(f"]}}{comma}\n")
+            si += 1
+        }
+        tb.push("  ],\n")
+
+        tb.push("  \"indirect_call_fns\": [")
+        var ii = 0
+        while ii < len(self.indirect_call_fns) {
+            if ii > 0 { tb.push(", ") }
+            tb.push(cost_json_str(self.indirect_call_fns[ii]))
+            ii += 1
+        }
+        tb.push("],\n")
+
+        tb.push("  \"violations\": [\n")
+        var vi = 0
+        while vi < len(self.violations) {
+            let v = self.violations[vi]
+            let comma = if vi + 1 < len(self.violations) { "," } else { "" }
+            tb.push("    {")
+            tb.push(f"\"code\": {cost_json_str(v.kind.code())}, ")
+            tb.push(f"\"fn\": {cost_json_str(v.fn_name)}, ")
+            tb.push(f"\"actual_bytes\": {v.actual}, ")
+            tb.push(f"\"limit_bytes\": {v.limit}, ")
+            tb.push(f"\"witness\": {cost_json_str(v.witness)}, ")
+            tb.push(f"\"detail\": {cost_json_str(v.detail)}")
+            tb.push(f"}}{comma}\n")
+            vi += 1
+        }
+        tb.push("  ]\n")
+        tb.push("}")
+        tb.finish()
+    }
+}
+
+// =========================================================================
+// 3. O(V + E) Call-Graph CSR Construction & Iterative Tarjan SCC Engine
+// =========================================================================
+
+record StackCallGraph {
+    n_nodes            Int
+    row_off            List[Int32]
+    dst                List[Int32]
+    is_call            List[Bool]
+    has_extern_call    List[Bool]
+    has_synth_indirect List[Bool]
+}
+
+record TarjanSccResult {
+    num_sccs    Int
+    scc_id      List[Int32]
+    members_off List[Int32]
+    members     List[Int32]
+}
+
+// Build flat CSR adjacency list over `E_call U E_tail` in strictly O(V + E) using timestamp dedup.
+// Normal `M_CALL`/`M_INVOKE` edges dominate `M_TAILCALL` edges on the same `(u, v)` pair.
+pure fn stack_build_call_graph(summaries List[mir.FuncStackSummary]) StackCallGraph {
+    let n = len(summaries)
+    var row_off = List.filled(n + 1, 0i32)
+    var dst List[Int32] = []
+    var is_call List[Bool] = []
+    var has_extern = List.filled(n, false)
+    var has_synth_ind = List.filled(n, false)
+    var seen_call = List.filled(n, -1i32)
+    var seen_tail = List.filled(n, -1i32)
+
+    var u = 0
+    while u < n {
+        row_off[u] = len(dst).as!(Int32)
+        let s = summaries[u]
+        if !s.is_extern {
+            let u32 = u.as!(Int32)
+            var ci = 0
+            while ci < len(s.direct_callees) {
+                let v = s.direct_callees[ci].as(Int)
+                if v >= 0 && v < n {
+                    if summaries[v].is_extern {
+                        has_extern[u] = true
+                    } else if seen_call[v] != u32 {
+                        seen_call[v] = u32
+                        dst.push(v.as!(Int32))
+                        is_call.push(true)
+                    }
+                } else if v >= n {
+                    // Synthetic indirect-call descriptor (`call_indirect.sret`, `call_indirect.swiftself`,
+                    // `call_indirect.cabi`, `invoke_indirect` lowered to `M_CALL`/`M_INVOKE` with `cid >= n`)!
+                    has_synth_ind[u] = true
+                }
+                ci += 1
+            }
+            var ti = 0
+            while ti < len(s.tail_callees) {
+                let v = s.tail_callees[ti].as(Int)
+                if v >= 0 && v < n {
+                    if summaries[v].is_extern {
+                        has_extern[u] = true
+                    } else if seen_call[v] != u32 && seen_tail[v] != u32 {
+                        seen_tail[v] = u32
+                        dst.push(v.as!(Int32))
+                        is_call.push(false)
+                    }
+                } else if v >= n {
+                    has_synth_ind[u] = true
+                }
+                ti += 1
+            }
+        }
+        u += 1
+    }
+    row_off[n] = len(dst).as!(Int32)
+
+    StackCallGraph {
+        n_nodes = n,
+        row_off = row_off,
+        dst = dst,
+        is_call = is_call,
+        has_extern_call = has_extern,
+        has_synth_indirect = has_synth_ind,
+    }
+}
+
+// Iterative O(V + E) Tarjan SCC decomposition (ZERO recursion in the verifier itself!).
+// Emits SCC IDs `0 ..< num_sccs` in exact reverse topological order of the condensation DAG:
+// for every inter-SCC edge `(u, v)` with `scc_id[u] != scc_id[v]`, `scc_id[v] < scc_id[u]` ALWAYS!
+pure fn stack_tarjan_scc_iterative(
+    summaries List[mir.FuncStackSummary],
+    g StackCallGraph
+) TarjanSccResult {
+    let n = g.n_nodes
+    var disc = List.filled(n, -1i32)
+    var low = List.filled(n, 0i32)
+    var on_stack = List.filled(n, false)
+    var scc_id = List.filled(n, -1i32)
+    var members_off List[Int32] = [0i32]
+    var members List[Int32] = []
+    var tarjan_stk List[Int32] = []
+    var dfs_node List[Int32] = []
+    var dfs_edge List[Int32] = []
+    var timer = 0
+    var num_sccs = 0
+
+    var start = 0
+    while start < n {
+        if summaries[start].is_extern || (disc[start].as(Int)) != -1 {
+            start += 1
+            continue
+        }
+        disc[start] = timer.as!(Int32)
+        low[start] = timer.as!(Int32)
+        timer += 1
+        on_stack[start] = true
+        tarjan_stk.push(start.as!(Int32))
+        dfs_node.push(start.as!(Int32))
+        dfs_edge.push(g.row_off[start])
+
+        while len(dfs_node) > 0 {
+            let top = len(dfs_node) - 1
+            let u = dfs_node[top].as(Int)
+            let ei = dfs_edge[top].as(Int)
+            let end_e = g.row_off[u + 1].as(Int)
+            if ei < end_e {
+                dfs_edge[top] = (ei + 1).as!(Int32)
+                let v = g.dst[ei].as(Int)
+                if v >= 0 && v < n {
+                    let dv = disc[v].as(Int)
+                    if dv == -1 {
+                        disc[v] = timer.as!(Int32)
+                        low[v] = timer.as!(Int32)
+                        timer += 1
+                        on_stack[v] = true
+                        tarjan_stk.push(v.as!(Int32))
+                        dfs_node.push(v.as!(Int32))
+                        dfs_edge.push(g.row_off[v])
+                    } else if on_stack[v] && dv < (low[u].as(Int)) {
+                        low[u] = dv.as!(Int32)
+                    }
+                }
+            } else {
+                discard dfs_node.pop()
+                discard dfs_edge.pop()
+                let lu = low[u].as(Int)
+                if len(dfs_node) > 0 {
+                    let parent = dfs_node[len(dfs_node) - 1].as(Int)
+                    if lu < (low[parent].as(Int)) {
+                        low[parent] = lu.as!(Int32)
+                    }
+                }
+                if lu == (disc[u].as(Int)) {
+                    let cid = num_sccs
+                    num_sccs += 1
+                    while len(tarjan_stk) > 0 {
+                        let w = tarjan_stk[len(tarjan_stk) - 1].as(Int)
+                        discard tarjan_stk.pop()
+                        on_stack[w] = false
+                        scc_id[w] = cid.as!(Int32)
+                        members.push(w.as!(Int32))
+                        if w == u {
+                            break
+                        }
+                    }
+                    members_off.push(len(members).as!(Int32))
+                }
+            }
+        }
+        start += 1
+    }
+
+    TarjanSccResult {
+        num_sccs = num_sccs,
+        scc_id = scc_id,
+        members_off = members_off,
+        members = members,
+    }
+}
+
+// Reconstruct an exact shortest cycle witness `@seed_u -> @seed_v -> ... -> @seed_u` inside SCC `cid`
+// using a single stamp-guarded BFS restricted strictly to nodes in `cid`.
+pure fn stack_extract_cycle_witness(
+    summaries List[mir.FuncStackSummary],
+    g StackCallGraph,
+    scc_id List[Int32],
+    cid Int,
+    seed_u Int,
+    seed_v Int,
+    inout bfs_stamp List[Int32],
+    inout bfs_parent List[Int32],
+    inout bfs_hop_tail List[Bool]
+) Text {
+    let n = g.n_nodes
+    if seed_u < 0 || seed_u >= n || seed_v < 0 || seed_v >= n {
+        return "<invalid-cycle>"
+    }
+    if seed_u == seed_v {
+        return f"@{summaries[seed_u].fn_name} -> @{summaries[seed_u].fn_name}"
+    }
+    let cid32 = cid.as!(Int32)
+    var q List[Int32] = [seed_v.as!(Int32)]
+    bfs_stamp[seed_v] = cid32
+    bfs_parent[seed_v] = -1i32
+    bfs_hop_tail[seed_v] = false
+    var qh = 0
+    var found = false
+    while qh < len(q) && !found {
+        let cur = q[qh].as(Int)
+        qh += 1
+        var ei = g.row_off[cur].as(Int)
+        let ee = g.row_off[cur + 1].as(Int)
+        while ei < ee {
+            let nxt = g.dst[ei].as(Int)
+            if nxt >= 0 && nxt < n && (scc_id[nxt].as(Int)) == cid && bfs_stamp[nxt] != cid32 {
+                bfs_stamp[nxt] = cid32
+                bfs_parent[nxt] = cur.as!(Int32)
+                bfs_hop_tail[nxt] = !g.is_call[ei]
+                if nxt == seed_u {
+                    found = true
+                    break
+                }
+                q.push(nxt.as!(Int32))
+            }
+            ei += 1
+        }
+    }
+    if !found {
+        return f"@{summaries[seed_u].fn_name} -> @{summaries[seed_v].fn_name} -> ... -> @{summaries[seed_u].fn_name}"
+    }
+    // Reconstruct reverse path `seed_u <- ... <- seed_v`
+    var rev_nodes List[Int32] = []
+    var rev_tail List[Bool] = []
+    var cur = seed_u
+    var steps = 0
+    while cur != seed_v && cur >= 0 && cur < n && steps <= n {
+        rev_nodes.push(cur.as!(Int32))
+        rev_tail.push(bfs_hop_tail[cur])
+        cur = bfs_parent[cur].as(Int)
+        steps += 1
+    }
+    let tb = text.TextBuilder.new()
+    tb.push(f"@{summaries[seed_u].fn_name} -> @{summaries[seed_v].fn_name}")
+    var k = len(rev_nodes) - 1
+    while k >= 0 {
+        let arrow = if rev_tail[k] { " ~tail~> " } else { " -> " }
+        let nid = rev_nodes[k].as(Int)
+        tb.push(f"{arrow}@{summaries[nid].fn_name}")
+        k -= 1
+    }
+    tb.finish()
+}
+
+// Reconstruct exact deterministic witness call chain for `start_u` (e.g. `@a(64B) -> @b(128B) -> @c(256B) = 448B`).
+pure fn stack_build_witness_chain(
+    summaries List[mir.FuncStackSummary],
+    start_u Int,
+    fn_next List[Int32],
+    fn_next_is_tail List[Bool],
+    fn_wcsu List[Int],
+    fn_in_growing List[Bool],
+    scc_id List[Int32],
+    scc_cycle_text List[Text]
+) Text {
+    let n = len(summaries)
+    if start_u < 0 || start_u >= n {
+        return ""
+    }
+    let tb = text.TextBuilder.new()
+    var cur = start_u
+    var hops = 0
+    while cur >= 0 && cur < n && hops < n {
+        let s = summaries[cur]
+        tb.push(f"@{s.fn_name}({s.static_stack_bytes}B)")
+        if fn_in_growing[cur] {
+            let cid = scc_id[cur].as(Int)
+            let cyc = if cid >= 0 && cid < len(scc_cycle_text) { scc_cycle_text[cid] } else { "cycle" }
+            tb.push(f" [UNBOUNDED: {cyc}]")
+            return tb.finish()
+        }
+        let nxt = fn_next[cur].as(Int)
+        if nxt < 0 || nxt >= n || nxt == cur {
+            break
+        }
+        let arrow = if fn_next_is_tail[cur] { " ~tail~> " } else { " -> " }
+        tb.push(arrow)
+        cur = nxt
+        hops += 1
+    }
+    tb.push(f" = {fn_wcsu[start_u]}B")
+    tb.finish()
+}
+
+// Constant-time bounded top-10 insertion (strictly <= 10 elements; O(1) per function -> O(N) total).
+pure fn stack_is_worse_entry(
+    a_idx Int,
+    b_idx Int,
+    fn_unbounded List[Bool],
+    fn_wcsu List[Int],
+    summaries List[mir.FuncStackSummary]
+) Bool {
+    if fn_unbounded[a_idx] != fn_unbounded[b_idx] {
+        return fn_unbounded[a_idx]
+    }
+    if fn_wcsu[a_idx] != fn_wcsu[b_idx] {
+        return fn_wcsu[a_idx] > fn_wcsu[b_idx]
+    }
+    let fa = summaries[a_idx].static_stack_bytes
+    let fb = summaries[b_idx].static_stack_bytes
+    if fa != fb {
+        return fa > fb
+    }
+    summaries[a_idx].fn_name < summaries[b_idx].fn_name
+}
+
+pure fn stack_top10_insert(
+    inout top List[Int32],
+    cand Int,
+    fn_unbounded List[Bool],
+    fn_wcsu List[Int],
+    summaries List[mir.FuncStackSummary]
+) {
+    let cap = 10
+    var pos = len(top)
+    while pos > 0 {
+        let prev = top[pos - 1].as(Int)
+        if stack_is_worse_entry(cand, prev, fn_unbounded, fn_wcsu, summaries) {
+            pos -= 1
+        } else {
+            break
+        }
+    }
+    if pos >= cap {
+        return
+    }
+    if len(top) < cap {
+        top.push(cand.as!(Int32))
+    }
+    var j = len(top) - 1
+    while j > pos {
+        top[j] = top[j - 1]
+        j -= 1
+    }
+    top[pos] = cand.as!(Int32)
+}
+
+// =========================================================================
+// 4. Condensation-DAG Longest-Path WCSU DP & Full Module Budget Audit
+// =========================================================================
+
+record WcsuDpState {
+    fn_wcsu         List[Int]
+    fn_next         List[Int32]
+    fn_next_is_tail List[Bool]
+    fn_in_growing   List[Bool]
+    fn_unbounded    List[Bool]
+    fn_reaches_ind  List[Bool]
+    scc_cycle_text  List[Text]
+    recursive_sccs  List[StackSccWitness]
+}
+
+// Run O(V + E) reverse-topological condensation-DAG WCSU DP over Tarjan SCCs.
+pure fn stack_run_wcsu_dag_dp(
+    summaries List[mir.FuncStackSummary],
+    g StackCallGraph,
+    scc TarjanSccResult
+) WcsuDpState {
+    let n = g.n_nodes
+    let ns = scc.num_sccs
+    var fn_wcsu = List.filled(n, 0)
+    var fn_next = List.filled(n, -1i32)
+    var fn_next_is_tail = List.filled(n, false)
+    var fn_in_growing = List.filled(n, false)
+    var fn_unbounded = List.filled(n, false)
+    var fn_reaches_ind = List.filled(n, false)
+    var scc_unbounded = List.filled(ns, false)
+    var scc_reaches_ind = List.filled(ns, false)
+    var scc_cycle_text = List.filled(ns, "")
+    var recursive_sccs List[StackSccWitness] = []
+    var bfs_stamp = List.filled(n, -1i32)
+    var bfs_parent = List.filled(n, -1i32)
+    var bfs_hop_tail = List.filled(n, false)
+
+    var cid = 0
+    while cid < ns {
+        let m_lo = scc.members_off[cid].as(Int)
+        let m_hi = scc.members_off[cid + 1].as(Int)
+        var has_internal_call = false
+        var seed_u = -1
+        var seed_v = -1
+        var reaches_unb = false
+        var reaches_ind = false
+        var max_mem_frame = 0
+
+        var mi = m_lo
+        while mi < m_hi {
+            let u = scc.members[mi].as(Int)
+            let sf = summaries[u].static_stack_bytes
+            if sf > max_mem_frame { max_mem_frame = sf }
+            if summaries[u].has_indirect_call || g.has_synth_indirect[u] { reaches_ind = true }
+            var ei = g.row_off[u].as(Int)
+            let ee = g.row_off[u + 1].as(Int)
+            while ei < ee {
+                let v = g.dst[ei].as(Int)
+                let cv = scc.scc_id[v].as(Int)
+                if cv == cid {
+                    if g.is_call[ei] && !has_internal_call {
+                        has_internal_call = true
+                        seed_u = u
+                        seed_v = v
+                    }
+                } else if cv >= 0 && cv < cid {
+                    if scc_unbounded[cv] { reaches_unb = true }
+                    if scc_reaches_ind[cv] { reaches_ind = true }
+                }
+                ei += 1
+            }
+            mi += 1
+        }
+
+        let is_growing = stack_scc_is_growing(has_internal_call)
+        if is_growing {
+            reaches_unb = true
+            let cyc = stack_extract_cycle_witness(
+                summaries, g, scc.scc_id, cid, seed_u, seed_v, bfs_stamp, bfs_parent, bfs_hop_tail
+            )
+            scc_cycle_text[cid] = cyc
+            var mem_names List[Text] = []
+            mi = m_lo
+            while mi < m_hi {
+                let u = scc.members[mi].as(Int)
+                mem_names.push(summaries[u].fn_name)
+                fn_in_growing[u] = true
+                mi += 1
+            }
+            recursive_sccs.push(StackSccWitness {
+                    scc_id = cid,
+                    members = mem_names,
+                    cycle_witness = cyc,
+                    max_frame_bytes = max_mem_frame,
+            })
+        }
+
+        scc_unbounded[cid] = reaches_unb
+        scc_reaches_ind[cid] = reaches_ind
+
+        // Compute best outgoing-exit DP value for every member `u` in SCC `cid`.
+        var best_star_u = -1
+        var best_star_val = -1
+        mi = m_lo
+        while mi < m_hi {
+            let u = scc.members[mi].as(Int)
+            let raw_uf = summaries[u].static_stack_bytes
+            let uf = if raw_uf >= 0 { raw_uf } else { 0 }
+            var best = uf
+            var best_nxt = -1
+            var best_tail = false
+            var best_unb_nxt = -1
+            var best_unb_tail = false
+            var ei = g.row_off[u].as(Int)
+            let ee = g.row_off[u + 1].as(Int)
+            while ei < ee {
+                let v = g.dst[ei].as(Int)
+                let cv = scc.scc_id[v].as(Int)
+                if cv >= 0 && cv < cid {
+                    let raw_vw = fn_wcsu[v]
+                    let vw = if raw_vw >= 0 { raw_vw } else { 0 }
+                    let cand = if g.is_call[ei] {
+                        wcsu_step_call(uf, vw)
+                    } else {
+                        wcsu_step_tail(uf, vw)
+                    }
+                    if cand > best {
+                        best = cand
+                        best_nxt = v
+                        best_tail = !g.is_call[ei]
+                    }
+                    if scc_unbounded[cv] && best_unb_nxt < 0 {
+                        best_unb_nxt = v
+                        best_unb_tail = !g.is_call[ei]
+                    }
+                }
+                ei += 1
+            }
+            fn_wcsu[u] = best
+            fn_next[u] = if !is_growing && reaches_unb && best_unb_nxt >= 0 {
+                best_unb_nxt.as!(Int32)
+            } else {
+                best_nxt.as!(Int32)
+            }
+            fn_next_is_tail[u] = if !is_growing && reaches_unb && best_unb_nxt >= 0 {
+                best_unb_tail
+            } else {
+                best_tail
+            }
+            fn_unbounded[u] = reaches_unb
+            fn_reaches_ind[u] = reaches_ind
+            if best > best_star_val {
+                best_star_val = best
+                best_star_u = u
+            }
+            mi += 1
+        }
+
+        // Pure-tailcall multi-node SCC (`|SCC| >= 2` with ZERO internal call edges):
+        // every member can tail-jump to `best_star_u` at O(1) stack, so all share `best_star_val`!
+        if !is_growing && (m_hi - m_lo) >= 2 && best_star_u >= 0 {
+            mi = m_lo
+            while mi < m_hi {
+                let u = scc.members[mi].as(Int)
+                fn_wcsu[u] = best_star_val
+                if u != best_star_u {
+                    fn_next[u] = best_star_u.as!(Int32)
+                    fn_next_is_tail[u] = true
+                }
+                mi += 1
+            }
+        }
+        cid += 1
+    }
+
+    WcsuDpState {
+        fn_wcsu = fn_wcsu,
+        fn_next = fn_next,
+        fn_next_is_tail = fn_next_is_tail,
+        fn_in_growing = fn_in_growing,
+        fn_unbounded = fn_unbounded,
+        fn_reaches_ind = fn_reaches_ind,
+        scc_cycle_text = scc_cycle_text,
+        recursive_sccs = recursive_sccs,
+    }
+}
+
+// Canonical Gate P2 static stack-frame + call-graph WCSU + unbounded-recursion verifier.
+pub pure fn verify_stack_summaries(
+    summaries List[mir.FuncStackSummary],
+    target_name Text,
+    policy StackBudgetPolicy
+) StackWcsuReport {
+    let n = len(summaries)
+    let g = stack_build_call_graph(summaries)
+    let scc = stack_tarjan_scc_iterative(summaries, g)
+    let dp = stack_run_wcsu_dag_dp(summaries, g, scc)
+
+    var violations List[StackViolation] = []
+    var indirect_fns List[Text] = []
+    var top_idxs List[Int32] = []
+    var defined_cnt = 0
+    var max_sf = 0
+    var max_sf_fn = ""
+    var max_bw = 0
+    var max_bw_fn = ""
+
+    // 1. Growing recursive SCC violations (when `--no-unbounded-recursion` or MCU32 default active).
+    if policy.forbid_unbounded_recursion {
+        var si = 0
+        while si < len(dp.recursive_sccs) {
+            let rs = dp.recursive_sccs[si]
+            let first_fn = if len(rs.members) > 0 { rs.members[0] } else { "<scc>" }
+            violations.push(StackViolation {
+                    kind = StackViolationKind.UnboundedRecursion,
+                    fn_name = first_fn,
+                    actual = rs.max_frame_bytes,
+                    limit = 0,
+                    witness = rs.cycle_witness,
+                    detail = f"unbounded stack-growing recursive SCC (size={len(rs.members)}, max_frame={rs.max_frame_bytes}B): {rs.cycle_witness}",
+            })
+            si += 1
+        }
+    }
+
+    // 2. Per-function static frame budget, indirect-call audit, WCSU budget, and top-10 tracking.
+    let norm_lim = policy.max_normal_frame.raw()
+    let rec_lim = policy.max_recursive_frame.raw()
+    let coro_lim = policy.max_coro_frame.raw()
+    let wcsu_lim = policy.max_wcsu.raw()
+
+    var u = 0
+    while u < n {
+        let s = summaries[u]
+        if s.is_extern {
+            u += 1
+            continue
+        }
+        defined_cnt += 1
+        let raw_sf = s.static_stack_bytes
+        let sf = if raw_sf >= 0 { raw_sf } else { 0 }
+        let raw_uw = dp.fn_wcsu[u]
+        let u_wcsu = if raw_uw >= 0 { raw_uw } else { 0 }
+        if sf > max_sf || max_sf_fn == "" {
+            max_sf = sf
+            max_sf_fn = s.fn_name
+        }
+        if !dp.fn_unbounded[u] && (u_wcsu > max_bw || max_bw_fn == "") {
+            max_bw = u_wcsu
+            max_bw_fn = s.fn_name
+        }
+
+        let role = if dp.fn_in_growing[u] {
+            StackFuncRole.RecursiveScc
+        } else if is_coro_poll_func_name(s.fn_name) {
+            StackFuncRole.CoroPoll
+        } else {
+            StackFuncRole.Normal
+        }
+        let flim = role.effective_frame_limit(norm_lim, rec_lim, coro_lim)
+        if stack_budget_violated(sf, flim, policy.enforce_frame_limits) {
+            let vk = role.violation_kind()
+            let align_note = if s.max_slot_align > 16 { f", align={s.max_slot_align}B" } else { "" }
+            violations.push(StackViolation {
+                    kind = vk,
+                    fn_name = s.fn_name,
+                    actual = sf,
+                    limit = flim,
+                    witness = f"@{s.fn_name}({sf}B)",
+                    detail = f"{role.label()} static stack frame {sf}B exceeds {policy.profile.label()} limit {flim}B (frame={s.frame_size}B, local={s.local_stack_bytes}B, spill={s.spill_bytes}B, out={s.out_arg_bytes}B{align_note})",
+            })
+        }
+
+        if s.has_indirect_call || g.has_synth_indirect[u] {
+            indirect_fns.push(s.fn_name)
+            if policy.forbid_unbounded_recursion {
+                violations.push(StackViolation {
+                        kind = StackViolationKind.IndirectCallUnbounded,
+                        fn_name = s.fn_name,
+                        actual = sf,
+                        limit = wcsu_lim,
+                        witness = f"@{s.fn_name} -> <call_indirect>",
+                        detail = f"indirect call in @{s.fn_name} cannot be statically bounded under --no-unbounded-recursion / {policy.profile.label()} policy",
+                })
+            }
+        }
+
+        if !dp.fn_unbounded[u] && stack_budget_violated(u_wcsu, wcsu_lim, policy.enforce_wcsu_limit) {
+            let wchain = stack_build_witness_chain(
+                summaries, u, dp.fn_next, dp.fn_next_is_tail, dp.fn_wcsu, dp.fn_in_growing, scc.scc_id, dp.scc_cycle_text
+            )
+            violations.push(StackViolation {
+                    kind = StackViolationKind.WcsuExceeded,
+                    fn_name = s.fn_name,
+                    actual = u_wcsu,
+                    limit = wcsu_lim,
+                    witness = wchain,
+                    detail = f"worst-case call-graph stack usage {u_wcsu}B exceeds {policy.profile.label()} WCSU limit {wcsu_lim}B: {wchain}",
+            })
+        }
+
+        stack_top10_insert(top_idxs, u, dp.fn_unbounded, dp.fn_wcsu, summaries)
+        u += 1
+    }
+
+    // 3. Materialize sorted top-10 worst-case call paths with full witness chains.
+    var top_entries List[StackReportEntry] = []
+    var ti = 0
+    while ti < len(top_idxs) {
+        let idx = top_idxs[ti].as(Int)
+        let s = summaries[idx]
+        let role = if dp.fn_in_growing[idx] {
+            StackFuncRole.RecursiveScc
+        } else if is_coro_poll_func_name(s.fn_name) {
+            StackFuncRole.CoroPoll
+        } else {
+            StackFuncRole.Normal
+        }
+        let flim = role.effective_frame_limit(norm_lim, rec_lim, coro_lim)
+        let wchain = stack_build_witness_chain(
+            summaries, idx, dp.fn_next, dp.fn_next_is_tail, dp.fn_wcsu, dp.fn_in_growing, scc.scc_id, dp.scc_cycle_text
+        )
+        top_entries.push(StackReportEntry {
+                fn_name = s.fn_name,
+                role = role,
+                static_stack_bytes = s.static_stack_bytes,
+                frame_size = s.frame_size,
+                local_stack_bytes = s.local_stack_bytes,
+                spill_bytes = s.spill_bytes,
+                out_arg_bytes = s.out_arg_bytes,
+                frame_limit = flim,
+                wcsu_bytes = dp.fn_wcsu[idx],
+                is_unbounded = dp.fn_unbounded[idx],
+                has_indirect_call = s.has_indirect_call || g.has_synth_indirect[idx],
+                reaches_indirect = dp.fn_reaches_ind[idx],
+                has_extern_call = g.has_extern_call[idx],
+                witness_chain = wchain,
+        })
+        ti += 1
+    }
+
+    StackWcsuReport {
+        target_name = target_name,
+        policy = policy,
+        defined_func_count = defined_cnt,
+        max_single_frame = max_sf,
+        max_single_frame_fn = max_sf_fn,
+        max_bounded_wcsu = max_bw,
+        max_bounded_wcsu_fn = max_bw_fn,
+        top_paths = top_entries,
+        recursive_sccs = dp.recursive_sccs,
+        indirect_call_fns = indirect_fns,
+        violations = violations,
+    }
+}
+
+// Verify an already-emitted `mir.EmittedModule` (zero duplicate codegen; works with streaming/cache/parallel!).
+pub pure fn verify_emitted_module_stack(
+    em mir.EmittedModule,
+    p target.TargetPack,
+    policy StackBudgetPolicy
+) StackWcsuReport {
+    verify_stack_summaries(em.fn_stack, p.name, policy)
+}
+
+// Verify an emitted `mir.EmittedModule` with automatic target-default budgets (fail-closed `Result`).
+pub pure fn check_emitted_module_stack_default(
+    em mir.EmittedModule,
+    p target.TargetPack
+) Result[StackWcsuReport, Text] {
+    let pol = StackBudgetPolicy.for_target(p)
+    let rep = verify_emitted_module_stack(em, p, pol)
+    if rep.passed() {
+        Ok(rep)
+    } else {
+        let v = rep.violations[0]
+        Err(f"[{v.kind.code()}] @{v.fn_name}: {v.detail}")
+    }
+}
+
+// Verify a post-RA `mir.MirModule` directly (conservative `is_true_leaf = false`).
+pub pure fn verify_mir_module_stack(
+    mm mir.MirModule,
+    p target.TargetPack,
+    policy StackBudgetPolicy
+) StackWcsuReport {
+    let sums = mm.extract_stack_summaries(p)
+    verify_stack_summaries(sums, p.name, policy)
+}
