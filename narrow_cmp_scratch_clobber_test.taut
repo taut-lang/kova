@@ -1,0 +1,443 @@
+// narrow_cmp_scratch_clobber_test.taut — FTDD Regression & Track-C Exact Scratch Liveness Suite
+//
+// Locks down:
+//   1. `mir_inst_may_clobber_scratch` exact narrow-width (`bw in {1, 8, 16}`) contract for AArch64
+//      `M_ICMP_SET` (reg-reg only, never `src1 < 0` immediate form) and `M_CMP_BR`.
+//   2. Track-C exact backward intra-BB scratch liveness (`compute_bb_scratch_live_after`,
+//      `scratch_live_before_step`, `trackc_exact_scratch_allowed_mask`, `verify_a64_inst_clobbers_exact`,
+//      `verify_x64_inst_clobbers_exact`) rejecting:
+//      - Multi-read `x16` reload forwarding across narrow `M_ICMP_SET (bw=1/8/16)` (`cli.taut` smoking gun)
+//      - Same-instruction read + clobber of `x16` while a later instruction still reads `x16`
+//      - Fused `M_ICMP_SET (bw=1) + M_SELECT` and `M_ICMP_SET (bw=1) + M_ADD (csinc)` clobbering live `x16`
+//      - Narrow `M_CMP_BR (bw=1/8/16)` clobbering live `x16`
+//      - x86_64 multi-read `r10` live across `M_ICMP_SET` (`setcc r10b`)
+//   3. End-to-end `eliminate_redundant_reloads_post_ra` + `forward_redundant_reloads_post_ra` +
+//      `emit_aarch64_module` across `bw = 1, 8, 16, 32, 64` for both `M_ICMP_SET` and `M_CMP_BR`.
+//   4. Full KIR `-O2` AArch64 + x86_64 compilation (always-on Track-C exact scratch verification)
+//      AND live Apple Silicon MAP_JIT execution parity vs KIR interpreter under heavy spill pressure.
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import backend.mir
+import backend.codegen
+import backend.emit.a64
+import backend.emit.x64
+import backend.pipeline
+
+pure fn mk_post_ra_func(name Text, spill_slots Int) mir.MirFunc {
+    var f = mir.MirFunc.new(name, ir.CC_C, 3, 1)
+    f.is_allocated = true
+    f.spill_slot_count = spill_slots
+    f.spill_bytes = spill_slots * 8
+    f.frame_size = 64 + spill_slots * 8
+    var i = 0
+    while i < spill_slots {
+        f.spill_slot_off.push((i * 8).as!(Int32))
+        f.spill_slot_bytes.push(8i32)
+        i += 1
+    }
+    f
+}
+
+// Reproduces the exact `cli.taut` smoking-gun MIR pattern BEFORE `forward_redundant_reloads_post_ra`:
+//   M_RELOAD x16, slot0
+//   M_LOAD x1, [x16, #24]
+//   M_LOAD x3, [x16, #32]
+//   M_LOAD x11, [x16, #16]
+//   M_ICMP_SET x5, x2, x11 (EQ, bw)    <-- clobbers x16/x17 via `sbfx` when bw in {1,8,16}!
+//   M_RELOAD x9, slot0                 <-- MUST NOT be forwarded to `M_COPY x9, x16` when bw < 32!
+//   M_ADD x0, x9, x5
+//   M_RET
+pure fn mk_smoking_gun_pre_fwd(bw Int) mir.MirFunc {
+    var f = mk_post_ra_func(f"smoking_gun_bw{bw}", 2)
+    discard f.add_block()
+    // Mirrors the exact `cli.taut` block (`cur` spilled in a predecessor BB, reloaded ONLY into `x16`):
+    f.emit6(target.M_RELOAD, 16, -1, -1, 0, 0)
+    f.emit6(target.M_LOAD, 1, 16, -1, 8, 24)
+    f.emit6(target.M_LOAD, 3, 16, -1, 8, 32)
+    f.emit6(target.M_LOAD, 11, 16, -1, 1, 16)
+    f.emit6(target.M_ICMP_SET, 5, 2, 11, ir.ICMP_EQ, bw)
+    f.emit6(target.M_RELOAD, 9, -1, -1, 0, 0)
+    f.emit6(target.M_ADD, 0, 9, 5, 64, 0)
+    f.emit6(target.M_ADD, 0, 0, 1, 64, 0)
+    f.emit6(target.M_ADD, 0, 0, 3, 64, 0)
+    f.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    f
+}
+
+// Same smoking-gun pattern for narrow `M_CMP_BR` (non-terminating intra-BB check + reload).
+pure fn mk_smoking_gun_cmp_br_pre_fwd(bw Int) mir.MirFunc {
+    var f = mk_post_ra_func(f"smoking_gun_cmpbr_bw{bw}", 2)
+    discard f.add_block()
+    f.emit6(target.M_RELOAD, 16, -1, -1, 0, 0)
+    f.emit6(target.M_LOAD, 1, 16, -1, 8, 24)
+    f.emit6(target.M_LOAD, 11, 16, -1, 1, 16)
+    f.emit6(target.M_CMP_BR, -1, 2, 11, mir.pack_cmp_br_aux(ir.ICMP_EQ, 1), mir.pack_cmp_br_aux(bw, 2))
+    discard f.add_block()
+    f.emit6(target.M_RELOAD, 0, -1, -1, 0, 0)
+    f.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    discard f.add_block()
+    f.emit6(target.M_COPY, 0, 1, -1, 0, 0)
+    f.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    f
+}
+
+@test
+fn test_narrow_cmp_scratch_forward_reloads_smoking_gun() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let bws = [1, 8, 16, 32, 64]
+    var bi = 0
+    while bi < len(bws) {
+        let bw = bws[bi]
+        let pre = mk_smoking_gun_pre_fwd(bw)
+        let after_elim = codegen.eliminate_redundant_reloads_post_ra(pre, p_a64)
+        let after_fwd = codegen.forward_redundant_reloads_post_ra([], after_elim, p_a64)
+        // Verify that for narrow bw < 32, the post-cmp `M_RELOAD x9, slot0` was NOT turned into `M_COPY x9, x16`!
+        if bw < 32 {
+            var saw_bad_copy = false
+            var ii = 0
+            while ii < len(after_fwd.insts) {
+                let ins = after_fwd.insts[ii]
+                if (ins.op.as(Int)) == target.M_COPY && (ins.dst.as(Int)) == 9 && (ins.src0.as(Int)) == 16 {
+                    saw_bad_copy = true
+                }
+                ii += 1
+            }
+            assert !saw_bad_copy
+        }
+        var mm = mir.MirModule.new(f"sg_bw{bw}")
+        discard mm.add_func(after_fwd)
+        let res = a64.emit_aarch64_module(mm, p_a64)
+        match res {
+            Ok(_) => {}
+            Err(e) => {
+                panic(f"TRACK-C CAUGHT SMOKING GUN (bw={bw}): {e}")
+            }
+        }
+        // Also verify M_CMP_BR passes cleanly across all widths
+        let pre_br = mk_smoking_gun_cmp_br_pre_fwd(bw)
+        let after_br = codegen.forward_redundant_reloads_post_ra(
+            [], codegen.eliminate_redundant_reloads_post_ra(pre_br, p_a64), p_a64
+        )
+        var mm_br = mir.MirModule.new(f"sg_br_bw{bw}")
+        discard mm_br.add_func(after_br)
+        assert a64.emit_aarch64_module(mm_br, p_a64).is_ok()
+        bi += 1
+    }
+}
+
+@test
+fn test_narrow_cmp_scratch_trackc_negative_controls() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+
+    // 1. Direct broken post-RA MIR (multi-read x16 + narrow M_ICMP_SET + M_COPY x9, x16) -> MUST FAIL CLOSED!
+    let bws = [1, 8, 16]
+    var bi = 0
+    while bi < len(bws) {
+        let bw = bws[bi]
+        var f = mk_post_ra_func(f"neg_multi_bw{bw}", 1)
+        discard f.add_block()
+        f.emit6(target.M_RELOAD, 16, -1, -1, 0, 0)
+        f.emit6(target.M_LOAD, 1, 16, -1, 8, 24)
+        f.emit6(target.M_LOAD, 11, 16, -1, 1, 16)
+        f.emit6(target.M_ICMP_SET, 5, 2, 11, ir.ICMP_EQ, bw)
+        f.emit6(target.M_COPY, 9, 16, -1, 0, 0)
+        f.emit6(target.M_ADD, 0, 9, 5, 64, 0)
+        f.emit6(target.M_RET, -1, -1, -1, 0, 1)
+        var mm = mir.MirModule.new("neg_multi")
+        discard mm.add_func(f)
+        let res = a64.emit_aarch64_module(mm, p_a64)
+        assert res.is_err()
+        bi += 1
+    }
+
+    // 2. Instruction BOTH reads AND clobbers x16 while k+1 STILL reads x16 (`protected` MUST NOT strip `inputs`!)
+    var f_in = mk_post_ra_func("neg_read_and_clobber_x16", 1)
+    discard f_in.add_block()
+    f_in.emit6(target.M_RELOAD, 16, -1, -1, 0, 0)
+    f_in.emit6(target.M_ICMP_SET, 5, 16, 1, ir.ICMP_EQ, 1)
+    f_in.emit6(target.M_COPY, 9, 16, -1, 0, 0)
+    f_in.emit6(target.M_ADD, 0, 9, 5, 64, 0)
+    f_in.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    var mm_in = mir.MirModule.new("neg_in")
+    discard mm_in.add_func(f_in)
+    assert a64.emit_aarch64_module(mm_in, p_a64).is_err()
+
+    // 3. Fused `can_fuse_icmp_select` early-`continue` path with narrow `bw=1` while `x16` is live after!
+    var f_sel = mk_post_ra_func("neg_fused_icmp_select", 1)
+    discard f_sel.add_block()
+    f_sel.emit6(target.M_RELOAD, 16, -1, -1, 0, 0)
+    f_sel.emit6(target.M_ICMP_SET, 5, 1, 2, ir.ICMP_EQ, 1 | 256)
+    f_sel.emit6(target.M_SELECT, 3, 4, 6, 5, 64)
+    f_sel.emit6(target.M_COPY, 9, 16, -1, 0, 0)
+    f_sel.emit6(target.M_ADD, 0, 9, 3, 64, 0)
+    f_sel.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    var mm_sel = mir.MirModule.new("neg_sel")
+    discard mm_sel.add_func(f_sel)
+    assert a64.emit_aarch64_module(mm_sel, p_a64).is_err()
+
+    // 4. Fused `M_ICMP_SET + M_ADD` (`csinc`) early-`continue` path with narrow `bw=1` while `x16` is live after!
+    var f_cs = mk_post_ra_func("neg_fused_icmp_csinc", 1)
+    discard f_cs.add_block()
+    f_cs.emit6(target.M_RELOAD, 16, -1, -1, 0, 0)
+    f_cs.emit6(target.M_ICMP_SET, 5, 1, 2, ir.ICMP_EQ, 1)
+    f_cs.emit6(target.M_ADD, 5, 5, 3, 64, 64)
+    f_cs.emit6(target.M_COPY, 9, 16, -1, 0, 0)
+    f_cs.emit6(target.M_ADD, 0, 9, 5, 64, 0)
+    f_cs.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    var mm_cs = mir.MirModule.new("neg_csinc")
+    discard mm_cs.add_func(f_cs)
+    assert a64.emit_aarch64_module(mm_cs, p_a64).is_err()
+
+    // 5. x86_64 multi-read `r10` live across `M_ICMP_SET` (`setcc r10b`) -> MUST FAIL CLOSED!
+    var f_x64 = mk_post_ra_func("neg_x64_r10_multi", 1)
+    discard f_x64.add_block()
+    f_x64.emit6(target.M_RELOAD, 10, -1, -1, 0, 0)
+    f_x64.emit6(target.M_LOAD, 1, 10, -1, 8, 0)
+    f_x64.emit6(target.M_ICMP_SET, 2, 1, 3, ir.ICMP_EQ, 64)
+    f_x64.emit6(target.M_COPY, 0, 10, -1, 0, 0)
+    f_x64.emit6(target.M_ADD, 0, 0, 2, 64, 0)
+    f_x64.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    var mm_x64 = mir.MirModule.new("neg_x64")
+    discard mm_x64.add_func(f_x64)
+    assert x64.emit_x64_module(mm_x64, p_x64).is_err()
+
+    // 6. Positive control: 64-bit `M_ICMP_SET` on AArch64 does NOT clobber `x16`, so multi-read `x16` PASSES!
+    var f_ok = mk_post_ra_func("pos_multi_bw64", 1)
+    discard f_ok.add_block()
+    f_ok.emit6(target.M_RELOAD, 16, -1, -1, 0, 0)
+    f_ok.emit6(target.M_LOAD, 1, 16, -1, 8, 24)
+    f_ok.emit6(target.M_ICMP_SET, 5, 2, 1, ir.ICMP_EQ, 64)
+    f_ok.emit6(target.M_COPY, 9, 16, -1, 0, 0)
+    f_ok.emit6(target.M_ADD, 0, 9, 5, 64, 0)
+    f_ok.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    var mm_ok = mir.MirModule.new("pos_multi_64")
+    discard mm_ok.add_func(f_ok)
+    assert a64.emit_aarch64_module(mm_ok, p_a64).is_ok()
+
+    // 7. FP `M_RELOAD` in `eliminate_redundant_reloads_post_ra` MUST invalidate BOTH `x16` AND `x17`!
+    var f_fp = mk_post_ra_func("elim_fp_invalidates_x17", 2)
+    f_fp.frame_size = 70000
+    f_fp.spill_slot_off[1] = 65600i32
+    f_fp.spill_slot_bytes[1] = 16i32
+    discard f_fp.add_block()
+    f_fp.emit6(target.M_RELOAD, 17, -1, -1, 0, 0)
+    f_fp.emit6(target.M_RELOAD, target.FPR_REG_BASE + 0, -1, -1, 1, 0)
+    f_fp.emit6(target.M_RELOAD, 17, -1, -1, 0, 0)
+    f_fp.emit6(target.M_COPY, 0, 17, -1, 0, 0)
+    f_fp.emit6(target.M_RET, -1, -1, -1, 0, 1)
+    let f_fp_out = codegen.eliminate_redundant_reloads_post_ra(f_fp, p_a64)
+    var reload17_cnt = 0
+    var fi = 0
+    while fi < len(f_fp_out.insts) {
+        let ins = f_fp_out.insts[fi]
+        if (ins.op.as(Int)) == target.M_RELOAD && (ins.dst.as(Int)) == 17 {
+            reload17_cnt += 1
+        }
+        fi += 1
+    }
+    assert reload17_cnt == 2
+}
+
+@test
+fn test_narrow_cmp_scratch_contract_and_liveness_helpers() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+
+    // Verify `scratch_live_before_step` & `trackc_exact_scratch_allowed_mask` formal contracts
+    let arch_a64 = (1 << 16) | (1 << 17)
+    assert codegen.scratch_live_before_step(1 << 16, 0, 0, arch_a64) == (1 << 16)
+    assert codegen.scratch_live_before_step(1 << 16, 0, 1 << 16, arch_a64) == 0
+    assert codegen.scratch_live_before_step(1 << 16, 1 << 16, 1 << 16, arch_a64) == (1 << 16)
+    assert codegen.scratch_live_before_step(0, (1 << 16) | (1 << 5), 0, arch_a64) == (1 << 16)
+    assert (codegen.trackc_exact_scratch_allowed_mask(arch_a64 | (1 << 5), 1 << 16, 1 << 5) & (1 << 16)) == 0
+    assert (codegen.trackc_exact_scratch_allowed_mask(arch_a64 | (1 << 5), 1 << 16, 1 << 16) & (1 << 16)) != 0
+
+    // Verify `a64_scratch_dead_after` handles M_CALL (arg_count==16), M_INVOKE (lp_bb==16), M_CALL_INDIRECT (src1==16)
+    var fc = mk_post_ra_func("dead_after_calls", 1)
+    discard fc.add_block()
+    fc.emit6(target.M_RELOAD, 16, -1, -1, 0, 0)           // k=0
+    fc.emit6(target.M_CALL, -1, 16, 0, 0, 0)              // k=1: arg_count=16 is NOT a reg read of x16!
+    fc.emit6(target.M_RELOAD, 16, -1, -1, 0, 0)           // k=2
+    fc.emit6(target.M_CALL_INDIRECT, -1, 2, 16, 0, 0)     // k=3: src1=16 IS a reg read of x16!
+    fc.emit6(target.M_RELOAD, 16, -1, -1, 0, 0)           // k=4
+    fc.emit6(target.M_INVOKE, -1, 2, 16, 0, 0)            // k=5: lp_bb=16 is NOT a reg read of x16!
+    fc.emit6(target.M_RET, -1, -1, -1, 0, 0)              // k=6
+    assert codegen.a64_scratch_dead_after(fc, 0, 7, 0, 16)
+    assert !codegen.a64_scratch_dead_after(fc, 0, 7, 2, 16)
+    assert codegen.a64_scratch_dead_after(fc, 0, 7, 4, 16)
+
+    // Verify `compute_bb_scratch_live_after` exact backward pass
+    var la List[Int32] = []
+    codegen.compute_bb_scratch_live_after(fc, 0, 7, p_a64, true, la)
+    assert (la[0].as(Int)) == 0
+    assert (la[2].as(Int)) == (1 << 16)
+    assert (la[4].as(Int)) == 0
+
+    // Verify `mir_inst_may_clobber_scratch` on AArch64 narrow vs wide comparisons & x86_64
+    var f_clob = mk_post_ra_func("clob_contract", 1)
+    discard f_clob.add_block()
+    f_clob.emit6(target.M_ICMP_SET, 5, 1, 2, ir.ICMP_EQ, 1)                                           // 0: narrow i1 reg-reg -> true
+    f_clob.emit6(target.M_ICMP_SET, 5, 1, 2, ir.ICMP_EQ, 8)                                           // 1: narrow i8 reg-reg -> true
+    f_clob.emit6(target.M_ICMP_SET, 5, 1, 2, ir.ICMP_EQ, 16)                                          // 2: narrow i16 reg-reg -> true
+    f_clob.emit6(target.M_ICMP_SET, 5, 1, 2, ir.ICMP_EQ, 32)                                          // 3: i32 reg-reg -> false
+    f_clob.emit6(target.M_ICMP_SET, 5, 1, 2, ir.ICMP_EQ, 64)                                          // 4: i64 reg-reg -> false
+    f_clob.emit6(target.M_ICMP_SET, 5, 1, -1, ir.ICMP_EQ | (1 << 8), 1)                               // 5: imm form (src1=-1) -> false
+    f_clob.emit6(target.M_CMP_BR, -1, 1, 2, mir.pack_cmp_br_aux(ir.ICMP_EQ, 0), mir.pack_cmp_br_aux(1, 0))  // 6: bw=1 -> true
+    f_clob.emit6(target.M_CMP_BR, -1, 1, 2, mir.pack_cmp_br_aux(ir.ICMP_EQ, 0), mir.pack_cmp_br_aux(8, 0))  // 7: bw=8 -> true
+    f_clob.emit6(target.M_CMP_BR, -1, 1, 2, mir.pack_cmp_br_aux(ir.ICMP_EQ, 0), mir.pack_cmp_br_aux(16, 0)) // 8: bw=16 -> true
+    f_clob.emit6(target.M_CMP_BR, -1, 1, 2, mir.pack_cmp_br_aux(ir.ICMP_EQ, 0), mir.pack_cmp_br_aux(32, 0)) // 9: bw=32 -> false
+    f_clob.emit6(target.M_CMP_BR, -1, 1, 2, mir.pack_cmp_br_aux(ir.ICMP_EQ, 0), mir.pack_cmp_br_aux(64, 0)) // 10: bw=64 -> false
+
+    assert mir.mir_inst_may_clobber_scratch(p_a64, f_clob, 0)
+    assert mir.mir_inst_may_clobber_scratch(p_a64, f_clob, 1)
+    assert mir.mir_inst_may_clobber_scratch(p_a64, f_clob, 2)
+    assert !mir.mir_inst_may_clobber_scratch(p_a64, f_clob, 3)
+    assert !mir.mir_inst_may_clobber_scratch(p_a64, f_clob, 4)
+    assert !mir.mir_inst_may_clobber_scratch(p_a64, f_clob, 5)
+    assert mir.mir_inst_may_clobber_scratch(p_a64, f_clob, 6)
+    assert mir.mir_inst_may_clobber_scratch(p_a64, f_clob, 7)
+    assert mir.mir_inst_may_clobber_scratch(p_a64, f_clob, 8)
+    assert !mir.mir_inst_may_clobber_scratch(p_a64, f_clob, 9)
+    assert !mir.mir_inst_may_clobber_scratch(p_a64, f_clob, 10)
+    assert mir.mir_inst_may_clobber_scratch(p_x64, f_clob, 0)
+    assert mir.mir_inst_may_clobber_scratch(p_x64, f_clob, 4)
+}
+
+@test
+fn test_e2e_kir_o2_narrow_cmp_with_heavy_spills_a64_and_x64() {
+    // High-register-pressure KIR function forcing a stack-slot pointer to spill & reload repeatedly
+    // around `i1`, `i8`, and `i16` comparisons at `-O2`, compiled for BOTH AArch64 and x86_64
+    // (always-on Track-C exact scratch verification) + live AArch64 MAP_JIT execution parity!
+    let src = """
+        module "narrow_cmp_spill_o2"
+        fn @check_narrow_spills(i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) cc(c) {
+        entry(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %a7):
+            %buf = stack_slot.ptr<as0> 64, align 8
+            %c1 = const.i64 1
+            %c2 = const.i64 2
+            %c3 = const.i64 3
+            %c4 = const.i64 4
+            %c5 = const.i64 5
+            %c6 = const.i64 6
+            %c7 = const.i64 7
+            %c8 = const.i64 8
+            %c16 = const.i64 16
+            %c24 = const.i64 24
+            %c32 = const.i64 32
+            %k0 = add.wrap.i64 %a0, %c1
+            %k1 = add.wrap.i64 %a1, %c2
+            %k2 = add.wrap.i64 %a2, %c3
+            %k3 = add.wrap.i64 %a3, %c4
+            %k4 = add.wrap.i64 %a4, %c5
+            %k5 = add.wrap.i64 %a5, %c6
+            %k6 = add.wrap.i64 %a6, %c7
+            %k7 = add.wrap.i64 %a7, %c8
+            %k8 = xor.i64 %k0, %k1
+            %k9 = xor.i64 %k2, %k3
+            %k10 = xor.i64 %k4, %k5
+            %k11 = xor.i64 %k6, %k7
+            %k12 = add.wrap.i64 %k8, %k9
+            %k13 = add.wrap.i64 %k10, %k11
+            %k14 = sub.wrap.i64 %k0, %k7
+            %k15 = sub.wrap.i64 %k1, %k6
+            %k16 = sub.wrap.i64 %k2, %k5
+            %k17 = sub.wrap.i64 %k3, %k4
+            %k18 = add.wrap.i64 %k12, %k14
+            %k19 = add.wrap.i64 %k13, %k15
+            %k20 = add.wrap.i64 %k16, %k17
+            %k21 = xor.i64 %k18, %k19
+            %k22 = xor.i64 %k20, %k21
+            store %buf, %k0
+            %p8 = ptr_add.ptr<as0> %buf, %c8
+            %p16 = ptr_add.ptr<as0> %buf, %c16
+            %p24 = ptr_add.ptr<as0> %buf, %c24
+            %p32 = ptr_add.ptr<as0> %buf, %c32
+            store %p8, %k1
+            %b_init = trunc.i8 %k2
+            %h_init = trunc.i16 %k3
+            store %p16, %b_init
+            store %p24, %h_init
+            store %p32, %k4
+            %v0 = load.i64 %buf
+            %v1 = load.i64 %p8
+            %b0 = load.i8 %p16
+            %h0 = load.i16 %p24
+            %b_arg = trunc.i8 %a0
+            %h_arg = trunc.i16 %a1
+            %f0 = trunc.i1 %b0
+            %f1 = trunc.i1 %b_arg
+            %eq1 = icmp.eq.i1 %f0, %f1
+            %eq8 = icmp.eq.i1 %b0, %b_arg
+            %lt16 = icmp.slt.i1 %h0, %h_arg
+            %v2 = load.i64 %p32
+            %e1 = zext.i64 %eq1
+            %e8 = zext.i64 %eq8
+            %e16 = zext.i64 %lt16
+            %s0 = add.wrap.i64 %v0, %v1
+            %s1 = add.wrap.i64 %s0, %v2
+            %s2 = add.wrap.i64 %s1, %e1
+            %s3 = add.wrap.i64 %s2, %e8
+            %s4 = add.wrap.i64 %s3, %e16
+            %s5 = add.wrap.i64 %s4, %k0
+            %s6 = add.wrap.i64 %s5, %k1
+            %s7 = add.wrap.i64 %s6, %k2
+            %s8 = add.wrap.i64 %s7, %k3
+            %s9 = add.wrap.i64 %s8, %k4
+            %s10 = add.wrap.i64 %s9, %k5
+            %s11 = add.wrap.i64 %s10, %k6
+            %s12 = add.wrap.i64 %s11, %k7
+            %s13 = add.wrap.i64 %s12, %k8
+            %s14 = add.wrap.i64 %s13, %k9
+            %s15 = add.wrap.i64 %s14, %k10
+            %s16 = add.wrap.i64 %s15, %k11
+            %s17 = add.wrap.i64 %s16, %k12
+            %s18 = add.wrap.i64 %s17, %k13
+            %s19 = add.wrap.i64 %s18, %k14
+            %s20 = add.wrap.i64 %s19, %k15
+            %s21 = add.wrap.i64 %s20, %k16
+            %s22 = add.wrap.i64 %s21, %k17
+            %s23 = add.wrap.i64 %s22, %k18
+            %s24 = add.wrap.i64 %s23, %k19
+            %s25 = add.wrap.i64 %s24, %k20
+            %s26 = add.wrap.i64 %s25, %k21
+            %s27 = add.wrap.i64 %s26, %k22
+            br %eq1, bb_t(), bb_f()
+        bb_t():
+            %c100 = const.i64 100
+            %r_t = add.wrap.i64 %s27, %c100
+            ret %r_t
+        bb_f():
+            %c100f = const.i64 100
+            %r_f = sub.wrap.i64 %s27, %c100f
+            ret %r_f
+        }
+    """
+    let Ok(m) = ir.KirModule.parse(src) else { panic("parse narrow_cmp_spill_o2 failed") }
+    let Ok(_) = m.verify() else { panic("verify narrow_cmp_spill_o2 failed") }
+
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let Ok(t_a64) = pipeline.resolve_tuning_level(p_a64, false, false, false, "") else { panic("t_a64") }
+    let Ok(t_x64) = pipeline.resolve_tuning_level(p_x64, false, false, false, "") else { panic("t_x64") }
+    let em_a64 = pipeline.compile_module_with_pack_tuned(m, p_a64, true, t_a64, opt.PgoProfile.empty(), 1)
+    assert em_a64.is_ok()
+    let em_x64 = pipeline.compile_module_with_pack_tuned(m, p_x64, true, t_x64, opt.PgoProfile.empty(), 1)
+    assert em_x64.is_ok()
+
+    // Live Apple Silicon MAP_JIT execution parity vs KIR interpreter
+    let args = [7, 13, 4, 29, 100, 200, 300, 400]
+    let ref_v = match ir.eval_func(m, "check_narrow_spills", args, 100000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => panic(f"interp trapped: {msg}")
+    }
+    let Ok((m_opt, _)) = opt.optimize_module(m, false) else { panic("opt narrow_cmp_spill_o2") }
+    let Ok(jit_v) = pipeline.jit_exec_aarch64(m_opt, "check_narrow_spills", args) else {
+        panic("jit check_narrow_spills failed")
+    }
+    assert len(jit_v) == 1 && jit_v[0] == ref_v
+}
