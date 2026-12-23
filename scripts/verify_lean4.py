@@ -252,6 +252,11 @@ STANDALONE_LEAN_MODULES = [
             "arm32_thumb_func_lsb_roundtrip_and_reject_even",
             "win64_sysv_abi_disjoint_and_callee_saved",
             "arm32_t32_bcond_and_b_offset_roundtrip",
+            "le32_store_byte1_overwrite_reload_exact",
+            "narrow_load_sext_vs_zext_disjoint",
+            "mem_window_access_bounds_sound",
+            "narrow_shift_norm_lshr_ashr_exact",
+            "a64_x64_narrow_cmp_sext_and_sub_flags_exact",
         ],
     ),
 ]

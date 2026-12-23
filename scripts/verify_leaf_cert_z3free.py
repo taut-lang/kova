@@ -23,6 +23,12 @@ environment where `z3` is completely scrubbed from `PATH` (`shutil.which("z3") i
     - Neg-6: Target-ISA mismatch (raw & header-forged/re-sealed across AArch64/x86_64/RV64/RV32/Thumbv7em) -> REJECTED!
     - Neg-7: SysV `x86_64` cert REJECTED on Win64 `x86_64-windows` `.obj` (ABI mismatch, raw + header-forged/re-sealed!)
     - Neg-8: Bad Thumb LSB=0 (`st_value &= ~1`) on `thumbv7em` ELF32 `STT_FUNC` (raw + re-sealed!) -> REJECTED!
+    - Neg-9: Bounded-memory narrow sign-vs-zero load flip (`ldrsb`->`ldrb`, `movsx`->`movzx`, `lbu`->`lb`, `sxtb.w`->`uxtb.w`)
+             in `.o`/`.obj` (raw + freshly re-sealed) across ALL 5 ISAs -> REJECTED!
+    - Neg-10: Bounded-memory store-offset mutation (`p+1` -> `p+2` in `store_load_overlap_u32`, raw + freshly re-sealed)
+              across ALL 5 ISAs -> REJECTED!
+    - Neg-11: Post-state-only memory tamper in `swap_pair_i32` (return value stays bit-identical, only final memory differs,
+              raw + freshly re-sealed) across ALL 5 ISAs -> REJECTED!
 """
 
 from __future__ import annotations
@@ -302,6 +308,194 @@ entry(i32 %x):
 }
 """
 
+MEM_LEAF_KIR = """module "leaf_z3free_mem_5isa_e2e"
+
+fn @load_sum_u8_i8(ptr) -> (i32) cc(c) {
+entry(ptr %p):
+    %b0 = load.i8 %p, align 1
+    %u0 = zext.i32 %b0
+    %one = const.i32 1
+    %p1 = ptr_add.ptr %p, %one
+    %b1 = load.i8 %p1, align 1
+    %s1 = sext.i32 %b1
+    %sum = add.wrap.i32 %u0, %s1
+    ret %sum
+}
+
+fn @load_mix_u16_i16(ptr) -> (i32) cc(c) {
+entry(ptr %p):
+    %h0 = load.i16 %p, align 2
+    %u0 = zext.i32 %h0
+    %two = const.i32 2
+    %p2 = ptr_add.ptr %p, %two
+    %h1 = load.i16 %p2, align 2
+    %s1 = sext.i32 %h1
+    %diff = sub.wrap.i32 %u0, %s1
+    ret %diff
+}
+
+fn @store_load_overlap_u32(ptr, i32) -> (i32) cc(c) {
+entry(ptr %p, i32 %v):
+    store %p, %v, align 4
+    %one = const.i32 1
+    %p1 = ptr_add.ptr %p, %one
+    %b = const.i8 90
+    store %p1, %b, align 1
+    %out = load.i32 %p, align 4
+    ret %out
+}
+
+fn @swap_pair_i32(ptr) -> (i32) cc(c) {
+entry(ptr %p):
+    %a = load.i32 %p, align 4
+    %four = const.i32 4
+    %p4 = ptr_add.ptr %p, %four
+    %b = load.i32 %p4, align 4
+    store %p, %b, align 4
+    store %p4, %a, align 4
+    ret %a
+}
+
+fn @clamp_mem_i32(ptr, i32, i32) -> (i32) cc(c) {
+entry(ptr %p, i32 %lo, i32 %hi):
+    %x = load.i32 %p, align 4
+    %lt = icmp.slt.i1 %x, %lo
+    br %lt, use_lo(), chk_hi()
+use_lo():
+    jmp merge(%lo)
+chk_hi():
+    %gt = icmp.sgt.i1 %x, %hi
+    br %gt, use_hi(), keep_x()
+use_hi():
+    jmp merge(%hi)
+keep_x():
+    jmp merge(%x)
+merge(i32 %res):
+    store %p, %res, align 4
+    ret %res
+}
+
+fn @stack_scratch_i32(i32, i8) -> (i32) cc(c) {
+entry(i32 %x, i8 %b):
+    %s = stack_slot.ptr 8, align 4
+    store %s, %x, align 4
+    %one = const.i32 1
+    %s1 = ptr_add.ptr %s, %one
+    store %s1, %b, align 1
+    %r = load.i32 %s, align 4
+    ret %r
+}
+
+fn @alias_two_ptrs_i32(ptr, ptr) -> (i32) cc(c) {
+entry(ptr %p, ptr %q):
+    %c1 = const.i32 17
+    %c2 = const.i32 42
+    store %p, %c1, align 4
+    store %q, %c2, align 4
+    %v = load.i32 %p, align 4
+    ret %v
+}
+
+fn @load_u8_lshr1(ptr) -> (i32) cc(c) {
+entry(ptr %p):
+    %b = load.i8 %p, align 1
+    %one = const.i8 1
+    %sh = lshr.i8 %b, %one
+    %r = zext.i32 %sh
+    ret %r
+}
+
+fn @load_u16_lshr1(ptr) -> (i32) cc(c) {
+entry(ptr %p):
+    %h = load.i16 %p, align 2
+    %one = const.i16 1
+    %sh = lshr.i16 %h, %one
+    %r = zext.i32 %sh
+    ret %r
+}
+
+fn @load_i8_direct_cmp(ptr) -> (i32) cc(c) {
+entry(ptr %p):
+    %b0 = load.i8 %p, align 1
+    %one = const.i32 1
+    %p1 = ptr_add.ptr %p, %one
+    %b1 = load.i8 %p1, align 1
+    %lt = icmp.slt.i1 %b0, %b1
+    br %lt, ret_b0(), ret_b1()
+ret_b0():
+    %r0 = sext.i32 %b0
+    ret %r0
+ret_b1():
+    %r1 = sext.i32 %b1
+    ret %r1
+}
+
+fn @load_i16_direct_cmp(ptr) -> (i32) cc(c) {
+entry(ptr %p):
+    %h0 = load.i16 %p, align 2
+    %two = const.i32 2
+    %p2 = ptr_add.ptr %p, %two
+    %h1 = load.i16 %p2, align 2
+    %lt = icmp.slt.i1 %h0, %h1
+    br %lt, ret_h0(), ret_h1()
+ret_h0():
+    %r0 = sext.i32 %h0
+    ret %r0
+ret_h1():
+    %r1 = sext.i32 %h1
+    ret %r1
+}
+
+fn @load_i8_add_cmp_eq(ptr) -> (i32) cc(c) {
+entry(ptr %p):
+    %b = load.i8 %p, align 1
+    %one = const.i8 1
+    %s = add.wrap.i8 %b, %one
+    %z = const.i8 0
+    %eq = icmp.eq.i1 %s, %z
+    %c1 = const.i32 1
+    %c0 = const.i32 0
+    %r = select.i32 %eq, %c1, %c0
+    ret %r
+}
+
+fn @load_i8_ashr1(ptr) -> (i32) cc(c) {
+entry(ptr %p):
+    %b = load.i8 %p, align 1
+    %one = const.i8 1
+    %sh = ashr.i8 %b, %one
+    %r = sext.i32 %sh
+    ret %r
+}
+
+fn @load_u8_add_lshr1(ptr) -> (i32) cc(c) {
+entry(ptr %p):
+    %b = load.i8 %p, align 1
+    %one = const.i8 1
+    %s = add.wrap.i8 %b, %one
+    %sh = lshr.i8 %s, %one
+    %r = zext.i32 %sh
+    ret %r
+}
+"""
+
+MEM_FNS = (
+    "load_sum_u8_i8",
+    "load_mix_u16_i16",
+    "store_load_overlap_u32",
+    "swap_pair_i32",
+    "clamp_mem_i32",
+    "stack_scratch_i32",
+    "alias_two_ptrs_i32",
+    "load_u8_lshr1",
+    "load_u16_lshr1",
+    "load_i8_direct_cmp",
+    "load_i16_direct_cmp",
+    "load_i8_add_cmp_eq",
+    "load_i8_ashr1",
+    "load_u8_add_lshr1",
+)
+
 COMMON_FNS_64 = (
     "max_u8",
     "clamp_i32",
@@ -465,6 +659,144 @@ def flip_branch_bit_in_obj(arch: str, raw_obj: bytearray, code_offset: int, code
             else:
                 i += 2
         raise AssertionError("thumbv7em B<c>.W not found in clamp_i32")
+    raise AssertionError(f"unexpected arch {arch}")
+
+
+def flip_narrow_sign_load_in_obj(arch: str, raw_obj: bytearray, code_offset: int, code_size: int) -> None:
+    """Flip narrow sign-extending <-> zero-extending load/ext inside `load_sum_u8_i8` for `arch`."""
+    if arch == "aarch64":
+        for i in range(0, code_size - 3, 4):
+            w = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 4], "little")
+            if (w & 0xFF000000) == 0x39000000 and ((w >> 22) & 3) >= 1 and ((w >> 10) & 0xFFF) == 1:
+                opc = (w >> 22) & 3
+                new_opc = 2 if opc == 1 else 1
+                nw = (w & ~(3 << 22)) | (new_opc << 22)
+                raw_obj[code_offset + i : code_offset + i + 4] = nw.to_bytes(4, "little")
+                return
+        raise AssertionError("aarch64 ldrsb/ldrb [p+1] not found in load_sum_u8_i8")
+    if arch == "x86_64":
+        for i in range(code_size - 1):
+            if raw_obj[code_offset + i] == 0x0F and raw_obj[code_offset + i + 1] == 0xBE:
+                raw_obj[code_offset + i + 1] = 0xB6  # movsx -> movzx
+                return
+        raise AssertionError("x86_64 movsx (0f be) not found in load_sum_u8_i8")
+    if arch in ("riscv64", "riscv32"):
+        i = 0
+        hit = False
+        while i + 4 <= code_size:
+            h0 = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 2], "little")
+            if (h0 & 3) == 3:
+                w = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 4], "little")
+                if (w & 0x7F) == 0x03 and ((w >> 12) & 7) == 4 and ((w >> 20) & 0xFFF) == 0:
+                    raw_obj[code_offset + i : code_offset + i + 4] = (w ^ (4 << 12)).to_bytes(4, "little")
+                    hit = True
+                elif (w & 0x7F) == 0x13 and ((w >> 12) & 7) == 7 and ((w >> 20) & 0xFFF) == 255:
+                    rd = (w >> 7) & 31
+                    rs1 = (w >> 15) & 31
+                    nw = 0x13 | (rd << 7) | (rs1 << 15)
+                    raw_obj[code_offset + i : code_offset + i + 4] = nw.to_bytes(4, "little")
+                i += 4
+            else:
+                i += 2
+        assert hit, f"{arch} lbu 0(p) not found in load_sum_u8_i8"
+        return
+    if arch == "thumbv7em":
+        for i in range(0, code_size - 3, 2):
+            hw1 = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 2], "little")
+            if hw1 == 0xFA4F:  # sxtb.w -> uxtb.w
+                raw_obj[code_offset + i : code_offset + i + 2] = (0xFA5F).to_bytes(2, "little")
+                return
+        raise AssertionError("thumbv7em sxtb.w (0xfa4f) not found in load_sum_u8_i8")
+    raise AssertionError(f"unexpected arch {arch}")
+
+
+def mutate_store_offset_in_obj(arch: str, raw_obj: bytearray, code_offset: int, code_size: int) -> None:
+    """Mutate byte-store offset `p+1` -> `p+2` inside `store_load_overlap_u32` for `arch`."""
+    if arch == "aarch64":
+        for i in range(0, code_size - 3, 4):
+            w = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 4], "little")
+            if (w & 0xFFC00000) == 0x39000000 and ((w >> 10) & 0xFFF) == 1:
+                nw = (w & ~(0xFFF << 10)) | (2 << 10)
+                raw_obj[code_offset + i : code_offset + i + 4] = nw.to_bytes(4, "little")
+                return
+        raise AssertionError("aarch64 strb [p+1] not found in store_load_overlap_u32")
+    if arch == "x86_64":
+        for i in range(code_size - 2):
+            b0 = raw_obj[code_offset + i]
+            modrm = raw_obj[code_offset + i + 1]
+            d8 = raw_obj[code_offset + i + 2]
+            if b0 in (0x88, 0xC6) and ((modrm >> 6) & 3) == 1 and (modrm & 7) != 4 and d8 == 1:
+                raw_obj[code_offset + i + 2] = 2
+                return
+        raise AssertionError("x86_64 byte store [p+1] not found in store_load_overlap_u32")
+    if arch in ("riscv64", "riscv32"):
+        i = 0
+        while i + 4 <= code_size:
+            h0 = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 2], "little")
+            if (h0 & 3) == 3:
+                w = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 4], "little")
+                if (w & 0x7F) == 0x23 and ((w >> 12) & 7) == 0 and ((w >> 7) & 0x1F) == 1:
+                    nw = (w & ~(0x1F << 7)) | (2 << 7)
+                    raw_obj[code_offset + i : code_offset + i + 4] = nw.to_bytes(4, "little")
+                    return
+                i += 4
+            else:
+                i += 2
+        raise AssertionError(f"{arch} sb 1(p) not found in store_load_overlap_u32")
+    if arch == "thumbv7em":
+        for i in range(0, code_size - 3, 2):
+            hw1 = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 2], "little")
+            hw2 = int.from_bytes(raw_obj[code_offset + i + 2 : code_offset + i + 4], "little")
+            if (hw1 & 0xFFF0) == 0xF880 and (hw2 & 0xFFF) == 1:
+                raw_obj[code_offset + i + 2 : code_offset + i + 4] = ((hw2 & 0xF000) | 2).to_bytes(2, "little")
+                return
+        raise AssertionError("thumbv7em strb.w [p+1] not found in store_load_overlap_u32")
+    raise AssertionError(f"unexpected arch {arch}")
+
+
+def mutate_swap_post_state_in_obj(arch: str, raw_obj: bytearray, code_offset: int, code_size: int) -> None:
+    """Mutate ONLY post-state memory (`p+4` write) inside `swap_pair_i32` while keeping return value identical."""
+    if arch == "aarch64":
+        for i in range(0, code_size - 3, 4):
+            w = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 4], "little")
+            if (w & 0xFFC00000) == 0x29000000:
+                rt1 = w & 31
+                nw = (w & ~(31 << 10)) | (rt1 << 10)
+                raw_obj[code_offset + i : code_offset + i + 4] = nw.to_bytes(4, "little")
+                return
+            if (w & 0xFFC00000) == 0xB9000000 and ((w >> 10) & 0xFFF) == 1:
+                nw = w & ~(0xFFF << 10)
+                raw_obj[code_offset + i : code_offset + i + 4] = nw.to_bytes(4, "little")
+                return
+        raise AssertionError("aarch64 stp/str [p+4] not found in swap_pair_i32")
+    if arch == "x86_64":
+        for i in range(code_size - 2):
+            if raw_obj[code_offset + i] == 0x89 and ((raw_obj[code_offset + i + 1] >> 6) & 3) == 1 and raw_obj[code_offset + i + 2] == 4:
+                raw_obj[code_offset + i + 2] = 0
+                return
+        raise AssertionError("x86_64 mov [p+4], r not found in swap_pair_i32")
+    if arch in ("riscv64", "riscv32"):
+        i = 0
+        while i + 4 <= code_size:
+            h0 = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 2], "little")
+            if (h0 & 3) == 3:
+                w = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 4], "little")
+                if (w & 0x7F) == 0x23 and ((w >> 12) & 7) == 2 and ((w >> 7) & 0x1F) == 4:
+                    nw = w & ~(0x1F << 7)
+                    raw_obj[code_offset + i : code_offset + i + 4] = nw.to_bytes(4, "little")
+                    return
+                i += 4
+            else:
+                i += 2
+        raise AssertionError(f"{arch} sw 4(p) not found in swap_pair_i32")
+    if arch == "thumbv7em":
+        for i in range(0, code_size - 3, 2):
+            hw1 = int.from_bytes(raw_obj[code_offset + i : code_offset + i + 2], "little")
+            hw2 = int.from_bytes(raw_obj[code_offset + i + 2 : code_offset + i + 4], "little")
+            if (hw1 & 0xFFF0) == 0xF8C0 and (hw2 & 0xFFF) == 4:
+                raw_obj[code_offset + i + 2 : code_offset + i + 4] = (hw2 & 0xF000).to_bytes(2, "little")
+                return
+        raise AssertionError("thumbv7em str.w [p+4] not found in swap_pair_i32")
     raise AssertionError(f"unexpected arch {arch}")
 
 
@@ -890,6 +1222,171 @@ def main() -> int:
         assert j_lsb["independent_replay"] is False and "Thumb LSB=1" in j_lsb["detail"]
         total_neg += 1
         print("  [PASS] Neg-8 (bad Thumb LSB=0 on thumbv7em STT_FUNC, raw+re-sealed, rejected fail-closed)")
+
+        # ------------------------------------------------------------------
+        # BOUNDED BYTE-WINDOW MEMORY LEAF MATRIX: ALL 9 TARGETS (5 ISAs × 3 FORMATS)
+        # ------------------------------------------------------------------
+        mem_kir_path = os.path.join(tmp, "mem_leaf.kir")
+        with open(mem_kir_path, "w", encoding="utf-8") as f:
+            f.write(MEM_LEAF_KIR)
+
+        mem_obj_paths: dict[str, str] = {}
+        mem_bundles: dict[tuple[str, str], str] = {}
+        for tgt, want_arch, want_fmt, _is32, _ovf, ext in TARGETS:
+            op = os.path.join(tmp, f"mem_{tgt}{ext}")
+            mem_obj_paths[tgt] = op
+            cproc = run_cmd([kova, "compile", mem_kir_path, tgt, op, "-O3"], z3free_env)
+            if cproc.returncode != 0:
+                print(f"FAIL Memory compile ({tgt}):\n{cproc.stderr or cproc.stdout}", file=sys.stderr)
+                return 2
+            for fn_name in MEM_FNS:
+                bp = os.path.join(tmp, f"mem_{tgt}_{fn_name}.cert.v2.json")
+                ep = run_cmd(
+                    [kova, "verify-obj", op, "--fn", fn_name, "--kir", mem_kir_path, "--emit-cert", bp],
+                    z3free_env,
+                )
+                if ep.returncode != 0:
+                    print(f"FAIL Memory --emit-cert {tgt} {fn_name}:\n{ep.stderr or ep.stdout}", file=sys.stderr)
+                    return 2
+                mem_bundles[(tgt, fn_name)] = bp
+                rp = run_cmd(
+                    [kova, "verify-obj", "--replay-cert", bp, op, "--fn", fn_name, "--kir", mem_kir_path, "--json"],
+                    z3free_env,
+                )
+                if rp.returncode != 0:
+                    print(f"FAIL Memory --replay-cert {tgt} {fn_name}:\n{rp.stderr or rp.stdout}", file=sys.stderr)
+                    return 2
+                rj = json.loads(rp.stdout)
+                assert rj["schema"] == "kova-mc-cert-v2"
+                assert rj["verdict"] == "RefinedMachineCode"
+                assert rj["endpoint"] == "machine_code_replayed"
+                assert rj["arch"] == want_arch and rj["format"] == want_fmt
+                assert rj["independent_replay"] is True and rj["z3_used"] is False
+                assert rj["sat_witness_verified"] is True and rj["unsat_cert_verified"] is True
+                total_pos += 1
+            print(f"  [PASS] MEM {tgt:<15} ({len(MEM_FNS)}/{len(MEM_FNS)} memory leaf fns replayed, 0 Z3)")
+
+        # Also verify `-O0` real hardware stack frame (`stack_scratch_i32`) across all 5 ISAs!
+        for tgt, want_arch, want_fmt, ext in (
+            ("aarch64-macos", "aarch64", "macho", ".o"),
+            ("aarch64-windows", "aarch64", "pecoff", ".obj"),
+            ("x86_64-linux", "x86_64", "elf64", ".o"),
+            ("x86_64-windows", "x86_64", "pecoff", ".obj"),
+            ("riscv64-linux", "riscv64", "elf64", ".o"),
+            ("riscv32", "riscv32", "elf32", ".o"),
+            ("thumbv7em", "thumbv7em", "elf32", ".o"),
+        ):
+            op = os.path.join(tmp, f"mem_o0_{tgt}{ext}")
+            cproc = run_cmd([kova, "compile", mem_kir_path, tgt, op, "-O0"], z3free_env)
+            assert cproc.returncode == 0, f"FAIL -O0 compile {tgt}: {cproc.stderr}"
+            bp = os.path.join(tmp, f"mem_o0_{tgt}.cert.v2.json")
+            ep = run_cmd(
+                [kova, "verify-obj", op, "--fn", "stack_scratch_i32", "--kir", mem_kir_path, "--emit-cert", bp],
+                z3free_env,
+            )
+            assert ep.returncode == 0, f"FAIL -O0 stack_scratch_i32 {tgt}: {ep.stderr or ep.stdout}"
+            rp = run_cmd(
+                [kova, "verify-obj", "--replay-cert", bp, op, "--fn", "stack_scratch_i32", "--kir", mem_kir_path, "--json"],
+                z3free_env,
+            )
+            assert rp.returncode == 0
+            rj = json.loads(rp.stdout)
+            assert rj["independent_replay"] is True and rj["z3_used"] is False and rj["arch"] == want_arch and rj["format"] == want_fmt
+            total_pos += 1
+        print("  [PASS] MEM -O0 stack_scratch_i32 real hardware stack frames verified across all 5 ISAs (7 targets, 0 Z3)")
+
+        # NEG-9: Narrow Sign-vs-Zero Load/Ext Flip (`ldrsb->ldrb`, `movsx->movzx`, `lbu->lb`, `sxtb.w->uxtb.w`), raw + re-sealed!
+        for tgt, arch in rep_targets:
+            op = mem_obj_paths[tgt]
+            bp = mem_bundles[(tgt, "load_sum_u8_i8")]
+            b_orig = json.load(open(bp, "r", encoding="utf-8"))
+            raw_obj = bytearray(open(op, "rb").read())
+            flip_narrow_sign_load_in_obj(arch, raw_obj, b_orig["code_offset"], b_orig["code_size"])
+            tamp_op = os.path.join(tmp, f"neg9_signflip_{tgt}.bin")
+            open(tamp_op, "wb").write(raw_obj)
+            r_raw = run_cmd(
+                [kova, "verify-obj", "--replay-cert", bp, tamp_op, "--fn", "load_sum_u8_i8", "--kir", mem_kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_raw.returncode != 0 and json.loads(r_raw.stdout)["independent_replay"] is False
+            total_neg += 1
+
+            b_rs = dict(b_orig)
+            b_rs["object_sha256"] = hashlib.sha256(bytes(raw_obj)).hexdigest()
+            b_rs["code_sha256"] = hashlib.sha256(
+                bytes(raw_obj[b_orig["code_offset"] : b_orig["code_offset"] + b_orig["code_size"]])
+            ).hexdigest()
+            p_rs = os.path.join(tmp, f"neg9_reseal_{tgt}.json")
+            json.dump(reseal_v2_bundle(b_rs), open(p_rs, "w", encoding="utf-8"))
+            r_rs = run_cmd(
+                [kova, "verify-obj", "--replay-cert", p_rs, tamp_op, "--fn", "load_sum_u8_i8", "--kir", mem_kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_rs.returncode != 0 and json.loads(r_rs.stdout)["unsat_cert_verified"] is False
+            total_neg += 1
+        print("  [PASS] Neg-9 (sign-vs-zero narrow load flip in .o/.obj, raw+re-sealed, rejected across all 5 ISAs)")
+
+        # NEG-10: Store-Offset Mutation (`p+1` -> `p+2` in `store_load_overlap_u32`), raw + re-sealed!
+        for tgt, arch in rep_targets:
+            op = mem_obj_paths[tgt]
+            bp = mem_bundles[(tgt, "store_load_overlap_u32")]
+            b_orig = json.load(open(bp, "r", encoding="utf-8"))
+            raw_obj = bytearray(open(op, "rb").read())
+            mutate_store_offset_in_obj(arch, raw_obj, b_orig["code_offset"], b_orig["code_size"])
+            tamp_op = os.path.join(tmp, f"neg10_storeoff_{tgt}.bin")
+            open(tamp_op, "wb").write(raw_obj)
+            r_raw = run_cmd(
+                [kova, "verify-obj", "--replay-cert", bp, tamp_op, "--fn", "store_load_overlap_u32", "--kir", mem_kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_raw.returncode != 0 and json.loads(r_raw.stdout)["independent_replay"] is False
+            total_neg += 1
+
+            b_rs = dict(b_orig)
+            b_rs["object_sha256"] = hashlib.sha256(bytes(raw_obj)).hexdigest()
+            b_rs["code_sha256"] = hashlib.sha256(
+                bytes(raw_obj[b_orig["code_offset"] : b_orig["code_offset"] + b_orig["code_size"]])
+            ).hexdigest()
+            p_rs = os.path.join(tmp, f"neg10_reseal_{tgt}.json")
+            json.dump(reseal_v2_bundle(b_rs), open(p_rs, "w", encoding="utf-8"))
+            r_rs = run_cmd(
+                [kova, "verify-obj", "--replay-cert", p_rs, tamp_op, "--fn", "store_load_overlap_u32", "--kir", mem_kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_rs.returncode != 0 and json.loads(r_rs.stdout)["unsat_cert_verified"] is False
+            total_neg += 1
+        print("  [PASS] Neg-10 (store-offset p+1->p+2 mutation in .o/.obj, raw+re-sealed, rejected across all 5 ISAs)")
+
+        # NEG-11: Post-State-Only Memory Tamper in `swap_pair_i32` (return value stays identical!), raw + re-sealed!
+        for tgt, arch in rep_targets:
+            op = mem_obj_paths[tgt]
+            bp = mem_bundles[(tgt, "swap_pair_i32")]
+            b_orig = json.load(open(bp, "r", encoding="utf-8"))
+            raw_obj = bytearray(open(op, "rb").read())
+            mutate_swap_post_state_in_obj(arch, raw_obj, b_orig["code_offset"], b_orig["code_size"])
+            tamp_op = os.path.join(tmp, f"neg11_postmem_{tgt}.bin")
+            open(tamp_op, "wb").write(raw_obj)
+            r_raw = run_cmd(
+                [kova, "verify-obj", "--replay-cert", bp, tamp_op, "--fn", "swap_pair_i32", "--kir", mem_kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_raw.returncode != 0 and json.loads(r_raw.stdout)["independent_replay"] is False
+            total_neg += 1
+
+            b_rs = dict(b_orig)
+            b_rs["object_sha256"] = hashlib.sha256(bytes(raw_obj)).hexdigest()
+            b_rs["code_sha256"] = hashlib.sha256(
+                bytes(raw_obj[b_orig["code_offset"] : b_orig["code_offset"] + b_orig["code_size"]])
+            ).hexdigest()
+            p_rs = os.path.join(tmp, f"neg11_reseal_{tgt}.json")
+            json.dump(reseal_v2_bundle(b_rs), open(p_rs, "w", encoding="utf-8"))
+            r_rs = run_cmd(
+                [kova, "verify-obj", "--replay-cert", p_rs, tamp_op, "--fn", "swap_pair_i32", "--kir", mem_kir_path, "--json"],
+                z3free_env,
+            )
+            assert r_rs.returncode != 0 and json.loads(r_rs.stdout)["unsat_cert_verified"] is False
+            total_neg += 1
+        print("  [PASS] Neg-11 (post-state-only swap_pair_i32 memory tamper, raw+re-sealed, rejected across all 5 ISAs)")
 
     print(
         f"Z3-FREE 5-ISA × 3-OBJECT-FORMAT INDEPENDENT LEAF CERTIFICATE REPLAY SUITE PASS: "

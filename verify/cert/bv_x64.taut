@@ -1,9 +1,9 @@
 // verify/cert/bv_x64.taut — Real Decoded x86_64 Leaf Machine-Code Lowering into `LeafBvBuilder`
 //
-// Sibling module to `verify/cert/bv_builder.taut`. Decodes real variable-length x86_64 ELF64/Mach-O
-// bytes via `verify.X64LeafDecoder.decode_stream` + `verify.x64_strip_and_validate_frame` and lowers
-// exact SysV AMD64 (`rdi, rsi, rdx, rcx, r8, r9 -> rax`) acyclic-DAG register/RFLAGS semantics into
-// `taut_lean.formal_core.BvQuery` with ZERO Z3 dependency.
+// Sibling module to `verify/cert/bv_builder.taut`. Decodes real variable-length x86_64
+// ELF64/Mach-O (SysV AMD64) & PE-COFF (Microsoft Win64) bytes via `verify.x64_decode_stream_mem_abi`
+// + `verify.x64_strip_and_validate_mem_frame` and lowers exact register, RFLAGS, and bounded
+// little-endian byte-window memory semantics into `taut_lean.formal_core.BvQuery` (ZERO Z3).
 
 import verify
 import taut_lean.formal_core.{BvTermId}
@@ -12,11 +12,15 @@ record X64BvEdgeState {
     cond      BvTermId
     reg_def   List[Bool]
     reg_val   List[BvTermId]
+    reg_ptr   List[PtrOrigin]
+    reg_c_ok  List[Bool]
+    reg_c_val List[Int]
     flags_def Bool
     f_cf      BvTermId
     f_zf      BvTermId
     f_sf      BvTermId
     f_of      BvTermId
+    mem       MemState
 }
 
 pure fn x64_bv_read_reg(
@@ -37,28 +41,80 @@ pure fn x64_bv_read_reg(
     }
 }
 
-pure fn encode_x64_leaf_bv(
-    inout b LeafBvBuilder,
-    code Bytes,
-    reg_args List[BvTermId]
-) Result[McBvLowerResult, Text] {
-    encode_x64_leaf_bv_abi(b, code, reg_args, verify.X64CallConv.SysV)
+pure fn x64_bv_resolve_addr(
+    base_r Int,
+    idx_r Int,
+    scale Int,
+    disp Int,
+    reg_ptr List[PtrOrigin],
+    reg_c_ok List[Bool],
+    reg_c_val List[Int],
+    frame_size Int,
+    has_rbp Bool,
+    abi verify.X64CallConv
+) Result[PtrOrigin, Text] {
+    var base_p = PtrOrigin.unknown()
+    if base_r == 4 {
+        if frame_size <= 0 {
+            return Err("x64-bv: [rsp+disp] memory access without validated local stack frame")
+        }
+        base_p = PtrOrigin.stack(0, 0)
+    } else if base_r == 5 {
+        if !has_rbp || frame_size <= 0 {
+            return Err("x64-bv: [rbp+disp] memory access without validated rbp local frame")
+        }
+        // `rbp` points to saved rbp, strictly at `+frame_size` above `rsp`; local window is `[0, frame_size)`.
+        base_p = PtrOrigin.stack(0, frame_size)
+    } else {
+        if base_r < 0 || base_r >= 16 || abi.is_forbidden_body_reg(base_r) {
+            return Err(f"x64-bv({abi.label()}): forbidden memory base register r{base_r}")
+        }
+        base_p = reg_ptr[base_r]
+    }
+    var extra_off = disp
+    if idx_r >= 0 {
+        if idx_r >= 16 || abi.is_forbidden_body_reg(idx_r) {
+            return Err(f"x64-bv({abi.label()}): forbidden memory index register r{idx_r}")
+        }
+        if reg_c_ok[idx_r] {
+            extra_off += reg_c_val[idx_r] << scale
+        } else if scale == 0 && base_p.kind == MemOriginKind.NonPtr && reg_c_ok[base_r]
+            && reg_ptr[idx_r].kind.match(MemOriginKind.CallerPtr | MemOriginKind.StackSlot)
+        {
+            base_p = reg_ptr[idx_r]
+            extra_off = disp + reg_c_val[base_r]
+        } else {
+            return Err(f"x64-bv: symbolic memory index register r{idx_r} rejected fail-closed")
+        }
+    }
+    if base_p.kind == MemOriginKind.NonPtr || base_p.kind == MemOriginKind.Unknown {
+        return Err(f"x64-bv: memory access on non-pointer/symbolic base r{base_r} rejected fail-closed")
+    }
+    Ok(base_p.add_off(extra_off))
 }
 
 pure fn encode_x64_leaf_bv_abi(
     inout b LeafBvBuilder,
     code Bytes,
     reg_args List[BvTermId],
-    abi verify.X64CallConv
+    abi verify.X64CallConv,
+    layout KirMemLayout,
+    alias MemAliasTable,
+    init_bytes List[List[BvTermId]]
 ) Result[McBvLowerResult, Text] {
     let arg_count = len(reg_args)
     let max_a = abi.max_args()
     if arg_count < 0 || arg_count > max_a {
         return Err(f"x64-bv({abi.label()}): unsupported arg count {arg_count} (max {max_a})")
     }
-    let raw_steps = verify.X64LeafDecoder.decode_stream_abi(code, abi)?
-    let steps = verify.x64_strip_and_validate_frame(raw_steps)?
+    let raw_steps = verify.x64_decode_stream_mem_abi(code, abi)?
+    let prog = verify.x64_strip_and_validate_mem_frame(raw_steps)?
+    let steps = prog.steps
     let n = len(steps)
+    let local_sz = prog.frame_size
+    if local_sz > MEM_MAX_STACK_BYTES {
+        return Err(f"x64-bv: local stack frame {local_sz}B exceeds bounded limit {MEM_MAX_STACK_BYTES}B")
+    }
 
     var succ_a = List.filled(n, verify.LEAF_MC_SUCC_NONE)
     var succ_b = List.filled(n, verify.LEAF_MC_SUCC_NONE)
@@ -89,28 +145,42 @@ pure fn encode_x64_leaf_bv_abi(
     // Entry ABI: SysV (`rdi,rsi,rdx,rcx,r8,r9`) or Win64 (`rcx,rdx,r8,r9`)
     var init_def = List.filled(16, false)
     var init_val = List.filled(16, b.zero64)
+    var init_ptr = List.filled(16, PtrOrigin.unknown())
+    var init_c_ok = List.filled(16, false)
+    var init_c_val = List.filled(16, 0)
     var ai = 0
     while ai < arg_count {
         let pr = abi.arg_reg(ai)?
         init_def[pr] = true
         init_val[pr] = reg_args[ai]
+        if ai < len(layout.param_is_ptr) && layout.param_is_ptr[ai] {
+            init_ptr[pr] = PtrOrigin.caller(layout.param_region[ai], 0)
+        } else {
+            init_ptr[pr] = PtrOrigin.non_ptr()
+        }
         ai += 1
     }
+    let init_mem = MemState.init_mc(b, init_bytes, local_sz)
     var e0 = in_edges[0]
     e0.push(X64BvEdgeState {
             cond = b.t1,
             reg_def = init_def,
             reg_val = init_val,
+            reg_ptr = init_ptr,
+            reg_c_ok = init_c_ok,
+            reg_c_val = init_c_val,
             flags_def = false,
             f_cf = b.f1,
             f_zf = b.f1,
             f_sf = b.f1,
             f_of = b.f1,
+            mem = init_mem.clone_state(),
     })
     in_edges[0] = e0
 
     var ret_conds List[BvTermId] = []
     var ret_vals List[BvTermId] = []
+    var ret_mems List[MemState] = []
     var trap_conds List[BvTermId] = []
 
     var ti = 0
@@ -128,33 +198,48 @@ pure fn encode_x64_leaf_bv_abi(
         var reach = edges[0].cond
         var cur_def = a64_bv_clone_bools(edges[0].reg_def)
         var cur_val = a64_bv_clone_terms(edges[0].reg_val)
+        var cur_ptr = mc_clone_ptrs(edges[0].reg_ptr)
+        var cur_c_ok = a64_bv_clone_bools(edges[0].reg_c_ok)
+        var cur_c_val = mc_clone_ints(edges[0].reg_c_val)
         var cur_fdef = edges[0].flags_def
         var cur_cf = edges[0].f_cf
         var cur_zf = edges[0].f_zf
         var cur_sf = edges[0].f_sf
         var cur_of = edges[0].f_of
+        var cur_mem = edges[0].mem.clone_state()
 
         if len(edges) > 1 {
             var rcs List[BvTermId] = []
+            var e_mems List[MemState] = []
             var ei = 0
             while ei < len(edges) {
                 rcs.push(edges[ei].cond)
+                e_mems.push(edges[ei].mem)
                 ei += 1
             }
             reach = b.b_or_list(rcs)
+            cur_mem = MemState.merge_edges(b, rcs, e_mems)
 
             var r = 0
             while r < 16 {
                 var all_def = true
                 var all_same = true
                 let first_v = edges[0].reg_val[r]
+                var merged_p = edges[0].reg_ptr[r]
+                var same_c = edges[0].reg_c_ok[r]
+                let first_c = edges[0].reg_c_val[r]
                 ei = 0
                 while ei < len(edges) {
                     if !edges[ei].reg_def[r] { all_def = false }
                     if edges[ei].reg_val[r] != first_v { all_same = false }
+                    merged_p = merged_p.merge(edges[ei].reg_ptr[r])
+                    if !edges[ei].reg_c_ok[r] || edges[ei].reg_c_val[r] != first_c { same_c = false }
                     ei += 1
                 }
                 cur_def[r] = all_def
+                cur_ptr[r] = merged_p
+                cur_c_ok[r] = same_c
+                cur_c_val[r] = if same_c { first_c } else { 0 }
                 if all_def && !all_same {
                     var acc = edges[len(edges) - 1].reg_val[r]
                     var ki = len(edges) - 2
@@ -202,10 +287,11 @@ pure fn encode_x64_leaf_bv_abi(
         match inst.op {
             verify.X64LeafOp.Ret => {
                 if !cur_def[0] {
-                    return Err("x64-bv: SysV return register rax undefined at RET")
+                    return Err("x64-bv: return register rax undefined at RET")
                 }
                 ret_conds.push(reach)
                 ret_vals.push(cur_val[0])
+                ret_mems.push(cur_mem.clone_state())
             }
             verify.X64LeafOp.Ud2 => {
                 trap_conds.push(reach)
@@ -215,7 +301,9 @@ pure fn encode_x64_leaf_bv_abi(
                 var ne = in_edges[si + 1]
                 ne.push(X64BvEdgeState {
                         cond = reach, reg_def = cur_def, reg_val = cur_val,
+                        reg_ptr = cur_ptr, reg_c_ok = cur_c_ok, reg_c_val = cur_c_val,
                         flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                        mem = cur_mem,
                 })
                 in_edges[si + 1] = ne
             }
@@ -225,7 +313,9 @@ pure fn encode_x64_leaf_bv_abi(
                 var te = in_edges[tgt]
                 te.push(X64BvEdgeState {
                         cond = reach, reg_def = cur_def, reg_val = cur_val,
+                        reg_ptr = cur_ptr, reg_c_ok = cur_c_ok, reg_c_val = cur_c_val,
                         flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                        mem = cur_mem,
                 })
                 in_edges[tgt] = te
             }
@@ -244,14 +334,20 @@ pure fn encode_x64_leaf_bv_abi(
                         cond = tk,
                         reg_def = a64_bv_clone_bools(cur_def),
                         reg_val = a64_bv_clone_terms(cur_val),
+                        reg_ptr = mc_clone_ptrs(cur_ptr),
+                        reg_c_ok = a64_bv_clone_bools(cur_c_ok),
+                        reg_c_val = mc_clone_ints(cur_c_val),
                         flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                        mem = cur_mem.clone_state(),
                 })
                 in_edges[tgt] = te
 
                 var ne = in_edges[si + 1]
                 ne.push(X64BvEdgeState {
                         cond = nt, reg_def = cur_def, reg_val = cur_val,
+                        reg_ptr = cur_ptr, reg_c_ok = cur_c_ok, reg_c_val = cur_c_val,
                         flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                        mem = cur_mem,
                 })
                 in_edges[si + 1] = ne
             }
@@ -267,6 +363,170 @@ pure fn encode_x64_leaf_bv_abi(
                 | verify.X64LeafOp.UdivR
                 | verify.X64LeafOp.SdivR => {
                 return Err(f"x64-bv: unsupported mul/div instruction at step {si} (outside Z3-free BV subset)")
+            }
+            verify.X64LeafOp.CmpRR8 | verify.X64LeafOp.CmpRR16 => {
+                if si + 1 >= n { return Err("x64-bv: narrow CMP falls off end") }
+                let cw = if inst.op == verify.X64LeafOp.CmpRR8 { 8 } else { 16 }
+                let lhs64 = x64_bv_read_reg(b, inst.dst, true, cur_def, cur_val, abi)?
+                let rhs64 = x64_bv_read_reg(b, inst.src, true, cur_def, cur_val, abi)?
+                let lhs = b.bv_extract_lo(lhs64, cw)
+                let rhs = b.bv_extract_lo(rhs64, cw)
+                let (_, fn0, fz0, fc0, fv0) = b.bv_sub_flags(lhs, rhs)
+                cur_sf = fn0
+                cur_zf = fz0
+                cur_cf = b.b_not(fc0)
+                cur_of = fv0
+                cur_fdef = true
+                var ne = in_edges[si + 1]
+                ne.push(X64BvEdgeState {
+                        cond = reach, reg_def = cur_def, reg_val = cur_val,
+                        reg_ptr = cur_ptr, reg_c_ok = cur_c_ok, reg_c_val = cur_c_val,
+                        flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                        mem = cur_mem,
+                })
+                in_edges[si + 1] = ne
+            }
+            verify.X64LeafOp.MemLoad => {
+                if si + 1 >= n { return Err("x64-bv: MemLoad falls off end without RET") }
+                let addr = x64_bv_resolve_addr(
+                    inst.src, inst.idx, inst.scale, inst.disp,
+                    cur_ptr, cur_c_ok, cur_c_val, local_sz, prog.has_rbp, abi
+                )?
+                let nb = inst.cc & 15
+                let is_signed = ((inst.cc >> 4) & 1) != 0
+                let preserve_hi = ((inst.cc >> 5) & 1) != 0
+                let mid_w = if preserve_hi { nb * 8 } else if inst.is_64 { 64 } else { 32 }
+                let (ld_v, _) = cur_mem.load_le(
+                    b, addr, nb, is_signed, mid_w, if preserve_hi { nb * 8 } else { 64 }, true, "x64-bv"
+                )?
+                let final_v = if preserve_hi {
+                    let old64 = x64_bv_read_reg(b, inst.dst, true, cur_def, cur_val, abi)?
+                    let hi = b.q.mk_extract(old64, 63, nb * 8)
+                    b.q.mk_concat(hi, ld_v)
+                } else {
+                    ld_v
+                }
+                cur_def[inst.dst] = true
+                cur_val[inst.dst] = final_v
+                cur_ptr[inst.dst] = PtrOrigin.non_ptr()
+                cur_c_ok[inst.dst] = false
+                cur_c_val[inst.dst] = 0
+                var ne = in_edges[si + 1]
+                ne.push(X64BvEdgeState {
+                        cond = reach, reg_def = cur_def, reg_val = cur_val,
+                        reg_ptr = cur_ptr, reg_c_ok = cur_c_ok, reg_c_val = cur_c_val,
+                        flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                        mem = cur_mem,
+                })
+                in_edges[si + 1] = ne
+            }
+            verify.X64LeafOp.MemStore | verify.X64LeafOp.MemStoreImm => {
+                if si + 1 >= n { return Err("x64-bv: MemStore falls off end without RET") }
+                let addr = x64_bv_resolve_addr(
+                    inst.src, inst.idx, inst.scale, inst.disp,
+                    cur_ptr, cur_c_ok, cur_c_val, local_sz, prog.has_rbp, abi
+                )?
+                let nb = inst.cc & 15
+                if !nb.match(1 | 2 | 4 | 8) {
+                    return Err(f"x64-bv: invalid store byte width {nb}")
+                }
+                let st_v = if inst.op == verify.X64LeafOp.MemStore {
+                    x64_bv_read_reg(b, inst.dst, nb == 8, cur_def, cur_val, abi)?
+                } else {
+                    b.const_w(nb * 8, inst.imm)
+                }
+                discard cur_mem.store_le(b, alias, addr, nb, st_v, b.f1, "x64-bv")?
+                var ne = in_edges[si + 1]
+                ne.push(X64BvEdgeState {
+                        cond = reach, reg_def = cur_def, reg_val = cur_val,
+                        reg_ptr = cur_ptr, reg_c_ok = cur_c_ok, reg_c_val = cur_c_val,
+                        flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                        mem = cur_mem,
+                })
+                in_edges[si + 1] = ne
+            }
+            verify.X64LeafOp.AluRegMem
+                | verify.X64LeafOp.CmpRegMem
+                | verify.X64LeafOp.CmpMemReg
+                | verify.X64LeafOp.CmpMemImm => {
+                if si + 1 >= n { return Err("x64-bv: CISC mem op falls off end without RET") }
+                let addr = x64_bv_resolve_addr(
+                    inst.src, inst.idx, inst.scale, inst.disp,
+                    cur_ptr, cur_c_ok, cur_c_val, local_sz, prog.has_rbp, abi
+                )?
+                let nb = if inst.is_64 { 8 } else { 4 }
+                let (mem_v, _) = cur_mem.load_le(b, addr, nb, false, w_bits, w_bits, true, "x64-bv")?
+                if inst.op == verify.X64LeafOp.CmpRegMem {
+                    let reg_v = x64_bv_read_reg(b, inst.dst, inst.is_64, cur_def, cur_val, abi)?
+                    let (_, fn0, fz0, fc0, fv0) = b.bv_sub_flags(reg_v, mem_v)
+                    cur_sf = fn0
+                    cur_zf = fz0
+                    cur_cf = b.b_not(fc0)
+                    cur_of = fv0
+                    cur_fdef = true
+                } else if inst.op == verify.X64LeafOp.CmpMemReg {
+                    let reg_v = x64_bv_read_reg(b, inst.dst, inst.is_64, cur_def, cur_val, abi)?
+                    let (_, fn0, fz0, fc0, fv0) = b.bv_sub_flags(mem_v, reg_v)
+                    cur_sf = fn0
+                    cur_zf = fz0
+                    cur_cf = b.b_not(fc0)
+                    cur_of = fv0
+                    cur_fdef = true
+                } else if inst.op == verify.X64LeafOp.CmpMemImm {
+                    let rhs = b.const_w(w_bits, inst.imm)
+                    let (_, fn0, fz0, fc0, fv0) = b.bv_sub_flags(mem_v, rhs)
+                    cur_sf = fn0
+                    cur_zf = fz0
+                    cur_cf = b.b_not(fc0)
+                    cur_of = fv0
+                    cur_fdef = true
+                } else {
+                    let reg_v = x64_bv_read_reg(b, inst.dst, inst.is_64, cur_def, cur_val, abi)?
+                    var raw_res = b.zero64
+                    if inst.cc == 0 {
+                        let (r0, fn0, fz0, fc0, fv0) = b.bv_add_flags(reg_v, mem_v)
+                        raw_res = r0
+                        cur_sf = fn0
+                        cur_zf = fz0
+                        cur_cf = fc0
+                        cur_of = fv0
+                        cur_fdef = true
+                    } else if inst.cc == 5 {
+                        let (r0, fn0, fz0, fc0, fv0) = b.bv_sub_flags(reg_v, mem_v)
+                        raw_res = r0
+                        cur_sf = fn0
+                        cur_zf = fz0
+                        cur_cf = b.b_not(fc0)
+                        cur_of = fv0
+                        cur_fdef = true
+                    } else {
+                        raw_res = if inst.cc == 1 {
+                            b.q.mk_or(reg_v, mem_v)
+                        } else if inst.cc == 6 {
+                            b.q.mk_xor(reg_v, mem_v)
+                        } else {
+                            b.q.mk_and(reg_v, mem_v)
+                        }
+                        cur_sf = b.bv_msb(raw_res)
+                        cur_zf = b.bv_is_zero(raw_res)
+                        cur_cf = b.f1
+                        cur_of = b.f1
+                        cur_fdef = true
+                    }
+                    cur_def[inst.dst] = true
+                    cur_val[inst.dst] = if inst.is_64 { raw_res } else { b.q.mk_zext(raw_res, 64) }
+                    cur_ptr[inst.dst] = PtrOrigin.non_ptr()
+                    cur_c_ok[inst.dst] = false
+                    cur_c_val[inst.dst] = 0
+                }
+                var ne = in_edges[si + 1]
+                ne.push(X64BvEdgeState {
+                        cond = reach, reg_def = cur_def, reg_val = cur_val,
+                        reg_ptr = cur_ptr, reg_c_ok = cur_c_ok, reg_c_val = cur_c_val,
+                        flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                        mem = cur_mem,
+                })
+                in_edges[si + 1] = ne
             }
             verify.X64LeafOp.MovRR
                 | verify.X64LeafOp.MovImm
@@ -305,13 +565,26 @@ pure fn encode_x64_leaf_bv_abi(
                 }
                 var raw_res = b.zero64
                 var full64_direct = false
+                var out_ptr = PtrOrigin.non_ptr()
+                var out_c_ok = false
+                var out_c_val = 0
 
                 match inst.op {
                     verify.X64LeafOp.MovRR => {
                         raw_res = x64_bv_read_reg(b, inst.src, inst.is_64, cur_def, cur_val, abi)?
+                        if inst.is_64 {
+                            out_ptr = cur_ptr[inst.src]
+                            out_c_ok = cur_c_ok[inst.src]
+                            out_c_val = cur_c_val[inst.src]
+                        } else if cur_c_ok[inst.src] {
+                            out_c_ok = true
+                            out_c_val = mem_zext_int(cur_c_val[inst.src], 32)
+                        }
                     }
                     verify.X64LeafOp.MovImm => {
                         raw_res = b.const_w(w_bits, inst.imm)
+                        out_c_ok = true
+                        out_c_val = if inst.is_64 { inst.imm } else { mem_zext_int(inst.imm, 32) }
                     }
                     verify.X64LeafOp.Cmovcc => {
                         if !cur_fdef { return Err(f"x64-bv: CMOVcc at step {si} reads undefined RFLAGS") }
@@ -319,6 +592,9 @@ pure fn encode_x64_leaf_bv_abi(
                         let s_val = x64_bv_read_reg(b, inst.src, inst.is_64, cur_def, cur_val, abi)?
                         let ce = b.x64_bv_cond(inst.cc, cur_cf, cur_zf, cur_sf, cur_of)?
                         raw_res = b.bv_ite(ce, s_val, d_old)
+                        if inst.is_64 {
+                            out_ptr = cur_ptr[inst.dst].merge(cur_ptr[inst.src])
+                        }
                     }
                     verify.X64LeafOp.Setcc => {
                         if !cur_fdef { return Err(f"x64-bv: SETcc at step {si} reads undefined RFLAGS") }
@@ -368,6 +644,8 @@ pure fn encode_x64_leaf_bv_abi(
                             cur_cf = b.f1
                             cur_of = b.f1
                             cur_fdef = true
+                            out_c_ok = true
+                            out_c_val = 0
                         } else {
                             let lhs = x64_bv_read_reg(b, inst.dst, inst.is_64, cur_def, cur_val, abi)?
                             let rhs = x64_bv_read_reg(b, inst.src, inst.is_64, cur_def, cur_val, abi)?
@@ -379,6 +657,18 @@ pure fn encode_x64_leaf_bv_abi(
                                 cur_cf = fc0
                                 cur_of = fv0
                                 cur_fdef = true
+                                if inst.is_64 {
+                                    if cur_ptr[inst.dst].kind.match(MemOriginKind.CallerPtr | MemOriginKind.StackSlot)
+                                        && cur_c_ok[inst.src] {
+                                        out_ptr = cur_ptr[inst.dst].add_off(cur_c_val[inst.src])
+                                    } else if cur_ptr[inst.src].kind.match(MemOriginKind.CallerPtr | MemOriginKind.StackSlot)
+                                        && cur_c_ok[inst.dst] {
+                                        out_ptr = cur_ptr[inst.src].add_off(cur_c_val[inst.dst])
+                                    } else if cur_c_ok[inst.dst] && cur_c_ok[inst.src] {
+                                        out_c_ok = true
+                                        out_c_val = cur_c_val[inst.dst] + cur_c_val[inst.src]
+                                    }
+                                }
                             } else {
                                 let (r0, fn0, fz0, fc0, fv0) = b.bv_sub_flags(lhs, rhs)
                                 raw_res = r0
@@ -387,6 +677,15 @@ pure fn encode_x64_leaf_bv_abi(
                                 cur_cf = b.b_not(fc0)
                                 cur_of = fv0
                                 cur_fdef = true
+                                if inst.op == verify.X64LeafOp.SubRR && inst.is_64 {
+                                    if cur_ptr[inst.dst].kind.match(MemOriginKind.CallerPtr | MemOriginKind.StackSlot)
+                                        && cur_c_ok[inst.src] {
+                                        out_ptr = cur_ptr[inst.dst].add_off(0 - cur_c_val[inst.src])
+                                    } else if cur_c_ok[inst.dst] && cur_c_ok[inst.src] {
+                                        out_c_ok = true
+                                        out_c_val = cur_c_val[inst.dst] - cur_c_val[inst.src]
+                                    }
+                                }
                             }
                         }
                     }
@@ -401,6 +700,8 @@ pure fn encode_x64_leaf_bv_abi(
                             cur_cf = b.f1
                             cur_of = b.f1
                             cur_fdef = true
+                            out_c_ok = true
+                            out_c_val = 0
                         } else {
                             let lhs = x64_bv_read_reg(b, inst.dst, inst.is_64, cur_def, cur_val, abi)?
                             let rhs = x64_bv_read_reg(b, inst.src, inst.is_64, cur_def, cur_val, abi)?
@@ -434,6 +735,14 @@ pure fn encode_x64_leaf_bv_abi(
                             cur_cf = fc0
                             cur_of = fv0
                             cur_fdef = true
+                            if inst.is_64 {
+                                if cur_ptr[inst.dst].kind.match(MemOriginKind.CallerPtr | MemOriginKind.StackSlot) {
+                                    out_ptr = cur_ptr[inst.dst].add_off(inst.imm)
+                                } else if cur_c_ok[inst.dst] {
+                                    out_c_ok = true
+                                    out_c_val = cur_c_val[inst.dst] + inst.imm
+                                }
+                            }
                         } else if inst.op.match(verify.X64LeafOp.SubImm | verify.X64LeafOp.CmpImm) {
                             let (r0, fn0, fz0, fc0, fv0) = b.bv_sub_flags(lhs, rhs)
                             raw_res = r0
@@ -442,6 +751,14 @@ pure fn encode_x64_leaf_bv_abi(
                             cur_cf = b.b_not(fc0)
                             cur_of = fv0
                             cur_fdef = true
+                            if inst.op == verify.X64LeafOp.SubImm && inst.is_64 {
+                                if cur_ptr[inst.dst].kind.match(MemOriginKind.CallerPtr | MemOriginKind.StackSlot) {
+                                    out_ptr = cur_ptr[inst.dst].add_off(0 - inst.imm)
+                                } else if cur_c_ok[inst.dst] {
+                                    out_c_ok = true
+                                    out_c_val = cur_c_val[inst.dst] - inst.imm
+                                }
+                            }
                         } else {
                             raw_res = if inst.op == verify.X64LeafOp.OrImm {
                                 b.q.mk_or(lhs, rhs)
@@ -473,16 +790,39 @@ pure fn encode_x64_leaf_bv_abi(
                         raw_res = b.q.mk_not(lhs)
                     }
                     verify.X64LeafOp.LeaBaseDisp => {
-                        let base_v = x64_bv_read_reg(b, inst.src, true, cur_def, cur_val, abi)?
-                        let sum64 = if inst.imm == 0 {
-                            base_v
+                        if inst.src == 4 || inst.src == 5 {
+                            if !inst.is_64 {
+                                return Err("x64-bv: 32-bit LEA on rsp/rbp unsupported")
+                            }
+                            let sp_p = x64_bv_resolve_addr(
+                                inst.src, -1, 0, inst.imm,
+                                cur_ptr, cur_c_ok, cur_c_val, local_sz, prog.has_rbp, abi
+                            )?
+                            raw_res = b.const64(sp_p.off)
+                            out_ptr = sp_p
                         } else {
-                            let disp_c = b.const64(inst.imm)
-                            b.q.mk_add(base_v, disp_c)
+                            let base_v = x64_bv_read_reg(b, inst.src, true, cur_def, cur_val, abi)?
+                            let sum64 = if inst.imm == 0 {
+                                base_v
+                            } else {
+                                let disp_c = b.const64(inst.imm)
+                                b.q.mk_add(base_v, disp_c)
+                            }
+                            raw_res = if inst.is_64 { sum64 } else { b.bv_extract_lo(sum64, 32) }
+                            if inst.is_64 {
+                                if cur_ptr[inst.src].kind.match(MemOriginKind.CallerPtr | MemOriginKind.StackSlot) {
+                                    out_ptr = cur_ptr[inst.src].add_off(inst.imm)
+                                } else if cur_c_ok[inst.src] {
+                                    out_c_ok = true
+                                    out_c_val = cur_c_val[inst.src] + inst.imm
+                                }
+                            }
                         }
-                        raw_res = if inst.is_64 { sum64 } else { b.bv_extract_lo(sum64, 32) }
                     }
                     verify.X64LeafOp.LeaScaled => {
+                        if inst.src == 4 || inst.src == 5 {
+                            return Err("x64-bv: scaled LEA on rsp/rbp unsupported")
+                        }
                         let base_v = x64_bv_read_reg(b, inst.src, true, cur_def, cur_val, abi)?
                         let idx_v = x64_bv_read_reg(b, inst.idx, true, cur_def, cur_val, abi)?
                         let scaled = if inst.scale == 0 {
@@ -499,6 +839,19 @@ pure fn encode_x64_leaf_bv_abi(
                             b.q.mk_add(s0, disp_c)
                         }
                         raw_res = if inst.is_64 { sum64 } else { b.bv_extract_lo(sum64, 32) }
+                        if inst.is_64 {
+                            if cur_ptr[inst.src].kind.match(MemOriginKind.CallerPtr | MemOriginKind.StackSlot)
+                                && cur_c_ok[inst.idx] {
+                                out_ptr = cur_ptr[inst.src].add_off((cur_c_val[inst.idx] << inst.scale) + inst.imm)
+                            } else if inst.scale == 0
+                                && cur_ptr[inst.idx].kind.match(MemOriginKind.CallerPtr | MemOriginKind.StackSlot)
+                                && cur_c_ok[inst.src] {
+                                out_ptr = cur_ptr[inst.idx].add_off(cur_c_val[inst.src] + inst.imm)
+                            } else if cur_c_ok[inst.src] && cur_c_ok[inst.idx] {
+                                out_c_ok = true
+                                out_c_val = cur_c_val[inst.src] + (cur_c_val[inst.idx] << inst.scale) + inst.imm
+                            }
+                        }
                     }
                     verify.X64LeafOp.ShlImm | verify.X64LeafOp.ShrImm | verify.X64LeafOp.SarImm => {
                         let lhs = x64_bv_read_reg(b, inst.dst, inst.is_64, cur_def, cur_val, abi)?
@@ -544,7 +897,16 @@ pure fn encode_x64_leaf_bv_abi(
                         | verify.X64LeafOp.ImulRR
                         | verify.X64LeafOp.CdqCqo
                         | verify.X64LeafOp.UdivR
-                        | verify.X64LeafOp.SdivR => {
+                        | verify.X64LeafOp.SdivR
+                        | verify.X64LeafOp.CmpRR8
+                        | verify.X64LeafOp.CmpRR16
+                        | verify.X64LeafOp.MemLoad
+                        | verify.X64LeafOp.MemStore
+                        | verify.X64LeafOp.MemStoreImm
+                        | verify.X64LeafOp.AluRegMem
+                        | verify.X64LeafOp.CmpRegMem
+                        | verify.X64LeafOp.CmpMemReg
+                        | verify.X64LeafOp.CmpMemImm => {
                         return Err("x64-bv: internal non-ALU op in ALU dispatch")
                     }
                 }
@@ -553,11 +915,16 @@ pure fn encode_x64_leaf_bv_abi(
                     let dst_v = if full64_direct || inst.is_64 { raw_res } else { b.q.mk_zext(raw_res, 64) }
                     cur_def[inst.dst] = true
                     cur_val[inst.dst] = dst_v
+                    cur_ptr[inst.dst] = out_ptr
+                    cur_c_ok[inst.dst] = out_c_ok
+                    cur_c_val[inst.dst] = out_c_val
                 }
                 var ne = in_edges[si + 1]
                 ne.push(X64BvEdgeState {
                         cond = reach, reg_def = cur_def, reg_val = cur_val,
+                        reg_ptr = cur_ptr, reg_c_ok = cur_c_ok, reg_c_val = cur_c_val,
                         flags_def = cur_fdef, f_cf = cur_cf, f_zf = cur_zf, f_sf = cur_sf, f_of = cur_of,
+                        mem = cur_mem,
                 })
                 in_edges[si + 1] = ne
             }
@@ -574,5 +941,10 @@ pure fn encode_x64_leaf_bv_abi(
         res_v = b.bv_ite(ret_conds[ri], ret_vals[ri], res_v)
         ri -= 1
     }
-    Ok(McBvLowerResult { ret_val = res_v, trap = b.b_or_list(trap_conds) })
+    let final_mem = MemState.merge_edges(b, ret_conds, ret_mems)
+    Ok(McBvLowerResult {
+            ret_val = res_v,
+            trap = b.b_or_list(trap_conds),
+            mem_bytes = final_mem.caller_bytes,
+    })
 }

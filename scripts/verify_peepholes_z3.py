@@ -5325,6 +5325,153 @@ def build_elf32_and_asm32_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_mem_leaf_narrow_soundness_obligations() -> List[Tuple[str, str, bool]]:
+    """Bounded Byte-Window Memory & 5-ISA Narrow-Memory Backend Fix Z3 QF_BV/QF_ABV Obligations:
+      1. Fix-1 (RV64/RV32): unsigned narrow `lbu`/`lhu` load refinement (`unsat`) + signed `lb`/`lh` bug neg-ctrl (`sat`)
+      2. Fix-2 (AArch64): `SBFM Xd, Xn, #0, #(bw-1)` narrow comparison prep across `i1`/`i8`/`i16` (`unsat`) + missing sext neg-ctrl (`sat`)
+      3. Fix-3 (x86_64): native 8-bit `cmpb` (`38 /r`) & 16-bit `cmpw` (`66 39 /r`) exact flags (`unsat`) + 64-bit cmp bug neg-ctrl (`sat`)
+      4. Fix-4 (All 5 ISAs): narrow `< 32`-bit `OP_LSHR` (`zext`) & `OP_ASHR` (`sext`) LHS normalization (`unsat`) + un-normalized neg-ctrls (`sat`)
+      5. Little-endian 32-bit store + byte+1 overwrite + reload (`store_load_overlap_u32`) bitfield identity (`unsat`) + offset+2 tamper neg-ctrl (`sat`)
+    """
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1a. Fix-1: RV64/RV32 `rv_enc_load_int` unsigned `lbu`/`lhu` -> `lshr` matches KIR `i8`/`i16` `lshr`
+    obs.append(("mem_fix1_rv_lbu_lhu_lshr_equiv", """(set-logic QF_BV)
+(declare-const b8 (_ BitVec 8))
+(declare-const h16 (_ BitVec 16))
+(define-fun rv_lbu () (_ BitVec 64) ((_ zero_extend 56) b8))
+(define-fun rv_lhu () (_ BitVec 64) ((_ zero_extend 48) h16))
+(assert (or
+  (distinct ((_ extract 7 0) (bvlshr rv_lbu (_ bv1 64))) (bvlshr b8 (_ bv1 8)))
+  (distinct ((_ extract 15 0) (bvlshr rv_lhu (_ bv1 64))) (bvlshr h16 (_ bv1 16)))))
+(check-sat)
+""", False))
+
+    # 1b. Fix-1 negative control: RV `lb`/`lh` (sign-extending) corrupts `load_u8_lshr1` at `0x80` (SAT!)
+    obs.append(("mem_fix1_neg_rv_lb_corrupts_u8_lshr1", """(set-logic QF_BV)
+(declare-const b8 (_ BitVec 8))
+(define-fun rv_lb () (_ BitVec 64) ((_ sign_extend 56) b8))
+(assert (distinct ((_ extract 7 0) (bvlshr rv_lb (_ bv1 64))) (bvlshr b8 (_ bv1 8))))
+(check-sat)
+""", True))
+
+    # 2a. Fix-2: AArch64 `emit_a64_narrow_cmp_prep` (`SBFM Xd, Xn, #0, #(bw-1)`) preserves all 10 comparisons
+    for bw in (1, 8, 16):
+        sh = 64 - bw
+        obs.append((f"mem_fix2_a64_sbfm_narrow_cmp_{bw}b", f"""(set-logic QF_BV)
+(declare-const a (_ BitVec {bw}))
+(declare-const b (_ BitVec {bw}))
+(declare-const ha (_ BitVec {sh}))
+(declare-const hb (_ BitVec {sh}))
+(define-fun ra () (_ BitVec 64) (concat ha a))
+(define-fun rb () (_ BitVec 64) (concat hb b))
+(define-fun sa () (_ BitVec 64) ((_ sign_extend {sh}) ((_ extract {bw - 1} 0) ra)))
+(define-fun sb () (_ BitVec 64) ((_ sign_extend {sh}) ((_ extract {bw - 1} 0) rb)))
+(assert (or
+  (distinct (= sa sb) (= a b))
+  (distinct (bvslt sa sb) (bvslt a b))
+  (distinct (bvsle sa sb) (bvsle a b))
+  (distinct (bvult sa sb) (bvult a b))
+  (distinct (bvule sa sb) (bvule a b))))
+(check-sat)
+""", False))
+
+    # 2b. Fix-2/3 negative control: raw 64-bit compare on zero-extended `i8` fails `0 > -128` (SAT!)
+    obs.append(("mem_fix23_neg_raw64_cmp_i8_unsound", """(set-logic QF_BV)
+(declare-const a (_ BitVec 8))
+(declare-const b (_ BitVec 8))
+(define-fun za () (_ BitVec 64) ((_ zero_extend 56) a))
+(define-fun zb () (_ BitVec 64) ((_ zero_extend 56) b))
+(assert (distinct (bvslt za zb) (bvslt a b)))
+(check-sat)
+""", True))
+
+    # 3. Fix-3: x86_64 native 8-bit `38 /r` (`cmpb`) & 16-bit `66 39 /r` (`cmpw`) exact flags with dirty upper bits
+    for bw in (8, 16):
+        sh = 64 - bw
+        obs.append((f"mem_fix3_x64_native_cmp_{bw}b_flags_exact", f"""(set-logic QF_BV)
+(declare-const a (_ BitVec {bw}))
+(declare-const b (_ BitVec {bw}))
+(declare-const ha (_ BitVec {sh}))
+(declare-const hb (_ BitVec {sh}))
+(define-fun ra () (_ BitVec 64) (concat ha a))
+(define-fun rb () (_ BitVec 64) (concat hb b))
+(define-fun la () (_ BitVec {bw}) ((_ extract {bw - 1} 0) ra))
+(define-fun lb () (_ BitVec {bw}) ((_ extract {bw - 1} 0) rb))
+(define-fun r () (_ BitVec {bw}) (bvsub la lb))
+(define-fun ma () Bool (= ((_ extract {bw - 1} {bw - 1}) la) #b1))
+(define-fun mb () Bool (= ((_ extract {bw - 1} {bw - 1}) lb) #b1))
+(define-fun mr () Bool (= ((_ extract {bw - 1} {bw - 1}) r) #b1))
+(define-fun cf () Bool (or (and (not ma) mb) (and (or (not ma) mb) mr)))
+(define-fun of () Bool (and (distinct ma mb) (distinct ma mr)))
+(define-fun zf () Bool (= r (_ bv0 {bw})))
+(assert (or
+  (distinct cf (bvult a b))
+  (distinct (distinct mr of) (bvslt a b))
+  (distinct zf (= a b))))
+(check-sat)
+""", False))
+
+    # 4a. Fix-4: `isel_norm_narrow_shift_lhs` (`zext` for `OP_LSHR`, `sext` for `OP_ASHR`) exact for 32b & 64b hosts
+    for W in (32, 64):
+        for bw in (8, 16):
+            sh = W - bw
+            obs.append((f"mem_fix4_narrow_shift_norm_{bw}b_in_{W}b", f"""(set-logic QF_BV)
+(declare-const x (_ BitVec {bw}))
+(declare-const hi (_ BitVec {sh}))
+(declare-const s (_ BitVec {bw}))
+(assert (bvult s (_ bv{bw} {bw})))
+(define-fun raw () (_ BitVec {W}) (concat hi x))
+(define-fun sw () (_ BitVec {W}) ((_ zero_extend {sh}) s))
+(define-fun zx () (_ BitVec {W}) ((_ zero_extend {sh}) ((_ extract {bw - 1} 0) raw)))
+(define-fun sx () (_ BitVec {W}) ((_ sign_extend {sh}) ((_ extract {bw - 1} 0) raw)))
+(assert (or
+  (distinct ((_ extract {bw - 1} 0) (bvlshr zx sw)) (bvlshr x s))
+  (distinct ((_ extract {bw - 1} 0) (bvashr sx sw)) (bvashr x s))))
+(check-sat)
+""", False))
+
+    # 4b. Fix-4 negative controls: un-normalized `lshr` after `add.wrap.i8` (`255+1=256`) & un-normalized `ashr` on `0x80` (SAT!)
+    obs.append(("mem_fix4_neg_unnorm_lshr_and_ashr_corrupt", """(set-logic QF_BV)
+(define-fun dirty_add () (_ BitVec 64) #x0000000000000100)
+(define-fun zext_b8   () (_ BitVec 64) #x0000000000000080)
+(assert (and
+  (distinct ((_ extract 7 0) (bvlshr dirty_add (_ bv1 64))) (bvlshr #x00 (_ bv1 8)))
+  (distinct ((_ extract 7 0) (bvashr zext_b8 (_ bv1 64))) (bvashr #x80 (_ bv1 8)))))
+(check-sat)
+""", True))
+
+    # 5a. Little-endian 32-bit store + byte+1 overwrite + 32-bit reload (`store_load_overlap_u32`) exact byte-array equivalence
+    obs.append(("mem_le32_store_byte1_overlap_reload_exact", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const p (_ BitVec 64))
+(declare-const v (_ BitVec 32))
+(declare-const nb (_ BitVec 8))
+(define-fun m1 () {MEM8} {store_le("mem", "p", "((_ zero_extend 32) v)", 4)})
+(define-fun m2 () {MEM8} (store m1 (bvadd p (_ bv1 64)) nb))
+(define-fun reloaded () (_ BitVec 32) ((_ extract 31 0) {load_le("m2", "p", 4, False)}))
+(define-fun spec () (_ BitVec 32)
+  (bvor (bvand v #xffff00ff) (bvshl ((_ zero_extend 24) nb) (_ bv8 32))))
+(assert (distinct reloaded spec))
+(check-sat)
+""", False))
+
+    # 5b. Negative control: mutating store offset `p+1` -> `p+2` is caught immediately (SAT!)
+    obs.append(("mem_neg_store_offset_p1_vs_p2_refuted", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const p (_ BitVec 64))
+(declare-const v (_ BitVec 32))
+(declare-const nb (_ BitVec 8))
+(define-fun m1 () {MEM8} {store_le("mem", "p", "((_ zero_extend 32) v)", 4)})
+(define-fun m_good () {MEM8} (store m1 (bvadd p (_ bv1 64)) nb))
+(define-fun m_bad  () {MEM8} (store m1 (bvadd p (_ bv2 64)) nb))
+(assert (distinct {load_le("m_good", "p", 4, False)} {load_le("m_bad", "p", 4, False)}))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -5350,6 +5497,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("K2-K3   ", build_k2_k3_obligations()),
         ("PHASE-B3", build_phase_b3_obligations()),
         ("ELF32-32", build_elf32_and_asm32_obligations()),
+        ("MEM-LEAF", build_mem_leaf_narrow_soundness_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []
