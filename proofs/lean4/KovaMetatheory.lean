@@ -4531,4 +4531,85 @@ theorem thumb2_movw_movt_and_cbz_bitpack_exact
   · bv_omega
   · omega
 
+-- ============================================================================
+-- Track-C Exact Backward Intra-BB Scratch Liveness & AArch64 Narrow-Cmp
+-- Scratch-Clobber Contract Soundness (`emit_clobber_liveness.taut`, `clobbers.taut`)
+-- ============================================================================
+
+/-- Track-C Exact Backward Intra-BB Scratch Liveness (`backend/codegen/emit_clobber_liveness.taut::
+    scratch_live_before_step`, `trackc_exact_scratch_allowed_mask`):
+    (1) `liveBefore = ((liveAfter &&& ~~~defMask) ||| useMask) &&& archSc` stays confined strictly
+        within `archSc`, sets every scratch bit in `useMask`, and preserves every live-after
+        scratch bit not killed by `defMask` (monotone across multi-read scratch uses);
+    (2) `allowed = allowed0 &&& ~~~(liveAfter &&& ~~~defMask)` stays within `allowed0` and
+        forbids EVERY scratch bit that is live after instruction `k` and not explicitly defined
+        by `k` — EVEN when that register is also an input of instruction `k` (`inputs[i] = true`),
+        closing the single-use and `~inputs` Track-C blindspots! -/
+theorem trackc_exact_scratch_liveness_and_protection_sound
+    (liveAfter useMask defMask archSc allowed0 inputs : BitVec 32) :
+    let liveBefore : BitVec 32 := ((liveAfter &&& ~~~defMask) ||| useMask) &&& archSc
+    let protectedMask : BitVec 32 := liveAfter &&& ~~~defMask
+    let allowed : BitVec 32 := allowed0 &&& ~~~protectedMask
+    (liveBefore &&& ~~~archSc = 0#32) ∧
+    (∀ i : Fin 32, useMask[i.val] = true → archSc[i.val] = true → liveBefore[i.val] = true) ∧
+    (∀ i : Fin 32, liveAfter[i.val] = true → defMask[i.val] = false → archSc[i.val] = true →
+      liveBefore[i.val] = true) ∧
+    (allowed &&& protectedMask = 0#32) ∧
+    (allowed &&& ~~~allowed0 = 0#32) ∧
+    (∀ i : Fin 32, liveAfter[i.val] = true → defMask[i.val] = false → inputs[i.val] = true →
+      allowed[i.val] = false) := by
+  intro liveBefore protectedMask allowed
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp only [liveBefore, BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_zero]
+    cases archSc[i] <;> simp
+  · intro i hUse hArch
+    simp only [liveBefore, BitVec.getElem_and, BitVec.getElem_or, hUse, hArch, Bool.or_true, Bool.and_true]
+  · intro i hLive hNotDef hArch
+    simp only [liveBefore, BitVec.getElem_and, BitVec.getElem_or, BitVec.getElem_not,
+      hLive, hNotDef, hArch]
+    rfl
+  · apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp only [allowed, BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_zero]
+    cases protectedMask[i] <;> simp
+  · apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp only [allowed, BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_zero]
+    cases allowed0[i] <;> simp
+  · intro i hLive hNotDef _hIn
+    simp only [allowed, protectedMask, BitVec.getElem_and, BitVec.getElem_not, hLive, hNotDef]
+    simp
+
+/-- AArch64 Narrow-Comparison Scratch-Clobber Contract (`backend/mir/clobbers.taut::
+    mir_inst_may_clobber_scratch`):
+    `emit_a64_narrow_cmp_prep` clobbers `x16`/`x17` via `sbfx` iff `0 < bw < 32` (and `src1 >= 0`
+    for `M_ICMP_SET`). The predicate matches every narrow width `{1, 8, 16}` fail-closed while
+    keeping 32/64-bit and immediate (`src1 < 0`) comparisons scratch-free. -/
+theorem a64_narrow_cmp_clobber_contract_sound (src1 bw : Int) :
+    let icmpClob := decide (0 ≤ src1) && decide (0 < bw) && decide (bw < 32)
+    let brClob := decide (0 < bw) && decide (bw < 32)
+    (0 ≤ src1 → (bw = 1 ∨ bw = 8 ∨ bw = 16) → icmpClob = true) ∧
+    ((src1 < 0 ∨ bw = 32 ∨ bw = 64) → icmpClob = false) ∧
+    ((bw = 1 ∨ bw = 8 ∨ bw = 16) → brClob = true) ∧
+    ((bw = 32 ∨ bw = 64) → brClob = false) := by
+  intro icmpClob brClob
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro hS hBw
+    simp only [icmpClob, Bool.and_eq_true, decide_eq_true_eq]
+    rcases hBw with rfl | rfl | rfl <;> omega
+  · intro hCase
+    simp only [icmpClob, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+    rcases hCase with hNeg | rfl | rfl
+    · left; left; omega
+    · right; omega
+    · right; omega
+  · intro hBw
+    simp only [brClob, Bool.and_eq_true, decide_eq_true_eq]
+    rcases hBw with rfl | rfl | rfl <;> omega
+  · intro hBw
+    simp only [brClob, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+    rcases hBw with rfl | rfl <;> right <;> omega
+
 end KovaMetatheory
