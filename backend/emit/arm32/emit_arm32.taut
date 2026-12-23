@@ -33,6 +33,12 @@ pure fn emit_t32(inout code Bytes, w UInt32) {
     code.push(((hw2 >> 8) & 255).as(UInt8))
 }
 
+pure fn patch_t16(inout code Bytes, pos Int, hw UInt16) {
+    let v = hw.as(Int)
+    code[pos] = (v & 255).as(UInt8)
+    code[pos + 1] = ((v >> 8) & 255).as(UInt8)
+}
+
 pure fn patch_t32(inout code Bytes, pos Int, w UInt32) {
     let v = w.as(Int)
     let hw1 = (v >> 16) & 65535
@@ -48,6 +54,24 @@ pure fn emit_cmp_reg(inout code Bytes, rn arm32.ArmReg4, rm arm32.ArmReg4) {
         emit_t16(code, arm32.t16_cmp_lo(rn, rm))
     } else {
         emit_t16(code, arm32.t16_cmp_reg(rn, rm))
+    }
+}
+
+pure fn emit_cmp_imm8(inout code Bytes, rn arm32.ArmReg4, imm8 Int) {
+    let v = if imm8 >= 0 && imm8 <= 255 { imm8 } else { 0 }
+    if rn < 8 {
+        emit_t16(code, arm32.t16_cmp_imm8(rn, v))
+    } else {
+        emit_t32(code, arm32.t32_cmp_imm8_w(rn, v))
+    }
+}
+
+pure fn emit_mov_imm_flags_ok(inout code Bytes, rd arm32.ArmReg4, val Int) {
+    let u = val & 4294967295
+    if rd < 8 && u >= 0 && u <= 255 {
+        emit_t16(code, arm32.t16_movs_imm8(rd, u))
+    } else {
+        emit_mov_imm32(code, rd, val)
     }
 }
 
@@ -155,8 +179,197 @@ pure fn emit_sp_str(inout code Bytes, rt arm32.ArmReg4, off Int) {
     }
 }
 
-pure fn emit_arm32_prologue(inout code Bytes, f mir.MirFunc) {
-    let fsz = f.frame_size
+record Arm32FramePlan {
+    mode       Int // 0 = frameless leaf, 1 = legacy Kova sub-sp, 2 = push/pop only, 3 = push/pop + sub-sp
+    push_mask  Int // bitmask for push (includes bit 14 = lr when mode == 2 | 3)
+    sub_bytes  Int // extra SP sub/add for mode == 3 (or total frame_size for mode == 1)
+    eff_fsz    Int // total stack displacement from caller SP (for M_STACK_ARG_IN)
+    spill_base Int
+    local_base Int
+}
+
+pure fn arm32_popcount16(m Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < 16 {
+        if ((m >> i) & 1) != 0 { cnt += 1 }
+        i += 1
+    }
+    cnt
+}
+
+pure fn arm32_plan_frame(f mir.MirFunc) Arm32FramePlan {
+    let is_naked = (f.sym_flags & ir.SYM_NAKED) != 0
+    if is_naked {
+        return Arm32FramePlan {
+            mode = 0,
+            push_mask = 0,
+            sub_bytes = 0,
+            eff_fsz = 0,
+            spill_base = 0,
+            local_base = 0,
+        }
+    }
+    var has_calls = false
+    var has_tail = false
+    var needs_r11 = false
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        let op = ins.op.as(Int)
+        let a0 = ins.aux0.as(Int)
+        let a1 = ins.aux1.as(Int)
+        if op.match(target.M_CALL | target.M_CALL_INDIRECT | target.M_INVOKE) {
+            has_calls = true
+        } else if op == target.M_TAILCALL || op == target.M_TAILCALL_INDIRECT {
+            has_tail = true
+        } else if op == target.M_ICMP_SET {
+            let bw = a1 & 255
+            if bw > 0 && bw < 32 { needs_r11 = true }
+        } else if op == target.M_CMP_BR {
+            let bw = mir.cmp_br_meta(a1)
+            if bw > 0 && bw < 32 { needs_r11 = true }
+        } else if op == target.M_SWITCH {
+            if clamp_r4(ins.src0.as(Int)) == 12 {
+                let nc = mir.switch_case_count(a1)
+                var si = 0
+                while si < nc {
+                    let cv = f.switch_mir_key(a0, a1, si)
+                    if cv < 0 || cv > 255 {
+                        needs_r11 = true
+                        break
+                    }
+                    si += 1
+                }
+            }
+        }
+        i += 1
+    }
+    let has_stack = f.local_stack_bytes > 0 || f.spill_bytes > 0 || f.out_arg_bytes > 0
+    let n_callee = len(f.used_callee_regs)
+
+    // Mode 0: Frameless leaf (`bx lr` only, 0B prologue!)
+    if !has_calls && !needs_r11 && n_callee == 0 && !has_stack {
+        return Arm32FramePlan {
+            mode = 0,
+            push_mask = 0,
+            sub_bytes = 0,
+            eff_fsz = 0,
+            spill_base = 0,
+            local_base = 0,
+        }
+    }
+
+    // Mode 1: Legacy Kova `sub sp; str r11,lr,...` when tailcalls exist OR stack-using leaf
+    // (preserves `verify/leaf_mc_arm32_mem.taut` exact frame format for `-O0` stack leaves!).
+    if has_tail || (!has_calls && has_stack) {
+        let base = f.out_arg_bytes
+        let spill_base = base + 8 + n_callee * 4
+        let local_base = spill_base + f.total_spill_bytes(4)
+        return Arm32FramePlan {
+            mode = 1,
+            push_mask = 0,
+            sub_bytes = f.frame_size,
+            eff_fsz = f.frame_size,
+            spill_base = spill_base,
+            local_base = local_base,
+        }
+    }
+
+    // Build callee-saved + lr push mask (`r4..r11`, `lr`).
+    var pmask = 1 << 14
+    var c = 0
+    while c < n_callee {
+        let r = clamp_r4(f.used_callee_regs[c].as_int())
+        if r >= 4 && r <= 11 {
+            pmask = pmask | (1 << r)
+        }
+        c += 1
+    }
+    if needs_r11 {
+        pmask = pmask | (1 << 11)
+    }
+
+    // Mode 2: Compact `push {mask, lr}` / `pop {mask, pc}` with zero extra SP adjustment!
+    if !has_stack {
+        if has_calls && (arm32_popcount16(pmask) % 2) != 0 {
+            // Preserve AAPCS 8-byte SP alignment across calls using a low reg (`r4..r7`) when possible
+            // so 2-byte `t16_push`/`t16_pop` still applies!
+            var pad_r = 4
+            while pad_r <= 11 {
+                if (pmask & (1 << pad_r)) == 0 {
+                    pmask = pmask | (1 << pad_r)
+                    break
+                }
+                pad_r += 1
+            }
+        }
+        let push_b = arm32_popcount16(pmask) * 4
+        return Arm32FramePlan {
+            mode = 2,
+            push_mask = pmask,
+            sub_bytes = 0,
+            eff_fsz = push_b,
+            spill_base = 0,
+            local_base = 0,
+        }
+    }
+
+    // Mode 3: Non-leaf with local/spill/out-arg stack (`push {mask, lr}` + `sub sp, #rem` ... `add sp, #rem` + `pop {mask, pc}`)
+    let push_b = arm32_popcount16(pmask) * 4
+    let spill_base = f.out_arg_bytes
+    let local_base = spill_base + f.total_spill_bytes(4)
+    let raw_rem = local_base + f.local_stack_bytes
+    let raw_tot = push_b + raw_rem
+    let aligned_tot = if (raw_tot % 8) == 0 { raw_tot } else { raw_tot + (8 - (raw_tot % 8)) }
+    let rem = aligned_tot - push_b
+    Arm32FramePlan {
+        mode = 3,
+        push_mask = pmask,
+        sub_bytes = rem,
+        eff_fsz = aligned_tot,
+        spill_base = spill_base,
+        local_base = local_base,
+    }
+}
+
+pure fn emit_arm32_push(inout code Bytes, pmask Int) {
+    let hi = pmask & 0x0F00 // r8..r11
+    if hi == 0 {
+        let lo8 = pmask & 255
+        let lr_b = (pmask >> 14) & 1
+        emit_t16(code, arm32.t16_push(lo8, lr_b))
+    } else {
+        let safe_m = pmask & 0x5FFF
+        emit_t32(code, arm32.t32_push_w(safe_m))
+    }
+}
+
+pure fn emit_arm32_pop_pc(inout code Bytes, pmask Int) {
+    let hi = pmask & 0x0F00 // r8..r11
+    if hi == 0 {
+        let lo8 = pmask & 255
+        emit_t16(code, arm32.t16_pop(lo8, 1))
+    } else {
+        let pop_m = (pmask & 0x1FFF) | 0x8000
+        emit_t32(code, arm32.t32_pop_w(pop_m))
+    }
+}
+
+pure fn emit_arm32_prologue(inout code Bytes, f mir.MirFunc, plan Arm32FramePlan) {
+    if plan.mode == 0 {
+        return
+    }
+    if plan.mode == 2 {
+        emit_arm32_push(code, plan.push_mask)
+        return
+    }
+    if plan.mode == 3 {
+        emit_arm32_push(code, plan.push_mask)
+        emit_sp_sub(code, plan.sub_bytes)
+        return
+    }
+    let fsz = plan.eff_fsz
     let base = f.out_arg_bytes
     emit_sp_sub(code, fsz)
     emit_sp_str(code, 11, base)     // save fp (r11)
@@ -169,8 +382,21 @@ pure fn emit_arm32_prologue(inout code Bytes, f mir.MirFunc) {
     }
 }
 
-pure fn emit_arm32_epilogue(inout code Bytes, f mir.MirFunc) {
-    let fsz = f.frame_size
+pure fn emit_arm32_epilogue_ret(inout code Bytes, f mir.MirFunc, plan Arm32FramePlan) {
+    if plan.mode == 0 {
+        emit_t16(code, arm32.t16_bx(14))
+        return
+    }
+    if plan.mode == 2 {
+        emit_arm32_pop_pc(code, plan.push_mask)
+        return
+    }
+    if plan.mode == 3 {
+        emit_sp_add(code, plan.sub_bytes)
+        emit_arm32_pop_pc(code, plan.push_mask)
+        return
+    }
+    let fsz = plan.eff_fsz
     let base = f.out_arg_bytes
     var c = 0
     while c < len(f.used_callee_regs) {
@@ -181,6 +407,63 @@ pure fn emit_arm32_epilogue(inout code Bytes, f mir.MirFunc) {
     emit_sp_ldr(code, 11, base)
     emit_sp_ldr(code, 14, base + 4)
     emit_sp_add(code, fsz)
+    emit_t16(code, arm32.t16_bx(14))
+}
+
+pure fn emit_arm32_epilogue_tail(inout code Bytes, f mir.MirFunc, plan Arm32FramePlan) {
+    if plan.mode == 0 {
+        return
+    }
+    let fsz = plan.eff_fsz
+    let base = f.out_arg_bytes
+    var c = 0
+    while c < len(f.used_callee_regs) {
+        let r = clamp_r4(f.used_callee_regs[c].as_int())
+        emit_sp_ldr(code, r, base + 8 + c * 4)
+        c += 1
+    }
+    emit_sp_ldr(code, 11, base)
+    emit_sp_ldr(code, 14, base + 4)
+    emit_sp_add(code, fsz)
+}
+
+pure fn arm32_block_max_offs(f mir.MirFunc) List[Int] {
+    let nb = len(f.blocks)
+    var offs List[Int] = List.filled(nb + 1, 0)
+    var cur = 0
+    var b = 0
+    while b < nb {
+        offs[b] = cur
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let ins = f.insts[st + k]
+            let op = ins.op.as(Int)
+            if op == target.M_SWITCH {
+                cur += 12 * mir.switch_case_count(ins.aux1.as(Int)) + 8
+            } else if op == target.M_RET || op == target.M_TAILCALL {
+                cur += 40
+            } else if op.match(target.M_ICMP_SET | target.M_CMP_BR | target.M_CMP_IMM_BR) {
+                cur += 28
+            } else if op.match(
+                target.M_ADD_OVF
+                | target.M_SUB_OVF
+                | target.M_NEG_OVF
+                | target.M_ADD_OVF_IMM
+                | target.M_SUB_OVF_IMM
+            ) {
+                cur += 20
+            } else {
+                cur += 16
+            }
+            k += 1
+        }
+        b += 1
+    }
+    offs[nb] = cur
+    offs
 }
 
 pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.EmittedModule, Text] {
@@ -216,8 +499,8 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
             fi += 1
             continue
         }
-        while (code.len() % 4) != 0 {
-            emit_t16(code, arm32.t16_nop())
+        while (code.len() % 2) != 0 {
+            code.push(0u8)
         }
         func_id_to_def[fi] = len(fn_names).as!(Int32)
         fn_names.push(f.name)
@@ -227,15 +510,16 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
         fn_dbg_vars.push([])
 
         let is_naked = (f.sym_flags & ir.SYM_NAKED) != 0
-        let base = f.out_arg_bytes
-        let spill_base = base + 8 + len(f.used_callee_regs) * 4
-        let local_base = spill_base + f.total_spill_bytes(4)
+        let fplan = arm32_plan_frame(f)
+        let spill_base = fplan.spill_base
+        let local_base = fplan.local_base
         if !is_naked {
-            emit_arm32_prologue(code, f)
+            emit_arm32_prologue(code, f, fplan)
         }
 
         var bb_offsets List[Int32] = List.filled(len(f.blocks), 0i32)
         var bb_fixups List[Arm32Fixup] = []
+        let blk_max = arm32_block_max_offs(f)
 
         var b = 0
         while b < len(f.blocks) {
@@ -257,7 +541,7 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
                     target.M_NOP | mir.M_ARG_IN | mir.M_CALL_RET_IN => {}
                     target.M_MOV_IMM => {
                         let iv = if a0 >= 0 && a0 < len(f.imms) { f.imms[a0] } else { 0 }
-                        emit_mov_imm32(code, rd, iv)
+                        emit_mov_imm_flags_ok(code, rd, iv)
                     }
                     target.M_COPY | target.M_BITCAST => {
                         if rd != rn { emit_t16(code, arm32.t16_mov_reg(rd, rn)) }
@@ -268,7 +552,7 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
                     target.M_RELOAD => {
                         emit_sp_ldr(code, rd, spill_base + f.spill_offset(a0, 4))
                     }
-                    mir.M_STACK_ARG_IN => emit_sp_ldr(code, rd, f.frame_size + a0)
+                    mir.M_STACK_ARG_IN => emit_sp_ldr(code, rd, fplan.eff_fsz + a0)
                     mir.M_STACK_ARG_OUT => emit_sp_str(code, rn, a0)
                     target.M_SLOT_ADDR => {
                         let off = local_base + a0
@@ -279,13 +563,21 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
                             emit_t32(code, arm32.t32_add_w(rd, 13, 12))
                         }
                     }
-                    target.M_ADD => emit_t32(code, arm32.t32_add_w(rd, rn, rm))
+                    target.M_ADD => {
+                        if rd < 8 && rn < 8 && rm < 8 {
+                            emit_t16(code, arm32.t16_adds_reg3(rd, rn, rm))
+                        } else {
+                            emit_t32(code, arm32.t32_add_w(rd, rn, rm))
+                        }
+                    }
                     target.M_ADD_OVF => {
                         emit_t32(code, arm32.t32_adds_w(rd, rn, rm))
                         emit_arm32_ovf_trap(code)
                     }
                     target.M_ADD_IMM => {
-                        if a0 >= 0 && a0 <= 4095 {
+                        if rd < 8 && rd == rn && a0 >= 0 && a0 <= 255 {
+                            emit_t16(code, arm32.t16_adds_imm8(rd, a0))
+                        } else if a0 >= 0 && a0 <= 4095 {
                             emit_t32(code, arm32.t32_addw(rd, rn, a0))
                         } else {
                             emit_mov_imm32(code, 12, a0)
@@ -300,13 +592,21 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
                         emit_t32(code, arm32.t32_adds_w(rd, rn, 12))
                         emit_arm32_ovf_trap(code)
                     }
-                    target.M_SUB => emit_t32(code, arm32.t32_sub_w(rd, rn, rm))
+                    target.M_SUB => {
+                        if rd < 8 && rn < 8 && rm < 8 {
+                            emit_t16(code, arm32.t16_subs_reg3(rd, rn, rm))
+                        } else {
+                            emit_t32(code, arm32.t32_sub_w(rd, rn, rm))
+                        }
+                    }
                     target.M_SUB_OVF => {
                         emit_t32(code, arm32.t32_subs_w(rd, rn, rm))
                         emit_arm32_ovf_trap(code)
                     }
                     target.M_SUB_IMM => {
-                        if a0 >= 0 && a0 <= 4095 {
+                        if rd < 8 && rd == rn && a0 >= 0 && a0 <= 255 {
+                            emit_t16(code, arm32.t16_subs_imm8(rd, a0))
+                        } else if a0 >= 0 && a0 <= 4095 {
                             emit_t32(code, arm32.t32_subw(rd, rn, a0))
                         } else {
                             emit_mov_imm32(code, 12, a0)
@@ -335,6 +635,27 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
                     target.M_SHL => emit_t32(code, arm32.t32_lsl_w(rd, rn, rm))
                     target.M_LSHR => emit_t32(code, arm32.t32_lsr_w(rd, rn, rm))
                     target.M_ASHR => emit_t32(code, arm32.t32_asr_w(rd, rn, rm))
+                    target.M_SHL_IMM | target.M_LSHR_IMM | target.M_ASHR_IMM => {
+                        let sh = a0 & 31
+                        if sh == 0 {
+                            if rd != rn { emit_t16(code, arm32.t16_mov_reg(rd, rn)) }
+                        } else {
+                            let stype = if op == target.M_SHL_IMM {
+                                0
+                            } else if op == target.M_LSHR_IMM {
+                                1
+                            } else {
+                                2
+                            }
+                            emit_t32(code, arm32.t32_shift_imm5(stype, rd, rn, sh))
+                        }
+                    }
+                    target.M_AND_IMM => {
+                        let log_opc = (a0 >> 15) & 3
+                        let imm8 = a0 & 255
+                        let op_hi11 = if log_opc == 1 { 0x782 } else if log_opc == 2 { 0x784 } else { 0x780 }
+                        emit_t32(code, arm32.t32_dp_imm8_w(op_hi11, 0, rd, rn, imm8))
+                    }
                     target.M_ZEXT => {
                         if a0 == 1 { emit_t32(code, arm32.t32_dp_imm8_w(0x780, 0, rd, rn, 1)) }
                         else if a0 == 8 { emit_t32(code, arm32.t32_uxtb(rd, rn)) }
@@ -356,16 +677,42 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
                         else if rd != rn { emit_t16(code, arm32.t16_mov_reg(rd, rn)) }
                     }
                     target.M_ICMP_SET => {
-                        let (cn, cm) = emit_arm32_narrow_cmp_prep(code, rn, rm, a1 & 255, is_naked)?
-                        emit_cmp_reg(code, cn, cm)
-                        emit_mov_imm32(code, rd, 0)
-                        emit_t16(code, arm32.t16_it(arm32.icmp_to_arm32_cond(a0)))
-                        emit_t32(code, arm32.t32_movw(rd, 1))
+                        if (ins.src1.as(Int)) < 0 {
+                            let pred = a0 & 255
+                            let imm = (a0 >> 8) & 255
+                            if rd < 8 && rd != rn {
+                                emit_t16(code, arm32.t16_movs_imm8(rd, 0))
+                                emit_cmp_imm8(code, rn, imm)
+                            } else {
+                                emit_cmp_imm8(code, rn, imm)
+                                emit_mov_imm32(code, rd, 0)
+                            }
+                            emit_t16(code, arm32.t16_it(arm32.icmp_to_arm32_cond(pred)))
+                            if rd < 8 {
+                                emit_t16(code, arm32.t16_movs_imm8(rd, 1))
+                            } else {
+                                emit_t32(code, arm32.t32_movw(rd, 1))
+                            }
+                        } else {
+                            let (cn, cm) = emit_arm32_narrow_cmp_prep(code, rn, rm, a1 & 255, is_naked)?
+                            if rd < 8 && rd != cn && rd != cm {
+                                emit_t16(code, arm32.t16_movs_imm8(rd, 0))
+                                emit_cmp_reg(code, cn, cm)
+                            } else {
+                                emit_cmp_reg(code, cn, cm)
+                                emit_mov_imm32(code, rd, 0)
+                            }
+                            emit_t16(code, arm32.t16_it(arm32.icmp_to_arm32_cond(a0)))
+                            if rd < 8 {
+                                emit_t16(code, arm32.t16_movs_imm8(rd, 1))
+                            } else {
+                                emit_t32(code, arm32.t32_movw(rd, 1))
+                            }
+                        }
                     }
                     target.M_SELECT => {
                         let rc = clamp_r4(a0)
-                        emit_mov_imm32(code, 12, 0)
-                        emit_cmp_reg(code, rc, 12)
+                        emit_cmp_imm8(code, rc, 0)
                         if rd == rn {
                             emit_t16(code, arm32.t16_it(0)) // EQ (rc == 0 -> pick rm)
                             emit_t16(code, arm32.t16_mov_reg(rd, rm))
@@ -480,24 +827,58 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
                         }
                     }
                     target.M_JMP => {
-                        bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 0, target = a0, cond = 0 })
-                        emit_t32(code, arm32.t32_b_w(0))
+                        if a0 != b + 1 {
+                            bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 0, target = a0, cond = 0 })
+                            emit_t32(code, arm32.t32_b_w(0))
+                        }
                     }
                     target.M_BR_NZ => {
-                        emit_mov_imm32(code, 12, 0)
-                        emit_cmp_reg(code, rn, 12)
-                        bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 1, target = a0, cond = 1 }) // BNE true_bb
-                        emit_t32(code, arm32.t32_b_cond_w(1, 0))
-                        if a1 != b + 1 {
-                            bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 0, target = a1, cond = 0 }) // B false_bb
-                            emit_t32(code, arm32.t32_b_w(0))
+                        let flip = a0 == b + 1 && a1 != b + 1
+                        let tgt = if flip { a1 } else { a0 }
+                        let is_nz = if flip { 0 } else { 1 }
+                        let can_cbz = rn < 8 && tgt > b + 1 && tgt < len(f.blocks)
+                            && (blk_max[tgt] - blk_max[b + 1]) <= 116
+                        if can_cbz {
+                            bb_fixups.push(
+                                Arm32Fixup { pos = code.len(), kind = 5, target = tgt, cond = (is_nz << 4) | rn }
+                            )
+                            emit_t16(code, arm32.t16_cbz(is_nz, rn, 0))
+                            if !flip && a1 != b + 1 {
+                                bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 0, target = a1, cond = 0 })
+                                emit_t32(code, arm32.t32_b_w(0))
+                            }
+                        } else {
+                            emit_cmp_imm8(code, rn, 0)
+                            if flip {
+                                bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 1, target = a1, cond = 0 }) // BEQ false_bb
+                                emit_t32(code, arm32.t32_b_cond_w(0, 0))
+                            } else {
+                                bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 1, target = a0, cond = 1 }) // BNE true_bb
+                                emit_t32(code, arm32.t32_b_cond_w(1, 0))
+                                if a1 != b + 1 {
+                                    bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 0, target = a1, cond = 0 }) // B false_bb
+                                    emit_t32(code, arm32.t32_b_w(0))
+                                }
+                            }
                         }
                     }
                     target.M_SWITCH => {
                         let def_bb = f.arg_pool[a0].as(Int)
                         let nc = mir.switch_case_count(a1)
                         var scr = rn
+                        var need_r12_move = false
                         if scr == 12 {
+                            var ci2 = 0
+                            while ci2 < nc {
+                                let cv2 = f.switch_mir_key(a0, a1, ci2)
+                                if cv2 < 0 || cv2 > 255 {
+                                    need_r12_move = true
+                                    break
+                                }
+                                ci2 += 1
+                            }
+                        }
+                        if need_r12_move {
                             if is_naked {
                                 return Err("emit_arm32: M_SWITCH scrutinee in r12 unsupported in naked function")
                             }
@@ -508,8 +889,12 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
                         while si < nc {
                             let cv = f.switch_mir_key(a0, a1, si)
                             let cbb = f.arg_pool[a0 + 2 + si * 2].as(Int)
-                            emit_mov_imm32(code, 12, cv)
-                            emit_cmp_reg(code, scr, 12)
+                            if cv >= 0 && cv <= 255 {
+                                emit_cmp_imm8(code, scr, cv)
+                            } else {
+                                emit_mov_imm32(code, 12, cv)
+                                emit_cmp_reg(code, scr, 12)
+                            }
                             bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 1, target = cbb, cond = 0 }) // BEQ
                             emit_t32(code, arm32.t32_b_cond_w(0, 0))
                             si += 1
@@ -541,17 +926,45 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
                     }
                     target.M_CMP_IMM_BR => {
                         let t_bb = mir.cmp_br_bb(a0)
-                        let pred = mir.cmp_br_meta(a0)
+                        let pred = mir.cmp_br_meta(a0) & 15
                         let f_bb = mir.cmp_br_bb(a1)
                         let imm = mir.cmp_imm_val(a1)
-                        emit_mov_imm32(code, 12, imm)
-                        emit_cmp_reg(code, rn, 12)
-                        let cc = arm32.icmp_to_arm32_cond(pred)
-                        bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 1, target = t_bb, cond = cc })
-                        emit_t32(code, arm32.t32_b_cond_w(cc, 0))
-                        if f_bb != b + 1 {
-                            bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 0, target = f_bb, cond = 0 })
-                            emit_t32(code, arm32.t32_b_w(0))
+                        let flip = t_bb == b + 1 && f_bb != b + 1
+                        let tgt = if flip { f_bb } else { t_bb }
+                        let eff_p = if flip { mir.invert_icmp_pred(pred) } else { pred }
+                        let can_cbz = imm == 0 && (eff_p == ir.ICMP_EQ || eff_p == ir.ICMP_NE)
+                            && rn < 8 && tgt > b + 1 && tgt < len(f.blocks)
+                            && (blk_max[tgt] - blk_max[b + 1]) <= 116
+                        if can_cbz {
+                            let is_nz = if eff_p == ir.ICMP_NE { 1 } else { 0 }
+                            bb_fixups.push(
+                                Arm32Fixup { pos = code.len(), kind = 5, target = tgt, cond = (is_nz << 4) | rn }
+                            )
+                            emit_t16(code, arm32.t16_cbz(is_nz, rn, 0))
+                            if !flip && f_bb != b + 1 {
+                                bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 0, target = f_bb, cond = 0 })
+                                emit_t32(code, arm32.t32_b_w(0))
+                            }
+                        } else {
+                            if imm >= 0 && imm <= 255 {
+                                emit_cmp_imm8(code, rn, imm)
+                            } else {
+                                emit_mov_imm32(code, 12, imm)
+                                emit_cmp_reg(code, rn, 12)
+                            }
+                            if flip {
+                                let inv = arm32.icmp_to_arm32_cond(mir.invert_icmp_pred(pred))
+                                bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 1, target = f_bb, cond = inv })
+                                emit_t32(code, arm32.t32_b_cond_w(inv, 0))
+                            } else {
+                                let cc = arm32.icmp_to_arm32_cond(pred)
+                                bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 1, target = t_bb, cond = cc })
+                                emit_t32(code, arm32.t32_b_cond_w(cc, 0))
+                                if f_bb != b + 1 {
+                                    bb_fixups.push(Arm32Fixup { pos = code.len(), kind = 0, target = f_bb, cond = 0 })
+                                    emit_t32(code, arm32.t32_b_w(0))
+                                }
+                            }
                         }
                     }
                     target.M_CALL => {
@@ -570,7 +983,7 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
                     }
                     target.M_CALL_INDIRECT => emit_t16(code, arm32.t16_blx(rm))
                     target.M_TAILCALL => {
-                        if !is_naked { emit_arm32_epilogue(code, f) }
+                        if !is_naked { emit_arm32_epilogue_tail(code, f, fplan) }
                         let cpos = code.len()
                         if a0 >= 0 && a0 < len(mm.funcs) && mm.funcs[a0].is_extern {
                             relocs.push(mir.CodeReloc {
@@ -585,8 +998,11 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
                         }
                     }
                     target.M_RET => {
-                        if !is_naked { emit_arm32_epilogue(code, f) }
-                        emit_t16(code, arm32.t16_bx(14))
+                        if is_naked {
+                            emit_t16(code, arm32.t16_bx(14))
+                        } else {
+                            emit_arm32_epilogue_ret(code, f, fplan)
+                        }
                     }
                     _ => emit_t16(code, arm32.t16_nop())
                 }
@@ -600,7 +1016,14 @@ pub pure fn emit_arm32_module(mm mir.MirModule, p target.TargetPack) Result[mir.
         while xi < len(bb_fixups) {
             let fx = bb_fixups[xi]
             let rel_hw = ((bb_offsets[fx.target].as(Int)) - (fx.pos + 4)) / 2
-            if fx.kind == 1 {
+            if fx.kind == 5 {
+                if rel_hw < 0 || rel_hw > 63 {
+                    return Err(f"emit_arm32: CBZ/CBNZ target rel_hw={rel_hw} out of [0, 63] range")
+                }
+                let is_nz = (fx.cond >> 4) & 1
+                let rn_c = fx.cond & 7
+                patch_t16(code, fx.pos, arm32.t16_cbz(is_nz, rn_c, rel_hw))
+            } else if fx.kind == 1 {
                 if rel_hw < -524288 || rel_hw > 524287 {
                     return Err("emit_arm32: conditional branch out of 20-bit range")
                 }
