@@ -5248,6 +5248,80 @@ def build_elf32_and_asm32_obligations() -> List[Tuple[str, str, bool]]:
 (check-sat)
 """, False))
 
+    # 7a. RV32 & ARM32 narrow-width (`i8`, `i16`) sign-extension comparison prep (`slli+srai` / `sxtb`/`sxth`):
+    #     Proves sign-extending both narrow operands to 32 bits preserves ALL 10 comparisons (EQ/NE/SLT/SLE/SGT/SGE/ULT/ULE/UGT/UGE)!
+    for bw in (8, 16):
+        sh = 32 - bw
+        obs.append((f"mcu32_narrow_cmp_prep_sext{bw}_all10_exact", f"""(set-logic QF_BV)
+(declare-const a (_ BitVec {bw}))
+(declare-const b (_ BitVec {bw}))
+(declare-const ha (_ BitVec {sh}))
+(declare-const hb (_ BitVec {sh}))
+; Arbitrary upper bits in 32-bit register (zero-extended ABI or dirty upper bits)
+(define-fun ra () (_ BitVec 32) (concat ha a))
+(define-fun rb () (_ BitVec 32) (concat hb b))
+; RV32 slli+srai by (32-bw) == ARM32 sxtb/sxth == sign_extend
+(define-fun sa () (_ BitVec 32) (bvashr (bvshl ra (_ bv{sh} 32)) (_ bv{sh} 32)))
+(define-fun sb () (_ BitVec 32) (bvashr (bvshl rb (_ bv{sh} 32)) (_ bv{sh} 32)))
+(define-fun se_a () (_ BitVec 32) ((_ sign_extend {sh}) a))
+(define-fun se_b () (_ BitVec 32) ((_ sign_extend {sh}) b))
+(assert (or
+  (distinct sa se_a)
+  (distinct sb se_b)
+  (distinct (= sa sb) (= a b))
+  (distinct (bvslt sa sb) (bvslt a b))
+  (distinct (bvsle sa sb) (bvsle a b))
+  (distinct (bvult sa sb) (bvult a b))
+  (distinct (bvule sa sb) (bvule a b))))
+(check-sat)
+""", False))
+
+    # 7b. Negative control: unextended 8-bit signed compare on zero-extended 32-bit inputs FAILS (`max_i8(-1, 0)` bug! SAT!)
+    obs.append(("mcu32_narrow_cmp_missing_sext8_bug_neg_ctrl", """(set-logic QF_BV)
+(declare-const a (_ BitVec 8))
+(declare-const b (_ BitVec 8))
+(define-fun za () (_ BitVec 32) ((_ zero_extend 24) a))
+(define-fun zb () (_ BitVec 32) ((_ zero_extend 24) b))
+(assert (distinct (bvslt za zb) (bvslt a b)))
+(check-sat)
+""", True))
+
+    # 8. ARM32 Thumb-2 overflow traps (`adds.w`/`subs.w`/`rsbs.w #0` + `bvc.w +6; udf`) exact APSR V flag + RSBS encoding!
+    obs.append(("arm32_ovf_adds_subs_rsbs0_flags_and_enc_exact", """(set-logic QF_BV)
+(declare-const a (_ BitVec 32))
+(declare-const b (_ BitVec 32))
+(declare-const rd (_ BitVec 4))
+(declare-const rn (_ BitVec 4))
+; 32-bit ADDS.W V flag == signed 33-bit add overflow
+(define-fun ra () (_ BitVec 32) (bvadd a b))
+(define-fun v_add () Bool (and (= ((_ extract 31 31) a) ((_ extract 31 31) b))
+                               (distinct ((_ extract 31 31) a) ((_ extract 31 31) ra))))
+(define-fun a33 () (_ BitVec 33) ((_ sign_extend 1) a))
+(define-fun b33 () (_ BitVec 33) ((_ sign_extend 1) b))
+(define-fun ovf_add () Bool (distinct (bvadd a33 b33) ((_ sign_extend 1) ra)))
+; 32-bit SUBS.W V flag == signed 33-bit sub overflow
+(define-fun rs () (_ BitVec 32) (bvsub a b))
+(define-fun v_sub () Bool (and (distinct ((_ extract 31 31) a) ((_ extract 31 31) b))
+                               (distinct ((_ extract 31 31) a) ((_ extract 31 31) rs))))
+(define-fun ovf_sub () Bool (distinct (bvsub a33 b33) ((_ sign_extend 1) rs)))
+; 32-bit RSBS.W Rd, Rn, #0 (0 - a) V flag == (a == INT32_MIN)
+(define-fun rneg () (_ BitVec 32) (bvsub (_ bv0 32) a))
+(define-fun v_neg () Bool (and (distinct #b0 ((_ extract 31 31) a))
+                               (distinct #b0 ((_ extract 31 31) rneg))))
+(define-fun ovf_neg () Bool (= a #x80000000))
+; Verify t32_rsbs_imm0 encoding (`0xF1D | rn | 0 | rd | 0`) bit-fields
+(define-fun w_rsbs () (_ BitVec 32) (concat #xf1d rn #x0 rd #x00))
+(assert (or
+  (distinct v_add ovf_add)
+  (distinct v_sub ovf_sub)
+  (distinct v_neg ovf_neg)
+  (distinct ((_ extract 31 20) w_rsbs) #xf1d)
+  (distinct ((_ extract 19 16) w_rsbs) rn)
+  (distinct ((_ extract 11 8) w_rsbs) rd)
+  (distinct ((_ extract 7 0) w_rsbs) #x00)))
+(check-sat)
+""", False))
+
     return obs
 
 

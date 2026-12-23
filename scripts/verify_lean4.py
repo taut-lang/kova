@@ -247,6 +247,11 @@ STANDALONE_LEAN_MODULES = [
             "zeroExtend_preserves_eq_and_ult",
             "zeroExtend_does_not_preserve_slt_counterexample",
             "bv_x64_sub_and_add_flags_exact",
+            "rv32_sext8_and_sext16_preserves_all_cmp",
+            "arm32_bv32_ovf_and_cmp_flags_exact",
+            "arm32_thumb_func_lsb_roundtrip_and_reject_even",
+            "win64_sysv_abi_disjoint_and_callee_saved",
+            "arm32_t32_bcond_and_b_offset_roundtrip",
         ],
     ),
 ]
