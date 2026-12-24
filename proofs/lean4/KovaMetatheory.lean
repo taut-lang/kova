@@ -4706,4 +4706,56 @@ theorem kova_watchdog_needs_diagnostic_fail_closed
   · rintro ⟨hDis, hDec⟩
     rcases hDec with rfl | rfl <;> simp [needs, hDis]
 
+-- =============================================================================
+-- Multi-Use FusionPlan Backedge Hoist Liveness Soundness (`isel_tail.taut`)
+-- =============================================================================
+
+/-- Abstract `FusionPlan` operand footprint at a non-skipped consumer instruction:
+    collects all 13 rewritten `ValId` slots (`bcast_copy_src`, `mem_base`, `mem_idx`,
+    `store_val`, `alu_imm_v`, `shl_base`, `shl_idx`, `br_cmp_lhs`, `icmp_imm_lhs`,
+    `sel_t`, `sel_f`, `cast_src`, `shift_amt`) plus fused `br_cmp_inst` operands. -/
+structure FplanConsumerUses where
+  rawUses   : List Nat
+  fplanUses : List Nat
+deriving Repr, DecidableEq
+
+def valInRange (lo hi v : Nat) : Bool := decide (lo ≤ v ∧ v < hi)
+
+def naiveBlockUsesInRange (c : FplanConsumerUses) (lo hi : Nat) : Bool :=
+  c.rawUses.any (valInRange lo hi)
+
+def completeBlockUsesInRange (c : FplanConsumerUses) (lo hi : Nat) : Bool :=
+  c.fplanUses.any (valInRange lo hi) || c.rawUses.any (valInRange lo hi)
+
+/-- Red-Formal witness (`sqlite3::allocateSpace` multi-use `SXTW` fusion):
+    an intermediate `ptr_add(base, sext(addr))` (`vid = 82`) has `skip_inst[82] = false`
+    because it has multiple uses, while `bb14`'s `store` fuses `mem_base = 24, mem_idx = 80`
+    (`addr` in loop header param range `[80, 81)`). The naive checker sees only `rawUses = [82, 152]`
+    and erroneously reports `false` (unsafe backedge copy hoist!), whereas `completeBlockUsesInRange`
+    catches `80 ∈ fplanUses` and blocks the clobbering hoist. -/
+theorem fplan_multiuse_sxtw_backedge_counterexample_and_fix :
+    let c : FplanConsumerUses := { rawUses := [82, 152], fplanUses := [24, 80] }
+    naiveBlockUsesInRange c 80 81 = false ∧
+    completeBlockUsesInRange c 80 81 = true := by
+  decide
+
+/-- Soundness of complete `FusionPlan` liveness (`backend/codegen/isel_tail.taut::isel_fplan_uses_in_range`):
+    whenever `completeBlockUsesInRange c lo hi = false`, NEITHER any raw KIR operand NOR any
+    rewritten `FusionPlan` operand slot at `c` lies inside the loop header parameter range `[lo, hi)`. -/
+theorem backedge_hoist_fplan_liveness_sound
+    (c : FplanConsumerUses) (lo hi : Nat)
+    (hSafe : completeBlockUsesInRange c lo hi = false) :
+    (∀ v ∈ c.rawUses, ¬(lo ≤ v ∧ v < hi)) ∧
+    (∀ v ∈ c.fplanUses, ¬(lo ≤ v ∧ v < hi)) := by
+  unfold completeBlockUsesInRange at hSafe
+  rw [Bool.or_eq_false_iff] at hSafe
+  rcases hSafe with ⟨hFp, hRaw⟩
+  constructor
+  · intro v hv
+    have hF := List.any_eq_false.mp hRaw v hv
+    simpa [valInRange] using hF
+  · intro v hv
+    have hF := List.any_eq_false.mp hFp v hv
+    simpa [valInRange] using hF
+
 end KovaMetatheory
