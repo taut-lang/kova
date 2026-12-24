@@ -4612,4 +4612,98 @@ theorem a64_narrow_cmp_clobber_contract_sound (src1 bw : Int) :
     simp only [brClob, Bool.and_eq_false_iff, decide_eq_false_iff_not]
     rcases hBw with rfl | rfl <;> right <;> omega
 
+/-- Fail-closed Z3 outcome classifier (`verify/verify_watchdog.taut::watchdog_classify_z3_outcome`):
+    codes `0=VerifiedUnsat, 1=RefutedSat, 2=TimedOut, 3=RlimitExceeded, 4=SolverUnknown, 5=SolverError`.
+    Wall-clock timeout, non-zero exit code, missing `unsat`, or conflicting `sat` NEVER classify as
+    `VerifiedUnsat` (`0`), while clean zero-exit `unsat ∧ ¬sat` always classifies as `VerifiedUnsat`. -/
+theorem kova_watchdog_classify_z3_outcome_fail_closed
+    (exitCode : Int) (timedOutWall isUnsat isSat hasRlimit hasTimeout isUnknown : Bool) :
+    let out : Nat :=
+      if timedOutWall then 2
+      else if exitCode ≠ 0 then (if hasRlimit then 3 else if hasTimeout then 2 else 5)
+      else if isUnsat && !isSat then 0
+      else if isSat && !isUnsat then 1
+      else if hasRlimit then 3
+      else if hasTimeout then 2
+      else if isUnknown then 4
+      else 5
+    (timedOutWall = true → out = 2) ∧
+    ((exitCode ≠ 0 ∨ timedOutWall = true ∨ isUnsat = false ∨ isSat = true) → out ≠ 0) ∧
+    ((timedOutWall = false ∧ exitCode = 0 ∧ isUnsat = true ∧ isSat = false) → out = 0) := by
+  intro out
+  refine ⟨?_, ?_, ?_⟩
+  · intro hT; simp [out, hT]
+  · intro hBad
+    by_cases hE : exitCode = 0
+    · cases timedOutWall <;> cases isUnsat <;> cases isSat <;> cases hasRlimit <;> cases hasTimeout <;> cases isUnknown <;> simp_all [out]
+    · cases timedOutWall <;> cases hasRlimit <;> cases hasTimeout <;> simp_all [out]
+  · rintro ⟨hT, hE, hU, hS⟩
+    simp [out, hT, hE, hU, hS]
+
+/-- Fail-closed watchdog verdict classifier (`verify/verify_watchdog.taut::watchdog_classify_verdict`):
+    codes `0=Clean, 1=SlowWarning, 2=HardTimeoutFailClosed, 3=SolverFailClosed`.
+    Hard timeouts / rlimits always fail closed (`2`), non-decisive outcomes fail closed (`3`),
+    disabled decisive runs are clean (`0`), and enabled decisive runs warn iff `elapsedMs ≥ slowFnMs`. -/
+theorem kova_watchdog_classify_verdict_fail_closed
+    (enabled isDecisive isTimeoutOrRlimit : Bool) (elapsedMs slowFnMs timeoutMs : Int) :
+    let v : Nat :=
+      if isTimeoutOrRlimit then 2
+      else if enabled && decide (timeoutMs > 0) && decide (elapsedMs ≥ timeoutMs) then 2
+      else if !isDecisive then 3
+      else if !enabled || decide (elapsedMs < slowFnMs) then 0
+      else 1
+    (isTimeoutOrRlimit = true → v = 2) ∧
+    ((enabled = true ∧ timeoutMs > 0 ∧ elapsedMs ≥ timeoutMs) → v = 2) ∧
+    ((isDecisive = false ∧ isTimeoutOrRlimit = false ∧ (enabled = false ∨ timeoutMs ≤ 0 ∨ elapsedMs < timeoutMs)) → v = 3) ∧
+    ((isDecisive = true ∧ isTimeoutOrRlimit = false ∧ enabled = false) → v = 0) ∧
+    ((isDecisive = true ∧ isTimeoutOrRlimit = false ∧ enabled = true ∧ (timeoutMs ≤ 0 ∨ elapsedMs < timeoutMs) ∧ elapsedMs < slowFnMs) → v = 0) ∧
+    ((isDecisive = true ∧ isTimeoutOrRlimit = false ∧ enabled = true ∧ (timeoutMs ≤ 0 ∨ elapsedMs < timeoutMs) ∧ elapsedMs ≥ slowFnMs) → v = 1) := by
+  intro v
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro hTo; simp [v, hTo]
+  · rintro ⟨hEn, hPos, hGe⟩
+    by_cases hTo : isTimeoutOrRlimit = true
+    · simp [v, hTo]
+    · simp [v, hTo, hEn, hPos, hGe]
+  · rintro ⟨hDec, hTo, hNoTo⟩
+    dsimp only [v]
+    simp only [hTo, Bool.false_eq_true, ↓reduceIte, hDec, Bool.not_false]
+    have hF : (enabled && decide (timeoutMs > 0) && decide (elapsedMs ≥ timeoutMs)) = false := by
+      rcases hNoTo with hDis | hLe | hLt
+      · simp [hDis]
+      · have h1 : ¬(timeoutMs > 0) := by omega
+        simp [h1]
+      · have h2 : ¬(elapsedMs ≥ timeoutMs) := by omega
+        simp [h2]
+    simp [hF]
+  · rintro ⟨hDec, hTo, hDis⟩
+    simp [v, hTo, hDis, hDec]
+  · rintro ⟨hDec, hTo, hEn, hNoTo, hFast⟩
+    simp [v, hTo, hDec, hEn, hFast]
+    rcases hNoTo with hLe | hLt <;> omega
+  · rintro ⟨hDec, hTo, hEn, hNoTo, hSlow⟩
+    have hNotFast : ¬(elapsedMs < slowFnMs) := by omega
+    simp [v, hTo, hDec, hEn, hNotFast]
+    rcases hNoTo with hLe | hLt <;> omega
+
+/-- Fail-closed diagnostic trigger (`verify/verify_watchdog.taut::needs_diagnostic`):
+    every non-decisive outcome (`2=TimedOut, 3=RlimitExceeded, 4=SolverUnknown, 5=SolverError`)
+    triggers a diagnostic even when `--no-verify-watchdog` (`enabled = false`) is set, while
+    disabled decisive outcomes (`0=VerifiedUnsat, 1=RefutedSat`) produce zero noise (`false`). -/
+theorem kova_watchdog_needs_diagnostic_fail_closed
+    (enabled slowOrTo : Bool) (outcomeTag : Nat) :
+    let needs : Bool :=
+      match outcomeTag with
+      | 2 | 3 | 4 | 5 => true
+      | 0 | 1 => if !enabled then false else slowOrTo
+      | _ => true
+    ((outcomeTag = 2 ∨ outcomeTag = 3 ∨ outcomeTag = 4 ∨ outcomeTag = 5) → needs = true) ∧
+    ((enabled = false ∧ (outcomeTag = 0 ∨ outcomeTag = 1)) → needs = false) := by
+  intro needs
+  refine ⟨?_, ?_⟩
+  · intro hBad
+    rcases hBad with rfl | rfl | rfl | rfl <;> rfl
+  · rintro ⟨hDis, hDec⟩
+    rcases hDec with rfl | rfl <;> simp [needs, hDis]
+
 end KovaMetatheory

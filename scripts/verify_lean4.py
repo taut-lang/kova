@@ -206,6 +206,9 @@ STANDALONE_LEAN_MODULES = [
             "elf32_r_info_and_thumb_lsb_sound",
             "rv32_li_hi20_lo12_bv32_exact",
             "thumb2_movw_movt_and_cbz_bitpack_exact",
+            "kova_watchdog_classify_z3_outcome_fail_closed",
+            "kova_watchdog_classify_verdict_fail_closed",
+            "kova_watchdog_needs_diagnostic_fail_closed",
         ],
     ),
     (
