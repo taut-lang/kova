@@ -1,0 +1,164 @@
+// backend/verify/watchdog_runner.taut — Thin OS/Clock/Z3 Execution Runner for `verify.VerifyWatchdog`
+//
+// Keeps all watchdog decision logic, root-cause classification, and CLI parsing 100% pure inside
+// `verify/verify_watchdog.taut`, isolating monotonic clock timing, lazy `z3 --version` probing,
+// temp-file Z3 invocation, and flushed stderr advisory printing here.
+
+import std.crypto
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.time
+import ir
+import verify
+
+pub record WatchdogZ3RunResult {
+    pub outcome     verify.VerifyQueryOutcome
+    pub first_line  Text
+    pub stdout      Text
+    pub stderr      Text
+    pub elapsed_ms  Int
+    pub observation verify.WatchdogObservation
+}
+
+pub record WatchdogRunner {
+    pub config verify.VerifyWatchdogConfig
+    z3_probed  Bool
+    z3_version verify.WatchdogZ3Version
+}
+
+pure fn wd_run_first_line(s Text) Text {
+    let b = s.to_bytes()
+    var i = 0
+    while i < b.len() && b[i].as(Int).match(32 | 9 | 10 | 13)
+        invariant i >= 0
+    {
+        i += 1
+    }
+    var j = i
+    while j < b.len() && !b[j].as(Int).match(10 | 13)
+        invariant j >= 0
+    {
+        j += 1
+    }
+    if j > i { b[i..j].to_text() } else { "" }
+}
+
+impl WatchdogRunner {
+    pub pure fn new(config verify.VerifyWatchdogConfig) WatchdogRunner {
+        WatchdogRunner {
+            config = config,
+            z3_probed = false,
+            z3_version = verify.WatchdogZ3Version.unknown(),
+        }
+    }
+
+    pub pure fn defaults() WatchdogRunner {
+        WatchdogRunner.new(verify.VerifyWatchdogConfig.defaults())
+    }
+
+    /// Lazily probes `z3 --version` at most once per runner (NEVER invoked on fast clean queries).
+    pub fn probe_z3_version_lazy(inout self) verify.WatchdogZ3Version {
+        if !self.z3_probed {
+            self.z3_probed = true
+            let res = process.Process.spawn_capture("z3", ["--version"])
+            let banner = if !res.stdout.trim().is_empty() { res.stdout } else { res.stderr }
+            self.z3_version = verify.WatchdogZ3Version.parse(banner)
+        }
+        self.z3_version
+    }
+
+    /// Evaluates a completed verification step under `self.config`.
+    /// Fast clean runs emit ZERO stderr and trigger ZERO `z3 --version` subprocess spawns.
+    pub fn observe(
+        inout self,
+        fn_name Text,
+        phase verify.VerifyPhase,
+        elapsed_ms Int,
+        outcome verify.VerifyQueryOutcome,
+        profile verify.VerifyQueryProfile
+    ) verify.WatchdogObservation {
+        let clamped_ms = if elapsed_ms < 0 { 0 } else { elapsed_ms }
+        if !verify.VerifyWatchdog.needs_diagnostic(self.config, clamped_ms, outcome) {
+            return verify.VerifyWatchdog.evaluate(
+                self.config, fn_name, phase, clamped_ms, outcome, profile, verify.WatchdogZ3Version.unknown()
+            )
+        }
+        let z3_ver = if phase.uses_z3() && self.config.enabled {
+            self.probe_z3_version_lazy()
+        } else {
+            verify.WatchdogZ3Version.unknown()
+        }
+        let obs = verify.VerifyWatchdog.evaluate(
+            self.config, fn_name, phase, clamped_ms, outcome, profile, z3_ver
+        )
+        if !obs.stderr_msg.is_empty() {
+            io.eprint(obs.stderr_msg)
+        }
+        obs
+    }
+
+    /// Runs a single Z3 SMT-LIB2 query with fail-closed `-T:<verify_timeout>` enforcement,
+    /// wall-clock timing, and lazy root-cause advising on slow/timed-out/failed queries.
+    pub fn run_z3_query(
+        inout self,
+        smt2 Text,
+        tag Text,
+        fn_name Text,
+        phase verify.VerifyPhase,
+        base_profile verify.VerifyQueryProfile
+    ) Result[WatchdogZ3RunResult, Text] {
+        let q_hash = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(smt2.to_bytes()))
+        let short_h = if q_hash.len() >= 20 { q_hash.slice(0, 20) } else { q_hash }
+        let smt_path = lmv_temp_file_path(f"kova_wd_{tag}_{short_h}", "smt2")
+        match fs.write_bytes(smt_path, smt2.to_bytes()) {
+            Ok(_) => {}
+            Err(e) => return Err(f"failed to write temp SMT-LIB2 `{smt_path}`: {e.message()}")
+        }
+        let t0 = time.monotonic_ns()
+        let res = process.Process.spawn_capture("z3", [self.config.z3_timeout_flag(), smt_path])
+        let dt_ms = (time.monotonic_ns() - t0) / 1000000
+        let elapsed_ms = if dt_ms < 0 { 0 } else { dt_ms }
+        discard fs.remove_file(smt_path)
+
+        let to_ms = self.config.timeout_ms()
+        let wall_timed_out = self.config.enabled && to_ms > 0 && elapsed_ms >= to_ms
+        let outcome = verify.VerifyQueryOutcome.classify_z3(res.exit_code, res.stdout, res.stderr, wall_timed_out)
+        let prof = if verify.VerifyWatchdog.needs_diagnostic(self.config, elapsed_ms, outcome) {
+            base_profile.merge(verify.VerifyQueryProfile.from_smt2(smt2))
+        } else {
+            base_profile
+        }
+        let obs = self.observe(fn_name, phase, elapsed_ms, outcome, prof)
+        let first = wd_run_first_line(res.stdout)
+        Ok(WatchdogZ3RunResult {
+                outcome = obs.outcome,
+                first_line = first,
+                stdout = res.stdout,
+                stderr = res.stderr,
+                elapsed_ms = elapsed_ms,
+                observation = obs,
+        })
+    }
+
+    /// Observes a non-Z3 KIR function verification step (`CheckTiered`, `OptTv`, `LeafCertV2Prove`, etc.).
+    pub fn observe_kir_func(
+        inout self,
+        f ir.KirFunc,
+        phase verify.VerifyPhase,
+        elapsed_ms Int,
+        succeeded Bool
+    ) verify.WatchdogObservation {
+        let outcome = if succeeded {
+            verify.VerifyQueryOutcome.VerifiedUnsat
+        } else {
+            verify.VerifyQueryOutcome.SolverError
+        }
+        let prof = if verify.VerifyWatchdog.needs_diagnostic(self.config, elapsed_ms, outcome) {
+            verify.VerifyQueryProfile.from_kir_func(f)
+        } else {
+            verify.VerifyQueryProfile.empty()
+        }
+        self.observe(f.name, phase, elapsed_ms, outcome, prof)
+    }
+}

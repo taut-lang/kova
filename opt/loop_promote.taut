@@ -1,0 +1,450 @@
+// opt/loop_promote.taut — Stage 2 Multi-Block Loop-Carried Load Forwarding (Zero Alias Assumptions)
+// For any natural loop `lp` (single preheader `pre`, single header `h` with `pred_cnt[h] == 2`) where:
+//   - The loop body contains ZERO calls, atomics, volatile ops, or memory-writing intrinsics;
+//   - EVERY `OP_STORE` inside `lp.blocks` writes to the EXACT SAME loop-invariant `(base, off, st_ty)`
+//     (where `st_ty` is a scalar or pointer `i64`/`i32`/`f64`/`f32`/`ptr<as0>`);
+//   - At least one non-volatile `OP_LOAD` inside `lp.blocks` reads that exact `(base, off, st_ty)`;
+// keeps all stores in place (100% sound even under arbitrary C `char*` aliasing!), initializes the
+// tracked SSA value via a single fault-safe load on entry into `h` (since `h` unconditionally loads
+// or enters the loop), threads the tracked value across multi-pred blocks inside `lp.blocks` (including
+// `h` and internal join blocks like diamond/escape paths), and replaces all matching loads inside
+// `lp.blocks` with the tracked SSA value!
+// Target-independent (0 `opt -> target` imports) and fail-closed via `verify_ssa_cfg()`.
+
+import ir
+import guard
+
+pure fn lprom_is_scalar_or_ptr(ty Int) Bool {
+    ty.match(ir.TY_I64 | ir.TY_I32 | ir.TY_F64 | ir.TY_F32 | ir.TY_PTR_AS0)
+}
+
+pure fn lprom_is_forbidden_op(ins ir.InstData) Bool {
+    let op = (ins.op_flags.as(Int)) & 65535
+    let fl = ((ins.op_flags.as(Int)) >> 16) & 65535
+    if (fl & ir.FLAG_VOLATILE) != 0 {
+        return true
+    }
+    if op.match(
+        ir.OP_CALL | ir.OP_CALL_INDIRECT | ir.OP_TAILCALL | ir.OP_TAILCALL_INDIRECT
+        | ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT | ir.OP_BARRIER | ir.OP_TARGET_OP | ir.OP_SWITCH
+    ) || (op >= ir.OP_ATOMIC_LOAD && op <= ir.OP_ATOMIC_OR)
+    {
+        return true
+    }
+    if op == ir.OP_INTRIN {
+        let ex = ((ins.ty_extra.as(Int)) >> 16) & 65535
+        return !ir.intrin_is_readonly(ex)
+    }
+    false
+}
+
+pure fn lprom_emit_load_at(
+    inout out ir.KirFunc,
+    r_base Int,
+    off Int,
+    ty Int,
+    align Int
+) Int {
+    let p_ld = if off == 0 {
+        r_base
+    } else {
+        let ci = out.add_const(off)
+        let cv = out.emit6(ir.OP_CONST_INT, 0, ir.TY_I64, 0, ci, 0)
+        out.emit6(ir.OP_PTR_ADD, 0, ir.TY_PTR_AS0, 0, r_base, cv)
+    }
+    out.emit6(ir.OP_LOAD, 0, ty & 65535, align & 65535, p_ld, 0)
+}
+
+pure fn promote_loop_single_slot_one(f ir.KirFunc, max_loop_params Int) (Bool, ir.KirFunc) {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if f.is_extern || nb < 3 || nb > 256 || !ir_func_has_backward_edge(f) || !ir_is_forward_ssa(f) {
+        return (false, f)
+    }
+    let li = analyze_loops(f)
+    if len(li.loops) == 0 {
+        return (false, f)
+    }
+    let pred_cnt = ir_count_preds(f)
+    let idom = ir.compute_idoms(f)
+    let inst_blk = ir_compute_def_blk(f)
+
+    var pick_lpi = -1
+    var pick_base = -1
+    var pick_off = 0
+    var pick_ty = -1
+    var pick_align = 0
+
+    var lpi = 0
+    while lpi < len(li.loops) && pick_lpi < 0 {
+        let lp = li.loops[lpi]
+        let h = lp.header.as_int()
+        let pre = lp.preheader.as_int()
+        if h > 0 && pre >= 0 && pre < h && (pred_cnt[h].as(Int)) == 2
+            && (f.blocks[h].param_count.as(Int)) <= max_loop_params
+        {
+            // Verify preheader edge to `h` is clean `OP_JMP` or single-arm `OP_BR`, and all loop blocks >= h.
+            let pblk = f.blocks[pre]
+            let pic = pblk.inst_count.as(Int)
+            let hpc = f.blocks[h].param_count.as(Int)
+            var pre_ok = false
+            if pic > 0 {
+                let pterm = f.insts[(pblk.inst_start.as(Int)) + pic - 1]
+                let pop = (pterm.op_flags.as(Int)) & 65535
+                if pop == ir.OP_JMP && (((pterm.ty_extra.as(Int)) >> 16) & 65535) == h
+                    && (pterm.arg1.as(Int)) == hpc
+                {
+                    pre_ok = true
+                } else if pop == ir.OP_BR {
+                    let pbp = pterm.arg1.as(Int)
+                    let pt = f.arg_pool[pbp].as(Int)
+                    let pf = f.arg_pool[pbp + 3].as(Int)
+                    if (pt == h && pf != h && (f.arg_pool[pbp + 2].as(Int)) == hpc)
+                        || (pf == h && pt != h && (f.arg_pool[pbp + 5].as(Int)) == hpc)
+                    {
+                        pre_ok = true
+                    }
+                }
+            }
+            var lp_ok = pre_ok
+            var st_base = -1
+            var st_off = 0
+            var st_ty = -1
+            var st_cnt = 0
+            var ld_cnt = 0
+            var ld_align = 0
+            var hdr_always_loads = false
+
+            var bi = 0
+            while bi < nb && lp_ok {
+                if lp.blocks[bi] {
+                    if bi < h {
+                        lp_ok = false
+                        break
+                    }
+                    let blk = f.blocks[bi]
+                    let st = blk.inst_start.as(Int)
+                    let ic = blk.inst_count.as(Int)
+                    var k = blk.param_count.as(Int)
+                    while k < ic && lp_ok {
+                        let ins = f.insts[st + k]
+                        if lprom_is_forbidden_op(ins) {
+                            lp_ok = false
+                            break
+                        }
+                        if ((ins.op_flags.as(Int)) & 65535) == ir.OP_STORE {
+                            let (b0, o0) = lopt_resolve_const_ptr(f, ins.arg0.as(Int))
+                            let sv = ins.arg1.as(Int)
+                            let ty0 = (f.insts[sv].ty_extra.as(Int)) & 65535
+                            if b0 < 0 || !lprom_is_scalar_or_ptr(ty0) {
+                                lp_ok = false
+                                break
+                            }
+                            if st_cnt == 0 {
+                                st_base = b0
+                                st_off = o0
+                                st_ty = ty0
+                            } else if b0 != st_base || o0 != st_off || ty0 != st_ty {
+                                lp_ok = false
+                                break
+                            }
+                            st_cnt += 1
+                        }
+                        k += 1
+                    }
+                }
+                bi += 1
+            }
+
+            if lp_ok && st_cnt >= 1 && st_base >= 0 && st_base < (f.blocks[h].inst_start.as(Int))
+                && ir.is_ptr_type((f.insts[st_base].ty_extra.as(Int)) & 65535)
+                && ((f.insts[st_base].ty_extra.as(Int)) & 65535) != ir.TY_PTR_MMIO
+                && ir.dominates(idom, ir.BlockId.from_i32(inst_blk[st_base]), ir.BlockId.from_int(pre))
+            {
+                // Verify every non-header block in `lp` has all predecessors inside `lp` and in forward order
+                // (no nested back-edges within `lp` so a single forward block sweep propagates the tracked value!).
+                var topo_ok = true
+                bi = h
+                while bi < nb && topo_ok {
+                    if lp.blocks[bi] {
+                        let blk = f.blocks[bi]
+                        let st = blk.inst_start.as(Int)
+                        let ic = blk.inst_count.as(Int)
+                        var k = blk.param_count.as(Int)
+                        while k < ic - 1 {
+                            let ins = f.insts[st + k]
+                            if ((ins.op_flags.as(Int)) & 65535) == ir.OP_LOAD
+                                && ((ins.ty_extra.as(Int)) & 65535) == st_ty
+                            {
+                                let (lb, lo) = lopt_resolve_const_ptr(f, ins.arg0.as(Int))
+                                if lb == st_base && lo == st_off {
+                                    ld_cnt += 1
+                                    if ld_align == 0 {
+                                        ld_align = ((ins.ty_extra.as(Int)) >> 16) & 65535
+                                    }
+                                    if bi == h {
+                                        hdr_always_loads = true
+                                    }
+                                }
+                            }
+                            k += 1
+                        }
+                        let term = f.insts[st + ic - 1]
+                        let top = (term.op_flags.as(Int)) & 65535
+                        if top == ir.OP_JMP {
+                            let dst = ((term.ty_extra.as(Int)) >> 16) & 65535
+                            if lp.blocks[dst] && dst != h && dst <= bi {
+                                topo_ok = false
+                            }
+                        } else if top == ir.OP_BR {
+                            let bp = term.arg1.as(Int)
+                            let tb = f.arg_pool[bp].as(Int)
+                            let fb = f.arg_pool[bp + 3].as(Int)
+                            if (lp.blocks[tb] && tb != h && tb <= bi) || (lp.blocks[fb] && fb != h && fb <= bi) {
+                                topo_ok = false
+                            }
+                        }
+                    }
+                    bi += 1
+                }
+                // Fault safety: `h` unconditionally loads `(st_base + st_off)` on every entry, so loading it
+                // in the dedicated `pre_ld` edge block right before entering `h` NEVER introduces a new fault!
+                if topo_ok && ld_cnt >= 1 && hdr_always_loads {
+                    pick_lpi = lpi
+                    pick_base = st_base
+                    pick_off = st_off
+                    pick_ty = st_ty
+                    pick_align = ld_align
+                }
+            }
+        }
+        lpi += 1
+    }
+
+    if pick_lpi < 0 {
+        return (false, f)
+    }
+
+    let lp = li.loops[pick_lpi]
+    let h = lp.header.as_int()
+    let pre = lp.preheader.as_int()
+    if nb + 1 > 65535 {
+        return (false, f)
+    }
+
+    // Insert split preheader load block `pre_ld` right at slot `h`, shifting blocks `>= h` by +1!
+    let pre_ld_bb = h
+    var bb_map = List.filled(nb, 0i32)
+    var b = 0
+    while b < nb {
+        bb_map[b] = (if b < h { b } else { b + 1 }).as!(Int32)
+        b += 1
+    }
+
+    // Which blocks in `lp.blocks` receive an extra tracked-value block param?
+    // Every block in `lp.blocks` that is `h` OR has `pred_cnt > 1`!
+    // (Single-pred internal blocks inherit `blk_out_val[sole_pred]` directly with 0 extra params!)
+    var needs_param = List.filled(nb, false)
+    var single_pred = List.filled(nb, -1i32)
+    b = h
+    while b < nb {
+        if lp.blocks[b] {
+            if b == h || (pred_cnt[b].as(Int)) > 1 {
+                needs_param[b] = true
+            }
+        }
+        b += 1
+    }
+    b = h
+    while b < nb {
+        if lp.blocks[b] {
+            let blk = f.blocks[b]
+            let ic = blk.inst_count.as(Int)
+            if ic > 0 {
+                let term = f.insts[(blk.inst_start.as(Int)) + ic - 1]
+                let top = (term.op_flags.as(Int)) & 65535
+                if top == ir.OP_JMP {
+                    let dst = ((term.ty_extra.as(Int)) >> 16) & 65535
+                    if lp.blocks[dst] && !needs_param[dst] {
+                        single_pred[dst] = b.as!(Int32)
+                    }
+                } else if top == ir.OP_BR {
+                    let bp = term.arg1.as(Int)
+                    let tb = f.arg_pool[bp].as(Int)
+                    let fb = f.arg_pool[bp + 3].as(Int)
+                    if lp.blocks[tb] && !needs_param[tb] {
+                        single_pred[tb] = b.as!(Int32)
+                    }
+                    if lp.blocks[fb] && !needs_param[fb] {
+                        single_pred[fb] = b.as!(Int32)
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+    var saved_pre_args List[Int32] = []
+    var blk_out_val = List.filled(nb, -1i32)
+
+    b = 0
+    while b < nb {
+        if b == h {
+            // Emit split `pre_ld_bb`: loads initial value from `(pick_base + pick_off)` and jumps to `bb_map[h]`!
+            discard out.add_block([])
+            let r_base = ir_remap_val(remap, pick_base)
+            let v0 = lprom_emit_load_at(out, r_base, pick_off, pick_ty, pick_align)
+            var h_args = saved_pre_args
+            h_args.push(v0.as!(Int32))
+            discard ir_emit_jmp_with_args(out, 0, bb_map[h].as(Int), h_args)
+        }
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+
+        if b == pre {
+            ir_copy_block_params(f, b, out, remap, false)
+            ir_clone_inst_range(f, st, pc, ic - 1, bb_map, false, out, remap)
+            let pterm = f.insts[st + ic - 1]
+            let pop = (pterm.op_flags.as(Int)) & 65535
+            if pop == ir.OP_JMP {
+                saved_pre_args = ir_remap_args_to_list(f.arg_pool, pterm.arg0.as(Int), pterm.arg1.as(Int), remap)
+                discard ir_emit_jmp_with_args(out, pterm.flags(), pre_ld_bb, [])
+            } else {
+                let pbp = pterm.arg1.as(Int)
+                let rc = ir_remap_val(remap, pterm.arg0.as(Int))
+                let pt = f.arg_pool[pbp].as(Int)
+                let pt_st = f.arg_pool[pbp + 1].as(Int)
+                let pt_cn = f.arg_pool[pbp + 2].as(Int)
+                let pf = f.arg_pool[pbp + 3].as(Int)
+                let pf_st = f.arg_pool[pbp + 4].as(Int)
+                let pf_cn = f.arg_pool[pbp + 5].as(Int)
+                if pt == h {
+                    saved_pre_args = ir_remap_args_to_list(f.arg_pool, pt_st, pt_cn, remap)
+                    let fargs = ir_remap_args_to_list(f.arg_pool, pf_st, pf_cn, remap)
+                    let fp = out.push_args(fargs)
+                    discard ir_emit_br_desc(out, pterm.flags(), rc, pre_ld_bb, 0, 0, bb_map[pf].as(Int), fp, pf_cn)
+                } else {
+                    saved_pre_args = ir_remap_args_to_list(f.arg_pool, pf_st, pf_cn, remap)
+                    let targs = ir_remap_args_to_list(f.arg_pool, pt_st, pt_cn, remap)
+                    let tp = out.push_args(targs)
+                    discard ir_emit_br_desc(out, pterm.flags(), rc, bb_map[pt].as(Int), tp, pt_cn, pre_ld_bb, 0, 0)
+                }
+            }
+        } else if lp.blocks[b] {
+            var cur_val = -1
+            if needs_param[b] {
+                var ptys List[Int32] = []
+                var pi = 0
+                while pi < pc {
+                    ptys.push(((f.insts[st + pi].ty_extra.as(Int)) & 65535).as(Int32))
+                    pi += 1
+                }
+                ptys.push((pick_ty & 65535).as(Int32))
+                discard out.add_block(ptys)
+                let nst = out.blocks[bb_map[b].as(Int)].inst_start.as(Int)
+                pi = 0
+                while pi < pc {
+                    remap[st + pi] = (nst + pi).as!(Int32)
+                    pi += 1
+                }
+                cur_val = nst + pc
+            } else {
+                ir_copy_block_params(f, b, out, remap, false)
+                let sp = single_pred[b].as(Int)
+                if sp < 0 || sp >= nb || (blk_out_val[sp].as(Int)) < 0 {
+                    return (false, f)
+                }
+                cur_val = blk_out_val[sp].as(Int)
+            }
+
+            // Emit body instructions: replace matching loads with `cur_val`, update `cur_val` on matching stores!
+            var k = pc
+            while k < ic - 1 {
+                let idx = st + k
+                let ins = f.insts[idx]
+                let op = (ins.op_flags.as(Int)) & 65535
+                if op == ir.OP_LOAD && ((ins.ty_extra.as(Int)) & 65535) == pick_ty {
+                    let (lb, lo) = lopt_resolve_const_ptr(f, ins.arg0.as(Int))
+                    if lb == pick_base && lo == pick_off {
+                        remap[idx] = cur_val.as!(Int32)
+                        k += 1
+                        continue
+                    }
+                }
+                let nid = ir_emit_remapped_inst(out, f, idx, remap, bb_map)
+                remap[idx] = nid.as!(Int32)
+                if op == ir.OP_STORE {
+                    let (sb, so) = lopt_resolve_const_ptr(f, ins.arg0.as(Int))
+                    if sb == pick_base && so == pick_off {
+                        cur_val = ir_remap_val(remap, ins.arg1.as(Int))
+                    }
+                }
+                k += 1
+            }
+            blk_out_val[b] = cur_val.as!(Int32)
+
+            // Emit terminator, appending `cur_val` on any edge targeting a `needs_param` block in `lp`!
+            let tidx = st + ic - 1
+            let term = f.insts[tidx]
+            let top = (term.op_flags.as(Int)) & 65535
+            if top == ir.OP_JMP {
+                let dst = ((term.ty_extra.as(Int)) >> 16) & 65535
+                var args = ir_remap_args_to_list(f.arg_pool, term.arg0.as(Int), term.arg1.as(Int), remap)
+                if needs_param[dst] {
+                    args.push(cur_val.as!(Int32))
+                }
+                discard ir_emit_jmp_with_args(out, term.flags(), bb_map[dst].as(Int), args)
+            } else if top == ir.OP_BR {
+                let bp = term.arg1.as(Int)
+                let rc = ir_remap_val(remap, term.arg0.as(Int))
+                let tb = f.arg_pool[bp].as(Int)
+                let fb = f.arg_pool[bp + 3].as(Int)
+                var ta = ir_remap_args_to_list(
+                    f.arg_pool,
+                    f.arg_pool[bp + 1].as(Int),
+                    f.arg_pool[bp + 2].as(Int),
+                    remap
+                )
+                var fa = ir_remap_args_to_list(
+                    f.arg_pool,
+                    f.arg_pool[bp + 4].as(Int),
+                    f.arg_pool[bp + 5].as(Int),
+                    remap
+                )
+                if needs_param[tb] { ta.push(cur_val.as!(Int32)) }
+                if needs_param[fb] { fa.push(cur_val.as!(Int32)) }
+                discard ir_emit_br_with_args(out, term.flags(), rc, bb_map[tb].as(Int), ta, bb_map[fb].as(Int), fa)
+            } else {
+                remap[tidx] = ir_emit_remapped_inst(out, f, tidx, remap, bb_map).as!(Int32)
+            }
+        } else {
+            ir_clone_block(f, b, bb_map, false, false, out, remap)
+        }
+        b += 1
+    }
+
+    match out.verify_ssa_cfg() {
+        Ok(_) => (true, out)
+        Err(_) => (false, f)
+    }
+}
+
+@guard.ring0_pass
+pub pure fn promote_loop_single_slots_func(f ir.KirFunc, max_loop_params Int) ir.KirFunc {
+    var cur = f
+    var round = 0
+    while round < 4 {
+        let (ok, nf) = promote_loop_single_slot_one(cur, max_loop_params)
+        if !ok {
+            break
+        }
+        cur = nf
+        round += 1
+    }
+    cur
+}
