@@ -1,0 +1,892 @@
+// verify/verify_watchdog.taut — Default-ON Kova Slow-Verify Watchdog & Diagnostic Advisor
+// 100% pure, zero-OS, formally contracted core (runtime clock/stderr/Z3 runner lives in `backend/verify/watchdog_runner.taut`).
+
+import std.ffi
+import std.text
+import ir
+
+pub const DEFAULT_VERIFY_TIMEOUT_SECS Int = 120
+pub const DEFAULT_SLOW_FN_MS          Int = 3000
+pub const MAX_VERIFY_TIMEOUT_SECS     Int = 86400
+pub const MAX_SLOW_FN_MS              Int = 86400000
+pub const CFG_LARGE_BLOCK_THRESHOLD   Int = 32
+pub const MONOLITH_INST_THRESHOLD     Int = 256
+pub const SMT_LARGE_BYTES_THRESHOLD   Int = 65536
+pub const SMT_HIGH_ASSERT_THRESHOLD   Int = 64
+pub const Z3_LEGACY_MIN_MAJOR         Int = 4
+pub const Z3_LEGACY_MIN_MINOR         Int = 12
+
+@derive(Eq, Ord, Hash, Display)
+pub type WatchdogTimeoutSecs = Int where self >= 0
+
+@derive(Eq, Ord, Hash, Display)
+pub type WatchdogMs = Int where self >= 0
+
+@derive(Eq, Ord, Hash, Display)
+pub type WatchdogBytes = Int where self >= 0
+
+@derive(Eq, Ord, Hash, Display)
+pub type WatchdogCount = Int where self >= 0
+
+pure fn wd_clamp_nonneg(v Int) Int
+    ensures result >= 0
+    ensures v >= 0 => result == v
+{
+    if v < 0 { 0 } else { v }
+}
+
+pure fn wd_clamp_bound(v Int, hi Int) Int
+    requires hi >= 0
+    ensures result >= 0 && result <= hi
+{
+    if v < 0 { 0 } else if v > hi { hi } else { v }
+}
+
+// 1. Closed Verification Enums (`@ffi.repr(UInt8)`, 0 `_ =>` wildcards)
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+pub enum VerifyPhase {
+    CheckTiered = 0
+    OptTv = 1
+    VerifyEquiv = 2
+    VerifyObjZ3 = 3
+    VerifyLeafMc = 4
+    LeafCertV2Prove = 5
+    LeafCertV2Replay = 6
+    VerifyRules = 7
+}
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+pub enum VerifyQueryOutcome {
+    VerifiedUnsat = 0
+    RefutedSat = 1
+    TimedOut = 2
+    RlimitExceeded = 3
+    SolverUnknown = 4
+    SolverError = 5
+}
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+pub enum SlowVerifyCause {
+    WideBvDivRem = 0
+    FpBitvectorQuery = 1
+    LargeCfgBranchExplosion = 2
+    MonolithFunction = 3
+    SolverRlimitOrTimeout = 4
+    Z3VersionSlowPath = 5
+    SlowQueryLatency = 6
+}
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+pub enum WatchdogVerdict {
+    Clean = 0
+    SlowWarning = 1
+    HardTimeoutFailClosed = 2
+    SolverFailClosed = 3
+}
+
+/// Formally contracted fail-closed Z3 outcome decision table.
+/// Guarantees: wall-clock timeout or non-zero exit code NEVER classifies as `VerifiedUnsat`.
+pub pure fn watchdog_classify_z3_outcome(
+    exit_code Int,
+    timed_out_wall Bool,
+    is_unsat Bool,
+    is_sat Bool,
+    has_rlimit Bool,
+    has_timeout Bool,
+    is_unknown Bool
+) VerifyQueryOutcome
+    ensures timed_out_wall => result == VerifyQueryOutcome.TimedOut
+    ensures (exit_code != 0 || timed_out_wall || !is_unsat || is_sat) => result != VerifyQueryOutcome.VerifiedUnsat
+    ensures (!timed_out_wall && exit_code == 0 && is_unsat && !is_sat) => result == VerifyQueryOutcome.VerifiedUnsat
+{
+    if timed_out_wall { return VerifyQueryOutcome.TimedOut }
+    if exit_code != 0 {
+        if has_rlimit { return VerifyQueryOutcome.RlimitExceeded }
+        if has_timeout { return VerifyQueryOutcome.TimedOut }
+        return VerifyQueryOutcome.SolverError
+    }
+    if is_unsat && !is_sat { return VerifyQueryOutcome.VerifiedUnsat }
+    if is_sat && !is_unsat { return VerifyQueryOutcome.RefutedSat }
+    if has_rlimit { return VerifyQueryOutcome.RlimitExceeded }
+    if has_timeout { return VerifyQueryOutcome.TimedOut }
+    if is_unknown { return VerifyQueryOutcome.SolverUnknown }
+    VerifyQueryOutcome.SolverError
+}
+
+/// Formally contracted fail-closed watchdog verdict decision table.
+pub pure fn watchdog_classify_verdict(
+    enabled Bool,
+    elapsed_ms Int,
+    slow_fn_ms Int,
+    timeout_ms Int,
+    is_decisive Bool,
+    is_timeout_or_rlimit Bool
+) WatchdogVerdict
+    requires elapsed_ms >= 0 && slow_fn_ms >= 0 && timeout_ms >= 0
+    ensures is_timeout_or_rlimit => result == WatchdogVerdict.HardTimeoutFailClosed
+    ensures (enabled && timeout_ms > 0 && elapsed_ms >= timeout_ms) => result == WatchdogVerdict.HardTimeoutFailClosed
+    ensures (!is_decisive && !is_timeout_or_rlimit && (!enabled || timeout_ms == 0 || elapsed_ms < timeout_ms)) => result == WatchdogVerdict.SolverFailClosed
+    ensures (is_decisive && !is_timeout_or_rlimit && !enabled) => result == WatchdogVerdict.Clean
+    ensures (is_decisive && !is_timeout_or_rlimit && enabled && (timeout_ms == 0 || elapsed_ms < timeout_ms) && elapsed_ms < slow_fn_ms) => result == WatchdogVerdict.Clean
+    ensures (is_decisive && !is_timeout_or_rlimit && enabled && (timeout_ms == 0 || elapsed_ms < timeout_ms) && elapsed_ms >= slow_fn_ms) => result == WatchdogVerdict.SlowWarning
+{
+    if is_timeout_or_rlimit { return WatchdogVerdict.HardTimeoutFailClosed }
+    if enabled && timeout_ms > 0 && elapsed_ms >= timeout_ms {
+        return WatchdogVerdict.HardTimeoutFailClosed
+    }
+    if !is_decisive { return WatchdogVerdict.SolverFailClosed }
+    if !enabled || elapsed_ms < slow_fn_ms { return WatchdogVerdict.Clean }
+    WatchdogVerdict.SlowWarning
+}
+
+pure fn wd_first_line_trimmed(s Text) Text {
+    let lines = s.trim().split("\n")
+    if len(lines) > 0 { lines[0].trim() } else { "" }
+}
+
+pure fn wd_parse_uint_prefix(s Text, start Int) (Bool, Int, Int) {
+    let n = s.len()
+    if start < 0 || start >= n { return (false, 0, wd_clamp_nonneg(start)) }
+    var i = start
+    var acc = 0
+    var has_dig = false
+    while i < n
+        invariant i >= 0
+        invariant acc >= 0
+    {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { break }
+        if acc > 100000000 { return (false, 0, i) }
+        acc = acc * 10 + (b - 48)
+        has_dig = true
+        i += 1
+    }
+    (has_dig, acc, i)
+}
+
+pure fn wd_parse_strict_uint(raw Text) Option[Int] {
+    let s = raw.trim()
+    let (ok, val, end_i) = wd_parse_uint_prefix(s, 0)
+    if ok && end_i == s.len() { Some(val) } else { None }
+}
+
+impl VerifyPhase {
+    @deny(wildcard_match)
+    pub pure fn label(self) Text {
+        match self {
+            VerifyPhase.CheckTiered => "check"
+            VerifyPhase.OptTv => "opt-tv"
+            VerifyPhase.VerifyEquiv => "verify-equiv"
+            VerifyPhase.VerifyObjZ3 => "verify-obj"
+            VerifyPhase.VerifyLeafMc => "verify-leaf-mc"
+            VerifyPhase.LeafCertV2Prove => "leaf-cert-v2-prove"
+            VerifyPhase.LeafCertV2Replay => "leaf-cert-v2-replay"
+            VerifyPhase.VerifyRules => "verify-rules"
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn uses_z3(self) Bool
+        ensures result == (self == VerifyPhase.VerifyObjZ3 || self == VerifyPhase.VerifyLeafMc)
+    {
+        match self {
+            VerifyPhase.VerifyObjZ3 | VerifyPhase.VerifyLeafMc => true
+            VerifyPhase.CheckTiered | VerifyPhase.OptTv | VerifyPhase.VerifyEquiv
+                | VerifyPhase.LeafCertV2Prove | VerifyPhase.LeafCertV2Replay | VerifyPhase.VerifyRules => false
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn supports_cert_v2(self) Bool
+        ensures result == (self == VerifyPhase.VerifyObjZ3 || self == VerifyPhase.VerifyLeafMc || self == VerifyPhase.LeafCertV2Prove)
+    {
+        match self {
+            VerifyPhase.VerifyObjZ3 | VerifyPhase.VerifyLeafMc | VerifyPhase.LeafCertV2Prove => true
+            VerifyPhase.CheckTiered | VerifyPhase.OptTv | VerifyPhase.VerifyEquiv
+                | VerifyPhase.LeafCertV2Replay | VerifyPhase.VerifyRules => false
+        }
+    }
+}
+
+impl VerifyQueryOutcome {
+    @deny(wildcard_match)
+    pub pure fn is_verified(self) Bool
+        ensures result == (self == VerifyQueryOutcome.VerifiedUnsat)
+    {
+        match self {
+            VerifyQueryOutcome.VerifiedUnsat => true
+            VerifyQueryOutcome.RefutedSat | VerifyQueryOutcome.TimedOut
+                | VerifyQueryOutcome.RlimitExceeded | VerifyQueryOutcome.SolverUnknown
+                | VerifyQueryOutcome.SolverError => false
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn is_decisive(self) Bool
+        ensures result == (self == VerifyQueryOutcome.VerifiedUnsat || self == VerifyQueryOutcome.RefutedSat)
+    {
+        match self {
+            VerifyQueryOutcome.VerifiedUnsat | VerifyQueryOutcome.RefutedSat => true
+            VerifyQueryOutcome.TimedOut | VerifyQueryOutcome.RlimitExceeded
+                | VerifyQueryOutcome.SolverUnknown | VerifyQueryOutcome.SolverError => false
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn is_timeout_or_rlimit(self) Bool
+        ensures result == (self == VerifyQueryOutcome.TimedOut || self == VerifyQueryOutcome.RlimitExceeded)
+    {
+        match self {
+            VerifyQueryOutcome.TimedOut | VerifyQueryOutcome.RlimitExceeded => true
+            VerifyQueryOutcome.VerifiedUnsat | VerifyQueryOutcome.RefutedSat
+                | VerifyQueryOutcome.SolverUnknown | VerifyQueryOutcome.SolverError => false
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn is_fail_closed(self) Bool
+        ensures result == (self == VerifyQueryOutcome.TimedOut || self == VerifyQueryOutcome.RlimitExceeded || self == VerifyQueryOutcome.SolverUnknown || self == VerifyQueryOutcome.SolverError)
+    {
+        match self {
+            VerifyQueryOutcome.VerifiedUnsat | VerifyQueryOutcome.RefutedSat => false
+            VerifyQueryOutcome.TimedOut | VerifyQueryOutcome.RlimitExceeded
+                | VerifyQueryOutcome.SolverUnknown | VerifyQueryOutcome.SolverError => true
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn label(self) Text {
+        match self {
+            VerifyQueryOutcome.VerifiedUnsat => "unsat"
+            VerifyQueryOutcome.RefutedSat => "sat"
+            VerifyQueryOutcome.TimedOut => "timeout"
+            VerifyQueryOutcome.RlimitExceeded => "rlimit"
+            VerifyQueryOutcome.SolverUnknown => "unknown"
+            VerifyQueryOutcome.SolverError => "error"
+        }
+    }
+
+    pub pure fn classify_z3(
+        exit_code Int,
+        stdout Text,
+        stderr Text,
+        timed_out_wall Bool
+    ) VerifyQueryOutcome
+        ensures timed_out_wall => result == VerifyQueryOutcome.TimedOut
+        ensures (exit_code != 0 || timed_out_wall) => result != VerifyQueryOutcome.VerifiedUnsat
+    {
+        if timed_out_wall { return VerifyQueryOutcome.TimedOut }
+        let first = wd_first_line_trimmed(stdout)
+        let out_lo = stdout.to_ascii_lower()
+        let err_lo = stderr.to_ascii_lower()
+        let has_rlimit = out_lo.contains("resource limit") || out_lo.contains("rlimit")
+            || err_lo.contains("resource limit") || err_lo.contains("rlimit")
+        let has_timeout = first == "timeout" || out_lo.contains("timeout") || out_lo.contains("canceled")
+            || err_lo.contains("timeout") || err_lo.contains("canceled")
+        if exit_code != 0 {
+            if has_rlimit { return VerifyQueryOutcome.RlimitExceeded }
+            if has_timeout { return VerifyQueryOutcome.TimedOut }
+            return VerifyQueryOutcome.SolverError
+        }
+        watchdog_classify_z3_outcome(
+            0, false, first == "unsat", first == "sat", has_rlimit, has_timeout, first == "unknown"
+        )
+    }
+}
+
+impl SlowVerifyCause {
+    @deny(wildcard_match)
+    pub pure fn code(self) Text {
+        match self {
+            SlowVerifyCause.WideBvDivRem => "WideBvDivRem"
+            SlowVerifyCause.FpBitvectorQuery => "FpBitvectorQuery"
+            SlowVerifyCause.LargeCfgBranchExplosion => "LargeCfgBranchExplosion"
+            SlowVerifyCause.MonolithFunction => "MonolithFunction"
+            SlowVerifyCause.SolverRlimitOrTimeout => "SolverRlimitOrTimeout"
+            SlowVerifyCause.Z3VersionSlowPath => "Z3VersionSlowPath"
+            SlowVerifyCause.SlowQueryLatency => "SlowQueryLatency"
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn title(self) Text {
+        match self {
+            SlowVerifyCause.WideBvDivRem => "wide bitvector div/rem or nonlinear BV arithmetic"
+            SlowVerifyCause.FpBitvectorQuery => "floating-point / mixed FP+bitvector query"
+            SlowVerifyCause.LargeCfgBranchExplosion => "large CFG / high SMT assertion branch explosion"
+            SlowVerifyCause.MonolithFunction => "monolithic function body or oversized SMT payload"
+            SlowVerifyCause.SolverRlimitOrTimeout => "solver rlimit / verification timeout hit (fail-closed)"
+            SlowVerifyCause.Z3VersionSlowPath => "legacy Z3 (< 4.12) solver slow path"
+            SlowVerifyCause.SlowQueryLatency => "slow verification latency above --slow-fn-ms threshold"
+        }
+    }
+}
+
+impl WatchdogVerdict {
+    @deny(wildcard_match)
+    pub pure fn label(self) Text {
+        match self {
+            WatchdogVerdict.Clean => "CLEAN"
+            WatchdogVerdict.SlowWarning => "SLOW-WARNING"
+            WatchdogVerdict.HardTimeoutFailClosed => "FAIL-CLOSED-TIMEOUT"
+            WatchdogVerdict.SolverFailClosed => "FAIL-CLOSED-SOLVER"
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn should_emit_stderr(self) Bool
+        ensures result == (self != WatchdogVerdict.Clean)
+    {
+        match self {
+            WatchdogVerdict.Clean => false
+            WatchdogVerdict.SlowWarning | WatchdogVerdict.HardTimeoutFailClosed
+                | WatchdogVerdict.SolverFailClosed => true
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn must_fail_closed(self) Bool
+        ensures result == (self == WatchdogVerdict.HardTimeoutFailClosed || self == WatchdogVerdict.SolverFailClosed)
+    {
+        match self {
+            WatchdogVerdict.Clean | WatchdogVerdict.SlowWarning => false
+            WatchdogVerdict.HardTimeoutFailClosed | WatchdogVerdict.SolverFailClosed => true
+        }
+    }
+}
+
+// 2. Z3 Version Parser & Watchdog Configuration + CLI Parser
+
+pub record WatchdogZ3Version {
+    pub valid Bool
+    pub major WatchdogCount
+    pub minor WatchdogCount
+    pub patch WatchdogCount
+    pub raw   Text
+}
+
+impl WatchdogZ3Version {
+    pub pure fn unknown() WatchdogZ3Version
+        ensures !result.valid && result.major.raw() == 0 && result.minor.raw() == 0 && result.patch.raw() == 0
+    {
+        WatchdogZ3Version {
+            valid = false, major = WatchdogCount.from(0), minor = WatchdogCount.from(0),
+            patch = WatchdogCount.from(0), raw = "",
+        }
+    }
+
+    pub pure fn parse(banner Text) WatchdogZ3Version
+        ensures !result.valid => result.major.raw() == 0
+    {
+        let trimmed = banner.trim()
+        let lo = trimmed.to_ascii_lower()
+        let z3_pos = match lo.find("z3") { Some(p) => p, None => return WatchdogZ3Version.unknown() }
+        let ver_pos = match lo.find("version") { Some(p) if p > z3_pos => p, _ => return WatchdogZ3Version.unknown() }
+        let n = trimmed.len()
+        var i = ver_pos + 7
+        if i < 0 { return WatchdogZ3Version.unknown() }
+        while i < n && (trimmed.byte_at(i) == 32 || trimmed.byte_at(i) == 9)
+            invariant i >= 0
+        {
+            i += 1
+        }
+        let (ok_maj, maj, p1) = wd_parse_uint_prefix(trimmed, i)
+        if !ok_maj || p1 < 0 || p1 >= n || trimmed.byte_at(p1) != 46 { return WatchdogZ3Version.unknown() }
+        let (ok_min, min_v, p2) = wd_parse_uint_prefix(trimmed, p1 + 1)
+        if !ok_min || p2 < 0 { return WatchdogZ3Version.unknown() }
+        var pat = 0
+        var end_i = p2
+        if p2 < n && trimmed.byte_at(p2) == 46 {
+            let (ok_pat, pv, p3) = wd_parse_uint_prefix(trimmed, p2 + 1)
+            if !ok_pat || p3 < 0 { return WatchdogZ3Version.unknown() }
+            pat = pv
+            end_i = p3
+        }
+        if end_i < n && !trimmed.byte_at(end_i).match(32 | 9 | 10 | 13 | 45 | 40 | 44) {
+            return WatchdogZ3Version.unknown()
+        }
+        WatchdogZ3Version {
+            valid = true,
+            major = WatchdogCount.from(wd_clamp_nonneg(maj)),
+            minor = WatchdogCount.from(wd_clamp_nonneg(min_v)),
+            patch = WatchdogCount.from(wd_clamp_nonneg(pat)),
+            raw = trimmed,
+        }
+    }
+
+    pub pure fn is_legacy(self) Bool
+        ensures result => self.valid
+    {
+        if !self.valid { return false }
+        self.major.raw() < Z3_LEGACY_MIN_MAJOR
+            || (self.major.raw() == Z3_LEGACY_MIN_MAJOR && self.minor.raw() < Z3_LEGACY_MIN_MINOR)
+    }
+
+    pub pure fn display(self) Text {
+        if !self.valid { return "unknown" }
+        f"{self.major.raw()}.{self.minor.raw()}.{self.patch.raw()}"
+    }
+}
+
+pub record VerifyWatchdogConfig {
+    pub enabled      Bool
+    pub timeout_secs WatchdogTimeoutSecs
+    pub slow_fn_ms   WatchdogMs
+}
+
+pub record WatchdogCliParseResult {
+    pub config    VerifyWatchdogConfig
+    pub remaining List[Text]
+}
+
+impl VerifyWatchdogConfig {
+    pub pure fn defaults() VerifyWatchdogConfig
+        ensures result.enabled
+        ensures result.timeout_secs.raw() == DEFAULT_VERIFY_TIMEOUT_SECS
+        ensures result.slow_fn_ms.raw() == DEFAULT_SLOW_FN_MS
+    {
+        VerifyWatchdogConfig {
+            enabled = true,
+            timeout_secs = WatchdogTimeoutSecs.from(DEFAULT_VERIFY_TIMEOUT_SECS),
+            slow_fn_ms = WatchdogMs.from(DEFAULT_SLOW_FN_MS),
+        }
+    }
+
+    pub pure fn disabled() VerifyWatchdogConfig
+        ensures !result.enabled
+    {
+        VerifyWatchdogConfig {
+            enabled = false,
+            timeout_secs = WatchdogTimeoutSecs.from(DEFAULT_VERIFY_TIMEOUT_SECS),
+            slow_fn_ms = WatchdogMs.from(DEFAULT_SLOW_FN_MS),
+        }
+    }
+
+    pub pure fn with_enabled(self, enabled Bool) VerifyWatchdogConfig
+        ensures enabled => result.enabled
+        ensures !enabled => !result.enabled
+        ensures result.timeout_secs.raw() >= 0 && result.slow_fn_ms.raw() >= 0
+    {
+        let ts = self.timeout_secs.raw()
+        let sm = self.slow_fn_ms.raw()
+        let ts_v = if ts >= 0 { WatchdogTimeoutSecs.from(ts) } else { WatchdogTimeoutSecs.from(0) }
+        let sm_v = if sm >= 0 { WatchdogMs.from(sm) } else { WatchdogMs.from(0) }
+        if enabled {
+            VerifyWatchdogConfig { enabled = true, timeout_secs = ts_v, slow_fn_ms = sm_v }
+        } else {
+            VerifyWatchdogConfig { enabled = false, timeout_secs = ts_v, slow_fn_ms = sm_v }
+        }
+    }
+
+    pub pure fn with_timeout_secs(self, secs Int) VerifyWatchdogConfig
+        ensures result.timeout_secs.raw() >= 0 && result.timeout_secs.raw() <= MAX_VERIFY_TIMEOUT_SECS
+        ensures result.slow_fn_ms.raw() >= 0
+    {
+        let c = wd_clamp_bound(secs, MAX_VERIFY_TIMEOUT_SECS)
+        let sm = self.slow_fn_ms.raw()
+        let ts_v = if c >= 0 { WatchdogTimeoutSecs.from(c) } else { WatchdogTimeoutSecs.from(0) }
+        let sm_v = if sm >= 0 { WatchdogMs.from(sm) } else { WatchdogMs.from(0) }
+        VerifyWatchdogConfig { enabled = self.enabled, timeout_secs = ts_v, slow_fn_ms = sm_v }
+    }
+
+    pub pure fn with_slow_fn_ms(self, ms Int) VerifyWatchdogConfig
+        ensures result.timeout_secs.raw() >= 0
+        ensures result.slow_fn_ms.raw() >= 0 && result.slow_fn_ms.raw() <= MAX_SLOW_FN_MS
+    {
+        let ts = self.timeout_secs.raw()
+        let c = wd_clamp_bound(ms, MAX_SLOW_FN_MS)
+        let ts_v = if ts >= 0 { WatchdogTimeoutSecs.from(ts) } else { WatchdogTimeoutSecs.from(0) }
+        let sm_v = if c >= 0 { WatchdogMs.from(c) } else { WatchdogMs.from(0) }
+        VerifyWatchdogConfig { enabled = self.enabled, timeout_secs = ts_v, slow_fn_ms = sm_v }
+    }
+
+    pub pure fn timeout_ms(self) Int
+        ensures result >= 0 && result <= MAX_VERIFY_TIMEOUT_SECS * 1000
+    {
+        wd_clamp_bound(self.timeout_secs.raw(), MAX_VERIFY_TIMEOUT_SECS) * 1000
+    }
+
+    pub pure fn z3_timeout_flag(self) Text {
+        let raw_s = self.timeout_secs.raw()
+        let eff_s = if raw_s > 0 { wd_clamp_bound(raw_s, MAX_VERIFY_TIMEOUT_SECS) } else { DEFAULT_VERIFY_TIMEOUT_SECS }
+        f"-T:{eff_s}"
+    }
+
+    pub pure fn to_cli_flags(self) List[Text]
+        ensures len(result) >= 4 && len(result) <= 5
+    {
+        var flags List[Text] = [
+            "--verify-timeout", Text.from_int(self.timeout_secs.raw()),
+            "--slow-fn-ms", Text.from_int(self.slow_fn_ms.raw()),
+        ]
+        if !self.enabled { flags.push("--no-verify-watchdog") }
+        flags
+    }
+
+    pub pure fn parse_cli_args(args List[Text]) Result[WatchdogCliParseResult, Text]
+        ensures match result {
+        Ok(r) => r.config.timeout_secs.raw() >= 0 && r.config.slow_fn_ms.raw() >= 0
+        Err(_) => true
+    }
+    {
+        var cfg = VerifyWatchdogConfig.defaults()
+        var rem List[Text] = []
+        var i = 0
+        while i < len(args) && i < 1000000000
+            invariant i >= 0
+        {
+            let a = args[i]
+            let al = a.len()
+            if a == "--no-verify-watchdog" {
+                cfg = cfg.with_enabled(false)
+                i += 1
+            } else if a == "--verify-timeout" || a.starts_with("--verify-timeout=") {
+                let is_sep = a == "--verify-timeout"
+                if is_sep && i + 1 >= len(args) { return Err("WATCHDOG ERR: `--verify-timeout` requires `<sec>`") }
+                let raw_v = if is_sep { args[i + 1] } else if al >= 17 { a.slice(17, al) } else { "" }
+                match wd_parse_strict_uint(raw_v) {
+                    Some(secs) if secs >= 1 && secs <= MAX_VERIFY_TIMEOUT_SECS => { cfg = cfg.with_timeout_secs(secs) }
+                    _ => return Err(f"WATCHDOG ERR: invalid `--verify-timeout` `{raw_v}` (expected 1..={MAX_VERIFY_TIMEOUT_SECS}; use `--no-verify-watchdog` to disable)")
+                }
+                i += if is_sep { 2 } else { 1 }
+            } else if a == "--slow-fn-ms" || a.starts_with("--slow-fn-ms=") {
+                let is_sep = a == "--slow-fn-ms"
+                if is_sep && i + 1 >= len(args) { return Err("WATCHDOG ERR: `--slow-fn-ms` requires `<ms>`") }
+                let raw_v = if is_sep { args[i + 1] } else if al >= 13 { a.slice(13, al) } else { "" }
+                match wd_parse_strict_uint(raw_v) {
+                    Some(ms) if ms <= MAX_SLOW_FN_MS => { cfg = cfg.with_slow_fn_ms(ms) }
+                    _ => return Err(f"WATCHDOG ERR: invalid `--slow-fn-ms` `{raw_v}` (expected 0..={MAX_SLOW_FN_MS})")
+                }
+                i += if is_sep { 2 } else { 1 }
+            } else {
+                rem.push(a)
+                i += 1
+            }
+        }
+        let final_cfg = cfg.with_enabled(cfg.enabled)
+        Ok(WatchdogCliParseResult { config = final_cfg, remaining = rem })
+    }
+}
+
+// 3. Structural Profiler (SMT-LIB2 & KIR Function)
+
+pub record VerifyQueryProfile {
+    pub smt_bytes       WatchdogBytes
+    pub assert_count    WatchdogCount
+    pub block_count     WatchdogCount
+    pub inst_count      WatchdogCount
+    pub has_wide_bv_div Bool
+    pub has_fp_bv_query Bool
+}
+
+impl VerifyQueryProfile {
+    pub pure fn empty() VerifyQueryProfile
+        ensures result.smt_bytes.raw() == 0 && result.assert_count.raw() == 0
+        ensures result.block_count.raw() == 0 && result.inst_count.raw() == 0
+        ensures !result.has_wide_bv_div && !result.has_fp_bv_query
+    {
+        VerifyQueryProfile {
+            smt_bytes = WatchdogBytes.from(0), assert_count = WatchdogCount.from(0),
+            block_count = WatchdogCount.from(0), inst_count = WatchdogCount.from(0),
+            has_wide_bv_div = false, has_fp_bv_query = false,
+        }
+    }
+
+    pub pure fn from_smt2(smt2 Text) VerifyQueryProfile
+        ensures result.smt_bytes.raw() >= 0 && result.assert_count.raw() >= 0
+    {
+        let n = smt2.len()
+        let parts = smt2.split("(assert ")
+        let asserts = if len(parts) > 1 { len(parts) - 1 } else { 0 }
+        let has_div = smt2.contains("(bvudiv ") || smt2.contains("(bvsdiv ")
+            || smt2.contains("(bvurem ") || smt2.contains("(bvsrem ") || smt2.contains("(bvsmod ")
+        let has_wide = smt2.contains("(_ BitVec 64)") || smt2.contains("(_ BitVec 128)")
+            || smt2.contains("(_ BitVec 256)")
+        let has_fp = smt2.contains("FloatingPoint") || smt2.contains("(fp.")
+            || smt2.contains("(_ to_fp") || smt2.contains("(fp ")
+        VerifyQueryProfile {
+            smt_bytes = WatchdogBytes.from(if n < 0 { 0 } else { n }),
+            assert_count = WatchdogCount.from(if asserts < 0 { 0 } else { asserts }),
+            block_count = WatchdogCount.from(0),
+            inst_count = WatchdogCount.from(0),
+            has_wide_bv_div = has_div && has_wide,
+            has_fp_bv_query = has_fp,
+        }
+    }
+
+    pub pure fn from_kir_func(f ir.KirFunc) VerifyQueryProfile
+        ensures result.block_count.raw() >= 0 && result.inst_count.raw() >= 0
+    {
+        let insts = f.insts
+        var has_wide_div = false
+        var has_fp = false
+        var i = 0
+        while i < len(insts) && i < 1000000000
+            invariant i >= 0
+        {
+            let op = insts[i].op()
+            let ty = insts[i].ty()
+            if op.match(ir.OP_SDIV | ir.OP_UDIV | ir.OP_SREM | ir.OP_UREM) && (ty == ir.TY_I64 || ty == ir.TY_V128) {
+                has_wide_div = true
+            }
+            if op.match(
+                ir.OP_FADD | ir.OP_FSUB | ir.OP_FMUL | ir.OP_FDIV | ir.OP_FNEG | ir.OP_FCMP
+                | ir.OP_SITOFP | ir.OP_FPTOSI | ir.OP_FEXT | ir.OP_FTRUNC | ir.OP_UITOFP
+                | ir.OP_FPTOUI | ir.OP_V128_ADD_F32
+            ) || ty.match(ir.TY_F16 | ir.TY_BF16 | ir.TY_F32 | ir.TY_F64) {
+                has_fp = true
+            }
+            i += 1
+        }
+        let nb = len(f.blocks)
+        let ni = len(insts)
+        let nb_v = if nb >= 0 { WatchdogCount.from(nb) } else { WatchdogCount.from(0) }
+        let ni_v = if ni >= 0 { WatchdogCount.from(ni) } else { WatchdogCount.from(0) }
+        VerifyQueryProfile {
+            smt_bytes = WatchdogBytes.from(0),
+            assert_count = WatchdogCount.from(0),
+            block_count = nb_v,
+            inst_count = ni_v,
+            has_wide_bv_div = has_wide_div,
+            has_fp_bv_query = has_fp,
+        }
+    }
+
+    pub pure fn merge(self, other VerifyQueryProfile) VerifyQueryProfile
+        ensures result.smt_bytes.raw() >= 0 && result.assert_count.raw() >= 0
+        ensures result.block_count.raw() >= 0 && result.inst_count.raw() >= 0
+    {
+        let sb = if other.smt_bytes.raw() > self.smt_bytes.raw() { other.smt_bytes.raw() } else { self.smt_bytes.raw() }
+        let ac = if other.assert_count.raw() > self.assert_count.raw() { other.assert_count.raw() } else { self.assert_count.raw() }
+        let bc = if other.block_count.raw() > self.block_count.raw() { other.block_count.raw() } else { self.block_count.raw() }
+        let ic = if other.inst_count.raw() > self.inst_count.raw() { other.inst_count.raw() } else { self.inst_count.raw() }
+        let sb_v = if sb >= 0 { WatchdogBytes.from(sb) } else { WatchdogBytes.from(0) }
+        let ac_v = if ac >= 0 { WatchdogCount.from(ac) } else { WatchdogCount.from(0) }
+        let bc_v = if bc >= 0 { WatchdogCount.from(bc) } else { WatchdogCount.from(0) }
+        let ic_v = if ic >= 0 { WatchdogCount.from(ic) } else { WatchdogCount.from(0) }
+        VerifyQueryProfile {
+            smt_bytes = sb_v,
+            assert_count = ac_v,
+            block_count = bc_v,
+            inst_count = ic_v,
+            has_wide_bv_div = self.has_wide_bv_div || other.has_wide_bv_div,
+            has_fp_bv_query = self.has_fp_bv_query || other.has_fp_bv_query,
+        }
+    }
+
+    pub pure fn is_large_cfg(self) Bool
+        ensures result == (self.block_count.raw() >= CFG_LARGE_BLOCK_THRESHOLD || self.assert_count.raw() >= SMT_HIGH_ASSERT_THRESHOLD)
+    {
+        self.block_count.raw() >= CFG_LARGE_BLOCK_THRESHOLD || self.assert_count.raw() >= SMT_HIGH_ASSERT_THRESHOLD
+    }
+
+    pub pure fn is_monolith(self) Bool
+        ensures result == (self.inst_count.raw() >= MONOLITH_INST_THRESHOLD || self.smt_bytes.raw() > SMT_LARGE_BYTES_THRESHOLD)
+    {
+        self.inst_count.raw() >= MONOLITH_INST_THRESHOLD || self.smt_bytes.raw() > SMT_LARGE_BYTES_THRESHOLD
+    }
+}
+
+// 4. Root-Cause Diagnosis, Actionable Advice & Fail-Closed Evaluation
+
+pub record SlowVerifyAdvice {
+    pub cause       SlowVerifyCause
+    pub detail      Text
+    pub remediation Text
+}
+
+impl SlowVerifyAdvice {
+    pub pure fn new(cause SlowVerifyCause, detail Text, remediation Text) SlowVerifyAdvice
+        ensures result.cause == cause
+    {
+        SlowVerifyAdvice { cause = cause, detail = detail, remediation = remediation }
+    }
+}
+
+pure fn wd_format_advice_lines(a SlowVerifyAdvice) Text {
+    f"  - cause [{a.cause.code()}]: {a.detail}\n    advice: {a.remediation}\n"
+}
+
+pub record WatchdogObservation {
+    pub fn_name    Text
+    pub phase      VerifyPhase
+    pub elapsed_ms WatchdogMs
+    pub outcome    VerifyQueryOutcome
+    pub verdict    WatchdogVerdict
+    pub causes     List[SlowVerifyCause]
+    pub advices    List[SlowVerifyAdvice]
+    pub stderr_msg Text
+}
+
+impl WatchdogObservation {
+    pub pure fn has_cause(self, cause SlowVerifyCause) Bool
+        ensures len(self.causes) == 0 => !result
+    {
+        if len(self.causes) == 0 { return false }
+        let cs = self.causes
+        var found = false
+        var i = 0
+        while i < len(cs)
+            invariant i >= 0
+        {
+            if cs[i] == cause { found = true }
+            i += 1
+        }
+        found
+    }
+
+    pub pure fn is_clean(self) Bool
+        ensures result == (self.verdict == WatchdogVerdict.Clean)
+    {
+        self.verdict == WatchdogVerdict.Clean
+    }
+
+    @deny(wildcard_match)
+    pub pure fn must_fail_closed(self) Bool
+        ensures result == (self.verdict == WatchdogVerdict.HardTimeoutFailClosed || self.verdict == WatchdogVerdict.SolverFailClosed)
+    {
+        match self.verdict {
+            WatchdogVerdict.Clean | WatchdogVerdict.SlowWarning => false
+            WatchdogVerdict.HardTimeoutFailClosed | WatchdogVerdict.SolverFailClosed => true
+        }
+    }
+}
+
+pure fn wd_diagnose_causes(
+    cfg VerifyWatchdogConfig,
+    fn_name Text,
+    phase VerifyPhase,
+    elapsed_ms Int,
+    eff_outcome VerifyQueryOutcome,
+    profile VerifyQueryProfile,
+    z3_ver WatchdogZ3Version
+) (List[SlowVerifyCause], List[SlowVerifyAdvice]) {
+    var causes List[SlowVerifyCause] = []
+    var advices List[SlowVerifyAdvice] = []
+    let cert_hint = if phase.supports_cert_v2() {
+        f", or bypass Z3 via leaf BV cert (`kova verify-obj <obj.o> --fn {fn_name} --kir <src.kir> --emit-cert cert.json` + `--replay-cert cert.json`)"
+    } else { "" }
+    let next_to = if cfg.timeout_secs.raw() < 300 { 300 } else { wd_clamp_bound(cfg.timeout_secs.raw() * 2, MAX_VERIFY_TIMEOUT_SECS) }
+    if profile.has_wide_bv_div {
+        causes.push(SlowVerifyCause.WideBvDivRem)
+        advices.push(SlowVerifyAdvice.new(SlowVerifyCause.WideBvDivRem, f"@{fn_name} uses 64-bit/wide bitvector div/rem (`bvudiv`/`bvsdiv`/`bvurem`/`bvsrem`)", f"extract div/rem helpers or prefer power-of-2 shifts/masks, raise `--verify-timeout {next_to}`{cert_hint}"))
+    }
+    if profile.has_fp_bv_query {
+        causes.push(SlowVerifyCause.FpBitvectorQuery)
+        advices.push(SlowVerifyAdvice.new(SlowVerifyCause.FpBitvectorQuery, f"@{fn_name} mixes IEEE-754 floating-point and bitvector reasoning", f"isolate FP ops into a separate helper from integer BV proofs, or raise `--verify-timeout {next_to}`"))
+    }
+    if profile.is_large_cfg() {
+        causes.push(SlowVerifyCause.LargeCfgBranchExplosion)
+        advices.push(SlowVerifyAdvice.new(SlowVerifyCause.LargeCfgBranchExplosion, f"@{fn_name} has large CFG/assertion fanout (blocks={profile.block_count.raw()}, asserts={profile.assert_count.raw()})", f"split branching CFG paths into smaller leaf helpers, verify `--fn {fn_name}` alone, or raise `--verify-timeout {next_to}`"))
+    }
+    if profile.is_monolith() {
+        causes.push(SlowVerifyCause.MonolithFunction)
+        advices.push(SlowVerifyAdvice.new(SlowVerifyCause.MonolithFunction, f"@{fn_name} is monolithic (insts={profile.inst_count.raw()}, smt={profile.smt_bytes.raw()}B)", f"split mega-function `@{fn_name}` into focused leaf helpers (< {MONOLITH_INST_THRESHOLD} insts){cert_hint}"))
+    }
+    if eff_outcome.is_timeout_or_rlimit() {
+        causes.push(SlowVerifyCause.SolverRlimitOrTimeout)
+        advices.push(SlowVerifyAdvice.new(SlowVerifyCause.SolverRlimitOrTimeout, f"query hit fail-closed {eff_outcome.label()} after {elapsed_ms}ms (limit={cfg.timeout_secs.raw()}s; NEVER treated as UNSAT)", f"raise `--verify-timeout {next_to}`, split `@{fn_name}` into smaller helpers{cert_hint}"))
+    }
+    if phase.uses_z3() && z3_ver.is_legacy() {
+        causes.push(SlowVerifyCause.Z3VersionSlowPath)
+        advices.push(SlowVerifyAdvice.new(SlowVerifyCause.Z3VersionSlowPath, f"legacy Z3 {z3_ver.display()} (< 4.12) detected (known 64-bit QF_BV slow path)", f"run `z3 --version` and upgrade Z3 to >= 4.12{cert_hint}"))
+    }
+    if len(causes) == 0 {
+        let next_slow = wd_clamp_bound(cfg.slow_fn_ms.raw() * 2, MAX_SLOW_FN_MS)
+        causes.push(SlowVerifyCause.SlowQueryLatency)
+        advices.push(SlowVerifyAdvice.new(SlowVerifyCause.SlowQueryLatency, f"phase `{phase.label()}` on `@{fn_name}` took {elapsed_ms}ms (threshold `--slow-fn-ms {cfg.slow_fn_ms.raw()}`)", f"check `z3 --version`, split `@{fn_name}`, or tune `--slow-fn-ms {next_slow}` / `--verify-timeout {next_to}`{cert_hint}"))
+    }
+    (causes, advices)
+}
+
+pure fn wd_format_stderr(
+    cfg VerifyWatchdogConfig,
+    fn_name Text,
+    phase VerifyPhase,
+    elapsed_ms Int,
+    eff_outcome VerifyQueryOutcome,
+    verdict WatchdogVerdict,
+    z3_ver WatchdogZ3Version,
+    advices List[SlowVerifyAdvice]
+) Text {
+    let tb = text.TextBuilder.new()
+    let z3_tag = if z3_ver.valid { f", z3={z3_ver.display()}" } else { "" }
+    tb.push(f"[kova-watchdog] {verdict.label()} phase={phase.label()} fn=@{fn_name} elapsed={elapsed_ms}ms outcome={eff_outcome.label()} (slow_fn_ms={cfg.slow_fn_ms.raw()}, verify_timeout={cfg.timeout_secs.raw()}s{z3_tag})\n")
+    var i = 0
+    while i < len(advices)
+        invariant i >= 0
+    {
+        tb.push(wd_format_advice_lines(advices[i]))
+        i += 1
+    }
+    tb.finish()
+}
+
+pub record VerifyWatchdog {}
+
+impl VerifyWatchdog {
+    @deny(wildcard_match)
+    pub pure fn needs_diagnostic(
+        cfg VerifyWatchdogConfig,
+        elapsed_ms Int,
+        outcome VerifyQueryOutcome
+    ) Bool
+        ensures outcome == VerifyQueryOutcome.TimedOut => result
+        ensures outcome == VerifyQueryOutcome.RlimitExceeded => result
+        ensures outcome == VerifyQueryOutcome.SolverUnknown => result
+        ensures outcome == VerifyQueryOutcome.SolverError => result
+        ensures (!cfg.enabled && outcome == VerifyQueryOutcome.VerifiedUnsat) => !result
+        ensures (!cfg.enabled && outcome == VerifyQueryOutcome.RefutedSat) => !result
+    {
+        let ems = wd_clamp_nonneg(elapsed_ms)
+        let to_ms = cfg.timeout_ms()
+        let slow_or_to = (to_ms > 0 && ems >= to_ms) || ems >= cfg.slow_fn_ms.raw()
+        match outcome {
+            VerifyQueryOutcome.TimedOut | VerifyQueryOutcome.RlimitExceeded
+                | VerifyQueryOutcome.SolverUnknown | VerifyQueryOutcome.SolverError => true
+            VerifyQueryOutcome.VerifiedUnsat | VerifyQueryOutcome.RefutedSat => {
+                if !cfg.enabled { false } else { slow_or_to }
+            }
+        }
+    }
+
+    pub pure fn evaluate(
+        cfg VerifyWatchdogConfig,
+        fn_name Text,
+        phase VerifyPhase,
+        elapsed_ms Int,
+        outcome VerifyQueryOutcome,
+        profile VerifyQueryProfile,
+        z3_ver WatchdogZ3Version
+    ) WatchdogObservation
+        ensures result.elapsed_ms.raw() >= 0
+    {
+        let ems = wd_clamp_nonneg(elapsed_ms)
+        let to_ms = cfg.timeout_ms()
+        let wall_timed_out = cfg.enabled && to_ms > 0 && ems >= to_ms
+        let verdict = watchdog_classify_verdict(
+            cfg.enabled, ems, cfg.slow_fn_ms.raw(), to_ms, outcome.is_decisive(), outcome.is_timeout_or_rlimit()
+        )
+        let eff_outcome = if wall_timed_out
+            && !outcome.is_timeout_or_rlimit() { VerifyQueryOutcome.TimedOut } else { outcome }
+        if verdict == WatchdogVerdict.Clean {
+            return WatchdogObservation {
+                fn_name = fn_name, phase = phase, elapsed_ms = WatchdogMs.from(ems),
+                outcome = eff_outcome, verdict = verdict, causes = [], advices = [], stderr_msg = "",
+            }
+        }
+        let (causes, advices) = wd_diagnose_causes(cfg, fn_name, phase, ems, eff_outcome, profile, z3_ver)
+        let msg = if cfg.enabled {
+            wd_format_stderr(cfg, fn_name, phase, ems, eff_outcome, verdict, z3_ver, advices)
+        } else { "" }
+        WatchdogObservation {
+            fn_name = fn_name, phase = phase, elapsed_ms = WatchdogMs.from(ems),
+            outcome = eff_outcome, verdict = verdict, causes = causes, advices = advices, stderr_msg = msg,
+        }
+    }
+}
