@@ -1,0 +1,863 @@
+// backend/emit/x86_32/emit_x86_32.taut — Layer 4: Verified 32-Bit x86 (`i686` / `x86_32`) Binary Emitter
+// Consumes Post-RA verified `MirModule` + `i686-linux-gnu` / `i686-elf` / `i686-windows` TargetPack,
+// emitting strictly non-REX 32-bit x86 + SSE2 machine code conforming to the `cdecl` SysV i386 ABI:
+//   - Standard `push ebp; mov ebp, esp` frame with 16-byte aligned `esp` across calls
+//   - Incoming args loaded from `[ebp + 8 + off]`, outgoing args stored at `[esp + off]`
+//   - Automatic preservation of callee-saved `ebx`/`esi`/`edi` (including `edi` scratch1 when touched!)
+//   - `R_386_32` absolute data/fn relocations and `R_386_PC32` PC-relative call/tailcall relocations!
+
+import ir
+import target
+import target.x86_32
+import backend.mir
+
+@derive(Eq)
+enum X86FixKind {
+    Jmp
+    Jcc
+    Call
+    Tail
+    AbsFn
+}
+
+record X86PatchSite {
+    disp_off Int
+    next_pc  Int
+    kind     X86FixKind
+    target   Int
+}
+
+record X86FramePlan {
+    is_naked   Bool
+    is_leaf    Bool
+    saved_regs List[Int32] // subset of [3 (ebx), 6 (esi), 7 (edi)]
+    sub_bytes  Int         // `sub esp, sub_bytes` keeping `esp % 16 == 0`
+    spill_base Int         // offset from `esp` to spill slots
+    local_base Int         // offset from `esp` to local stack slots
+}
+
+pure fn x86_plan_frame(f mir.MirFunc) X86FramePlan {
+    let is_naked = (f.sym_flags & ir.SYM_NAKED) != 0
+    if is_naked {
+        return X86FramePlan {
+            is_naked = true,
+            is_leaf = true,
+            saved_regs = [],
+            sub_bytes = 0,
+            spill_base = 0,
+            local_base = 0,
+        }
+    }
+    var save_ebx = false
+    var save_esi = false
+    var save_edi = false
+    var i = 0
+    while i < len(f.used_callee_regs) {
+        let r = f.used_callee_regs[i].as_int()
+        if r == 3 { save_ebx = true }
+        else if r == 6 { save_esi = true }
+        else if r == 7 { save_edi = true }
+        i += 1
+    }
+    var has_calls = false
+    var has_stk_arg_in = false
+    i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        let op = ins.op.as(Int)
+        let d = ins.dst.as(Int)
+        let s0 = ins.src0.as(Int)
+        let s1 = ins.src1.as(Int)
+        if d == 3 || s0 == 3 || s1 == 3 { save_ebx = true }
+        if d == 6 || s0 == 6 || s1 == 6 { save_esi = true }
+        if d == 7 || s0 == 7 || s1 == 7 { save_edi = true }
+        if op.match(target.M_CALL | target.M_CALL_INDIRECT | target.M_INVOKE) {
+            has_calls = true
+        } else if op == mir.M_STACK_ARG_IN || op == mir.M_BYVAL_ARG_ADDR {
+            has_stk_arg_in = true
+        } else if op.match(
+            target.M_SUB | target.M_SUB_OVF | target.M_ICMP_SET | target.M_CMP_BR
+            | target.M_ATOMIC_ADD | target.M_ATOMIC_XCHG | target.M_ATOMIC_CAS
+            | target.M_ATOMIC_AND | target.M_ATOMIC_OR
+        ) {
+            save_edi = true // emitter may borrow edi(7) for narrow cmp / 2-addr sub / atomics
+        }
+        i += 1
+    }
+    var saved List[Int32] = []
+    if save_ebx { saved.push(3i32) }
+    if save_esi { saved.push(6i32) }
+    if save_edi { saved.push(7i32) }
+
+    let spill_sz = x86_align16(f.total_spill_bytes(4))
+    let local_sz = x86_align16(f.local_stack_bytes)
+    let out_sz = x86_align16(f.out_arg_bytes)
+    let raw_body = out_sz + spill_sz + local_sz
+    let need_frame = has_calls || has_stk_arg_in || len(saved) > 0 || raw_body > 0
+    if !need_frame {
+        return X86FramePlan {
+            is_naked = false,
+            is_leaf = true,
+            saved_regs = [],
+            sub_bytes = 0,
+            spill_base = 0,
+            local_base = 0,
+        }
+    }
+    let sub_bytes = if raw_body == 0 && !has_calls {
+        0
+    } else if raw_body >= 0 && raw_body <= 1048576 {
+        x86_32.x86_cdecl_sub_esp_bytes(len(saved), raw_body)
+    } else {
+        let rem = (8 + len(saved) * 4 + raw_body) % 16
+        if rem == 0 { raw_body } else { raw_body + (16 - rem) }
+    }
+    X86FramePlan {
+        is_naked = false,
+        is_leaf = false,
+        saved_regs = saved,
+        sub_bytes = sub_bytes,
+        spill_base = out_sz,
+        local_base = out_sz + spill_sz,
+    }
+}
+
+pure fn x86_emit_prologue(inout code Bytes, fp X86FramePlan) Int {
+    if fp.is_naked || fp.is_leaf { return 0 }
+    let start = code.len()
+    x86_32.x86_emit_push_r(code, 5)        // push ebp
+    x86_32.x86_emit_mov_rr(code, 5, 4)     // mov ebp, esp
+    var i = 0
+    while i < len(fp.saved_regs) {
+        x86_32.x86_emit_push_r(code, x86_clamp(fp.saved_regs[i].as(Int)))
+        i += 1
+    }
+    if fp.sub_bytes > 0 {
+        x86_32.x86_emit_alu_imm(code, 5, 4, fp.sub_bytes) // sub esp, sub_bytes
+    }
+    code.len() - start
+}
+
+pure fn x86_emit_epilogue(inout code Bytes, fp X86FramePlan) {
+    if fp.is_naked || fp.is_leaf { return }
+    if fp.sub_bytes > 0 {
+        x86_32.x86_emit_alu_imm(code, 0, 4, fp.sub_bytes) // add esp, sub_bytes
+    }
+    var i = len(fp.saved_regs) - 1
+    while i >= 0 {
+        x86_32.x86_emit_pop_r(code, x86_clamp(fp.saved_regs[i].as(Int)))
+        i -= 1
+    }
+    x86_32.x86_emit_pop_r(code, 5) // pop ebp
+}
+
+pure fn x86_emit_ovf_trap_jmp(
+    inout code Bytes,
+    inout intra_fixups List[X86PatchSite],
+    inout has_ovf_trap Bool,
+    ovf_trap_bb Int
+) {
+    has_ovf_trap = true
+    code.push(0x0fu8); code.push(0x80u8) // jo rel32 -> cold ud2 trap
+    let d_off = code.len()
+    code.push_u32_le(0)
+    intra_fixups.push(X86PatchSite {
+            disp_off = d_off,
+            next_pc = code.len(),
+            kind = X86FixKind.Jcc,
+            target = ovf_trap_bb,
+    })
+}
+
+pure fn emit_x86_32_one_func(
+    fi Int,
+    f mir.MirFunc,
+    p target.TargetPack,
+    target_op_names List[Text],
+    ds mir.DataSections,
+    inout code Bytes,
+    inout fn_names List[Text],
+    inout fn_offsets List[Int32],
+    inout fn_sym_flags List[Int32],
+    inout fn_sections List[Text],
+    inout extern_syms List[Text],
+    inout relocs List[mir.CodeReloc],
+    inout data_relocs List[mir.CodeReloc],
+    inout local_relocs List[mir.CodeReloc],
+    inout mm_fn_offsets List[Int32],
+    inout mm_def_idx List[Int32],
+    inout mm_ext_idx List[Int32],
+    inout inter_fixups List[X86PatchSite],
+    inout fn_unwind List[mir.FuncUnwindInfo]
+) Result[Bool, Text] {
+    if f.is_extern {
+        mm_ext_idx[fi] = len(extern_syms).as!(Int32)
+        extern_syms.push(f.name)
+        return Ok(true)
+    }
+    if !f.is_allocated {
+        return Err(f"emit_x86_32: function @{f.name} was not register-allocated")
+    }
+    x86_align_code_16(code)
+    let f_off = code.len()
+    let cur_def_idx = len(fn_names)
+    mm_fn_offsets[fi] = f_off.as!(Int32)
+    mm_def_idx[fi] = cur_def_idx.as!(Int32)
+    fn_names.push(f.name)
+    fn_offsets.push(f_off.as!(Int32))
+    fn_sym_flags.push(f.sym_flags.as!(Int32))
+    fn_sections.push(f.section_name)
+
+    let fp = x86_plan_frame(f)
+    let prologue_len = x86_emit_prologue(code, fp)
+
+    var blk_offsets = List.filled(len(f.blocks), 0i32)
+    var intra_fixups List[X86PatchSite] = []
+    let ovf_trap_bb = len(f.blocks)
+    var has_ovf_trap = false
+
+    var b = 0
+    while b < len(f.blocks) {
+        blk_offsets[b] = code.len().as!(Int32)
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+
+        var k = 0
+        while k < ic {
+            let inst = f.insts[st + k]
+            let op = inst.op.as(Int)
+            let raw_rd = inst.dst.as(Int)
+            let raw_rn = inst.src0.as(Int)
+            let raw_rm = inst.src1.as(Int)
+            let rd_fp = raw_rd >= target.FPR_REG_BASE
+            let rn_fp = raw_rn >= target.FPR_REG_BASE
+            let rm_fp = raw_rm >= target.FPR_REG_BASE
+            let rd = x86_clamp(if rd_fp { raw_rd - target.FPR_REG_BASE } else { raw_rd })
+            let rn = x86_clamp(if rn_fp { raw_rn - target.FPR_REG_BASE } else { raw_rn })
+            let rm = x86_clamp(if rm_fp { raw_rm - target.FPR_REG_BASE } else { raw_rm })
+            let a0 = inst.aux0.as(Int)
+            let a1 = inst.aux1.as(Int)
+
+            match op {
+                target.M_NOP => x86_32.x86_emit_nop(code)
+                target.M_MOV_IMM => {
+                    if rd_fp {
+                        x86_emit_fp_mov_imm(code, x86_clamp_xmm(rd), f.imms[a0], a1)
+                    } else {
+                        x86_32.x86_emit_mov_imm32(code, rd, f.imms[a0])
+                    }
+                }
+                target.M_COPY => {
+                    if rd_fp && rn_fp {
+                        if rd != rn {
+                            code.push(0x0fu8); code.push(0x28u8) // movaps xmm, xmm (full 128b copy!)
+                            code.push(x86_32.x86_modrm(3, rd, rn))
+                        }
+                    } else if rd_fp && !rn_fp {
+                        x86_32.x86_emit_movd_xmm_gpr(code, rd, rn)
+                    } else if !rd_fp && rn_fp {
+                        x86_32.x86_emit_movd_gpr_xmm(code, rd, rn)
+                    } else {
+                        x86_32.x86_emit_mov_rr(code, rd, rn)
+                    }
+                }
+                target.M_SPILL => {
+                    let byte_off = fp.spill_base + f.spill_offset(a0, 4)
+                    if rn_fp {
+                        let ssz = f.spill_size(a0, 4)
+                        if ssz >= 16 { x86_32.x86_emit_movdqu_store(code, 4, byte_off, rn) }
+                        else if ssz == 4 { x86_32.x86_emit_movss_store(code, 4, byte_off, rn) }
+                        else { x86_32.x86_emit_movsd_store(code, 4, byte_off, rn) }
+                    } else {
+                        x86_32.x86_emit_store32(code, 4, byte_off, rn)
+                    }
+                }
+                target.M_RELOAD => {
+                    let byte_off = fp.spill_base + f.spill_offset(a0, 4)
+                    if rd_fp {
+                        let ssz = f.spill_size(a0, 4)
+                        if ssz >= 16 { x86_32.x86_emit_movdqu_load(code, rd, 4, byte_off) }
+                        else if ssz == 4 { x86_32.x86_emit_movss_load(code, rd, 4, byte_off) }
+                        else { x86_32.x86_emit_movsd_load(code, rd, 4, byte_off) }
+                    } else {
+                        x86_32.x86_emit_load32(code, rd, 4, byte_off)
+                    }
+                }
+                target.M_SLOT_ADDR => {
+                    x86_32.x86_emit_lea_disp(code, rd, 4, fp.local_base + a0)
+                }
+                mir.M_STACK_ARG_IN => {
+                    if a0 < 0 { return Err(f"emit_x86_32 @{f.name}: negative stack arg offset {a0}") }
+                    let arg_off = x86_32.x86_cdecl_arg_ebp_off(a0)
+                    if rd_fp {
+                        if a1 == 16 { x86_32.x86_emit_movdqu_load(code, rd, 5, arg_off) }
+                        else if a1 == 4 { x86_32.x86_emit_movss_load(code, rd, 5, arg_off) }
+                        else { x86_32.x86_emit_movsd_load(code, rd, 5, arg_off) }
+                    } else {
+                        x86_32.x86_emit_load32(code, rd, 5, arg_off)
+                    }
+                }
+                mir.M_STACK_ARG_OUT => {
+                    if rn_fp {
+                        if a1 == 16 { x86_32.x86_emit_movdqu_store(code, 4, a0, rn) }
+                        else if a1 == 4 { x86_32.x86_emit_movss_store(code, 4, a0, rn) }
+                        else { x86_32.x86_emit_movsd_store(code, 4, a0, rn) }
+                    } else {
+                        x86_32.x86_emit_store32(code, 4, a0, rn)
+                    }
+                }
+                mir.M_BYVAL_ARG_ADDR => {
+                    if a0 < 0 { return Err(f"emit_x86_32 @{f.name}: negative byval arg offset {a0}") }
+                    x86_32.x86_emit_lea_disp(code, rd, 5, x86_32.x86_cdecl_arg_ebp_off(a0))
+                }
+                target.M_ADD => x86_emit_comm_3to2(code, 0x01u8, rd, rn, rm)
+                target.M_ADD_IMM => {
+                    if rd == rn {
+                        x86_32.x86_emit_alu_imm(code, 0, rd, a0)
+                    } else {
+                        x86_32.x86_emit_lea_disp(code, rd, rn, a0)
+                    }
+                }
+                target.M_ADD_OVF => {
+                    x86_emit_comm_3to2(code, 0x01u8, rd, rn, rm)
+                    x86_emit_ovf_trap_jmp(code, intra_fixups, has_ovf_trap, ovf_trap_bb)
+                }
+                target.M_ADD_OVF_IMM => {
+                    x86_32.x86_emit_mov_rr(code, rd, rn)
+                    x86_32.x86_emit_alu_imm(code, 0, rd, a0)
+                    x86_emit_ovf_trap_jmp(code, intra_fixups, has_ovf_trap, ovf_trap_bb)
+                }
+                target.M_SUB => x86_emit_sub_3to2(code, rd, rn, rm)
+                target.M_SUB_IMM => {
+                    x86_32.x86_emit_mov_rr(code, rd, rn)
+                    x86_32.x86_emit_alu_imm(code, 5, rd, a0)
+                }
+                target.M_SUB_OVF => {
+                    x86_emit_sub_ovf_3to2(code, rd, rn, rm)
+                    x86_emit_ovf_trap_jmp(code, intra_fixups, has_ovf_trap, ovf_trap_bb)
+                }
+                target.M_SUB_OVF_IMM => {
+                    x86_32.x86_emit_mov_rr(code, rd, rn)
+                    x86_32.x86_emit_alu_imm(code, 5, rd, a0)
+                    x86_emit_ovf_trap_jmp(code, intra_fixups, has_ovf_trap, ovf_trap_bb)
+                }
+                target.M_MUL => x86_emit_imul_3to2(code, rd, rn, rm)
+                target.M_MUL_OVF => {
+                    x86_emit_imul_3to2(code, rd, rn, rm)
+                    x86_emit_ovf_trap_jmp(code, intra_fixups, has_ovf_trap, ovf_trap_bb)
+                }
+                target.M_SDIV | target.M_UDIV => {
+                    x86_32.x86_emit_push_r(code, rn)
+                    x86_32.x86_emit_push_r(code, rm)
+                    x86_32.x86_emit_pop_r(code, 1) // ecx = divisor
+                    x86_32.x86_emit_pop_r(code, 0) // eax = dividend
+                    if op == target.M_SDIV {
+                        x86_32.x86_emit_cdq(code)
+                        x86_32.x86_emit_idiv(code, 1)
+                    } else {
+                        code.push(0x31u8); code.push(0xd2u8) // xor edx, edx
+                        x86_32.x86_emit_div(code, 1)
+                    }
+                    if rd != 0 { x86_32.x86_emit_mov_rr(code, rd, 0) }
+                }
+                target.M_NEG => {
+                    x86_32.x86_emit_mov_rr(code, rd, rn)
+                    x86_32.x86_emit_neg(code, rd)
+                }
+                target.M_NEG_OVF => {
+                    x86_32.x86_emit_mov_rr(code, rd, rn)
+                    x86_32.x86_emit_neg(code, rd)
+                    x86_emit_ovf_trap_jmp(code, intra_fixups, has_ovf_trap, ovf_trap_bb)
+                }
+                target.M_AND => x86_emit_comm_3to2(code, 0x21u8, rd, rn, rm)
+                target.M_OR => x86_emit_comm_3to2(code, 0x09u8, rd, rn, rm)
+                target.M_XOR => x86_emit_comm_3to2(code, 0x31u8, rd, rn, rm)
+                target.M_SHL => x86_emit_var_shift(code, 4, rd, rn, rm)
+                target.M_LSHR => x86_emit_var_shift(code, 5, rd, rn, rm)
+                target.M_ASHR => x86_emit_var_shift(code, 7, rd, rn, rm)
+                target.M_SHL_IMM => {
+                    x86_32.x86_emit_mov_rr(code, rd, rn)
+                    x86_32.x86_emit_shift_imm(code, 4, rd, a0 & 31)
+                }
+                target.M_LSHR_IMM => {
+                    x86_32.x86_emit_mov_rr(code, rd, rn)
+                    x86_32.x86_emit_shift_imm(code, 5, rd, a0 & 31)
+                }
+                target.M_ASHR_IMM => {
+                    x86_32.x86_emit_mov_rr(code, rd, rn)
+                    x86_32.x86_emit_shift_imm(code, 7, rd, a0 & 31)
+                }
+                target.M_ICMP_SET => {
+                    let bw = a1 & 255
+                    if raw_rm < 0 {
+                        let imm = a1 >> 8
+                        x86_32.x86_emit_alu_imm(code, 7, rn, imm)
+                    } else {
+                        x86_emit_cmp_rr_bw(code, rn, rm, bw)
+                    }
+                    x86_32.x86_emit_setcc(code, x86_32.x86_icmp_setcc_op(a0), 1) // always CL!
+                    x86_32.x86_emit_movzx8(code, rd, 1)
+                }
+                target.M_SELECT => {
+                    // `rd = (a0 != 0) ? rn : rm` (alias-proof for GPR & XMM!)
+                    let cond = x86_clamp(a0)
+                    if rd_fp {
+                        x86_32.x86_emit_alu_rr(code, 0x85u8, cond, cond)
+                        let rhs_x = if rd == rm && rd != rn {
+                            let t = if rn == 7 { 6 } else { 7 }
+                            code.push(0x0fu8); code.push(0x28u8); code.push(x86_32.x86_modrm(3, t, rm))
+                            t
+                        } else {
+                            rm
+                        }
+                        if rd != rn {
+                            code.push(0x0fu8); code.push(0x28u8); code.push(x86_32.x86_modrm(3, rd, rn))
+                        }
+                        var fblk = Bytes.new(0)
+                        if rd != rhs_x {
+                            fblk.push(0x0fu8); fblk.push(0x28u8); fblk.push(x86_32.x86_modrm(3, rd, rhs_x))
+                        }
+                        if fblk.len() > 0 {
+                            code.push(0x75u8); code.push(fblk.len().as!(UInt8)) // jnz skip
+                            code.append(fblk)
+                        }
+                    } else {
+                        x86_32.x86_emit_alu_rr(code, 0x85u8, cond, cond)
+                        if rd == rn {
+                            x86_32.x86_emit_cmovcc(code, 0x44u8, rd, rm) // cmove rd, rm
+                        } else if rd == rm {
+                            x86_32.x86_emit_cmovcc(code, 0x45u8, rd, rn) // cmovne rd, rn
+                        } else {
+                            x86_32.x86_emit_mov_rr(code, rd, rm)
+                            x86_32.x86_emit_cmovcc(code, 0x45u8, rd, rn)
+                        }
+                    }
+                }
+                target.M_ZEXT => {
+                    if a0 == 1 {
+                        x86_32.x86_emit_mov_rr(code, rd, rn)
+                        x86_32.x86_emit_alu_imm(code, 4, rd, 1)
+                    } else if a0 == 8 {
+                        x86_emit_ext8_safe(code, rd, rn, false)
+                    } else if a0 == 16 {
+                        x86_32.x86_emit_movzx16(code, rd, rn)
+                    } else {
+                        x86_32.x86_emit_mov_rr(code, rd, rn)
+                    }
+                }
+                target.M_SEXT => {
+                    if a0 == 1 {
+                        x86_32.x86_emit_mov_rr(code, rd, rn)
+                        x86_32.x86_emit_shift_imm(code, 4, rd, 31)
+                        x86_32.x86_emit_shift_imm(code, 7, rd, 31)
+                    } else if a0 == 8 {
+                        x86_emit_ext8_safe(code, rd, rn, true)
+                    } else if a0 == 16 {
+                        x86_32.x86_emit_movsx16(code, rd, rn)
+                    } else {
+                        x86_32.x86_emit_mov_rr(code, rd, rn)
+                    }
+                }
+                target.M_TRUNC => {
+                    if a0 == 1 {
+                        x86_32.x86_emit_mov_rr(code, rd, rn)
+                        x86_32.x86_emit_alu_imm(code, 4, rd, 1)
+                    } else if a0 == 8 {
+                        x86_emit_ext8_safe(code, rd, rn, false)
+                    } else if a0 == 16 {
+                        x86_32.x86_emit_movzx16(code, rd, rn)
+                    } else {
+                        x86_32.x86_emit_mov_rr(code, rd, rn)
+                    }
+                }
+                target.M_LOAD => {
+                    let nb = mir.mir_mem_bytes(a0)
+                    let is_sext = mir.mir_mem_is_sext(a0)
+                    if rd_fp {
+                        if nb == 16 { x86_32.x86_emit_movdqu_load(code, rd, rn, a1) }
+                        else if nb == 4 { x86_32.x86_emit_movss_load(code, rd, rn, a1) }
+                        else { x86_32.x86_emit_movsd_load(code, rd, rn, a1) }
+                    } else if nb == 1 {
+                        x86_32.x86_emit_load8(code, rd, rn, a1, is_sext)
+                    } else if nb == 2 {
+                        x86_32.x86_emit_load16(code, rd, rn, a1, is_sext)
+                    } else {
+                        x86_32.x86_emit_load32(code, rd, rn, a1)
+                    }
+                }
+                target.M_STORE => {
+                    let nb = mir.mir_mem_bytes(a0)
+                    if rm_fp {
+                        if nb == 16 { x86_32.x86_emit_movdqu_store(code, rn, a1, rm) }
+                        else if nb == 4 { x86_32.x86_emit_movss_store(code, rn, a1, rm) }
+                        else { x86_32.x86_emit_movsd_store(code, rn, a1, rm) }
+                    } else if nb == 1 {
+                        x86_emit_store8_safe(code, rn, a1, rm)
+                    } else if nb == 2 {
+                        x86_32.x86_emit_store16(code, rn, a1, rm)
+                    } else {
+                        x86_32.x86_emit_store32(code, rn, a1, rm)
+                    }
+                }
+                target.M_BARRIER => x86_32.x86_emit_mfence(code)
+                target.M_SYM_ADDR => {
+                    if a1 == 1 {
+                        // `mov rd, imm32` (`B8+rd <0>`) patched with `R_386_32` to function symbol!
+                        code.push((0xb8 + rd).as(UInt8))
+                        let d_off = code.len()
+                        code.push_u32_le(0)
+                        inter_fixups.push(X86PatchSite {
+                                disp_off = d_off,
+                                next_pc = code.len(),
+                                kind = X86FixKind.AbsFn,
+                                target = a0,
+                        })
+                    } else if a0 >= 0 && a0 < len(ds.blob_is_rw) {
+                        code.push((0xb8 + rd).as(UInt8))
+                        let rkind = if ds.blob_is_tls[a0] {
+                            mir.RELOC_TLS_PC
+                        } else if ds.blob_is_rw[a0] {
+                            mir.RELOC_RWDATA_PC
+                        } else {
+                            mir.RELOC_DATA_PC
+                        }
+                        data_relocs.push(mir.CodeReloc {
+                                byte_off = ir.RelocOff.from_int(code.len()),
+                                sym_idx = ir.SymId.from_i32(ds.blob_sec_idx[a0]),
+                                kind = rkind.as(Int32),
+                        })
+                        code.push_u32_le(0)
+                    } else {
+                        return Err(f"emit_x86_32 @{f.name}: sym_addr index {a0} out of range")
+                    }
+                }
+                target.M_ATOMIC_LOAD..=target.M_ATOMIC_OR => {
+                    x86_emit_atomic(code, op, rd, rn, rm, a0, a1)
+                }
+                target.M_FADD..=target.M_FTRUNC | target.M_UITOFP | target.M_FPTOUI => {
+                    x86_emit_fp_op(code, op, rd, rn, rm, a0, a1)
+                }
+                target.M_BITCAST => {
+                    if rd_fp && !rn_fp { x86_32.x86_emit_movd_xmm_gpr(code, rd, rn) }
+                    else if !rd_fp && rn_fp { x86_32.x86_emit_movd_gpr_xmm(code, rd, rn) }
+                    else if rd_fp && rn_fp {
+                        if rd != rn {
+                            code.push(0x0fu8); code.push(0x28u8); code.push(x86_32.x86_modrm(3, rd, rn))
+                        }
+                    } else { x86_32.x86_emit_mov_rr(code, rd, rn) }
+                }
+                target.M_PINNED_GET => {
+                    if a0 < 0 || a0 >= len(p.abi.pinned_regs) {
+                        return Err(f"emit_x86_32 @{f.name}: pinned_get slot {a0} out of range")
+                    }
+                    x86_32.x86_emit_mov_rr(code, rd, x86_clamp(p.abi.pinned_regs[a0].as(Int)))
+                }
+                target.M_PINNED_SET => {
+                    if a0 < 0 || a0 >= len(p.abi.pinned_regs) {
+                        return Err(f"emit_x86_32 @{f.name}: pinned_set slot {a0} out of range")
+                    }
+                    x86_32.x86_emit_mov_rr(code, x86_clamp(p.abi.pinned_regs[a0].as(Int)), rn)
+                }
+                target.M_INTRIN => {
+                    discard x86_emit_intrin(code, a0, a1, rd, rn, rm)?
+                }
+                target.M_INTRIN3 => {
+                    let iid = mir.intrin3_id(a1)
+                    let r2 = x86_clamp(if a0 >= target.FPR_REG_BASE { a0 - target.FPR_REG_BASE } else { a0 })
+                    discard x86_emit_intrin3(code, iid, rd, rn, rm, r2)?
+                }
+                target.M_EXT_OP => {
+                    discard x86_emit_ext_op(code, target_op_names, a0, rd, rn, rm)?
+                }
+                target.M_CALL => {
+                    code.push(0xe8u8)
+                    let d_off = code.len()
+                    code.push_u32_le(0)
+                    inter_fixups.push(X86PatchSite {
+                            disp_off = d_off,
+                            next_pc = code.len(),
+                            kind = X86FixKind.Call,
+                            target = a0,
+                    })
+                }
+                target.M_CALL_INDIRECT => x86_32.x86_emit_call_reg(code, rm)
+                target.M_TAILCALL => {
+                    x86_emit_epilogue(code, fp)
+                    code.push(0xe9u8)
+                    let d_off = code.len()
+                    code.push_u32_le(0)
+                    inter_fixups.push(X86PatchSite {
+                            disp_off = d_off,
+                            next_pc = code.len(),
+                            kind = X86FixKind.Tail,
+                            target = a0,
+                    })
+                }
+                target.M_TAILCALL_INDIRECT => {
+                    x86_emit_epilogue(code, fp)
+                    x86_32.x86_emit_jmp_reg(code, rm)
+                }
+                target.M_JMP => {
+                    if a0 != b + 1 {
+                        code.push(0xe9u8)
+                        let d_off = code.len()
+                        code.push_u32_le(0)
+                        intra_fixups.push(X86PatchSite {
+                                disp_off = d_off,
+                                next_pc = code.len(),
+                                kind = X86FixKind.Jmp,
+                                target = a0,
+                        })
+                    }
+                }
+                target.M_BR_NZ => {
+                    x86_32.x86_emit_alu_rr(code, 0x85u8, rn, rn)
+                    code.push(0x0fu8); code.push(0x85u8)
+                    let d_off = code.len()
+                    code.push_u32_le(0)
+                    intra_fixups.push(X86PatchSite {
+                            disp_off = d_off,
+                            next_pc = code.len(),
+                            kind = X86FixKind.Jcc,
+                            target = a0,
+                    })
+                    if a1 != b + 1 {
+                        code.push(0xe9u8)
+                        let f_off2 = code.len()
+                        code.push_u32_le(0)
+                        intra_fixups.push(X86PatchSite {
+                                disp_off = f_off2,
+                                next_pc = code.len(),
+                                kind = X86FixKind.Jmp,
+                                target = a1,
+                        })
+                    }
+                }
+                target.M_CMP_IMM_BR => {
+                    let t_bb = mir.cmp_br_bb(a0)
+                    let pred = mir.cmp_imm_pred(a0)
+                    let f_bb = mir.cmp_br_bb(a1)
+                    let imm = mir.cmp_imm_val(a1)
+                    x86_32.x86_emit_alu_imm(code, 7, rn, imm)
+                    code.push(0x0fu8); code.push(x86_32.x86_icmp_jcc_op(pred))
+                    let d_off = code.len()
+                    code.push_u32_le(0)
+                    intra_fixups.push(X86PatchSite { disp_off = d_off, next_pc = code.len(), kind = X86FixKind.Jcc, target = t_bb })
+                    if f_bb != b + 1 {
+                        code.push(0xe9u8)
+                        let d2 = code.len()
+                        code.push_u32_le(0)
+                        intra_fixups.push(X86PatchSite { disp_off = d2, next_pc = code.len(), kind = X86FixKind.Jmp, target = f_bb })
+                    }
+                }
+                target.M_CMP_BR => {
+                    let t_bb = mir.cmp_br_bb(a0)
+                    let pred = mir.cmp_br_meta(a0)
+                    let f_bb = mir.cmp_br_bb(a1)
+                    let bw = mir.cmp_br_meta(a1)
+                    x86_emit_cmp_rr_bw(code, rn, rm, bw)
+                    code.push(0x0fu8); code.push(x86_32.x86_icmp_jcc_op(pred))
+                    let d_off = code.len()
+                    code.push_u32_le(0)
+                    intra_fixups.push(X86PatchSite { disp_off = d_off, next_pc = code.len(), kind = X86FixKind.Jcc, target = t_bb })
+                    if f_bb != b + 1 {
+                        code.push(0xe9u8)
+                        let d2 = code.len()
+                        code.push_u32_le(0)
+                        intra_fixups.push(X86PatchSite { disp_off = d2, next_pc = code.len(), kind = X86FixKind.Jmp, target = f_bb })
+                    }
+                }
+                target.M_SWITCH => {
+                    let nc = mir.switch_case_count(a1)
+                    let def_bb = f.arg_pool[a0].as(Int)
+                    var ci = 0
+                    while ci < nc {
+                        let cval = f.switch_mir_key(a0, a1, ci)
+                        let cbb = f.arg_pool[a0 + 2 + ci * 2].as(Int)
+                        x86_32.x86_emit_alu_imm(code, 7, rn, cval)
+                        code.push(0x0fu8); code.push(0x84u8) // je rel32
+                        let d_off = code.len()
+                        code.push_u32_le(0)
+                        intra_fixups.push(X86PatchSite { disp_off = d_off, next_pc = code.len(), kind = X86FixKind.Jcc, target = cbb })
+                        ci += 1
+                    }
+                    if def_bb != b + 1 {
+                        code.push(0xe9u8)
+                        let d_def = code.len()
+                        code.push_u32_le(0)
+                        intra_fixups.push(X86PatchSite { disp_off = d_def, next_pc = code.len(), kind = X86FixKind.Jmp, target = def_bb })
+                    }
+                }
+                target.M_RET => {
+                    x86_emit_epilogue(code, fp)
+                    x86_32.x86_emit_ret(code)
+                }
+                target.M_TRAP => x86_32.x86_emit_ud2(code)
+                // @allow(wildcard_match: fail-closed error on unsupported MIR opcodes in x86_32 emitter)
+                _ => return Err(f"emit_x86_32 @{f.name}: unsupported MIR op {op}")
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    let ovf_off = code.len()
+    if has_ovf_trap {
+        x86_32.x86_emit_ud2(code)
+    }
+    blk_offsets.push(ovf_off.as!(Int32))
+
+    // Post-Emit Intra-Function rel32 Patcher + Bounds Verifier!
+    var pi = 0
+    while pi < len(intra_fixups) {
+        let fx = intra_fixups[pi]
+        if fx.target < 0 || fx.target >= len(blk_offsets) {
+            return Err(f"emit_x86_32 @{f.name}: branch target bb{fx.target} out of range")
+        }
+        let rel = (blk_offsets[fx.target].as(Int)) - fx.next_pc
+        if rel < -2147483648 || rel > 2147483647 {
+            return Err(f"emit_x86_32 @{f.name}: rel32 {rel} overflow")
+        }
+        code.write_u32_le(fx.disp_off, (rel & 4294967295).as(UInt32))
+        pi += 1
+    }
+
+    fn_unwind.push(mir.FuncUnwindInfo {
+            frame_size = if fp.is_leaf { 4i32 } else { (fp.sub_bytes + len(fp.saved_regs) * 4 + 8).as!(Int32) },
+            out_arg_bytes = f.out_arg_bytes.as!(Int32),
+            prologue_len = prologue_len.as!(Int32),
+            is_leaf = fp.is_leaf,
+            personality_sym = f.personality_sym,
+            used_callee_regs = f.used_callee_regs,
+            eh_type_syms = f.eh_type_syms,
+            eh_clause_pool = f.eh_clause_pool,
+            epilog_offsets = [],
+            stack_realign = 0i32,
+    })
+    Ok(true)
+}
+
+pub pure fn emit_x86_32_module(mm mir.MirModule, p target.TargetPack) Result[mir.EmittedModule, Text] {
+    if (p.arch_id.as(Int)) != target.ARCH_X86_32 {
+        return Err(f"emit_x86_32: expected ARCH_X86_32 pack, got arch_id={p.arch_id}")
+    }
+    let nf = len(mm.funcs)
+    let ds = mir.DataSections.build(mm.data_blobs)
+    var code = Bytes.new(0)
+    var fn_names List[Text] = []
+    var fn_offsets List[Int32] = []
+    var fn_sym_flags List[Int32] = []
+    var fn_sections List[Text] = []
+    var extern_syms List[Text] = []
+    var relocs List[mir.CodeReloc] = []
+    var data_relocs List[mir.CodeReloc] = []
+    var local_relocs List[mir.CodeReloc] = []
+    var mm_fn_offsets = List.filled(nf, -1i32)
+    var mm_def_idx = List.filled(nf, -1i32)
+    var mm_ext_idx = List.filled(nf, -1i32)
+    var inter_fixups List[X86PatchSite] = []
+    var fn_unwind List[mir.FuncUnwindInfo] = []
+
+    var fi = 0
+    while fi < nf {
+        discard emit_x86_32_one_func(
+            fi, mm.funcs[fi], p, mm.target_op_names, ds,
+            code, fn_names, fn_offsets, fn_sym_flags, fn_sections, extern_syms,
+            relocs, data_relocs, local_relocs,
+            mm_fn_offsets, mm_def_idx, mm_ext_idx, inter_fixups, fn_unwind
+        )?
+        fi += 1
+    }
+
+    // Inter-function Call / Tailcall / Function-Pointer Patcher & Relocation Recorder!
+    var ii = 0
+    while ii < len(inter_fixups) {
+        let fx = inter_fixups[ii]
+        if fx.target < 0 || fx.target >= nf {
+            return Err(f"emit_x86_32: inter-fn target index {fx.target} out of range")
+        }
+        let tgt_off = mm_fn_offsets[fx.target].as(Int)
+        if tgt_off >= 0 {
+            if fx.kind == X86FixKind.AbsFn {
+                // Local function pointer: record `RELOC_LOCAL_FN_ADDR` (`R_386_32`) + leave offset in slot for sim!
+                code.write_u32_le(fx.disp_off, (tgt_off & 4294967295).as(UInt32))
+                local_relocs.push(mir.CodeReloc {
+                        byte_off = ir.RelocOff.from_int(fx.disp_off),
+                        sym_idx = ir.SymId.from_i32(mm_def_idx[fx.target]),
+                        kind = mir.RELOC_LOCAL_FN_ADDR.as(Int32),
+                })
+            } else {
+                let rel = tgt_off - fx.next_pc
+                if rel < -2147483648 || rel > 2147483647 {
+                    return Err(f"emit_x86_32: inter-fn rel32 {rel} overflow")
+                }
+                code.write_u32_le(fx.disp_off, (rel & 4294967295).as(UInt32))
+                let lrk = if fx.kind == X86FixKind.Tail { mir.RELOC_LOCAL_TAIL_PC } else { mir.RELOC_LOCAL_CALL_PC }
+                local_relocs.push(mir.CodeReloc {
+                        byte_off = ir.RelocOff.from_int(fx.disp_off),
+                        sym_idx = ir.SymId.from_i32(mm_def_idx[fx.target]),
+                        kind = lrk.as(Int32),
+                })
+            }
+        } else {
+            let eidx = mm_ext_idx[fx.target].as(Int)
+            if eidx < 0 {
+                return Err(f"emit_x86_32: unresolved target fn index {fx.target}")
+            }
+            let rk = if fx.kind == X86FixKind.AbsFn {
+                mir.RELOC_LOCAL_FN_ADDR
+            } else if fx.kind == X86FixKind.Tail {
+                mir.RELOC_TAIL_PC
+            } else {
+                mir.RELOC_CALL_PC
+            }
+            relocs.push(mir.CodeReloc {
+                    byte_off = ir.RelocOff.from_int(fx.disp_off),
+                    sym_idx = ir.SymId.from_int(eidx),
+                    kind = rk.as(Int32),
+            })
+        }
+        ii += 1
+    }
+
+    Ok(mir.EmittedModule {
+            code = code,
+            fn_names = fn_names,
+            fn_offsets = fn_offsets,
+            fn_sym_flags = fn_sym_flags,
+            fn_sections = fn_sections,
+            fn_dbg_vars = [],
+            extern_syms = extern_syms,
+            relocs = relocs,
+            rodata = ds.rodata,
+            rodata_names = ds.rodata_names,
+            rodata_offsets = ds.rodata_offsets,
+            rodata_sym_flags = ds.rodata_sym_flags,
+            rodata_sections = ds.rodata_sections,
+            rodata_aligns = ds.rodata_aligns,
+            rodata_relocs = ds.rodata_relocs,
+            data_relocs = data_relocs,
+            rwdata = ds.rwdata,
+            rwdata_names = ds.rwdata_names,
+            rwdata_offsets = ds.rwdata_offsets,
+            rwdata_sym_flags = ds.rwdata_sym_flags,
+            rwdata_sections = ds.rwdata_sections,
+            rwdata_aligns = ds.rwdata_aligns,
+            rwdata_relocs = ds.rwdata_relocs,
+            bss_size = ds.bss_size,
+            bss_align = ds.bss_align,
+            tlsdata = ds.tlsdata,
+            tlsdata_names = ds.tlsdata_names,
+            tlsdata_offsets = ds.tlsdata_offsets,
+            tlsdata_sym_flags = ds.tlsdata_sym_flags,
+            tlsdata_sections = ds.tlsdata_sections,
+            tlsdata_aligns = ds.tlsdata_aligns,
+            local_relocs = local_relocs,
+            call_sites = [],
+            fn_unwind = fn_unwind,
+            fn_aligns = [],
+            reloc_addends = [],
+            fn_stack = [],
+    })
+}

@@ -1,0 +1,1313 @@
+// verify/leaf_mc_loop.taut — Pure-Taut Single-Header Natural Loop CFG & Cut-Point Analysis
+//
+// Zero-OS, zero-backend, zero-taut_lean structural foundation for A-05 Stage 4a Z3-free
+// loop machine-code certification (`kova-mc-cert-v2` loop cut-point splitting):
+//   1. `KirLoopStructure.analyze`: detects unique single-header reducible natural loops in
+//      `ir.KirFunc`, verifies cutting backedges yields acyclic Segment 1 (`entry -> header`)
+//      and acyclic Segment 2/3 (`header -> backedge | ret`).
+//   2. `McLoopCfg.analyze`: detects unique single-header reducible natural loops in real
+//      decoded machine code (`AArch64`, `x86_64`, `RV64`), checks header PC alignment,
+//      dominance, single-entry reducibility, and acyclic split topological orders.
+//   3. `mc_loop_validate_cutpoint`: strictly fail-closed validator ensuring non-aliased,
+//      non-callee-saved physical register bindings and valid header PC / block identity.
+//   4. Per-ISA backward liveness (`{a64,x64,rv64}_loop_live_in_regs`) for Prover cut-point
+//      inference (untrusted hint; offline replay independently validates and re-checks proofs).
+
+import std.ffi
+import ir
+
+pub const MC_LOOP_MAX_STEPS    Int = 256
+pub const MC_LOOP_MAX_BLOCKS   Int = 128
+pub const MC_LOOP_MAX_BINDINGS Int = 16
+
+@derive(Eq, FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum McLoopKind {
+    TopTested = 0
+    Rotated = 1
+}
+
+impl McLoopKind {
+    pub pure fn label(self) Text {
+        match self {
+            McLoopKind.TopTested => "top_tested"
+            McLoopKind.Rotated => "rotated"
+        }
+    }
+
+    pub pure fn parse(s Text) Option[McLoopKind] {
+        match s {
+            "top_tested" => Some(McLoopKind.TopTested)
+            "rotated" => Some(McLoopKind.Rotated)
+            _ => None
+        }
+    }
+}
+
+@derive(Eq, FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum CutpointExprKind {
+    KirHdrParam = 0
+    KirEntryArg = 1
+    ConstInt = 2
+    ArgSubHdr = 3
+}
+
+impl CutpointExprKind {
+    pub pure fn label(self) Text {
+        match self {
+            CutpointExprKind.KirHdrParam => "hdr_param"
+            CutpointExprKind.KirEntryArg => "entry_arg"
+            CutpointExprKind.ConstInt => "const_int"
+            CutpointExprKind.ArgSubHdr => "arg_sub_hdr"
+        }
+    }
+
+    pub pure fn parse(s Text) Option[CutpointExprKind] {
+        match s {
+            "hdr_param" => Some(CutpointExprKind.KirHdrParam)
+            "entry_arg" => Some(CutpointExprKind.KirEntryArg)
+            "const_int" => Some(CutpointExprKind.ConstInt)
+            "arg_sub_hdr" => Some(CutpointExprKind.ArgSubHdr)
+            _ => None
+        }
+    }
+}
+
+pub record CutpointBinding {
+    pub mc_reg Int
+    pub kind   CutpointExprKind
+    pub idx_a  Int
+    pub idx_b  Int
+    pub imm    Int
+}
+
+pub record LoopCutpointSpec {
+    pub loop_kind        McLoopKind
+    pub kir_header_blk   Int
+    pub mc_header_step   Int
+    pub mc_header_pc_off Int
+    pub bindings         List[CutpointBinding]
+}
+
+// =========================================================================
+// 1. Compact 256-Bit Bitset Helpers (4 × 64-bit words per node)
+// =========================================================================
+
+pure fn bs_get(bits List[Int], node Int, bit Int) Bool {
+    if node < 0 || bit < 0 || bit >= MC_LOOP_MAX_STEPS { return false }
+    let wi = node * 4 + (bit >> 6)
+    if wi < 0 || wi >= len(bits) { return false }
+    ((bits[wi] >> (bit & 63)) & 1) != 0
+}
+
+pure fn bs_set(inout bits List[Int], node Int, bit Int) {
+    if node < 0 || bit < 0 || bit >= MC_LOOP_MAX_STEPS { return }
+    let wi = node * 4 + (bit >> 6)
+    if wi >= 0 && wi < len(bits) {
+        bits[wi] = bits[wi] | (1 << (bit & 63))
+    }
+}
+
+/// Compute dominators over reachable nodes `0..n-1` (`n <= 256`) given adjacency list `preds`.
+pure fn compute_dominators_256(
+    n Int,
+    reach List[Bool],
+    preds List[List[Int]]
+) List[Int] {
+    var dom = List.filled(n * 4, 0)
+    // Build full mask of reachable nodes
+    var all_w0 = 0
+    var all_w1 = 0
+    var all_w2 = 0
+    var all_w3 = 0
+    var i = 0
+    while i < n && i < len(reach) && i < MC_LOOP_MAX_STEPS {
+        if reach[i] {
+            let q = i >> 6
+            let m = 1 << (i & 63)
+            if q == 0 {
+                all_w0 = all_w0 | m
+            } else if q == 1 {
+                all_w1 = all_w1 | m
+            } else if q == 2 {
+                all_w2 = all_w2 | m
+            } else {
+                all_w3 = all_w3 | m
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < n && i < len(reach) {
+        let base = i * 4
+        if base + 3 < len(dom) {
+            if i == 0 {
+                dom[base] = 1
+                dom[base + 1] = 0
+                dom[base + 2] = 0
+                dom[base + 3] = 0
+            } else if reach[i] {
+                dom[base] = all_w0
+                dom[base + 1] = all_w1
+                dom[base + 2] = all_w2
+                dom[base + 3] = all_w3
+            }
+        }
+        i += 1
+    }
+
+    var changed = true
+    var iter = 0
+    while changed && iter < n + 4 {
+        changed = false
+        iter += 1
+        var u = 1
+        while u < n && u < len(reach) && u < len(preds) {
+            if reach[u] {
+                let ps = preds[u]
+                var nw0 = all_w0
+                var nw1 = all_w1
+                var nw2 = all_w2
+                var nw3 = all_w3
+                var has_p = false
+                var pi = 0
+                while pi < len(ps) {
+                    let p = ps[pi]
+                    if p >= 0 && p < n && p < len(reach) && reach[p] {
+                        let pb = p * 4
+                        if pb + 3 < len(dom) {
+                            if !has_p {
+                                nw0 = dom[pb]
+                                nw1 = dom[pb + 1]
+                                nw2 = dom[pb + 2]
+                                nw3 = dom[pb + 3]
+                                has_p = true
+                            } else {
+                                nw0 = nw0 & dom[pb]
+                                nw1 = nw1 & dom[pb + 1]
+                                nw2 = nw2 & dom[pb + 2]
+                                nw3 = nw3 & dom[pb + 3]
+                            }
+                        }
+                    }
+                    pi += 1
+                }
+                if !has_p {
+                    nw0 = 0
+                    nw1 = 0
+                    nw2 = 0
+                    nw3 = 0
+                }
+                let q = u >> 6
+                let m = 1 << (u & 63)
+                if q == 0 {
+                    nw0 = nw0 | m
+                } else if q == 1 {
+                    nw1 = nw1 | m
+                } else if q == 2 {
+                    nw2 = nw2 | m
+                } else {
+                    nw3 = nw3 | m
+                }
+                let ub = u * 4
+                if ub + 3 < len(dom) {
+                    if dom[ub] != nw0 || dom[ub + 1] != nw1 || dom[ub + 2] != nw2 || dom[ub + 3] != nw3 {
+                        dom[ub] = nw0
+                        dom[ub + 1] = nw1
+                        dom[ub + 2] = nw2
+                        dom[ub + 3] = nw3
+                        changed = true
+                    }
+                }
+            }
+            u += 1
+        }
+    }
+    dom
+}
+
+/// Topological sort on a subgraph starting at `start_node`, cutting EVERY edge entering
+/// `cut_sink` (so `cut_sink` is treated as a terminal sink when `stop_at_sink == true`,
+/// or only backedges returning to `start_node == cut_sink` are cut when `start_node == cut_sink`).
+pure fn acyclic_subgraph_topo(
+    n Int,
+    start_node Int,
+    cut_sink Int,
+    succs List[List[Int]],
+    tag Text
+) Result[List[Int], Text] {
+    if n <= 0 || start_node < 0 || start_node >= n || len(succs) != n {
+        return Err(f"{tag}: malformed subgraph topo inputs")
+    }
+    var reach = List.filled(n, false)
+    reach[start_node] = true
+    var bfs List[Int] = [start_node]
+    var head = 0
+    while head < len(bfs)
+        invariant head >= 0
+    {
+        let u = bfs[head]
+        head += 1
+        if u < 0 || u >= len(succs) { continue }
+        let us = succs[u]
+        var si = 0
+        while si < len(us) {
+            let v = us[si]
+            if v >= 0 && v < n && v != cut_sink {
+                if !reach[v] {
+                    reach[v] = true
+                    bfs.push(v)
+                }
+            }
+            si += 1
+        }
+    }
+
+    let num_reach = len(bfs)
+    var indeg = List.filled(n, 0)
+    var bi = 0
+    while bi < num_reach {
+        let u = bfs[bi]
+        if u >= 0 && u < len(succs) {
+            let us = succs[u]
+            var si = 0
+            while si < len(us) {
+                let v = us[si]
+                if v >= 0 && v < n && v != cut_sink && reach[v] {
+                    indeg[v] = indeg[v] + 1
+                }
+                si += 1
+            }
+        }
+        bi += 1
+    }
+
+    var queue List[Int] = []
+    bi = 0
+    while bi < num_reach {
+        let u = bfs[bi]
+        if u >= 0 && u < len(indeg) && indeg[u] == 0 {
+            queue.push(u)
+        }
+        bi += 1
+    }
+    var order List[Int] = []
+    var qh = 0
+    while qh < len(queue)
+        invariant qh >= 0
+    {
+        let u = queue[qh]
+        qh += 1
+        order.push(u)
+        if u >= 0 && u < len(succs) {
+            let us = succs[u]
+            var si = 0
+            while si < len(us) {
+                let v = us[si]
+                if v >= 0 && v < n && v != cut_sink && reach[v] {
+                    indeg[v] = indeg[v] - 1
+                    if indeg[v] == 0 {
+                        queue.push(v)
+                    }
+                }
+                si += 1
+            }
+        }
+    }
+    if len(order) != num_reach {
+        return Err(
+            f"{tag}: residual CFG cycle after cutting header {cut_sink} ({len(order)}/{num_reach} acyclic nodes)"
+        )
+    }
+    Ok(order)
+}
+
+// =========================================================================
+// 2. KIR Single-Header Natural Loop Analyzer (`KirLoopStructure`)
+// =========================================================================
+
+pub record KirLoopStructure {
+    pub header_blk     Int
+    pub in_loop        List[Bool]
+    pub entry_order    List[Int]
+    pub body_order     List[Int]
+    pub hdr_param_tys  List[Int]
+    pub backedge_count Int
+}
+
+pure fn kir_block_succs(f ir.KirFunc, blk_id Int) List[Int] {
+    var out List[Int] = []
+    if blk_id < 0 || blk_id >= len(f.blocks) { return out }
+    let blk = f.blocks[blk_id]
+    let st = blk.inst_start.as(Int)
+    let ic = blk.inst_count.as(Int)
+    if ic <= 0 { return out }
+    let last_idx = st + ic - 1
+    if last_idx < 0 || last_idx >= len(f.insts) { return out }
+    let ins = f.insts[last_idx]
+    let op = ins.op()
+    let a1 = ins.arg1.as(Int)
+    let extra = ins.extra()
+    let nb = len(f.blocks)
+    if op == ir.OP_JMP {
+        if extra >= 0 && extra < nb { out.push(extra) }
+    } else if op == ir.OP_BR {
+        if a1 >= 0 && a1 + 5 < len(f.arg_pool) {
+            let t_blk = f.arg_pool[a1].as(Int)
+            let f_blk = f.arg_pool[a1 + 3].as(Int)
+            if t_blk >= 0 && t_blk < nb { out.push(t_blk) }
+            if f_blk >= 0 && f_blk < nb && f_blk != t_blk { out.push(f_blk) }
+        }
+    } else if op == ir.OP_SWITCH {
+        let sp = a1
+        let nc = extra
+        if sp >= 0 && sp + 1 + nc * 2 <= len(f.arg_pool) {
+            let def_b = f.arg_pool[sp].as(Int)
+            if def_b >= 0 && def_b < nb { out.push(def_b) }
+            var ci = 0
+            while ci < nc {
+                let cb = f.arg_pool[sp + 2 + ci * 2].as(Int)
+                if cb >= 0 && cb < nb {
+                    var seen = false
+                    var oi = 0
+                    while oi < len(out) {
+                        if out[oi] == cb { seen = true }
+                        oi += 1
+                    }
+                    if !seen { out.push(cb) }
+                }
+                ci += 1
+            }
+        }
+    }
+    out
+}
+
+impl KirLoopStructure {
+    pub pure fn analyze(f ir.KirFunc) Result[KirLoopStructure, Text] {
+        if f.is_extern {
+            return Err(f"kir-loop: extern function @{f.name} has no body")
+        }
+        if func_uses_volatile(f) {
+            return Err(f"kir-loop: @{f.name} uses volatile ops (rejected fail-closed)")
+        }
+        let nb = len(f.blocks)
+        if nb < 1 || nb > MC_LOOP_MAX_BLOCKS {
+            return Err(f"kir-loop: @{f.name} block count {nb} outside supported 1..{MC_LOOP_MAX_BLOCKS}")
+        }
+        var succs List[List[Int]] = []
+        var preds List[List[Int]] = []
+        var b = 0
+        while b < nb {
+            succs.push(kir_block_succs(f, b))
+            preds.push([])
+            b += 1
+        }
+        // Reachability BFS from block 0
+        var reach = List.filled(nb, false)
+        reach[0] = true
+        var bfs List[Int] = [0]
+        var head = 0
+        while head < len(bfs)
+            invariant head >= 0
+        {
+            let u = bfs[head]
+            head += 1
+            let us = succs[u]
+            var si = 0
+            while si < len(us) {
+                let v = us[si]
+                if v >= 0 && v < nb {
+                    var ps = preds[v]
+                    ps.push(u)
+                    preds[v] = ps
+                    if !reach[v] {
+                        reach[v] = true
+                        bfs.push(v)
+                    }
+                }
+                si += 1
+            }
+        }
+
+        let dom = compute_dominators_256(nb, reach, preds)
+        var header_blk = -1
+        var back_srcs List[Int] = []
+        b = 0
+        while b < nb {
+            if reach[b] {
+                let us = succs[b]
+                var si = 0
+                while si < len(us) {
+                    let v = us[si]
+                    if v >= 0 && v < nb && bs_get(dom, b, v) {
+                        if header_blk < 0 {
+                            header_blk = v
+                        } else if header_blk != v {
+                            return Err(
+                                f"kir-loop: @{f.name} has multiple loop headers (blk {header_blk} and blk {v}); only single-header natural loops supported"
+                            )
+                        }
+                        back_srcs.push(b)
+                    }
+                    si += 1
+                }
+            }
+            b += 1
+        }
+        if header_blk < 0 || len(back_srcs) == 0 {
+            return Err(f"kir-loop: @{f.name} contains no loop backedge")
+        }
+
+        // Build natural loop membership via backward DFS from back_srcs stopping at header_blk
+        var in_loop = List.filled(nb, false)
+        in_loop[header_blk] = true
+        var wl List[Int] = []
+        var bi = 0
+        while bi < len(back_srcs) {
+            let s = back_srcs[bi]
+            if !in_loop[s] {
+                in_loop[s] = true
+                wl.push(s)
+            }
+            bi += 1
+        }
+        var wh = 0
+        while wh < len(wl)
+            invariant wh >= 0
+        {
+            let cur = wl[wh]
+            wh += 1
+            let ps = preds[cur]
+            var pi = 0
+            while pi < len(ps) {
+                let p = ps[pi]
+                if p >= 0 && p < nb && reach[p] && !in_loop[p] {
+                    in_loop[p] = true
+                    wl.push(p)
+                }
+                pi += 1
+            }
+        }
+
+        // Verify single-entry reducible loop (no non-header edge into in_loop!)
+        b = 0
+        while b < nb {
+            if reach[b] && !in_loop[b] {
+                let us = succs[b]
+                var si = 0
+                while si < len(us) {
+                    let v = us[si]
+                    if v >= 0 && v < nb && in_loop[v] && v != header_blk {
+                        return Err(f"kir-loop: @{f.name} has irreducible loop entry blk {b} -> blk {v}")
+                    }
+                    si += 1
+                }
+            }
+            b += 1
+        }
+
+        // Verify acyclic split orders for Segment 1 (entry -> header_blk) and Segment 2/3 (header_blk -> backedge|ret)
+        let entry_order = if header_blk == 0 {
+            []
+        } else {
+            acyclic_subgraph_topo(nb, 0, header_blk, succs, "kir-loop-entry")?
+        }
+        let body_order = acyclic_subgraph_topo(nb, header_blk, header_blk, succs, "kir-loop-body")?
+
+        let hblk = f.blocks[header_blk]
+        let h_st = hblk.inst_start.as(Int)
+        let h_pc = hblk.param_count.as(Int)
+        var hdr_param_tys List[Int] = []
+        var hp = 0
+        while hp < h_pc {
+            let idx = h_st + hp
+            if idx < 0 || idx >= len(f.insts) {
+                return Err(f"kir-loop: malformed header param {hp} in @{f.name}")
+            }
+            hdr_param_tys.push(f.insts[idx].ty())
+            hp += 1
+        }
+
+        Ok(KirLoopStructure {
+                header_blk,
+                in_loop,
+                entry_order,
+                body_order,
+                hdr_param_tys,
+                backedge_count = len(back_srcs),
+        })
+    }
+}
+
+// =========================================================================
+// 3. Machine-Code Single-Header Natural Loop Analyzer (`McLoopCfg`)
+// =========================================================================
+
+pub record McLoopCfg {
+    pub nsteps         Int
+    pub header_step    Int
+    pub header_pc_off  Int
+    pub backedge_count Int
+    pub entry_has_ret  Bool
+    pub in_loop        List[Bool]
+    pub entry_order    List[Int]
+    pub body_order     List[Int]
+    pub succ_a         List[Int]
+    pub succ_b         List[Int]
+    pub step_rel_off   List[Int]
+}
+
+impl McLoopCfg {
+    pub pure fn analyze(
+        arch McTargetArch,
+        nsteps Int,
+        succ_a List[Int],
+        succ_b List[Int],
+        step_rel_off List[Int],
+        is_ret List[Bool],
+        tag Text
+    ) Result[McLoopCfg, Text] {
+        if nsteps <= 0 || nsteps > MC_LOOP_MAX_STEPS
+            || len(succ_a) != nsteps || len(succ_b) != nsteps
+            || len(step_rel_off) != nsteps || len(is_ret) != nsteps
+        {
+            return Err(f"{tag}: malformed machine-code CFG (nsteps={nsteps}, max={MC_LOOP_MAX_STEPS})")
+        }
+
+        var succs List[List[Int]] = []
+        var preds List[List[Int]] = []
+        var i = 0
+        while i < nsteps {
+            var s List[Int] = []
+            let a = succ_a[i]
+            let b_s = succ_b[i]
+            if a >= 0 && a < nsteps { s.push(a) }
+            if b_s >= 0 && b_s < nsteps && b_s != a { s.push(b_s) }
+            succs.push(s)
+            preds.push([])
+            i += 1
+        }
+
+        // Pass 1: Reachability BFS from step 0 + fail-closed fall-off / self-loop / OOB checks
+        var reach = List.filled(nsteps, false)
+        reach[0] = true
+        var bfs List[Int] = [0]
+        var head = 0
+        while head < len(bfs)
+            invariant head >= 0
+        {
+            let u = bfs[head]
+            head += 1
+            let a = succ_a[u]
+            if a == LEAF_MC_SUCC_FALL_OFF {
+                return Err(f"{tag}: control flow falls off end at step {u}")
+            }
+            if a == u {
+                return Err(f"{tag}: self-loop cycle at step {u}")
+            }
+            if a >= 0 {
+                if a >= nsteps { return Err(f"{tag}: out-of-range successor {a} at step {u}") }
+                var pa = preds[a]
+                pa.push(u)
+                preds[a] = pa
+                if !reach[a] {
+                    reach[a] = true
+                    bfs.push(a)
+                }
+            } else if a != LEAF_MC_SUCC_NONE {
+                return Err(f"{tag}: invalid successor sentinel {a} at step {u}")
+            }
+            let b_s = succ_b[u]
+            if b_s == LEAF_MC_SUCC_FALL_OFF {
+                return Err(f"{tag}: branch fall-through exceeds symbol bounds at step {u}")
+            }
+            if b_s == u {
+                return Err(f"{tag}: self-loop branch at step {u}")
+            }
+            if b_s >= 0 {
+                if b_s >= nsteps { return Err(f"{tag}: out-of-range branch successor {b_s} at step {u}") }
+                if b_s != a {
+                    var pb = preds[b_s]
+                    pb.push(u)
+                    preds[b_s] = pb
+                }
+                if !reach[b_s] {
+                    reach[b_s] = true
+                    bfs.push(b_s)
+                }
+            } else if b_s != LEAF_MC_SUCC_NONE {
+                return Err(f"{tag}: invalid branch successor sentinel {b_s} at step {u}")
+            }
+        }
+
+        // Pass 2: Dominators & unique natural loop header identification
+        let dom = compute_dominators_256(nsteps, reach, preds)
+        var header_step = -1
+        var back_srcs List[Int] = []
+        var u = 0
+        while u < nsteps {
+            if reach[u] {
+                let us = succs[u]
+                var si = 0
+                while si < len(us) {
+                    let v = us[si]
+                    if v >= 0 && v < nsteps && bs_get(dom, u, v) {
+                        if header_step < 0 {
+                            header_step = v
+                        } else if header_step != v {
+                            return Err(
+                                f"{tag}: multiple machine loop headers (step {header_step} and step {v}); only single-header natural loops supported"
+                            )
+                        }
+                        back_srcs.push(u)
+                    }
+                    si += 1
+                }
+            }
+            u += 1
+        }
+        if header_step < 0 || len(back_srcs) == 0 {
+            return Err(f"{tag}: machine code contains no backward-branch loop header")
+        }
+
+        // Validate header PC alignment
+        let header_pc_off = step_rel_off[header_step]
+        if header_pc_off < 0 {
+            return Err(f"{tag}: negative loop header PC offset {header_pc_off}")
+        }
+        if arch == McTargetArch.Aarch64 && (header_pc_off & 3) != 0 {
+            return Err(f"{tag}: misaligned AArch64 loop header PC offset +0x{a64_hex_u32(header_pc_off)}")
+        }
+        if arch == McTargetArch.Riscv64 && (header_pc_off & 1) != 0 {
+            return Err(f"{tag}: misaligned RV64 loop header PC offset +0x{a64_hex_u32(header_pc_off)}")
+        }
+
+        // Build natural loop body & verify single-entry reducibility
+        var in_loop = List.filled(nsteps, false)
+        in_loop[header_step] = true
+        var wl List[Int] = []
+        var bi = 0
+        while bi < len(back_srcs) {
+            let s = back_srcs[bi]
+            if !in_loop[s] {
+                in_loop[s] = true
+                wl.push(s)
+            }
+            bi += 1
+        }
+        var wh = 0
+        while wh < len(wl)
+            invariant wh >= 0
+        {
+            let cur = wl[wh]
+            wh += 1
+            let ps = preds[cur]
+            var pi = 0
+            while pi < len(ps) {
+                let p = ps[pi]
+                if p >= 0 && p < nsteps && reach[p] && !in_loop[p] {
+                    in_loop[p] = true
+                    wl.push(p)
+                }
+                pi += 1
+            }
+        }
+        u = 0
+        while u < nsteps {
+            if reach[u] && !in_loop[u] {
+                let us = succs[u]
+                var si = 0
+                while si < len(us) {
+                    let v = us[si]
+                    if v >= 0 && v < nsteps && in_loop[v] && v != header_step {
+                        return Err(f"{tag}: irreducible machine loop entry step {u} -> step {v}")
+                    }
+                    si += 1
+                }
+            }
+            u += 1
+        }
+
+        // Compute acyclic split orders
+        let entry_order = if header_step == 0 {
+            []
+        } else {
+            acyclic_subgraph_topo(nsteps, 0, header_step, succs, f"{tag}-seg1")?
+        }
+        let body_order = acyclic_subgraph_topo(nsteps, header_step, header_step, succs, f"{tag}-seg23")?
+
+        var entry_has_ret = false
+        var ei = 0
+        while ei < len(entry_order) {
+            let st = entry_order[ei]
+            if st >= 0 && st < len(is_ret) && is_ret[st] {
+                entry_has_ret = true
+            }
+            ei += 1
+        }
+
+        Ok(McLoopCfg {
+                nsteps,
+                header_step,
+                header_pc_off,
+                backedge_count = len(back_srcs),
+                entry_has_ret,
+                in_loop,
+                entry_order,
+                body_order,
+                succ_a,
+                succ_b,
+                step_rel_off,
+        })
+    }
+
+    /// Extract AArch64 loop CFG from decoded & frame-validated memory program.
+    pub pure fn from_a64(prog A64ValidatedMemProg) Result[McLoopCfg, Text] {
+        let insts = prog.insts
+        let n = len(insts)
+        if n <= 0 || len(prog.step_rel_off) != n {
+            return Err("a64-loop-cfg: empty or mismatched instruction stream")
+        }
+        var succ_a = List.filled(n, LEAF_MC_SUCC_NONE)
+        var succ_b = List.filled(n, LEAF_MC_SUCC_NONE)
+        var is_ret = List.filled(n, false)
+        var wi = 0
+        while wi < n {
+            let dec = insts[wi]
+            if dec.op == A64LeafOp.Ret {
+                is_ret[wi] = true
+            } else if dec.op.is_branch() {
+                let tgt = wi + dec.imm
+                if tgt < 0 || tgt >= n || tgt == wi {
+                    return Err(f"a64-loop-cfg: invalid branch target {tgt} at step {wi}")
+                }
+                succ_a[wi] = tgt
+                if dec.op != A64LeafOp.BranchUncond {
+                    succ_b[wi] = if wi + 1 < n { wi + 1 } else { LEAF_MC_SUCC_FALL_OFF }
+                }
+            } else if dec.op != A64LeafOp.Brk {
+                succ_a[wi] = if wi + 1 < n { wi + 1 } else { LEAF_MC_SUCC_FALL_OFF }
+            }
+            wi += 1
+        }
+        McLoopCfg.analyze(McTargetArch.Aarch64, n, succ_a, succ_b, prog.step_rel_off, is_ret, "a64-loop-cfg")
+    }
+
+    /// Extract x86_64 loop CFG from decoded & frame-validated memory program.
+    pub pure fn from_x64(prog X64ValidatedMemProg) Result[McLoopCfg, Text] {
+        let steps = prog.steps
+        let n = len(steps)
+        if n <= 0 {
+            return Err("x64-loop-cfg: empty instruction stream")
+        }
+        var succ_a = List.filled(n, LEAF_MC_SUCC_NONE)
+        var succ_b = List.filled(n, LEAF_MC_SUCC_NONE)
+        var rel_offs List[Int] = []
+        var is_ret = List.filled(n, false)
+        var si = 0
+        while si < n {
+            let st = steps[si]
+            rel_offs.push(st.rel_off)
+            if st.inst.op == X64LeafOp.Ret {
+                is_ret[si] = true
+            } else if st.inst.op == X64LeafOp.JmpFwd {
+                let tgt = st.target_idx ?? return Err("x64-loop-cfg: unresolved JMP target")
+                succ_a[si] = tgt
+            } else if st.inst.op == X64LeafOp.JccFwd {
+                let tgt = st.target_idx ?? return Err("x64-loop-cfg: unresolved Jcc target")
+                succ_a[si] = tgt
+                succ_b[si] = if si + 1 < n { si + 1 } else { LEAF_MC_SUCC_FALL_OFF }
+            } else if st.inst.op != X64LeafOp.Ud2 {
+                succ_a[si] = if si + 1 < n { si + 1 } else { LEAF_MC_SUCC_FALL_OFF }
+            }
+            si += 1
+        }
+        McLoopCfg.analyze(McTargetArch.X86_64, n, succ_a, succ_b, rel_offs, is_ret, "x64-loop-cfg")
+    }
+
+    /// Extract RV64 loop CFG from decoded & frame-validated memory program.
+    pub pure fn from_rv64(prog Rv64ValidatedMemProg) Result[McLoopCfg, Text] {
+        let steps = prog.steps
+        let n = len(steps)
+        if n <= 0 {
+            return Err("rv64-loop-cfg: empty instruction stream")
+        }
+        var succ_a = List.filled(n, LEAF_MC_SUCC_NONE)
+        var succ_b = List.filled(n, LEAF_MC_SUCC_NONE)
+        var rel_offs List[Int] = []
+        var is_ret = List.filled(n, false)
+        var si = 0
+        while si < n {
+            let st = steps[si]
+            rel_offs.push(st.rel_off)
+            if st.inst.op == Rv64LeafOp.Ret {
+                is_ret[si] = true
+            } else if st.inst.op == Rv64LeafOp.Jump {
+                let tgt = st.target_idx ?? return Err("rv64-loop-cfg: unresolved Jump target")
+                succ_a[si] = tgt
+            } else if st.inst.op.is_branch() {
+                let tgt = st.target_idx ?? return Err("rv64-loop-cfg: unresolved branch target")
+                succ_a[si] = tgt
+                succ_b[si] = if si + 1 < n { si + 1 } else { LEAF_MC_SUCC_FALL_OFF }
+            } else if st.inst.op != Rv64LeafOp.Ebreak {
+                succ_a[si] = if si + 1 < n { si + 1 } else { LEAF_MC_SUCC_FALL_OFF }
+            }
+            si += 1
+        }
+        McLoopCfg.analyze(McTargetArch.Riscv64, n, succ_a, succ_b, rel_offs, is_ret, "rv64-loop-cfg")
+    }
+}
+
+// =========================================================================
+// 4. Fail-Closed Cut-Point Register Map & Alignment Validator
+// =========================================================================
+
+impl LoopCutpointSpec {
+    pub pure fn reg_allowed(arch McTargetArch, fmt McObjFormat, r Int) Bool {
+        match arch {
+            McTargetArch.Aarch64 => r >= 0 && r <= 18
+            McTargetArch.X86_64 => {
+                if r < 0 || r >= 16 {
+                    false
+                } else {
+                    let abi = if fmt == McObjFormat.PeCoff { X64CallConv.Win64 } else { X64CallConv.SysV }
+                    !abi.is_forbidden_body_reg(r)
+                }
+            }
+            McTargetArch.Riscv64 => r > 0 && r < 32 && rv64_is_writable_body_reg(r)
+            McTargetArch.Riscv32 | McTargetArch.Thumbv7em | McTargetArch.Unknown => false
+        }
+    }
+
+    pub pure fn validate(
+        self,
+        arch McTargetArch,
+        fmt McObjFormat,
+        kir_fn ir.KirFunc,
+        kir_loop KirLoopStructure,
+        mc_cfg McLoopCfg
+    ) Result[Bool, Text] {
+        if !arch.match(McTargetArch.Aarch64 | McTargetArch.X86_64 | McTargetArch.Riscv64) {
+            return Err(f"loop-cutpoint: unsupported arch `{arch.label()}` (supported: aarch64, x86_64, riscv64)")
+        }
+        if self.kir_header_blk != kir_loop.header_blk {
+            return Err(
+                f"loop-cutpoint: kir_header_blk mismatch (cert={self.kir_header_blk}, analyzed={kir_loop.header_blk})"
+            )
+        }
+        if self.mc_header_step != mc_cfg.header_step {
+            return Err(
+                f"loop-cutpoint: mc_header_step mismatch (cert={self.mc_header_step}, analyzed={mc_cfg.header_step})"
+            )
+        }
+        if self.mc_header_pc_off != mc_cfg.header_pc_off {
+            return Err(
+                f"loop-cutpoint: mc_header_pc_off mismatch (cert=+0x{a64_hex_u32(self.mc_header_pc_off)}, analyzed=+0x{a64_hex_u32(mc_cfg.header_pc_off)})"
+            )
+        }
+        let nb = len(self.bindings)
+        if nb <= 0 || nb > MC_LOOP_MAX_BINDINGS {
+            return Err(f"loop-cutpoint: binding count {nb} outside valid 1..{MC_LOOP_MAX_BINDINGS}")
+        }
+        var seen_mask = 0
+        let np = len(kir_fn.param_tys)
+        let nh = len(kir_loop.hdr_param_tys)
+        var i = 0
+        while i < nb {
+            let b = self.bindings[i]
+            if !LoopCutpointSpec.reg_allowed(arch, fmt, b.mc_reg) {
+                return Err(
+                    f"loop-cutpoint: forbidden or callee-saved register r{b.mc_reg} in cutpoint_map ({arch.label()})"
+                )
+            }
+            let bit = 1 << b.mc_reg
+            if (seen_mask & bit) != 0 {
+                return Err(f"loop-cutpoint: duplicate/aliased physical register r{b.mc_reg} in cutpoint_map")
+            }
+            seen_mask = seen_mask | bit
+            match b.kind {
+                CutpointExprKind.KirHdrParam => {
+                    if b.idx_a < 0 || b.idx_a >= nh {
+                        return Err(f"loop-cutpoint: hdr_param index {b.idx_a} out of range 0..{nh}")
+                    }
+                }
+                CutpointExprKind.KirEntryArg => {
+                    if b.idx_a < 0 || b.idx_a >= np {
+                        return Err(f"loop-cutpoint: entry_arg index {b.idx_a} out of range 0..{np}")
+                    }
+                }
+                CutpointExprKind.ConstInt => {}
+                CutpointExprKind.ArgSubHdr => {
+                    if b.idx_a < 0 || b.idx_a >= np || b.idx_b < 0 || b.idx_b >= nh {
+                        return Err(f"loop-cutpoint: arg_sub_hdr indices ({b.idx_a}, {b.idx_b}) out of range")
+                    }
+                    if !ir.is_int_type(kir_fn.param_tys[b.idx_a].as(Int))
+                        || !ir.is_int_type(kir_loop.hdr_param_tys[b.idx_b])
+                    {
+                        return Err("loop-cutpoint: arg_sub_hdr requires integer entry arg and header param")
+                    }
+                }
+            }
+            i += 1
+        }
+        Ok(true)
+    }
+}
+
+// =========================================================================
+// 5. Per-ISA Backward Liveness at Machine Loop Header (Prover Hint Only)
+// =========================================================================
+
+pure fn reg_bit_valid(r Int, max_r Int) Int {
+    if r >= 0 && r < max_r { 1 << r } else { 0 }
+}
+
+pure fn solve_live_in_mask(
+    n Int,
+    header_step Int,
+    succ_a List[Int],
+    succ_b List[Int],
+    use_m List[Int],
+    def_m List[Int],
+    ret_reg_mask Int,
+    is_ret List[Bool]
+) Int {
+    var live_in = List.filled(n, 0)
+    var changed = true
+    var iter = 0
+    while changed && iter < n + 8 {
+        changed = false
+        iter += 1
+        var i = n - 1
+        while i >= 0 {
+            var out_m = if is_ret[i] { ret_reg_mask } else { 0 }
+            let a = succ_a[i]
+            if a >= 0 && a < n { out_m = out_m | live_in[a] }
+            let b_s = succ_b[i]
+            if b_s >= 0 && b_s < n { out_m = out_m | live_in[b_s] }
+            let in_m = use_m[i] | (out_m & (~def_m[i]))
+            if in_m != live_in[i] {
+                live_in[i] = in_m
+                changed = true
+            }
+            i -= 1
+        }
+    }
+    if header_step >= 0 && header_step < len(live_in) { live_in[header_step] } else { 0 }
+}
+
+pure fn mask_to_reg_list(mask Int, max_r Int) List[Int] {
+    var out List[Int] = []
+    var r = 0
+    while r < max_r {
+        if ((mask >> r) & 1) != 0 {
+            out.push(r)
+        }
+        r += 1
+    }
+    out
+}
+
+pub pure fn a64_loop_live_in_regs(prog A64ValidatedMemProg, cfg McLoopCfg) List[Int] {
+    let n = len(prog.insts)
+    var use_m = List.filled(n, 0)
+    var def_m = List.filled(n, 0)
+    var is_ret = List.filled(n, false)
+    var i = 0
+    while i < n {
+        let ins = prog.insts[i]
+        var u = 0
+        var d = 0
+        match ins.op {
+            A64LeafOp.Ret => { is_ret[i] = true }
+            A64LeafOp.Nop | A64LeafOp.Brk | A64LeafOp.BranchUncond | A64LeafOp.BranchCond => {}
+            A64LeafOp.Cbz | A64LeafOp.Cbnz | A64LeafOp.Tbz | A64LeafOp.Tbnz => {
+                u = u | reg_bit_valid(ins.rn, 31)
+            }
+            A64LeafOp.AddReg
+                | A64LeafOp.AddsReg
+                | A64LeafOp.SubReg
+                | A64LeafOp.SubsReg
+                | A64LeafOp.AndReg
+                | A64LeafOp.OrrReg
+                | A64LeafOp.EorReg
+                | A64LeafOp.AndsReg
+                | A64LeafOp.BicReg
+                | A64LeafOp.OrnReg
+                | A64LeafOp.EonReg
+                | A64LeafOp.BicsReg
+                | A64LeafOp.Csel
+                | A64LeafOp.Csinc
+                | A64LeafOp.Csinv
+                | A64LeafOp.Csneg
+                | A64LeafOp.Lslv
+                | A64LeafOp.Lsrv
+                | A64LeafOp.Asrv
+                | A64LeafOp.Mul
+                | A64LeafOp.Sdiv
+                | A64LeafOp.Udiv => {
+                u = u | reg_bit_valid(ins.rn, 31) | reg_bit_valid(ins.rm, 31)
+                d = d | reg_bit_valid(ins.rd, 31)
+            }
+            A64LeafOp.Madd | A64LeafOp.Msub => {
+                u = u | reg_bit_valid(ins.rn, 31) | reg_bit_valid(ins.rm, 31) | reg_bit_valid(ins.ra, 31)
+                d = d | reg_bit_valid(ins.rd, 31)
+            }
+            A64LeafOp.AddImm
+                | A64LeafOp.AddsImm
+                | A64LeafOp.SubImm
+                | A64LeafOp.SubsImm
+                | A64LeafOp.AndImm
+                | A64LeafOp.OrrImm
+                | A64LeafOp.EorImm
+                | A64LeafOp.AndsImm
+                | A64LeafOp.Ubfm
+                | A64LeafOp.Sbfm => {
+                u = u | reg_bit_valid(ins.rn, 31)
+                d = d | reg_bit_valid(ins.rd, 31)
+            }
+            A64LeafOp.CcmpReg => {
+                u = u | reg_bit_valid(ins.rn, 31) | reg_bit_valid(ins.rm, 31)
+            }
+            A64LeafOp.CcmpImm => {
+                u = u | reg_bit_valid(ins.rn, 31)
+            }
+            A64LeafOp.MovzImm | A64LeafOp.MovnImm | A64LeafOp.AddSpToReg => {
+                d = d | reg_bit_valid(ins.rd, 31)
+            }
+            A64LeafOp.MovkImm => {
+                u = u | reg_bit_valid(ins.rn, 31)
+                d = d | reg_bit_valid(ins.rd, 31)
+            }
+            A64LeafOp.MemLoadImm => {
+                u = u | reg_bit_valid(ins.rn, 31)
+                d = d | reg_bit_valid(ins.rd, 31)
+            }
+            A64LeafOp.MemLoadIdx => {
+                u = u | reg_bit_valid(ins.rn, 31) | reg_bit_valid(ins.rm, 31)
+                d = d | reg_bit_valid(ins.rd, 31)
+            }
+            A64LeafOp.MemStoreImm => {
+                u = u | reg_bit_valid(ins.rn, 31) | reg_bit_valid(ins.rd, 31)
+            }
+            A64LeafOp.MemStoreIdx => {
+                u = u | reg_bit_valid(ins.rn, 31) | reg_bit_valid(ins.rm, 31) | reg_bit_valid(ins.rd, 31)
+            }
+            A64LeafOp.LdpOff => {
+                u = u | reg_bit_valid(ins.rn, 31)
+                d = d | reg_bit_valid(ins.rd, 31) | reg_bit_valid(ins.rm, 31)
+            }
+            A64LeafOp.StpOff => {
+                u = u | reg_bit_valid(ins.rn, 31) | reg_bit_valid(ins.rd, 31) | reg_bit_valid(ins.rm, 31)
+            }
+            A64LeafOp.SubSpImm | A64LeafOp.AddSpImm | A64LeafOp.StpPre | A64LeafOp.LdpPost => {}
+        }
+        use_m[i] = u
+        def_m[i] = d
+        i += 1
+    }
+    let m = solve_live_in_mask(n, cfg.header_step, cfg.succ_a, cfg.succ_b, use_m, def_m, 1, is_ret)
+    mask_to_reg_list(m, 31)
+}
+
+pub pure fn x64_loop_live_in_regs(prog X64ValidatedMemProg, cfg McLoopCfg) List[Int] {
+    let n = len(prog.steps)
+    var use_m = List.filled(n, 0)
+    var def_m = List.filled(n, 0)
+    var is_ret = List.filled(n, false)
+    var i = 0
+    while i < n {
+        let ins = prog.steps[i].inst
+        var u = 0
+        var d = 0
+        match ins.op {
+            X64LeafOp.Ret => { is_ret[i] = true }
+            X64LeafOp.Nop
+                | X64LeafOp.Ud2
+                | X64LeafOp.JmpFwd
+                | X64LeafOp.JccFwd
+                | X64LeafOp.PushRbp
+                | X64LeafOp.MovRbpRsp
+                | X64LeafOp.SubRspImm
+                | X64LeafOp.AddRspImm
+                | X64LeafOp.PopRbp => {}
+            X64LeafOp.MovRR | X64LeafOp.MovzxB | X64LeafOp.MovzxW
+                | X64LeafOp.MovsxB | X64LeafOp.MovsxW | X64LeafOp.Movsxd => {
+                u = u | reg_bit_valid(ins.src, 16)
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.MovImm => {
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.Setcc => {
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.Cmovcc => {
+                u = u | reg_bit_valid(ins.dst, 16) | reg_bit_valid(ins.src, 16)
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.XorRR | X64LeafOp.SubRR => {
+                if ins.dst != ins.src {
+                    u = u | reg_bit_valid(ins.dst, 16) | reg_bit_valid(ins.src, 16)
+                }
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.AddRR | X64LeafOp.AndRR | X64LeafOp.OrRR | X64LeafOp.ImulRR => {
+                u = u | reg_bit_valid(ins.dst, 16) | reg_bit_valid(ins.src, 16)
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.CmpRR | X64LeafOp.CmpRR8 | X64LeafOp.CmpRR16 | X64LeafOp.TestRR => {
+                u = u | reg_bit_valid(ins.dst, 16) | reg_bit_valid(ins.src, 16)
+            }
+            X64LeafOp.AddImm | X64LeafOp.SubImm | X64LeafOp.AndImm | X64LeafOp.OrImm
+                | X64LeafOp.XorImm | X64LeafOp.Neg | X64LeafOp.Not
+                | X64LeafOp.ShlImm | X64LeafOp.ShrImm | X64LeafOp.SarImm => {
+                u = u | reg_bit_valid(ins.dst, 16)
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.ShlCl | X64LeafOp.ShrCl | X64LeafOp.SarCl => {
+                u = u | reg_bit_valid(ins.dst, 16) | reg_bit_valid(1, 16)
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.CmpImm => {
+                u = u | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.LeaBaseDisp => {
+                if ins.src != 4 && ins.src != 5 { u = u | reg_bit_valid(ins.src, 16) }
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.LeaScaled => {
+                if ins.src != 4 && ins.src != 5 { u = u | reg_bit_valid(ins.src, 16) }
+                u = u | reg_bit_valid(ins.idx, 16)
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.MemLoad => {
+                if ins.src != 4 && ins.src != 5 { u = u | reg_bit_valid(ins.src, 16) }
+                if ins.idx >= 0 { u = u | reg_bit_valid(ins.idx, 16) }
+                if ((ins.cc >> 5) & 1) != 0 { u = u | reg_bit_valid(ins.dst, 16) }
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.MemStore => {
+                if ins.src != 4 && ins.src != 5 { u = u | reg_bit_valid(ins.src, 16) }
+                if ins.idx >= 0 { u = u | reg_bit_valid(ins.idx, 16) }
+                u = u | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.MemStoreImm | X64LeafOp.CmpMemImm => {
+                if ins.src != 4 && ins.src != 5 { u = u | reg_bit_valid(ins.src, 16) }
+                if ins.idx >= 0 { u = u | reg_bit_valid(ins.idx, 16) }
+            }
+            X64LeafOp.AluRegMem => {
+                if ins.src != 4 && ins.src != 5 { u = u | reg_bit_valid(ins.src, 16) }
+                if ins.idx >= 0 { u = u | reg_bit_valid(ins.idx, 16) }
+                u = u | reg_bit_valid(ins.dst, 16)
+                d = d | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.CmpRegMem | X64LeafOp.CmpMemReg => {
+                if ins.src != 4 && ins.src != 5 { u = u | reg_bit_valid(ins.src, 16) }
+                if ins.idx >= 0 { u = u | reg_bit_valid(ins.idx, 16) }
+                u = u | reg_bit_valid(ins.dst, 16)
+            }
+            X64LeafOp.CdqCqo => {
+                u = u | reg_bit_valid(0, 16)
+                d = d | reg_bit_valid(2, 16)
+            }
+            X64LeafOp.UdivR | X64LeafOp.SdivR => {
+                u = u | reg_bit_valid(0, 16) | reg_bit_valid(2, 16) | reg_bit_valid(ins.dst, 16)
+                d = d | reg_bit_valid(0, 16) | reg_bit_valid(2, 16)
+            }
+        }
+        use_m[i] = u
+        def_m[i] = d
+        i += 1
+    }
+    let m = solve_live_in_mask(n, cfg.header_step, cfg.succ_a, cfg.succ_b, use_m, def_m, 1, is_ret)
+    mask_to_reg_list(m, 16)
+}
+
+pub pure fn rv64_loop_live_in_regs(prog Rv64ValidatedMemProg, cfg McLoopCfg) List[Int] {
+    let n = len(prog.steps)
+    var use_m = List.filled(n, 0)
+    var def_m = List.filled(n, 0)
+    var is_ret = List.filled(n, false)
+    var i = 0
+    while i < n {
+        let ins = prog.steps[i].inst
+        var u = 0
+        var d = 0
+        match ins.op {
+            Rv64LeafOp.Ret => { is_ret[i] = true }
+            Rv64LeafOp.Nop | Rv64LeafOp.Ebreak | Rv64LeafOp.Jump => {}
+            Rv64LeafOp.Lui => {
+                if ins.rd > 0 { d = d | reg_bit_valid(ins.rd, 32) }
+            }
+            Rv64LeafOp.Addi
+                | Rv64LeafOp.Addiw
+                | Rv64LeafOp.Slti
+                | Rv64LeafOp.Sltiu
+                | Rv64LeafOp.Xori
+                | Rv64LeafOp.Ori
+                | Rv64LeafOp.Andi
+                | Rv64LeafOp.Slli
+                | Rv64LeafOp.Srli
+                | Rv64LeafOp.Srai
+                | Rv64LeafOp.Slliw
+                | Rv64LeafOp.Srliw
+                | Rv64LeafOp.Sraiw
+                | Rv64LeafOp.Lb
+                | Rv64LeafOp.Lh
+                | Rv64LeafOp.Lw
+                | Rv64LeafOp.Ld
+                | Rv64LeafOp.Lbu
+                | Rv64LeafOp.Lhu
+                | Rv64LeafOp.Lwu => {
+                if ins.rs1 > 0 && ins.rs1 != 2 && !(ins.rs1 == 8 && prog.has_s0) {
+                    u = u | reg_bit_valid(ins.rs1, 32)
+                }
+                if ins.rd > 0 { d = d | reg_bit_valid(ins.rd, 32) }
+            }
+            Rv64LeafOp.Add
+                | Rv64LeafOp.Sub
+                | Rv64LeafOp.Sll
+                | Rv64LeafOp.Slt
+                | Rv64LeafOp.Sltu
+                | Rv64LeafOp.Xor
+                | Rv64LeafOp.Srl
+                | Rv64LeafOp.Sra
+                | Rv64LeafOp.Or
+                | Rv64LeafOp.And
+                | Rv64LeafOp.Mul
+                | Rv64LeafOp.Addw
+                | Rv64LeafOp.Subw
+                | Rv64LeafOp.Sllw
+                | Rv64LeafOp.Srlw
+                | Rv64LeafOp.Sraw
+                | Rv64LeafOp.Mulw => {
+                if ins.rs1 > 0 { u = u | reg_bit_valid(ins.rs1, 32) }
+                if ins.rs2 > 0 { u = u | reg_bit_valid(ins.rs2, 32) }
+                if ins.rd > 0 { d = d | reg_bit_valid(ins.rd, 32) }
+            }
+            Rv64LeafOp.Beq
+                | Rv64LeafOp.Bne
+                | Rv64LeafOp.Blt
+                | Rv64LeafOp.Bge
+                | Rv64LeafOp.Bltu
+                | Rv64LeafOp.Bgeu
+                | Rv64LeafOp.Sb
+                | Rv64LeafOp.Sh
+                | Rv64LeafOp.Sw
+                | Rv64LeafOp.Sd => {
+                if ins.rs1 > 0 && ins.rs1 != 2 && !(ins.rs1 == 8 && prog.has_s0) {
+                    u = u | reg_bit_valid(ins.rs1, 32)
+                }
+                if ins.rs2 > 0 { u = u | reg_bit_valid(ins.rs2, 32) }
+            }
+        }
+        use_m[i] = u
+        def_m[i] = d
+        i += 1
+    }
+    let m = solve_live_in_mask(n, cfg.header_step, cfg.succ_a, cfg.succ_b, use_m, def_m, 1 << 10, is_ret)
+    mask_to_reg_list(m, 32)
+}

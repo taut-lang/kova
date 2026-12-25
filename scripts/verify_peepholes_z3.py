@@ -2209,6 +2209,16 @@ X64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "x64_emit_vfmadd231pd", "x64_emit_vfmadd231ps", "x64_emit_vfmadd231ps_ymm_mem",
         "x64_emit_vmovdqu_ymm_load", "x64_emit_vmovdqu_ymm_store", "x64_emit_vzeroupper",
     ),
+    "x64_privileged_os_sys_ops": (
+        "x64_emit_cli", "x64_emit_cpuid", "x64_emit_hlt", "x64_emit_in_dx",
+        "x64_emit_invlpg", "x64_emit_iretq", "x64_emit_lfence", "x64_emit_lgdt",
+        "x64_emit_lidt", "x64_emit_ltr", "x64_emit_mfence", "x64_emit_mov_from_cr",
+        "x64_emit_mov_to_cr", "x64_emit_out_dx", "x64_emit_pause", "x64_emit_rdmsr",
+        "x64_emit_rdtsc", "x64_emit_rdtscp", "x64_emit_sfence", "x64_emit_sgdt",
+        "x64_emit_sidt", "x64_emit_sti", "x64_emit_swapgs", "x64_emit_syscall",
+        "x64_emit_sysretq", "x64_emit_ud2", "x64_emit_wbinvd", "x64_emit_wrmsr",
+        "x64_try_emit_in_imm8", "x64_try_emit_int_imm8", "x64_try_emit_out_imm8",
+    ),
 }
 
 
@@ -2328,6 +2338,8 @@ def build_x64_decoder_totality_obligations() -> List[Tuple[str, str, bool]]:
 """)
 
     # 5. Fail-closed unknown check for invalid VEX map & unmodeled 0F/0F38/0F3A opcodes
+    #    (incl. all Wave-2A privileged/OS 0F opcodes: ltr 00, dt/swapgs/rdtscp 01, syscall 05,
+    #    sysretq 07, wbinvd 09, mov_cr 20/22, wrmsr 30, rdmsr 32 — NONE may match known_sse!)
     add_x("x64_tot_unknown_0f_and_vex_fail_closed", """
 (declare-const mm  (_ BitVec 32))
 (declare-const op2 (_ BitVec 32))
@@ -2340,8 +2352,12 @@ def build_x64_decoder_totality_obligations() -> List[Tuple[str, str, bool]]:
       (= op2 #x0000007e) (= op2 #x0000007f)
       (= op2 #x000000ae) (= op2 #x000000c2) (= op2 #x000000c6)
       (and (bvuge op2 #x000000d0) (bvule op2 #x000000ff))))
+(define-fun priv_0f_sys () Bool
+  (or (= op2 #x00000000) (= op2 #x00000001) (= op2 #x00000005) (= op2 #x00000007)
+      (= op2 #x00000009) (= op2 #x00000020) (= op2 #x00000022) (= op2 #x00000030)
+      (= op2 #x00000032)))
 (assert (or (and (or (= mm (_ bv0 32)) (= mm (_ bv4 32))) (not bad_vex))
-            (and (or (= op2 #x00000005) (= op2 #x000000a3) (= op2 #x000000ab) (= op2 #x00000000)) known_sse)))
+            (and (or priv_0f_sys (= op2 #x000000a3) (= op2 #x000000ab)) known_sse)))
 """)
 
     return tot

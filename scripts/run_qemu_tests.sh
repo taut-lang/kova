@@ -1,13 +1,42 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+MODE="all"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --mode)
+            MODE="${2:?missing value for --mode (expected all|macos|emu)}"
+            shift 2
+            ;;
+        --macos-only)
+            MODE="macos"
+            shift
+            ;;
+        --emu-only)
+            MODE="emu"
+            shift
+            ;;
+        *)
+            echo "Unknown argument: $1 (usage: $0 [--mode all|macos|emu])" >&2
+            exit 2
+            ;;
+    esac
+done
+case "$MODE" in
+    all|macos|emu) ;;
+    *)
+        echo "Invalid --mode '$MODE' (expected all|macos|emu)" >&2
+        exit 2
+        ;;
+esac
+
 export PATH="/Users/lijie/.local/bin:/opt/homebrew/bin:$PATH"
 KOVA="${KOVA:-$(command -v kova)}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "=== Kova Real Hardware & Emulator Verification Suite ($KOVA) ==="
+echo "=== Kova Real Hardware & Emulator Verification Suite ($KOVA, mode=$MODE) ==="
 
 # -------------------------------------------------------------------------
 # 1. Native Apple Silicon macOS Executable (`kova exe` — Zero cc / Zero ld)
@@ -81,14 +110,18 @@ bb0():
 }
 EOF
 
+if [ "$MODE" = "all" ] || [ "$MODE" = "macos" ]; then
 echo ""
-echo ">>> [1/5] Apple Silicon Zero-cc Executable (RW __DATA + ARMv8 Atomics + Switch + CallIndirect + codesign)"
+echo ">>> [1/6] Apple Silicon Zero-cc Executable (RW __DATA + ARMv8 Atomics + Switch + CallIndirect + codesign)"
 "$KOVA" exe "$TMP/apple_silicon_full.kir" aarch64 "$TMP/apple_full_bin" -O2 --entry main --print-ret
 codesign --verify -v "$TMP/apple_full_bin" 2>&1
 APPLE_OUT=$("$TMP/apple_full_bin")
 echo "  stdout: $APPLE_OUT"
 echo "$APPLE_OUT" | grep -q "114"
 echo "  PASS (native Apple Silicon result == 114, codesign valid)"
+fi
+
+if [ "$MODE" = "all" ] || [ "$MODE" = "emu" ]; then
 
 # -------------------------------------------------------------------------
 # 2. Real Bare-Metal RISC-V 32IM Execution under `qemu-system-riscv32 -machine virt`
@@ -403,20 +436,24 @@ if command -v node >/dev/null 2>&1 && node -v >/dev/null 2>&1; then
     [ "$NRES" = "114" ]
 fi
 echo "  PASS (wasmtime == node == Apple Silicon == 114!)"
+fi
 
 # -------------------------------------------------------------------------
 # 5. DWARF v5 Mach-O `.o` (`xcrun llvm-dwarfdump --verify`) + `ar` Archive Inspection
 # -------------------------------------------------------------------------
+if [ "$MODE" = "all" ] || [ "$MODE" = "macos" ]; then
 echo ""
 echo ">>> [5/6] DWARF v5 Mach-O .o Verification (llvm-dwarfdump --verify) + ar Archive Inspection"
 "$KOVA" compile "$TMP/apple_silicon_full.kir" aarch64 "$TMP/full_dw.o" -O2 --debug
 xcrun llvm-dwarfdump --verify "$TMP/full_dw.o"
 ar rcs "$TMP/full_lib.a" "$TMP/full_dw.o"
 "$KOVA" inspect "$TMP/full_lib.a"
+fi
 
 # -------------------------------------------------------------------------
 # 6. Bare-Metal RISC-V 64GC + Native LP64D FP on Real `qemu-system-riscv64`
 # -------------------------------------------------------------------------
+if [ "$MODE" = "all" ] || [ "$MODE" = "emu" ]; then
 echo ""
 echo ">>> [6/6] Bare-Metal RISC-V 64GC + Native LP64D FP on Real QEMU (qemu-system-riscv64 -machine virt)"
 cat > "$TMP/rv64_kernel.kir" <<'EOF'
@@ -510,6 +547,7 @@ EOF
 else
     echo "  (skipped qemu-system-riscv64 execution — ELF64 object emitted)"
 fi
+fi
 
 echo ""
-echo "=== ALL 6 HARDWARE / EMULATOR / DWARF / WASM END-TO-END CHECKS PASSED ==="
+echo "=== HARDWARE / EMULATOR / DWARF / WASM CHECKS PASSED (mode=$MODE) ==="

@@ -18,6 +18,7 @@ Usage:
 
 import argparse
 import os
+import platform
 import statistics
 import subprocess
 import sys
@@ -135,11 +136,27 @@ def eval_candidate(
     }
 
 
+def default_host_target() -> str:
+    sys_name = platform.system().lower()
+    mach = platform.machine().lower()
+    if sys_name == "darwin":
+        return "aarch64" if mach in ("arm64", "aarch64") else "x86_64"
+    if sys_name == "linux":
+        if mach in ("aarch64", "arm64"):
+            return "aarch64-linux"
+        if mach in ("riscv64",):
+            return "riscv64-linux"
+        return "x86_64-linux"
+    if sys_name == "windows":
+        return "aarch64-windows" if mach in ("arm64", "aarch64") else "x86_64-windows"
+    return "aarch64"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Kova multi-round strategy autotuner")
     ap.add_argument("kir", nargs="?", default=None, help="Path to .kir workload (default: built-in kernel)")
     ap.add_argument("--kova", default=None, help="Path to kova binary")
-    ap.add_argument("--target", default="aarch64", help="Target name (default: aarch64)")
+    ap.add_argument("--target", default=default_host_target(), help="Target name (default: host target)")
     ap.add_argument("--pgo", default=None, help="Optional .kpgo sample profile")
     ap.add_argument("--runs", type=int, default=3, help="Timed executions per candidate (default: 3)")
     args = ap.parse_args()
