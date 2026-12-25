@@ -5170,4 +5170,208 @@ theorem licm_load_no_invariant_bypass_sound
     | succ k ih =>
       simp only [iterMem64, hPres, ih]
 
+-- =============================================================================
+-- Wave 2A: x86_64 Privileged/OS System Encoders & 32-Bit x86 (i686 / EM_386)
+-- Pure-kernel formal soundness theorems + A-08 negative controls (0 sorry)
+-- =============================================================================
+
+/-- Model of `target/x86_64/ext_x64_sys.taut::x64_is_valid_cr`. -/
+def x64IsValidCr (cr : Nat) : Bool :=
+  cr == 0 || cr == 2 || cr == 3 || cr == 4 || cr == 8
+
+/-- Model of `target/x86_64/ext_x64_sys.taut::x64_cr_rex_r`. -/
+def x64CrRexR (cr : Nat) : Nat :=
+  if cr == 8 then 1 else 0
+
+/-- Model of `target/x86_64/ext_x64_sys.taut::x64_cr_rex_opt`. -/
+def x64CrRexOpt (cr gpr : Nat) : Nat :=
+  let rBit := x64CrRexR cr
+  let bBit := (gpr >>> 3) &&& 1
+  if rBit == 0 && bBit == 0 then 0
+  else 0x40 ||| (rBit <<< 2) ||| bBit
+
+/-- Model of `target/x86_64/ext_x64_sys.taut::x64_cr_modrm`. -/
+def x64CrModrm (cr gpr : Nat) : Nat :=
+  (3 <<< 6) ||| ((cr &&& 7) <<< 3) ||| (gpr &&& 7)
+
+/-- Model of `target/x86_64/ext_x64_sys.taut::x64_sys_mem_mod_valid`. -/
+def x64SysMemModValid (m : Nat) : Bool := m < 3
+
+/-- Model of `target/x86_64/ext_x64_sys.taut::x64_sys_dt_ext_valid` (Group-7 `0F 01 /ext`). -/
+def x64SysDtExtValid (ext : Nat) : Bool :=
+  ext == 0 || ext == 1 || ext == 2 || ext == 3 || ext == 7
+
+/-- Model of `target/x86_64/ext_x64_sys.taut::x64_sys_port_width_valid`. -/
+def x64SysPortWidthValid (w : Nat) : Bool :=
+  w == 1 || w == 2 || w == 4
+
+/-- Model of `target/x86_32/x86_32.taut::x86_modrm` & `x86_sib` (strictly non-REX 32-bit). -/
+def x86Modrm (mod2 reg3 rm3 : Nat) : Nat :=
+  ((mod2 &&& 3) <<< 6) ||| ((reg3 &&& 7) <<< 3) ||| (rm3 &&& 7)
+
+def x86Sib (scale2 idx3 base3 : Nat) : Nat :=
+  ((scale2 &&& 3) <<< 6) ||| ((idx3 &&& 7) <<< 3) ||| (base3 &&& 7)
+
+/-- Model of `target/x86_32/x86_32.taut::x86_is_valid_gpr` / `x86_is_valid_reg8` / `x86_is_valid_cr32`. -/
+def x86IsValidGpr32 (r : Nat) : Bool := r < 8
+def x86IsValidReg8 (r : Nat) : Bool := r < 4
+def x86IsValidCr32 (cr : Nat) : Bool := cr == 0 || cr == 2 || cr == 3 || cr == 4
+
+/-- Model of `target/x86_32/x86_32.taut::x86_cdecl_sub_esp_bytes`. -/
+def x86CdeclSubEsp (numSaved bodyBytes : Nat) : Nat :=
+  let total := 8 + numSaved * 4 + bodyBytes
+  let rem := total % 16
+  if rem == 0 then bodyBytes else bodyBytes + (16 - rem)
+
+/-- Model of `target/x86_32/x86_32.taut::x86_cdecl_arg_ebp_off`. -/
+def x86CdeclArgEbpOff (argOff : Nat) : Nat := 8 + argOff
+
+/-- Model of `backend/obj/elf32.taut::elf32_x86_reloc_valid` (`R_386_32=1`, `R_386_PC32=2`, `R_386_PLT32=4`). -/
+def elf32X86RelocValid (rType : Nat) : Bool :=
+  rType == 1 || rType == 2 || rType == 4
+
+/-- ELF32 `Elf32_Rel.r_info = (sym << 8) | (type & 0xFF)`. -/
+def elf32RInfo (symIdx rType : Nat) : Nat :=
+  (symIdx <<< 8) ||| (rType &&& 0xFF)
+
+/-- Exhaustive kernel-checked soundness of `x86_64` privileged `MOV CR` (`0F 20/22`) REX+ModRM
+    roundtrip (including `CR8` via `REX.R=1` and `r8..r15` via `REX.B=1`, with `REX.W=0`),
+    disjointness of Group-7 `0F 01 /ext` memory-only ops (`mod < 3`) from register-mode
+    `swapgs`/`rdtscp` (`mod = 3`), and A-08 fail-closed negative controls. -/
+theorem x64_sys_cr_rex_and_mem_modrm_sound :
+    (∀ cr : Fin 16, ∀ gpr : Fin 16,
+      x64IsValidCr cr.val = true →
+      let m := x64CrModrm cr.val gpr.val
+      let rex := x64CrRexOpt cr.val gpr.val
+      let rexR := if rex == 0 then 0 else (rex >>> 2) &&& 1
+      let rexB := if rex == 0 then 0 else rex &&& 1
+      m < 256 ∧
+      ((m >>> 6) &&& 3) = 3 ∧
+      ((rexR <<< 3) ||| ((m >>> 3) &&& 7)) = cr.val ∧
+      ((rexB <<< 3) ||| (m &&& 7)) = gpr.val ∧
+      (rex ≠ 0 → 0x40 ≤ rex ∧ rex ≤ 0x4F ∧ ((rex >>> 3) &&& 1) = 0)) ∧
+    (∀ m : Fin 4, ∀ ext : Fin 8, ∀ rm : Fin 8,
+      x64SysMemModValid m.val = true →
+      x64SysDtExtValid ext.val = true →
+      let b := x86Modrm m.val ext.val rm.val
+      b < 256 ∧ ((b >>> 6) &&& 3) = m.val ∧ ((b >>> 6) &&& 3) ≠ 3 ∧
+      ((b >>> 3) &&& 7) = ext.val ∧ (b &&& 7) = rm.val) ∧
+    (x64IsValidCr 1 = false ∧ x64IsValidCr 5 = false ∧ x64IsValidCr 6 = false ∧
+     x64IsValidCr 7 = false ∧ x64IsValidCr 9 = false ∧
+     x64SysMemModValid 3 = false ∧ x64SysDtExtValid 4 = false ∧
+     x64SysPortWidthValid 8 = false) := by
+  refine ⟨?_, ?_, by decide⟩
+  · decide
+  · decide
+
+/-- Exhaustive kernel-checked soundness of 32-bit `i686` non-REX ModRM & SIB encoding roundtrips
+    plus A-08 negative controls rejecting REX-only GPRs (`r8..r15`), non-byte-addressable low regs
+    (`esp`/`ebp`/`esi`/`edi`), and 64-bit-only `CR8`. -/
+theorem x86_32_non_rex_modrm_sib_roundtrip :
+    (∀ mod2 : Fin 4, ∀ reg3 : Fin 8, ∀ rm3 : Fin 8,
+      let b := x86Modrm mod2.val reg3.val rm3.val
+      b < 256 ∧
+      ((b >>> 6) &&& 3) = mod2.val ∧
+      ((b >>> 3) &&& 7) = reg3.val ∧
+      (b &&& 7) = rm3.val) ∧
+    (∀ sc : Fin 4, ∀ idx : Fin 8, ∀ base : Fin 8,
+      let s := x86Sib sc.val idx.val base.val
+      s < 256 ∧
+      ((s >>> 6) &&& 3) = sc.val ∧
+      ((s >>> 3) &&& 7) = idx.val ∧
+      (s &&& 7) = base.val) ∧
+    (x86IsValidGpr32 8 = false ∧ x86IsValidGpr32 15 = false ∧
+     x86IsValidReg8 4 = false ∧ x86IsValidReg8 6 = false ∧ x86IsValidReg8 7 = false ∧
+     x86IsValidCr32 1 = false ∧ x86IsValidCr32 8 = false) := by
+  refine ⟨by decide, by decide, by decide⟩
+
+/-- Universal soundness of 32-bit `cdecl` stack-frame 16-byte SSE2 alignment, incoming argument
+    non-overlap with `[ebp+0]` (saved EBP) & `[ebp+4]` (return address), and `EM_386` ELF32
+    `Elf32_Rel.r_info` bitfield roundtrip + negative controls for ALL `numSaved, bodyBytes, argOff, symIdx`. -/
+theorem x86_32_cdecl_frame_and_em386_reloc_sound
+    (numSaved bodyBytes argOff symIdx rType : Nat)
+    (hSym : symIdx < 16777216) :
+    x86CdeclSubEsp numSaved bodyBytes ≥ bodyBytes ∧
+    (8 + numSaved * 4 + x86CdeclSubEsp numSaved bodyBytes) % 16 = 0 ∧
+    x86CdeclArgEbpOff argOff ≥ 8 ∧
+    (elf32X86RelocValid rType = true →
+      elf32RInfo symIdx rType < 4294967296 ∧
+      (elf32RInfo symIdx rType >>> 8) = symIdx ∧
+      (elf32RInfo symIdx rType &&& 0xFF) = rType) ∧
+    (elf32X86RelocValid 0 = false ∧ elf32X86RelocValid 3 = false ∧ elf32X86RelocValid 256 = false) := by
+  refine ⟨?_, ?_, ?_, ?_, by decide⟩
+  · unfold x86CdeclSubEsp
+    dsimp only
+    split <;> omega
+  · unfold x86CdeclSubEsp
+    dsimp only
+    split
+    · rename_i h
+      simp only [beq_iff_eq] at h
+      exact h
+    · rename_i h
+      simp only [beq_iff_eq] at h
+      omega
+  · unfold x86CdeclArgEbpOff
+    omega
+  · intro hValid
+    have hRt : rType = 1 ∨ rType = 2 ∨ rType = 4 := by
+      unfold elf32X86RelocValid at hValid
+      simp only [Bool.or_eq_true, beq_iff_eq] at hValid
+      omega
+    have hLt : rType < 256 := by omega
+    have hAnd : rType &&& 0xFF = rType := Nat.and_two_pow_sub_one_eq_mod rType 8 ▸ Nat.mod_eq_of_lt hLt
+    have hInfo : elf32RInfo symIdx rType = symIdx * 256 + rType := by
+      unfold elf32RInfo
+      rw [hAnd]
+      apply Nat.eq_of_testBit_eq
+      intro i
+      rw [Nat.testBit_or, Nat.testBit_shiftLeft]
+      by_cases hi : i < 8
+      · have hNotGe : ¬(8 ≤ i) := by omega
+        simp only [hNotGe, decide_false, Bool.false_and, Bool.false_or]
+        rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq]
+        have hPow : 2 ^ 8 = 2 ^ i * (2 * 2 ^ (7 - i)) := by
+          have h8 : 8 = i + (1 + (7 - i)) := by omega
+          calc 2 ^ 8 = 2 ^ (i + (1 + (7 - i))) := by rw [← h8]
+            _ = 2 ^ i * (2 ^ 1 * 2 ^ (7 - i)) := by rw [Nat.pow_add, Nat.pow_add]
+            _ = 2 ^ i * (2 * 2 ^ (7 - i)) := by rw [Nat.pow_one]
+        have hDiv : (symIdx * 256 + rType) / 2 ^ i = symIdx * (2 * 2 ^ (7 - i)) + rType / 2 ^ i := by
+          have hPos : 0 < 2 ^ i := Nat.two_pow_pos i
+          have h256 : (256 : Nat) = 2 ^ 8 := by decide
+          have hEq : symIdx * 256 + rType = rType + 2 ^ i * (symIdx * (2 * 2 ^ (7 - i))) := by
+            rw [h256, hPow, Nat.add_comm, ← Nat.mul_assoc, Nat.mul_comm symIdx (2 ^ i), Nat.mul_assoc]
+          rw [hEq, Nat.add_mul_div_left _ _ hPos, Nat.add_comm]
+        rw [hDiv]
+        have hMod : (symIdx * (2 * 2 ^ (7 - i)) + rType / 2 ^ i) % 2 = (rType / 2 ^ i) % 2 := by
+          have hTwo : symIdx * (2 * 2 ^ (7 - i)) = 2 * (symIdx * 2 ^ (7 - i)) := by
+            rw [← Nat.mul_assoc, Nat.mul_comm symIdx 2, Nat.mul_assoc]
+          rw [hTwo, Nat.mul_add_mod]
+        rw [hMod]
+      · have hGe : 8 ≤ i := by omega
+        have hRtFalse : rType.testBit i = false := by
+          apply Nat.testBit_lt_two_pow
+          calc rType < 2 ^ 8 := hLt
+            _ ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hGe
+        simp only [hGe, decide_true, Bool.true_and, hRtFalse, Bool.or_false]
+        rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq]
+        have hPow : 2 ^ i = 256 * 2 ^ (i - 8) := by
+          have hi8 : i = 8 + (i - 8) := by omega
+          calc 2 ^ i = 2 ^ (8 + (i - 8)) := by rw [← hi8]
+            _ = 2 ^ 8 * 2 ^ (i - 8) := by rw [Nat.pow_add]
+            _ = 256 * 2 ^ (i - 8) := rfl
+        have hDiv : (symIdx * 256 + rType) / 2 ^ i = symIdx / 2 ^ (i - 8) := by
+          rw [hPow, ← Nat.div_div_eq_div_mul]
+          have hInner : (symIdx * 256 + rType) / 256 = symIdx := by omega
+          rw [hInner]
+        rw [hDiv]
+    refine ⟨?_, ?_, ?_⟩
+    · rw [hInfo]; omega
+    · rw [hInfo, Nat.shiftRight_eq_div_pow]; omega
+    · rw [hInfo]
+      have hMod : (symIdx * 256 + rType) &&& 0xFF = (symIdx * 256 + rType) % 256 :=
+        Nat.and_two_pow_sub_one_eq_mod (symIdx * 256 + rType) 8
+      rw [hMod]
+      omega
+
 end KovaMetatheory
