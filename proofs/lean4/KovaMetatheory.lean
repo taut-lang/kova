@@ -5030,4 +5030,144 @@ theorem kova_strict_ieee_fma_contraction_gate_sound (hasHwFma : Bool) :
     ((2 ^ 52 + 3) * (2 ^ 52 + 3) - 2 ^ 104) = (6 * 2 ^ 52 + 9) := by
   refine ⟨by cases hasHwFma <;> rfl, by decide, by decide⟩
 
+-- =============================================================================
+-- P0 Mid-End Stale Load-Forwarding Soundness (`inline`, `aegraph_ops`, `licm`)
+-- =============================================================================
+
+/-- KIR `OP_LOAD` opcode (`ir/types.taut::OP_LOAD = 42`) and `FLAG_INVARIANT` (`1024 = 1 << 10`). -/
+def kirOpLoad : Nat := 42
+def kirFlagInvariant : BitVec 16 := 1024#16
+def kirFlagClearInvariantMask : BitVec 16 := 64511#16 -- 65535 - 1024
+
+/-- Model of `opt/inline.taut::inline_sanitize_callee_flags`:
+    clears `FLAG_INVARIANT` (bit 10) on every inlined `OP_LOAD`, while preserving all other
+    flags on `OP_LOAD` and leaving non-load instructions (`OP_ASSERT`, `OP_SWITCH`) intact. -/
+def inlineSanitizeCalleeFlags (op : Nat) (flags : BitVec 16) : BitVec 16 :=
+  if op = kirOpLoad then flags &&& kirFlagClearInvariantMask else flags
+
+/-- Model of `opt/aegraph_ops.taut::ae_load_gvn_eligible`:
+    flow-insensitive dominator-tree GVN in AEGraph is sound iff the load is non-volatile,
+    non-MMIO, and either the entire function is memory-readonly OR the address is in-bounds rodata. -/
+def aeLoadGvnEligible (isVolatile isMmio fnMemReadonly isInboundsRodata : Bool) : Bool :=
+  !isVolatile && !isMmio && (fnMemReadonly || isInboundsRodata)
+
+/-- Model of `opt/licm.taut::licm_load_clobber_safe`:
+    non-rodata loads NEVER bypass barrier, mutating-call, or store-alias checks via `FLAG_INVARIANT`. -/
+def licmLoadClobberSafe
+    (loopHasBarrier loopHasMutCall isNonEscapedSlot hasAliasingStore : Bool) : Bool :=
+  !loopHasBarrier && (!loopHasMutCall || isNonEscapedSlot) && !hasAliasingStore
+
+/-- Pre-fix naive AEGraph load-GVN predicate (bypassed clobber checks for non-stack `FLAG_INVARIANT`). -/
+def naiveAeLoadGvn (hasInvariant isStackSlot fnMemReadonly isInboundsRodata : Bool) : Bool :=
+  fnMemReadonly || (hasInvariant && !isStackSlot) || isInboundsRodata
+
+/-- Pre-fix naive LICM load-hoist bypass (skipped barrier/call/store-alias checks for heap `FLAG_INVARIANT`). -/
+def naiveLicmLoadBypass (hasInvariant isStackBase isNonRoGlobal : Bool) : Bool :=
+  hasInvariant && !isStackBase && !isNonRoGlobal
+
+/-- Pure 64-bit word memory store and `n`-step loop memory transition helpers. -/
+def storeMem64 (m : BitVec 64 → BitVec 64) (a v : BitVec 64) : BitVec 64 → BitVec 64 :=
+  fun x => if x = a then v else m x
+
+def iterMem64 (step : (BitVec 64 → BitVec 64) → (BitVec 64 → BitVec 64)) :
+    Nat → (BitVec 64 → BitVec 64) → (BitVec 64 → BitVec 64)
+  | 0, m => m
+  | k + 1, m => step (iterMem64 step k m)
+
+/-- Red-Formal witness (`taut-lean::Lexer.lex_one` / `Lx.lex_hash` at `-O2`/`-O3`):
+    Inlining `at_end(self)` into mutating `lex_hash(inout self)` carried `FLAG_INVARIANT` onto
+    `load [self + 8]` across `advance_n`'s `store [self + 8], so + 1`. Both naive AEGraph GVN
+    and naive LICM accepted the stale pre-store load (`0#64 ≠ 1#64`), whereas all three fixed
+    guards reject it. -/
+theorem p0_stale_load_forwarding_counterexample_and_fix :
+    let addr : BitVec 64 := 4104#64 -- self (4096) + 8
+    let mem0 : BitVec 64 → BitVec 64 := fun _ => 0#64
+    let mem1 := storeMem64 mem0 addr 1#64
+    mem0 addr ≠ mem1 addr ∧
+    naiveAeLoadGvn true false false false = true ∧
+    naiveLicmLoadBypass true false false = true ∧
+    (inlineSanitizeCalleeFlags kirOpLoad kirFlagInvariant &&& kirFlagInvariant) = 0#16 ∧
+    aeLoadGvnEligible false false false false = false ∧
+    licmLoadClobberSafe false false false true = false ∧
+    licmLoadClobberSafe false true false false = false := by
+  refine ⟨?_, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  simp [storeMem64]
+
+/-- Soundness of `opt/inline.taut::inline_sanitize_callee_flags`:
+    (1) On `OP_LOAD`, clears `FLAG_INVARIANT` (bit 10) unconditionally while preserving every
+        other flag bit `i ≠ 10` (e.g. `FLAG_VOLATILE`);
+    (2) On every non-load opcode (`OP_ASSERT`, `OP_SWITCH`, ...), acts as exact identity. -/
+theorem inline_load_invariant_strip_sound (op : Nat) (flags : BitVec 16) :
+    (op = kirOpLoad →
+      (inlineSanitizeCalleeFlags op flags &&& kirFlagInvariant) = 0#16 ∧
+      ∀ i : Fin 16, i.val ≠ 10 → (inlineSanitizeCalleeFlags op flags).getLsbD i.val = flags.getLsbD i.val) ∧
+    (op ≠ kirOpLoad → inlineSanitizeCalleeFlags op flags = flags) := by
+  constructor
+  · intro hOp
+    subst hOp
+    constructor
+    · simp only [inlineSanitizeCalleeFlags, ↓reduceIte]
+      rw [BitVec.and_assoc]
+      have hZero : kirFlagClearInvariantMask &&& kirFlagInvariant = 0#16 := by decide
+      rw [hZero, BitVec.and_zero]
+    · intro i hi
+      simp only [inlineSanitizeCalleeFlags, ↓reduceIte]
+      have hMask : ∀ j : Fin 16, j.val ≠ 10 → kirFlagClearInvariantMask.getLsbD j.val = true := by
+        decide
+      simp [hMask i hi]
+  · intro hNe
+    simp [inlineSanitizeCalleeFlags, hNe]
+
+/-- Soundness of `opt/aegraph_ops.taut::ae_load_gvn_eligible`:
+    Whenever `aeLoadGvnEligible isVol isMmio fnRo isRodata = true`, the load is non-volatile
+    and non-MMIO, and any intervening instruction sequence `step` preserves `mem0 addr`
+    (either because `fnRo` guarantees `∀ m, step m = m` or `isRodata` guarantees
+    `∀ m, step m addr = m addr`). Negative controls reject volatile, MMIO, and mutable non-rodata loads. -/
+theorem ae_load_gvn_clobber_sound
+    (isVol isMmio fnRo isRodata : Bool)
+    (step : (BitVec 64 → BitVec 64) → (BitVec 64 → BitVec 64))
+    (mem0 : BitVec 64 → BitVec 64) (addr : BitVec 64)
+    (hFnRo : fnRo = true → ∀ m, step m = m)
+    (hRodata : isRodata = true → ∀ m, step m addr = m addr) :
+    (aeLoadGvnEligible isVol isMmio fnRo isRodata = true →
+      isVol = false ∧ isMmio = false ∧ step mem0 addr = mem0 addr) ∧
+    aeLoadGvnEligible false false false false = false ∧
+    aeLoadGvnEligible true false true true = false ∧
+    aeLoadGvnEligible false true true true = false := by
+  refine ⟨?_, rfl, rfl, rfl⟩
+  intro hOk
+  cases isVol <;> cases isMmio <;> cases fnRo <;> cases isRodata <;> simp [aeLoadGvnEligible] at hOk
+  · exact ⟨rfl, rfl, hRodata rfl mem0⟩
+  · exact ⟨rfl, rfl, congrFun (hFnRo rfl mem0) addr⟩
+  · exact ⟨rfl, rfl, congrFun (hFnRo rfl mem0) addr⟩
+
+/-- Soundness of `opt/licm.taut::licm_load_clobber_safe`:
+    (1) Passing enforces zero barriers, zero unguarded mutating calls, and zero aliasing stores
+        (with explicit negative controls rejecting each clobber class regardless of `FLAG_INVARIANT`);
+    (2) By induction over arbitrary trip count `n : Nat`, when each loop iteration `bodyStep`
+        preserves `m addr`, `iterMem64 bodyStep n mem0 addr = mem0 addr` for all `n, addr`. -/
+theorem licm_load_no_invariant_bypass_sound
+    (hasBarrier hasMutCall nonEscSlot hasAliasingStore : Bool)
+    (bodyStep : (BitVec 64 → BitVec 64) → (BitVec 64 → BitVec 64))
+    (addr : BitVec 64)
+    (hPres : ∀ m, bodyStep m addr = m addr)
+    (mem0 : BitVec 64 → BitVec 64) (n : Nat) :
+    (licmLoadClobberSafe hasBarrier hasMutCall nonEscSlot hasAliasingStore = true →
+      hasBarrier = false ∧ (hasMutCall = false ∨ nonEscSlot = true) ∧ hasAliasingStore = false) ∧
+    licmLoadClobberSafe true hasMutCall nonEscSlot hasAliasingStore = false ∧
+    licmLoadClobberSafe hasBarrier true false hasAliasingStore = false ∧
+    licmLoadClobberSafe hasBarrier hasMutCall nonEscSlot true = false ∧
+    iterMem64 bodyStep n mem0 addr = mem0 addr := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro hOk
+    cases hasBarrier <;> cases hasMutCall <;> cases nonEscSlot <;> cases hasAliasingStore <;>
+      simp [licmLoadClobberSafe] at hOk ⊢
+  · simp [licmLoadClobberSafe]
+  · cases hasBarrier <;> simp [licmLoadClobberSafe]
+  · simp [licmLoadClobberSafe]
+  · induction n with
+    | zero => rfl
+    | succ k ih =>
+      simp only [iterMem64, hPres, ih]
+
 end KovaMetatheory
