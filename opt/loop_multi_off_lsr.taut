@@ -1,0 +1,519 @@
+// opt/loop_multi_off_lsr.taut — Multi-Offset Counted `i32` Pointer-IV Strength Reduction
+// Target-independent KIR-to-KIR pass in package `opt`:
+//   For a rotated single-block counted loop with `i32` IV `0 <= c_init <= iv < c_lim <= 1048576`
+//   and `>= 2` accesses `ptr_add(base, shl(sext/zext(iv + delta_m), s))` sharing the same
+//   loop-invariant `base` and element shift `s in 0..=3` (where every `delta_m` satisfies
+//   `0 <= c_init + delta_m` and `c_lim + delta_m <= 1048576`, eliminating all 32-bit signed/unsigned
+//   wraparound per `KovaMetatheory.kova_multi_offset_i32_ptr_lsr_sound`!):
+//   introduces ONE stepping pointer IV `p_cur = &base[iv]` (`p_cur += 1 << s` per iter) and rewrites
+//   every matched address to `p_cur` (when `delta_m == 0`) or `ptr_add(p_cur, delta_m << s)`,
+//   folding directly into immediate `[p, #disp]` loads/stores across AArch64, x86_64, and RISC-V!
+//   Accelerates sliding-window recurrences (SHA-256 `w[i-15], w[i-2], w[i-16], w[i-7], w[i]`,
+//   FIR filters, LZ/DP windows) with zero architecture-specific code.
+
+import ir
+import guard
+
+// Match `i32` affine index `iv + delta` (with `delta == 0`, `sub(iv, K)` -> `-K`, or `add(iv, K)` -> `+K`),
+// where `c_init + delta >= 0` and `c_lim + delta <= 1048576` (zero 32-bit wraparound!).
+pure fn molsr_match_i32_idx_delta(
+    f ir.KirFunc,
+    v Int,
+    iv_v Int,
+    c_init Int,
+    c_lim Int,
+    b_st Int,
+    b_end Int
+) (Bool, Int) {
+    if v == iv_v {
+        return (true, 0)
+    }
+    if v < b_st || v >= b_end {
+        return (false, 0)
+    }
+    let ins = f.insts[v]
+    let op = ins.op()
+    let fl = ins.flags()
+    if ins.ty() != ir.TY_I32 || (fl & ir.FLAG_OVF) != 0 {
+        return (false, 0)
+    }
+    let a0 = ins.arg0.as(Int)
+    let a1 = ins.arg1.as(Int)
+    var delta = 0
+    var matched = false
+    if op == ir.OP_SUB && a0 == iv_v {
+        let (ok1, k1) = ir_const_int(f, a1)
+        if ok1 && k1 >= -256 && k1 <= 256 {
+            delta = -k1
+            matched = true
+        }
+    } else if op == ir.OP_ADD {
+        if a0 == iv_v {
+            let (ok1, k1) = ir_const_int(f, a1)
+            if ok1 && k1 >= -256 && k1 <= 256 {
+                delta = k1
+                matched = true
+            }
+        } else if a1 == iv_v {
+            let (ok0, k0) = ir_const_int(f, a0)
+            if ok0 && k0 >= -256 && k0 <= 256 {
+                delta = k0
+                matched = true
+            }
+        }
+    }
+    if !matched {
+        return (false, 0)
+    }
+    // Formal non-wrap invariant (`kova_multi_offset_i32_ptr_lsr_sound`):
+    // since `0 <= c_init <= iv < c_lim <= 1048576`, `0 <= c_init + delta` and `c_lim + delta <= 1048576`
+    // guarantee `0 <= iv + delta < 1048576 < 2^31`, so `sext32 == zext32 == mathematical iv + delta`!
+    if c_init + delta < 0 || c_lim + delta > 1048576 {
+        return (false, 0)
+    }
+    (true, delta)
+}
+
+// Match `off_v` = `shl(sext/zext(iv + delta), s)` (for `s in 1..=3`) OR `sext/zext(iv + delta)` (`s == 0`).
+// Returns `(ok, shift_s, delta)`.
+pure fn molsr_match_scaled_i32_off(
+    f ir.KirFunc,
+    off_v Int,
+    iv_v Int,
+    c_init Int,
+    c_lim Int,
+    b_st Int,
+    b_end Int
+) (Bool, Int, Int) {
+    if off_v < b_st || off_v >= b_end {
+        return (false, 0, 0)
+    }
+    let ins = f.insts[off_v]
+    let op = ins.op()
+    let fl = ins.flags()
+    if ins.ty() != ir.TY_I64 || (fl & ir.FLAG_OVF) != 0 {
+        return (false, 0, 0)
+    }
+    var ext_v = off_v
+    var shift_s = 0
+    if op == ir.OP_SHL {
+        let (ok_s, sv) = ir_const_int(f, ins.arg1.as(Int))
+        if !ok_s || sv < 1 || sv > 3 {
+            return (false, 0, 0)
+        }
+        shift_s = sv
+        ext_v = ins.arg0.as(Int)
+    } else if op == ir.OP_MUL {
+        let (ok1, m1) = ir_const_int(f, ins.arg1.as(Int))
+        let (ok0, m0) = ir_const_int(f, ins.arg0.as(Int))
+        let mul_c = if ok1 { m1 } else if ok0 { m0 } else { 0 }
+        let lhs_v = if ok1 { ins.arg0.as(Int) } else { ins.arg1.as(Int) }
+        if mul_c == 2 {
+            shift_s = 1; ext_v = lhs_v
+        } else if mul_c == 4 {
+            shift_s = 2; ext_v = lhs_v
+        } else if mul_c == 8 {
+            shift_s = 3; ext_v = lhs_v
+        } else {
+            return (false, 0, 0)
+        }
+    }
+    if ext_v < b_st || ext_v >= b_end {
+        return (false, 0, 0)
+    }
+    let eins = f.insts[ext_v]
+    let eop = eins.op()
+    if eop != ir.OP_SEXT && eop != ir.OP_ZEXT {
+        return (false, 0, 0)
+    }
+    let (dok, delta) = molsr_match_i32_idx_delta(f, eins.arg0.as(Int), iv_v, c_init, c_lim, b_st, b_end)
+    if !dok {
+        return (false, 0, 0)
+    }
+    // Keep immediate byte displacement `delta << shift_s` strictly inside universal [-256, 255] window!
+    let boff = delta << shift_s
+    if boff < -256 || boff > 255 {
+        return (false, 0, 0)
+    }
+    (true, shift_s, delta)
+}
+
+pure fn molsr_check_out_preds_for_iv(
+    f ir.KirFunc,
+    target_b Int,
+    pc Int,
+    iv_slot Int,
+    want_c_init Int,
+    emit_bb Int,
+    idom List[ir.BlockId]
+) (Bool, List[Bool]) {
+    let nb = len(f.blocks)
+    var is_out = List.filled(nb, false)
+    var out_cnt = 0
+    var p = 0
+    while p < nb {
+        if p != target_b {
+            let pblk = f.blocks[p]
+            let pst = pblk.inst_start.as(Int)
+            let pic = pblk.inst_count.as(Int)
+            if pic > 0 {
+                let pt = f.insts[pst + pic - 1]
+                let top = pt.op()
+                if top == ir.OP_JMP {
+                    if pt.extra() == target_b {
+                        if (pt.arg1.as(Int)) != pc || p < emit_bb
+                            || !ir.dominates(idom, ir.BlockId.from_int(emit_bb), ir.BlockId.from_int(p))
+                        {
+                            return (false, is_out)
+                        }
+                        let (ok0, c0) = ir_const_int(f, f.arg_pool[(pt.arg0.as(Int)) + iv_slot].as(Int))
+                        if !ok0 || c0 != want_c_init {
+                            return (false, is_out)
+                        }
+                        is_out[p] = true
+                        out_cnt += 1
+                    }
+                } else if top == ir.OP_BR {
+                    let bp = pt.arg1.as(Int)
+                    let tb = f.arg_pool[bp].as(Int)
+                    let t_st = f.arg_pool[bp + 1].as(Int)
+                    let t_cn = f.arg_pool[bp + 2].as(Int)
+                    let fb = f.arg_pool[bp + 3].as(Int)
+                    let f_st = f.arg_pool[bp + 4].as(Int)
+                    let f_cn = f.arg_pool[bp + 5].as(Int)
+                    if tb == target_b {
+                        if t_cn != pc || p < emit_bb
+                            || !ir.dominates(idom, ir.BlockId.from_int(emit_bb), ir.BlockId.from_int(p))
+                        {
+                            return (false, is_out)
+                        }
+                        let (ok0, c0) = ir_const_int(f, f.arg_pool[t_st + iv_slot].as(Int))
+                        if !ok0 || c0 != want_c_init {
+                            return (false, is_out)
+                        }
+                        is_out[p] = true
+                        out_cnt += 1
+                    }
+                    if fb == target_b {
+                        if f_cn != pc || p < emit_bb
+                            || !ir.dominates(idom, ir.BlockId.from_int(emit_bb), ir.BlockId.from_int(p))
+                        {
+                            return (false, is_out)
+                        }
+                        let (ok0, c0) = ir_const_int(f, f.arg_pool[f_st + iv_slot].as(Int))
+                        if !ok0 || c0 != want_c_init {
+                            return (false, is_out)
+                        }
+                        is_out[p] = true
+                        out_cnt += 1
+                    }
+                } else if top.match(ir.OP_SWITCH | ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT) {
+                    // Fail closed if any switch/invoke targets `target_b` directly.
+                    var succs List[Int32] = []
+                    ir_push_block_succs(f, p, true, succs)
+                    var si = 0
+                    while si < len(succs) {
+                        if (succs[si].as(Int)) == target_b {
+                            return (false, is_out)
+                        }
+                        si += 1
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+    (out_cnt >= 1, is_out)
+}
+
+pure fn lsr_one_multi_offset_i32_ptr(f ir.KirFunc, max_loop_params Int) (Bool, ir.KirFunc) {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if f.is_extern || nb < 2 || ni <= 0 || !ir_is_forward_ssa(f) {
+        return (false, f)
+    }
+    let (pcnt, _, _) = ir_count_preds_with_p01(f)
+    let idom = ir.compute_idoms(f)
+    let inst_blk = ir_compute_def_blk(f)
+
+    var pick_b = -1
+    var pick_emit = -1
+    var pick_out_preds List[Bool] = []
+    var pick_base = -1
+    var pick_shift = 0
+    var pick_c_init = 0
+    var pick_pty = ir.TY_PTR_AS0
+    var pick_padds List[Int32] = []
+    var pick_deltas List[Int32] = []
+
+    var b = 1
+    while b < nb && pick_b < 0 {
+        if (pcnt[b].as(Int)) < 2 {
+            b += 1
+            continue
+        }
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        if pc < 1 || pc >= max_loop_params || ic < pc + 5 {
+            b += 1
+            continue
+        }
+        let term = f.insts[st + ic - 1]
+        if term.op() != ir.OP_BR {
+            b += 1
+            continue
+        }
+        let bp = term.arg1.as(Int)
+        let tb = f.arg_pool[bp].as(Int)
+        let t_st = f.arg_pool[bp + 1].as(Int)
+        let t_cn = f.arg_pool[bp + 2].as(Int)
+        let fb = f.arg_pool[bp + 3].as(Int)
+        let f_st = f.arg_pool[bp + 4].as(Int)
+        let f_cn = f.arg_pool[bp + 5].as(Int)
+        let back_is_true = tb == b && fb != b && t_cn == pc
+        let back_is_false = fb == b && tb != b && f_cn == pc
+        if !back_is_true && !back_is_false {
+            b += 1
+            continue
+        }
+        let emit_bb = idom[b].as_int()
+        if emit_bb < 0 || emit_bb >= b || !ir.dominates(idom, ir.BlockId.from_int(emit_bb), ir.BlockId.from_int(b)) {
+            b += 1
+            continue
+        }
+        let back_st = if back_is_true { t_st } else { f_st }
+        let (cmp_ok, next_iv, c_lim) = pu_match_loop_cmp(f, term.arg0.as(Int), back_is_true, st + pc, st + ic - 1)
+        if !cmp_ok || c_lim <= 0 || c_lim > 1048576 {
+            b += 1
+            continue
+        }
+        // Find one outside predecessor's arg list to seed the candidate `c_init` for `iv_slot`.
+        var sample_ast = -1
+        var sp = 0
+        while sp < nb && sample_ast < 0 {
+            if sp != b {
+                let (sok, sast) = pu_preheader_args_to(f, sp, b, pc)
+                if sok && sast >= 0 {
+                    sample_ast = sast
+                }
+            }
+            sp += 1
+        }
+        if sample_ast < 0 {
+            b += 1
+            continue
+        }
+        var iv_v = -1
+        var c_init = 0
+        var out_preds_ok List[Bool] = []
+        var pi = 0
+        while pi < pc {
+            if (f.arg_pool[back_st + pi].as(Int)) == next_iv {
+                let pvid = st + pi
+                if f.insts[pvid].ty() == ir.TY_I32 {
+                    let (iok, iv0) = ir_const_int(f, f.arg_pool[sample_ast + pi].as(Int))
+                    if iok && iv0 >= 0 && iv0 < c_lim
+                        && pu_is_step1_iv(f, next_iv, pvid, iv0, c_lim, st + pc, st + ic - 1)
+                    {
+                        let (all_ok, op_mask) = molsr_check_out_preds_for_iv(f, b, pc, pi, iv0, emit_bb, idom)
+                        if all_ok {
+                            iv_v = pvid
+                            c_init = iv0
+                            out_preds_ok = op_mask
+                            break
+                        }
+                    }
+                }
+            }
+            pi += 1
+        }
+        if iv_v < 0 {
+            b += 1
+            continue
+        }
+
+        // Scan `OP_PTR_ADD` instructions in `b` matching `(base, shift_s, delta)` and pick the
+        // `(base, shift_s)` group with the most accesses (`>= 2`, with at least 1 non-zero delta)!
+        var cand_base List[Int32] = []
+        var cand_shift List[Int32] = []
+        var cand_idx List[Int32] = []
+        var cand_delta List[Int32] = []
+        var k = pc
+        while k < ic - 1 {
+            let pid = st + k
+            let ins = f.insts[pid]
+            if ins.op() == ir.OP_PTR_ADD && ir.is_ptr_type(ins.ty()) {
+                let base_v = ins.arg0.as(Int)
+                let off_v = ins.arg1.as(Int)
+                if base_v >= 0 && base_v < ni && ir.is_ptr_type(f.insts[base_v].ty())
+                    && ir.dominates(idom, ir.BlockId.from_i32(inst_blk[base_v]), ir.BlockId.from_int(emit_bb))
+                {
+                    let (
+                        mok,
+                        sh_s,
+                        dl
+                    ) = molsr_match_scaled_i32_off(f, off_v, iv_v, c_init, c_lim, st + pc, st + ic - 1)
+                    if mok {
+                        cand_base.push(base_v.as!(Int32))
+                        cand_shift.push(sh_s.as!(Int32))
+                        cand_idx.push(pid.as!(Int32))
+                        cand_delta.push(dl.as!(Int32))
+                    }
+                }
+            }
+            k += 1
+        }
+
+        var best_cnt = 1
+        var ci = 0
+        while ci < len(cand_base) {
+            let cb = cand_base[ci].as(Int)
+            let cs = cand_shift[ci].as(Int)
+            var cnt = 0
+            var has_nonzero = false
+            var cj = 0
+            while cj < len(cand_base) {
+                if (cand_base[cj].as(Int)) == cb && (cand_shift[cj].as(Int)) == cs {
+                    cnt += 1
+                    if (cand_delta[cj].as(Int)) != 0 {
+                        has_nonzero = true
+                    }
+                }
+                cj += 1
+            }
+            if has_nonzero && cnt > best_cnt {
+                best_cnt = cnt
+                pick_b = b
+                pick_emit = emit_bb
+                pick_out_preds = out_preds_ok
+                pick_base = cb
+                pick_shift = cs
+                pick_c_init = c_init
+                pick_pty = f.insts[cb].ty() & 65535
+                pick_padds = []
+                pick_deltas = []
+                cj = 0
+                while cj < len(cand_base) {
+                    if (cand_base[cj].as(Int)) == cb && (cand_shift[cj].as(Int)) == cs {
+                        pick_padds.push(cand_idx[cj])
+                        pick_deltas.push(cand_delta[cj])
+                    }
+                    cj += 1
+                }
+            }
+            ci += 1
+        }
+        b += 1
+    }
+
+    if pick_b < 0 || len(pick_padds) < 2 {
+        return (false, f)
+    }
+
+    // Build lookup table for rewritten `OP_PTR_ADD` instructions in `pick_b`
+    var pad_slot = List.filled(ni, -1i32)
+    var pi_m = 0
+    while pi_m < len(pick_padds) {
+        pad_slot[pick_padds[pi_m].as(Int)] = pi_m.as!(Int32)
+        pi_m += 1
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(ni, -1i32)
+    var p_init_v = -1
+    let step_bytes = 1 << pick_shift
+    let pick_pty_u16 = pick_pty & 65535
+
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+
+        if b == pick_b {
+            var ptys List[Int32] = []
+            var pk = 0
+            while pk < pc {
+                ptys.push((f.insts[st + pk].ty() & 65535).as(Int32))
+                pk += 1
+            }
+            ptys.push(pick_pty_u16.as(Int32))
+            let new_st = len(out.insts)
+            discard out.add_block(ptys)
+            pk = 0
+            while pk < pc {
+                remap[st + pk] = (new_st + pk).as!(Int32)
+                pk += 1
+            }
+            let p_cur = new_st + pc
+            var k = pc
+            while k < ic - 1 {
+                let idx = st + k
+                let ps = pad_slot[idx].as(Int)
+                if ps >= 0 {
+                    let dl = pick_deltas[ps].as(Int)
+                    if dl == 0 {
+                        remap[idx] = p_cur.as!(Int32)
+                    } else {
+                        let c_off = out.emit_const_int(ir.TY_I64, dl << pick_shift)
+                        let np = out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, pick_pty_u16, 0, p_cur, c_off))
+                        remap[idx] = np.as!(Int32)
+                    }
+                } else {
+                    remap[idx] = opt_clone_inst(f, out, idx, remap, []).as!(Int32)
+                }
+                k += 1
+            }
+            let c_step = out.emit_const_int(ir.TY_I64, step_bytes)
+            let p_next = out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, pick_pty_u16, 0, p_cur, c_step))
+            let tidx = st + ic - 1
+            remap[tidx] = ir_emit_term_append_edge_arg(out, f, tidx, remap, [], pick_b, p_next, false).as!(Int32)
+        } else if b == pick_emit || pick_out_preds[b] {
+            ir_copy_block_params(f, b, out, remap, false)
+            ir_clone_inst_range(f, st, pc, ic - 1, [], true, out, remap)
+            if b == pick_emit {
+                let r_base = ir_remap_val(remap, pick_base)
+                if pick_c_init == 0 {
+                    p_init_v = r_base
+                } else {
+                    let c_ib = out.emit_const_int(ir.TY_I64, pick_c_init << pick_shift)
+                    p_init_v = out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, pick_pty_u16, 0, r_base, c_ib))
+                }
+            }
+            let tidx = st + ic - 1
+            if pick_out_preds[b] {
+                remap[tidx] = ir_emit_term_append_edge_arg(out, f, tidx, remap, [], pick_b, p_init_v, false).as!(Int32)
+            } else {
+                remap[tidx] = opt_clone_inst(f, out, tidx, remap, []).as!(Int32)
+            }
+        } else {
+            ir_copy_block_params(f, b, out, remap, false)
+            ir_clone_inst_range(f, st, pc, ic, [], true, out, remap)
+        }
+        b += 1
+    }
+
+    match out.verify_ssa_cfg() {
+        Ok(_) => (true, out)
+        Err(_) => (false, f)
+    }
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn lsr_multi_offset_i32_ptrs_func(f ir.KirFunc, max_loop_params Int) ir.KirFunc {
+    var cur = f
+    var round = 0
+    while round < 4 {
+        let (ok, nxt) = lsr_one_multi_offset_i32_ptr(cur, max_loop_params)
+        if !ok {
+            break
+        }
+        cur = nxt
+        round += 1
+    }
+    cur
+}
