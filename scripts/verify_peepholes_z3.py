@@ -1931,7 +1931,7 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "enc_fabs_fp", "enc_fadd_2d", "enc_fadd_4s", "enc_fadd_fp", "enc_faddp_2d",
         "enc_fcmp_fp", "enc_fcsel_fp", "enc_fcvt_d_to_s", "enc_fcvt_s_to_d", "enc_fdiv_fp",
         "enc_fmadd_d", "enc_fmadd_s", "enc_fmax_fp", "enc_fmaxnm_fp", "enc_fmin_fp",
-        "enc_fminnm_fp", "enc_fmla_2d", "enc_fmla_4s", "enc_fmov_d_d", "enc_fmov_d_x", "enc_fmov_s_w",
+        "enc_fminnm_fp", "enc_fmla_2d", "enc_fmla_2d_elem0", "enc_fmla_4s", "enc_fmov_d_d", "enc_fmov_d_x", "enc_fmov_s_w",
         "enc_fmul_2d", "enc_fmul_4s", "enc_fmul_fp", "enc_fneg_fp", "enc_fnmul_fp", "enc_frint_fp",
         "enc_fsqrt_fp", "enc_fsub_2d", "enc_fsub_fp", "enc_ins_d_x", "enc_movi_zero_16b", "enc_mul_4s",
         "enc_orr_16b", "enc_pmull_1q", "enc_scvtf_w_fp", "enc_scvtf_x_fp", "enc_sdot_4s",

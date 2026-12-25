@@ -1,0 +1,372 @@
+// opt/loop_idiom_zero.taut — Multi-Width Counted Zero-Fill Loop Idiom Lowering (`intrin.memset`)
+// Target-independent KIR-to-KIR pass in package `opt`:
+//   Lowers canonical stride-1 counted zero-fill loops of `i16`, `i32`, `i64` (const `0`) and
+//   `f32`, `f64` (exact bit pattern `0`, i.e. IEEE-754 `+0.0`, strictly rejecting `-0.0`!) into
+//   `intrin.memset(start_ptr, 0, count << log2_eb)` with an overflow-free trip guard
+//   (`0 < count <= 2^50`, formally proved in `KovaMetatheory.kova_zerofill_memset_sound`).
+//   Unlocks 64B/iter NEON `stp q, q` / x86_64 SIMD / libc `memset` lowering cleanly on idiomatic
+//   zero-initialization loops (`a[i] = 0`, `a[i] = 0.0`) across all targets!
+
+import ir
+import guard
+
+// Match affine pointer `base + (inv_bytes) + ((inv + iv + delta) * elem_bytes)` for `eb in {2, 4, 8}`.
+pure fn zfi_match_scaled_ptr(
+    f ir.KirFunc,
+    ptr_v Int,
+    iv Int,
+    hdr_st Int,
+    b_min Int,
+    b_max Int,
+    eb Int
+) AffinePtrExt {
+    if eb == 4 || eb == 8 {
+        return avg_match_affine_ptr_ext(f, ptr_v, iv, hdr_st, b_min, b_max, eb)
+    }
+    let fail = AffinePtrExt { ok = false, base_v = -1, inv_v = -1, inv_bytes_v = -1, delta = 0 }
+    if eb != 2 || ptr_v < b_min || ptr_v >= b_max {
+        return fail
+    }
+    let ins = f.insts[ptr_v]
+    if ins.op() != ir.OP_PTR_ADD {
+        return fail
+    }
+    let base = ins.arg0.as(Int)
+    let off = ins.arg1.as(Int)
+    if base < 0 || base >= hdr_st || off < b_min || off >= b_max {
+        return fail
+    }
+    let oins = f.insts[off]
+    if (oins.flags() & ir.FLAG_OVF) != 0 {
+        return fail
+    }
+    var idx_v = -1
+    if oins.op() == ir.OP_SHL {
+        let (ck, cv) = ir_const_int(f, oins.arg1.as(Int))
+        if ck && cv == 1 {
+            idx_v = oins.arg0.as(Int)
+        }
+    } else if oins.op() == ir.OP_MUL {
+        let (c1k, c1v) = ir_const_int(f, oins.arg1.as(Int))
+        let (c0k, c0v) = ir_const_int(f, oins.arg0.as(Int))
+        if c1k && c1v == 2 {
+            idx_v = oins.arg0.as(Int)
+        } else if c0k && c0v == 2 {
+            idx_v = oins.arg1.as(Int)
+        }
+    }
+    if idx_v < 0 {
+        return fail
+    }
+    let (iok, inv_v, delta) = avg_match_affine_idx_ext(f, idx_v, iv, hdr_st, b_min, b_max, 0)
+    if !iok {
+        return fail
+    }
+    AffinePtrExt { ok = true, base_v = base, inv_v = inv_v, inv_bytes_v = -1, delta = delta }
+}
+
+// True iff `sval_v` is a guaranteed all-zero-bits constant of width `eb in {2, 4, 8}`:
+//   - `i16`/`i32`/`i64`: `OP_CONST_INT` with value `0`
+//   - `f32`/`f64`: `OP_CONST_FLOAT` with exact bit-pattern `0` (`+0.0`; strictly rejects `-0.0`!)
+pure fn zfi_store_val_is_zero_bits(f ir.KirFunc, sval_v Int) (Bool, Int) {
+    if sval_v < 0 || sval_v >= len(f.insts) {
+        return (false, 0)
+    }
+    let ins = f.insts[sval_v]
+    let ty = ins.ty()
+    let eb = if ty == ir.TY_I64 || ty == ir.TY_F64 {
+        8
+    } else if ty == ir.TY_I32 || ty == ir.TY_F32 {
+        4
+    } else if ty == ir.TY_I16 {
+        2
+    } else {
+        0
+    }
+    if eb == 0 {
+        return (false, 0)
+    }
+    if ty.match(ir.TY_I16 | ir.TY_I32 | ir.TY_I64) {
+        let (ok0, c0) = ir_const_int(f, sval_v)
+        return (ok0 && c0 == 0, eb)
+    }
+    if ins.op() == ir.OP_CONST_FLOAT {
+        let ci = ins.arg0.as(Int)
+        if ci >= 0 && ci < len(f.consts) && f.consts[ci] == 0 {
+            return (true, eb)
+        }
+    }
+    (false, 0)
+}
+
+pure fn zfi_emit_fast_check_and_ptr(
+    f ir.KirFunc,
+    inout out ir.KirFunc,
+    remap List[Int32],
+    pick_init Int,
+    pick_lim Int,
+    pick_iv_ty Int,
+    pick_is_unsigned Bool,
+    pick_eb Int,
+    pick_dst AffinePtrExt,
+    pick_guards List[LoopBoundsGuard],
+    idiom_bb Int,
+    pick_hdr Int
+) (Int, Int) {
+    let r_init_raw = ir_remap_val(remap, pick_init)
+    let r_lim_raw = av_remap_or_const(f, out, remap, pick_lim)
+    let ext_op = if pick_is_unsigned { ir.OP_ZEXT } else { ir.OP_SEXT }
+    let r_init = if pick_iv_ty == ir.TY_I32 {
+        out.emit(ir.InstData.new(ext_op, ir.FLAG_NONE, ir.TY_I64, 0, r_init_raw, 0))
+    } else {
+        r_init_raw
+    }
+    let r_lim = if pick_iv_ty == ir.TY_I32 {
+        out.emit(ir.InstData.new(ext_op, ir.FLAG_NONE, ir.TY_I64, 0, r_lim_raw, 0))
+    } else {
+        r_lim_raw
+    }
+    let cz = out.emit_const_int(ir.TY_I64, 0)
+    // 2^50 = 1125899906842624: guarantees `cnt * eb <= 8 * 2^50 = 2^53 < INT64_MAX`!
+    let c_max = out.emit_const_int(ir.TY_I64, 1125899906842624)
+    let cnt = out.emit(ir.InstData.new(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, r_lim, r_init))
+    let cmp_p = if pick_is_unsigned && pick_iv_ty == ir.TY_I64 { ir.ICMP_ULT } else { ir.ICMP_SLT }
+    let has_pos = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, cmp_p, r_init, r_lim))
+    let cnt_pos = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SGT, cnt, cz))
+    let cnt_cap = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SLE, cnt, c_max))
+    var ok_fast = out.emit(ir.InstData.new(ir.OP_AND, ir.FLAG_NONE, ir.TY_I1, 0, has_pos, cnt_pos))
+    ok_fast = out.emit(ir.InstData.new(ir.OP_AND, ir.FLAG_NONE, ir.TY_I1, 0, ok_fast, cnt_cap))
+    let gcond = av_emit_versioned_bounds_guards(f, out, remap, r_init, r_lim, pick_guards)
+    if gcond >= 0 {
+        ok_fast = out.emit(ir.InstData.new(ir.OP_AND, ir.FLAG_NONE, ir.TY_I1, 0, ok_fast, gcond))
+    }
+    let log2_eb = if pick_eb == 8 { 3 } else if pick_eb == 4 { 2 } else { 1 }
+    let c_sh = out.emit_const_int(ir.TY_I64, log2_eb)
+    let nbytes = out.emit(ir.InstData.new(ir.OP_SHL, ir.FLAG_WRAP, ir.TY_I64, 0, cnt, c_sh))
+
+    let r_db0 = ir_remap_val(remap, pick_dst.base_v)
+    let db_ty = f.insts[pick_dst.base_v].ty() & 65535
+    let dpty = if ir.is_ptr_type(db_ty) { db_ty } else { ir.TY_PTR_AS0 }
+    var dptr = if ir.is_ptr_type(db_ty) {
+        r_db0
+    } else {
+        out.emit(ir.InstData.new(ir.OP_BITCAST, ir.FLAG_NONE, dpty, 0, r_db0, 0))
+    }
+    if pick_dst.inv_bytes_v >= 0 {
+        dptr = out.emit(
+            ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, dpty, 0, dptr, ir_remap_val(remap, pick_dst.inv_bytes_v))
+        )
+    }
+    let d_idx = if pick_dst.inv_v >= 0 {
+        out.emit(ir.InstData.new(ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, ir_remap_val(remap, pick_dst.inv_v), r_init))
+    } else {
+        r_init
+    }
+    let d_boff = out.emit(ir.InstData.new(ir.OP_SHL, ir.FLAG_WRAP, ir.TY_I64, 0, d_idx, c_sh))
+    dptr = out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, dpty, 0, dptr, d_boff))
+    if pick_dst.delta != 0 {
+        let cd = out.emit_const_int(ir.TY_I64, pick_dst.delta * pick_eb)
+        dptr = out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, dpty, 0, dptr, cd))
+    }
+    discard ir_emit_br_with_args(out, ir.FLAG_NONE, ok_fast, idiom_bb, [], pick_hdr, [r_init_raw.as!(Int32)])
+    (dptr, nbytes)
+}
+
+// Recognize ONE multi-width stride-1 zero-fill loop (`i16`/`i32`/`i64` `0`, `f32`/`f64` `+0.0`)
+// and lower it to `intrin.memset(ptr, 0, count << log2_eb)`!
+pure fn recognize_one_zero_fill_idiom(f ir.KirFunc) (Bool, ir.KirFunc) {
+    let nb = len(f.blocks)
+    if f.is_extern || nb < 3 || nb > 256 {
+        return (false, f)
+    }
+    let (pcnt, p0, p1) = ir_count_preds_with_p01(f)
+
+    var pick_lp = CountedLoop1Ext {
+        ok = false, pre_bb = -1, pre_is_br = false, pre_br_true = false,
+        hdr_bb = -1, body_bb = -1, exit_bb = -1, exit_cn = 0,
+        iv_v = -1, iv_ty = ir.TY_I64, init_iv = -1, next_iv = -1, lim_v = -1,
+        is_unsigned = false, h_st = 0, b_st = 0, b_ic = 0, b_end = 0,
+        b_min = 0, b_max = 0, guards = [],
+    }
+    var pick_exit_st = 0
+    var pick_eb = 0
+    var pick_dst = AffinePtrExt { ok = false, base_v = -1, inv_v = -1, inv_bytes_v = -1, delta = 0 }
+
+    var h = 1
+    while h < nb && !pick_lp.ok {
+        let lp = avg_match_counted_1param_loop_ext(f, h, pcnt, p0, p1)
+        if lp.ok {
+            let hblk = f.blocks[h]
+            let h_ic = hblk.inst_count.as(Int)
+            let h_term = f.insts[lp.h_st + h_ic - 1]
+            let bp = h_term.arg1.as(Int)
+            let tb = f.arg_pool[bp].as(Int)
+            let exit_st = if tb == lp.exit_bb { f.arg_pool[bp + 1].as(Int) } else { f.arg_pool[bp + 4].as(Int) }
+
+            var store_idx = -1
+            var store_cnt = 0
+            var bad_eff = false
+            var k = 0
+            while k < lp.b_ic - 1 && !bad_eff {
+                let ins = f.insts[lp.b_st + k]
+                let op = ins.op()
+                let fl = ins.flags()
+                if op == ir.OP_STORE {
+                    if (fl & ir.FLAG_VOLATILE) != 0 {
+                        bad_eff = true
+                    } else {
+                        store_idx = lp.b_st + k
+                        store_cnt += 1
+                    }
+                } else if op.match(
+                    ir.OP_PTR_ADD | ir.OP_ADD | ir.OP_SUB | ir.OP_MUL | ir.OP_SHL
+                    | ir.OP_CONST_INT | ir.OP_CONST_FLOAT | ir.OP_SYM_ADDR
+                    | ir.OP_ZEXT | ir.OP_SEXT | ir.OP_TRUNC | ir.OP_BITCAST
+                ) {
+                    if (fl & ir.FLAG_OVF) != 0 {
+                        bad_eff = true
+                    }
+                } else {
+                    bad_eff = true
+                }
+                k += 1
+            }
+
+            if !bad_eff && store_cnt == 1 && store_idx >= 0 {
+                let st_ins = f.insts[store_idx]
+                let (is_z, eb) = zfi_store_val_is_zero_bits(f, st_ins.arg1.as(Int))
+                if is_z && eb.match(2 | 4 | 8) {
+                    let dinfo = zfi_match_scaled_ptr(
+                        f, st_ins.arg0.as(Int), lp.iv_v, lp.h_st, lp.b_min, lp.b_max, eb
+                    )
+                    if dinfo.ok {
+                        // Ensure NO outside block or exit arg references any loop-defined value!
+                        var esc_ok = true
+                        var ob = 0
+                        while ob < nb && esc_ok {
+                            let oblk = f.blocks[ob]
+                            let ost = oblk.inst_start.as(Int)
+                            let oic = oblk.inst_count.as(Int)
+                            let in_loop_range = ob == h || (ost >= lp.b_min && ost + oic <= lp.b_max)
+                            if !in_loop_range {
+                                var ok_i = 0
+                                while ok_i < oic && esc_ok {
+                                    let uid = ost + ok_i
+                                    if ir_inst_uses_range(f, uid, lp.h_st, lp.h_st + h_ic)
+                                        || ir_inst_uses_range(f, uid, lp.b_min, lp.b_max)
+                                    {
+                                        esc_ok = false
+                                    }
+                                    ok_i += 1
+                                }
+                            }
+                            ob += 1
+                        }
+                        var ei = 0
+                        while ei < lp.exit_cn && esc_ok {
+                            let ev = f.arg_pool[exit_st + ei].as(Int)
+                            if (ev >= lp.h_st && ev < lp.h_st + h_ic)
+                                || (ev >= lp.b_min && ev < lp.b_max)
+                            {
+                                esc_ok = false
+                            }
+                            ei += 1
+                        }
+                        if esc_ok {
+                            pick_lp = lp
+                            pick_exit_st = exit_st
+                            pick_eb = eb
+                            pick_dst = dinfo
+                        }
+                    }
+                }
+            }
+        }
+        h += 1
+    }
+
+    if !pick_lp.ok {
+        return (false, f)
+    }
+
+    let pre_split_bb = if pick_lp.pre_is_br { nb } else { -1 }
+    let idiom_bb = if pick_lp.pre_is_br { nb + 1 } else { nb }
+    if idiom_bb > 65535 {
+        return (false, f)
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(len(f.insts), -1i32)
+    var r_dst_start = -1
+    var r_nbytes = -1
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, false)
+        let copy_end = if b == pick_lp.pre_bb { ic - 1 } else { ic }
+        ir_clone_inst_range(f, st, pc, copy_end, [], true, out, remap)
+
+        if b == pick_lp.pre_bb {
+            if pick_lp.pre_is_br {
+                let pt = f.insts[st + ic - 1]
+                let pbp = pt.arg1.as(Int)
+                let rc = ir_remap_val(remap, pt.arg0.as(Int))
+                let tb = f.arg_pool[pbp].as(Int)
+                let t_st = f.arg_pool[pbp + 1].as(Int)
+                let t_cn = f.arg_pool[pbp + 2].as(Int)
+                let fb = f.arg_pool[pbp + 3].as(Int)
+                let f_st = f.arg_pool[pbp + 4].as(Int)
+                let f_cn = f.arg_pool[pbp + 5].as(Int)
+                if pick_lp.pre_br_true {
+                    let fargs = ir_remap_args_to_list(f.arg_pool, f_st, f_cn, remap)
+                    let fp = out.push_args(fargs)
+                    discard ir_emit_br_desc(out, pt.flags(), rc, pre_split_bb, 0, 0, fb, fp, f_cn)
+                } else {
+                    let targs = ir_remap_args_to_list(f.arg_pool, t_st, t_cn, remap)
+                    let tp = out.push_args(targs)
+                    discard ir_emit_br_desc(out, pt.flags(), rc, tb, tp, t_cn, pre_split_bb, 0, 0)
+                }
+            } else {
+                let (dp, nb_v) = zfi_emit_fast_check_and_ptr(
+                    f, out, remap, pick_lp.init_iv, pick_lp.lim_v, pick_lp.iv_ty, pick_lp.is_unsigned,
+                    pick_eb, pick_dst, pick_lp.guards, idiom_bb, pick_lp.hdr_bb
+                )
+                r_dst_start = dp
+                r_nbytes = nb_v
+            }
+        }
+        b += 1
+    }
+
+    if pick_lp.pre_is_br {
+        discard out.add_block([])
+        let (dp, nb_v) = zfi_emit_fast_check_and_ptr(
+            f, out, remap, pick_lp.init_iv, pick_lp.lim_v, pick_lp.iv_ty, pick_lp.is_unsigned,
+            pick_eb, pick_dst, pick_lp.guards, idiom_bb, pick_lp.hdr_bb
+        )
+        r_dst_start = dp
+        r_nbytes = nb_v
+    }
+
+    discard out.add_block([])
+    let c_zero = out.emit_const_int(ir.TY_I64, 0)
+    discard out.emit_with_args(
+        ir.OP_INTRIN,
+        ir.FLAG_NONE,
+        ir.TY_VOID,
+        ir.INTRIN_MEMSET,
+        [r_dst_start.as!(Int32), c_zero.as!(Int32), r_nbytes.as!(Int32)]
+    )
+    let e_args = ir_remap_args_to_list(f.arg_pool, pick_exit_st, pick_lp.exit_cn, remap)
+    discard ir_emit_jmp_with_args(out, ir.FLAG_NONE, pick_lp.exit_bb, e_args)
+
+    let out_c = ir_canonicalize_dom_order_func(out)
+    match out_c.verify_ssa_cfg() {
+        Ok(_) => (true, out_c)
+        Err(_) => (false, f)
+    }
+}
