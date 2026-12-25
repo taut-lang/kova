@@ -1348,4 +1348,452 @@ theorem a64_x64_narrow_cmp_sext_and_sub_flags_exact
     ⟨h16.1, h16.2.2.2.2.1⟩
   ⟩
 
+/-!
+  A-05 Stage 4a: Invariant-Guided Acyclic Cut-Point Splitting for Single-Header Natural Loops
+  (`verify/leaf_mc_loop.taut`, `verify/cert/bv_loop_*.taut`, `verify/cert/mc_loop_cert_v2.taut`).
+
+  Proves mathematically by induction on `n : Nat` that decomposing a single-header natural loop
+  at its loop header cut-point `H` into 3 finite acyclic refinement segments (Segment 1 Entry->H,
+  Segment 2 H->Backedge Step, Segment 3 H->Exit Return) implies bit-exact full-trace refinement
+  for ALL unbounded trip counts `n = 0, 1, 2, ...` (both top-tested `-O0` loops AND loop-rotated
+  bottom-tested `-O2` loops), plus `-O2` affine down-counter equivalence, fail-closed v2 loop
+  verdict classification, and concrete off-by-one / step-mutation / callee-save negative controls.
+-/
+
+/-- Abstract single-header natural loop transition system parameterized over entry arguments `Arg`,
+    cut-point register state `S`, memory state `M`, and return value `Ret`. -/
+structure LoopSystem (Arg S M Ret : Type) where
+  entryInit : Arg → M → S × M
+  cond      : S → M → Bool
+  step      : S → M → S × M
+  exitRet   : S → M → Ret × M
+
+/-- Exact big-step trace semantics from loop header `(s, m)` terminating after `n` loop iterations:
+    returns `some (ret, m')` iff `cond` is `true` on iterations `0 .. n-1` and `false` at `n`. -/
+def loopExecFrom {Arg S M Ret : Type} (sys : LoopSystem Arg S M Ret) :
+    Nat → S → M → Option (Ret × M)
+  | 0, s, m =>
+      if sys.cond s m then none else some (sys.exitRet s m)
+  | n + 1, s, m =>
+      if sys.cond s m then
+        let nxt := sys.step s m
+        loopExecFrom sys n nxt.1 nxt.2
+      else
+        none
+
+/-- Full function execution of a top-tested single-header loop for trip count `n : Nat`. -/
+def loopExec {Arg S M Ret : Type} (sys : LoopSystem Arg S M Ret)
+    (n : Nat) (arg : Arg) (m0 : M) : Option (Ret × M) :=
+  let init := sys.entryInit arg m0
+  loopExecFrom sys n init.1 init.2
+
+/-- Segment 1 obligation (Top-Tested): entry reaches header cut-point satisfying `R` & equal memory. -/
+def Seg1EntryInit {Arg KirS McS M Ret : Type}
+    (kir : LoopSystem Arg KirS M Ret) (mc : LoopSystem Arg McS M Ret)
+    (R : KirS → McS → Prop) : Prop :=
+  ∀ arg m0,
+    R (kir.entryInit arg m0).1 (mc.entryInit arg m0).1 ∧
+    (kir.entryInit arg m0).2 = (mc.entryInit arg m0).2
+
+/-- Segment 2 obligation (Top-Tested): from any related header state with `kir.cond = true`,
+    machine code takes the backedge with `R`-related next state and identical post-step memory. -/
+def Seg2BackedgeStep {Arg KirS McS M Ret : Type}
+    (kir : LoopSystem Arg KirS M Ret) (mc : LoopSystem Arg McS M Ret)
+    (R : KirS → McS → Prop) : Prop :=
+  ∀ ks ms m, R ks ms → kir.cond ks m = true →
+    mc.cond ms m = true ∧
+    R (kir.step ks m).1 (mc.step ms m).1 ∧
+    (kir.step ks m).2 = (mc.step ms m).2
+
+/-- Segment 3 obligation (Top-Tested): from any related header state with `kir.cond = false`,
+    machine code takes the exit path with bit-identical return value and post-exit memory. -/
+def Seg3ExitRet {Arg KirS McS M Ret : Type}
+    (kir : LoopSystem Arg KirS M Ret) (mc : LoopSystem Arg McS M Ret)
+    (R : KirS → McS → Prop) : Prop :=
+  ∀ ks ms m, R ks ms → kir.cond ks m = false →
+    mc.cond ms m = false ∧
+    mc.exitRet ms m = kir.exitRet ks m
+
+private theorem loop_cutpoint_from_inductive {Arg KirS McS M Ret : Type}
+    (kir : LoopSystem Arg KirS M Ret) (mc : LoopSystem Arg McS M Ret)
+    (R : KirS → McS → Prop)
+    (hSeg2 : Seg2BackedgeStep kir mc R)
+    (hSeg3 : Seg3ExitRet kir mc R) :
+    ∀ (n : Nat) (ks : KirS) (ms : McS) (m : M),
+      R ks ms →
+      loopExecFrom mc n ms m = loopExecFrom kir n ks m := by
+  intro n
+  induction n with
+  | zero =>
+    intro ks ms m hR
+    unfold loopExecFrom
+    cases hc : kir.cond ks m
+    · have ⟨hmc, hret⟩ := hSeg3 ks ms m hR hc
+      simp [hmc, hret]
+    · have ⟨hmc, _, _⟩ := hSeg2 ks ms m hR hc
+      simp [hmc]
+  | succ k ih =>
+    intro ks ms m hR
+    unfold loopExecFrom
+    cases hc : kir.cond ks m
+    · have ⟨hmc, _⟩ := hSeg3 ks ms m hR hc
+      simp [hmc]
+    · have ⟨hmc, hR', hm'⟩ := hSeg2 ks ms m hR hc
+      simp only [hmc, ↓reduceIte]
+      rw [hm'.symm]
+      exact ih (kir.step ks m).1 (mc.step ms m).1 (kir.step ks m).2 hR'
+
+/-- Core A-05 Theorem 1 (`loop_cutpoint_bisim_inductive`):
+    If `(Seg1EntryInit ∧ Seg2BackedgeStep ∧ Seg3ExitRet)` hold on cut-point state relation `R`,
+    then for EVERY unbounded iteration count `n : Nat`, EVERY entry argument `arg`, and EVERY
+    initial memory state `m0`, the machine-code loop terminates at the EXACT same iteration `n`
+    with the EXACT same return value and post-state memory as the KIR loop. -/
+theorem loop_cutpoint_bisim_inductive {Arg KirS McS M Ret : Type}
+    (kir : LoopSystem Arg KirS M Ret) (mc : LoopSystem Arg McS M Ret)
+    (R : KirS → McS → Prop)
+    (hSeg1 : Seg1EntryInit kir mc R)
+    (hSeg2 : Seg2BackedgeStep kir mc R)
+    (hSeg3 : Seg3ExitRet kir mc R) :
+    ∀ (n : Nat) (arg : Arg) (m0 : M),
+      loopExec mc n arg m0 = loopExec kir n arg m0 := by
+  intro n arg m0
+  unfold loopExec
+  dsimp only
+  have ⟨hR0, hm0⟩ := hSeg1 arg m0
+  rw [hm0.symm]
+  exact loop_cutpoint_from_inductive kir mc R hSeg2 hSeg3 n
+    (kir.entryInit arg m0).1 (mc.entryInit arg m0).1 (kir.entryInit arg m0).2 hR0
+
+/-- Abstract loop-rotated (`-O2` bottom-tested `do-while`) machine-code loop system with
+    pre-header zero-trip bypass (`entryBypass : Sum (Ret × M) (McS × M)`). -/
+structure RotatedMcLoop (Arg McS M Ret : Type) where
+  entryBypass : Arg → M → Sum (Ret × M) (McS × M)
+  bodyStep    : McS → M → McS × M
+  latchCont   : McS → M → Bool
+  latchExit   : McS → M → Ret × M
+
+/-- Execute `k + 1` iterations of a rotated machine loop starting at header `(ms, m)`. -/
+def rotatedExecFrom {Arg McS M Ret : Type} (mc : RotatedMcLoop Arg McS M Ret) :
+    Nat → McS → M → Option (Ret × M)
+  | 0, ms, m =>
+      let nxt := mc.bodyStep ms m
+      if mc.latchCont nxt.1 nxt.2 then none else some (mc.latchExit nxt.1 nxt.2)
+  | k + 1, ms, m =>
+      let nxt := mc.bodyStep ms m
+      if mc.latchCont nxt.1 nxt.2 then
+        rotatedExecFrom mc k nxt.1 nxt.2
+      else
+        none
+
+/-- Full execution of a rotated machine loop for trip count `n : Nat` (`n = 0` takes zero-trip bypass). -/
+def rotatedExec {Arg McS M Ret : Type} (mc : RotatedMcLoop Arg McS M Ret)
+    (n : Nat) (arg : Arg) (m0 : M) : Option (Ret × M) :=
+  match n, mc.entryBypass arg m0 with
+  | 0, Sum.inl retm => some retm
+  | 0, Sum.inr _ => none
+  | _ + 1, Sum.inl _ => none
+  | k + 1, Sum.inr st => rotatedExecFrom mc k st.1 st.2
+
+/-- Segment 1 obligation (Rotated `-O2`): zero-trip (`!cond(s0)`) bypasses header directly to exact
+    KIR return; positive-trip (`cond(s0)`) enters header satisfying `R` and equal memory. -/
+def RotSeg1Entry {Arg KirS McS M Ret : Type}
+    (kir : LoopSystem Arg KirS M Ret) (mc : RotatedMcLoop Arg McS M Ret)
+    (R : KirS → McS → Prop) : Prop :=
+  ∀ arg m0,
+    let init := kir.entryInit arg m0
+    (kir.cond init.1 init.2 = false →
+      mc.entryBypass arg m0 = Sum.inl (kir.exitRet init.1 init.2)) ∧
+    (kir.cond init.1 init.2 = true →
+      ∃ ms0 m1, mc.entryBypass arg m0 = Sum.inr (ms0, m1) ∧ R init.1 ms0 ∧ m1 = init.2)
+
+/-- Segment 2 obligation (Rotated `-O2`): when BOTH `cond(ks)` and `cond(ks')` hold,
+    one rotated iteration takes the backedge (`latchCont = true`) preserving `R` and memory. -/
+def RotSeg2Backedge {Arg KirS McS M Ret : Type}
+    (kir : LoopSystem Arg KirS M Ret) (mc : RotatedMcLoop Arg McS M Ret)
+    (R : KirS → McS → Prop) : Prop :=
+  ∀ ks ms m, R ks ms → kir.cond ks m = true →
+    let knxt := kir.step ks m
+    kir.cond knxt.1 knxt.2 = true →
+    let mnxt := mc.bodyStep ms m
+    mc.latchCont mnxt.1 mnxt.2 = true ∧ R knxt.1 mnxt.1 ∧ mnxt.2 = knxt.2
+
+/-- Segment 3 obligation (Rotated `-O2`): on the final iteration (`cond(ks) = true ∧ cond(ks') = false`),
+    one rotated iteration exits at the latch (`latchCont = false`) with exact KIR exit return & memory. -/
+def RotSeg3LatchExit {Arg KirS McS M Ret : Type}
+    (kir : LoopSystem Arg KirS M Ret) (mc : RotatedMcLoop Arg McS M Ret)
+    (R : KirS → McS → Prop) : Prop :=
+  ∀ ks ms m, R ks ms → kir.cond ks m = true →
+    let knxt := kir.step ks m
+    kir.cond knxt.1 knxt.2 = false →
+    let mnxt := mc.bodyStep ms m
+    mc.latchCont mnxt.1 mnxt.2 = false ∧
+    mc.latchExit mnxt.1 mnxt.2 = kir.exitRet knxt.1 knxt.2
+
+private theorem rotated_cutpoint_from_inductive {Arg KirS McS M Ret : Type}
+    (kir : LoopSystem Arg KirS M Ret) (mc : RotatedMcLoop Arg McS M Ret)
+    (R : KirS → McS → Prop)
+    (hSeg2 : RotSeg2Backedge kir mc R)
+    (hSeg3 : RotSeg3LatchExit kir mc R) :
+    ∀ (k : Nat) (ks : KirS) (ms : McS) (m : M),
+      R ks ms → kir.cond ks m = true →
+      rotatedExecFrom mc k ms m = loopExecFrom kir (k + 1) ks m := by
+  intro k
+  induction k with
+  | zero =>
+    intro ks ms m hR hc
+    unfold rotatedExecFrom loopExecFrom
+    simp only [hc, ↓reduceIte]
+    unfold loopExecFrom
+    cases hc2 : kir.cond (kir.step ks m).1 (kir.step ks m).2
+    · have ⟨hcont, hexit⟩ := hSeg3 ks ms m hR hc hc2
+      simp [hcont, hexit]
+    · have ⟨hcont, _, _⟩ := hSeg2 ks ms m hR hc hc2
+      simp [hcont]
+  | succ k' ih =>
+    intro ks ms m hR hc
+    unfold rotatedExecFrom loopExecFrom
+    simp only [hc, ↓reduceIte]
+    cases hc2 : kir.cond (kir.step ks m).1 (kir.step ks m).2
+    · have ⟨hcont, _⟩ := hSeg3 ks ms m hR hc hc2
+      simp only [hcont, Bool.false_eq_true, ↓reduceIte]
+      unfold loopExecFrom
+      simp [hc2]
+    · have ⟨hcont, hR', hm'⟩ := hSeg2 ks ms m hR hc hc2
+      simp only [hcont, ↓reduceIte]
+      rw [hm']
+      exact ih (kir.step ks m).1 (mc.bodyStep ms m).1 (kir.step ks m).2 hR' hc2
+
+/-- Inductive bisimulation soundness for loop-rotated (`-O2` bottom-tested) machine code:
+    for EVERY trip count `n : Nat` (both `n = 0` zero-trip bypass AND `n = k + 1` iterations),
+    `rotatedExec mc n arg m0 = loopExec kir n arg m0`. -/
+theorem loop_cutpoint_rotated_bisim_inductive {Arg KirS McS M Ret : Type}
+    (kir : LoopSystem Arg KirS M Ret) (mc : RotatedMcLoop Arg McS M Ret)
+    (R : KirS → McS → Prop)
+    (hSeg1 : RotSeg1Entry kir mc R)
+    (hSeg2 : RotSeg2Backedge kir mc R)
+    (hSeg3 : RotSeg3LatchExit kir mc R) :
+    ∀ (n : Nat) (arg : Arg) (m0 : M),
+      rotatedExec mc n arg m0 = loopExec kir n arg m0 := by
+  intro n arg m0
+  have ⟨hbypass, henter⟩ := hSeg1 arg m0
+  cases n with
+  | zero =>
+    unfold rotatedExec loopExec loopExecFrom
+    dsimp only
+    cases hc : kir.cond (kir.entryInit arg m0).1 (kir.entryInit arg m0).2
+    · rw [hbypass hc]
+      simp
+    · rcases henter hc with ⟨ms0, m1, hby, _, _⟩
+      rw [hby]
+      simp
+  | succ k =>
+    unfold rotatedExec loopExec
+    dsimp only
+    cases hc : kir.cond (kir.entryInit arg m0).1 (kir.entryInit arg m0).2
+    · rw [hbypass hc]
+      unfold loopExecFrom
+      simp [hc]
+    · rcases henter hc with ⟨ms0, m1, hby, hR0, hm1⟩
+      rw [hby, hm1]
+      exact rotated_cutpoint_from_inductive kir mc R hSeg2 hSeg3 k
+        (kir.entryInit arg m0).1 ms0 (kir.entryInit arg m0).2 hR0 hc
+
+/-- Core A-05 Theorem 2 (`loop_cutpoint_zero_trip_sound`):
+    Special case `n = 0` (immediate header exit for top-tested loops AND pre-header zero-trip
+    bypass for rotated `-O2` loops): whenever `kir.cond(entryInit) = false`, both top-tested and
+    rotated certified machine code return `some (kir.exitRet entryInit)` immediately without
+    executing any loop body iteration. -/
+theorem loop_cutpoint_zero_trip_sound {Arg KirS McS1 McS2 M Ret : Type}
+    (kir : LoopSystem Arg KirS M Ret)
+    (mcTop : LoopSystem Arg McS1 M Ret) (R1 : KirS → McS1 → Prop)
+    (hT1 : Seg1EntryInit kir mcTop R1)
+    (hT2 : Seg2BackedgeStep kir mcTop R1)
+    (hT3 : Seg3ExitRet kir mcTop R1)
+    (mcRot : RotatedMcLoop Arg McS2 M Ret) (R2 : KirS → McS2 → Prop)
+    (hR1 : RotSeg1Entry kir mcRot R2)
+    (hR2 : RotSeg2Backedge kir mcRot R2)
+    (hR3 : RotSeg3LatchExit kir mcRot R2)
+    (arg : Arg) (m0 : M)
+    (hZeroTrip : kir.cond (kir.entryInit arg m0).1 (kir.entryInit arg m0).2 = false) :
+    loopExec mcTop 0 arg m0 = some (kir.exitRet (kir.entryInit arg m0).1 (kir.entryInit arg m0).2) ∧
+    rotatedExec mcRot 0 arg m0 = some (kir.exitRet (kir.entryInit arg m0).1 (kir.entryInit arg m0).2) := by
+  have h1 := loop_cutpoint_bisim_inductive kir mcTop R1 hT1 hT2 hT3 0 arg m0
+  have h2 := loop_cutpoint_rotated_bisim_inductive kir mcRot R2 hR1 hR2 hR3 0 arg m0
+  have hkir : loopExec kir 0 arg m0 =
+      some (kir.exitRet (kir.entryInit arg m0).1 (kir.entryInit arg m0).2) := by
+    unfold loopExec loopExecFrom
+    simp [hZeroTrip]
+  exact ⟨h1.trans hkir, h2.trans hkir⟩
+
+/-- `-O2` loop-reversal down-counter soundness (`CutpointExprKind.ArgSubHdr`, e.g. `shift_acc_loop`):
+    For EVERY width `w ≥ 2` and ALL `i, n : BitVec w`:
+    1. Modular step identity: `n - (i + 1#w) = (n - i) - 1#w`,
+    2. Whenever `i <ₛ n`, `i + 1` cannot overflow signed `w` bits, so the next-iteration loop
+       continuation test `(i + 1#w) <ₛ n` is bit-exact with down-counter `(n - i) - 1#w ≠ 0#w`! -/
+theorem loop_downcounter_step_equiv (w : Nat) (hw : 2 ≤ w) (i n : BitVec w) :
+    n - (i + 1#w) = (n - i) - 1#w ∧
+    (i.slt n = true → (i + 1#w).slt n = ((n - i) - 1#w != 0#w)) := by
+  have hstep : n - (i + 1#w) = (n - i) - 1#w := by
+    rw [BitVec.sub_eq_add_neg, BitVec.neg_add, BitVec.sub_eq_add_neg, ← BitVec.add_assoc,
+        ← BitVec.sub_eq_add_neg, ← BitVec.sub_eq_add_neg]
+  refine ⟨hstep, ?_⟩
+  intro hlt
+  have hw1 : 1 ≤ w := by omega
+  have hpow : 2 ≤ 2 ^ (w - 1) := Nat.le_self_pow (by omega) 2
+  have hpow4 : 4 ≤ 2 ^ w := by
+    have h2 : 2 ^ 2 ≤ 2 ^ w := Nat.pow_le_pow_right (by omega) hw
+    omega
+  have hi_lo : -((2 ^ (w - 1) : Nat) : Int) ≤ i.toInt := by
+    have h := BitVec.le_toInt i; rw [int_pow2_eq_ofNat] at h; exact h
+  have hn_lt : n.toInt < ((2 ^ (w - 1) : Nat) : Int) := by
+    have h : n.toInt < (2 ^ (w - 1) : Int) := BitVec.toInt_lt; rw [int_pow2_eq_ofNat] at h; exact h
+  have hilt : i.toInt < n.toInt := by
+    simpa [BitVec.slt] using hlt
+  have h1_toInt : (1#w).toInt = 1 := by
+    rw [BitVec.toInt_eq_toNat_cond]
+    have h1n : (1#w).toNat = 1 := by rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+    have hlt2 : 2 * 1 < 2 ^ w := by omega
+    simp [h1n, hlt2]
+  have hi1_toInt : (i + 1#w).toInt = i.toInt + 1 := by
+    rw [BitVec.toInt_add, h1_toInt]
+    exact bmod_eq_self_of_range w hw1 (i.toInt + 1) (by omega) (by omega)
+  have hne_iff : ((n - i) - 1#w != 0#w) = decide (i + 1#w ≠ n) := by
+    rw [← hstep]
+    by_cases heq : i + 1#w = n
+    · subst heq; simp
+    · have hnz : n - (i + 1#w) ≠ 0#w := by
+        intro h0
+        apply heq
+        have h1 := congrArg (· + (i + 1#w)) h0
+        simpa [BitVec.sub_add_cancel] using h1.symm
+      have hbt : (n - (i + 1#w) != 0#w) = true := by
+        simp [bne, beq_false_of_ne hnz]
+      simp [heq, hbt]
+  rw [hne_iff]
+  change decide ((i + 1#w).toInt < n.toInt) = decide (i + 1#w ≠ n)
+  by_cases heq : i + 1#w = n
+  · have hti : (i + 1#w).toInt = n.toInt := congrArg BitVec.toInt heq
+    have hnot : ¬ ((i + 1#w).toInt < n.toInt) := by omega
+    rw [decide_eq_false hnot, decide_eq_false (fun h => h heq)]
+  · have hti_ne : (i + 1#w).toInt ≠ n.toInt := fun h => heq (BitVec.eq_of_toInt_eq h)
+    have hlt' : (i + 1#w).toInt < n.toInt := by omega
+    rw [decide_eq_true hlt', decide_eq_true heq]
+
+/-- Unconditional 2-line corollary used by `bv_loop_spec.taut` Segment 3 on rotated down-counter loops:
+    for ALL `w ≥ 2` and ALL `(i, n : BitVec w)`, `(i <ₛ n ∧ ¬((i + 1) <ₛ n)) → i + 1 = n`. -/
+theorem loop_slt_step_exit_eq (w : Nat) (hw : 2 ≤ w) (i n : BitVec w)
+    (hlt : i.slt n = true) (hge : (i + 1#w).slt n = false) :
+    i + 1#w = n := by
+  have ⟨hstep, heq⟩ := loop_downcounter_step_equiv w hw i n
+  have h0 : ((n - i) - 1#w != 0#w) = false := by rw [← heq hlt, hge]
+  have hz : n - (i + 1#w) = 0#w := by
+    rw [hstep]
+    simpa [bne] using h0
+  have h1 := congrArg (· + (i + 1#w)) hz
+  simpa [BitVec.sub_add_cancel] using h1.symm
+
+/-- Concrete 64-bit `sum_to_n` state `(n, i, acc, calleeSaved)` for A-08 negative controls. -/
+structure SumLoopState where
+  n   : BitVec 64
+  i   : BitVec 64
+  acc : BitVec 64
+  cs  : BitVec 64
+  deriving DecidableEq
+
+def sumKirSys : LoopSystem (BitVec 64 × BitVec 64) SumLoopState Unit (BitVec 64 × BitVec 64) where
+  entryInit := fun (n, cs) _ => ({ n, i := 0#64, acc := 0#64, cs }, ())
+  cond      := fun s _ => s.i.slt s.n
+  step      := fun s _ => ({ n := s.n, i := s.i + 1#64, acc := s.acc + s.i, cs := s.cs }, ())
+  exitRet   := fun s _ => ((s.acc, s.cs), ())
+
+/-- Mutated MC 1: off-by-one loop exit condition (`<s` mutated to `<=s`!). -/
+def sumMcBadCond : LoopSystem (BitVec 64 × BitVec 64) SumLoopState Unit (BitVec 64 × BitVec 64) :=
+  { sumKirSys with cond := fun s _ => s.i.sle s.n }
+
+/-- Mutated MC 2: step immediate mutated (`add 1` -> `add 2`!). -/
+def sumMcBadStep : LoopSystem (BitVec 64 × BitVec 64) SumLoopState Unit (BitVec 64 × BitVec 64) :=
+  { sumKirSys with step := fun s _ => ({ s with i := s.i + 2#64, acc := s.acc + s.i }, ()) }
+
+/-- Mutated MC 3: callee-saved register clobbered inside loop body (`cs' = cs + 1`!). -/
+def sumMcClobberCs : LoopSystem (BitVec 64 × BitVec 64) SumLoopState Unit (BitVec 64 × BitVec 64) :=
+  { sumKirSys with step := fun s _ => ({ s with i := s.i + 1#64, acc := s.acc + s.i, cs := s.cs + 1#64 }, ()) }
+
+/-- Mutated MC 4: pre-loop initial accumulator mutated (`mov #0` -> `mov #1`!). -/
+def sumMcBadInit : LoopSystem (BitVec 64 × BitVec 64) SumLoopState Unit (BitVec 64 × BitVec 64) :=
+  { sumKirSys with entryInit := fun (n, cs) _ => ({ n, i := 0#64, acc := 1#64, cs }, ()) }
+
+/-- Core A-05 Theorem 3 (`loop_cutpoint_negative_control_off_by_one`):
+    Explicitly proves ALL 4 adversarial loop mutations violate the inductive cut-point obligations
+    and are rejected fail-closed:
+    1. Off-by-one condition mutation (`<` -> `<=`) FAILS Segment 3 (`¬ Seg3ExitRet`),
+    2. Step immediate mutation (`add 1` -> `add 2`) FAILS Segment 2 (`¬ Seg2BackedgeStep`),
+    3. Callee-saved register clobber in loop body FAILS Segment 2 (`¬ Seg2BackedgeStep`),
+    4. Pre-loop initial accumulator mutation (`0` -> `1`) FAILS Segment 1 (`¬ Seg1EntryInit`). -/
+theorem loop_cutpoint_negative_control_off_by_one :
+    ¬ Seg3ExitRet sumKirSys sumMcBadCond Eq ∧
+    ¬ Seg2BackedgeStep sumKirSys sumMcBadStep Eq ∧
+    ¬ Seg2BackedgeStep sumKirSys sumMcClobberCs Eq ∧
+    ¬ Seg1EntryInit sumKirSys sumMcBadInit Eq := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro hSeg3
+    let s0 : SumLoopState := { n := 0#64, i := 0#64, acc := 0#64, cs := 0#64 }
+    have h := (hSeg3 s0 s0 () rfl (by decide)).1
+    have hbad : sumMcBadCond.cond s0 () = true := by decide
+    rw [hbad] at h
+    cases h
+  · intro hSeg2
+    let s0 : SumLoopState := { n := 5#64, i := 0#64, acc := 0#64, cs := 0#64 }
+    have h := (hSeg2 s0 s0 () rfl (by decide)).2.1
+    have hne : (sumKirSys.step s0 ()).1 ≠ (sumMcBadStep.step s0 ()).1 := by decide
+    exact hne h
+  · intro hSeg2
+    let s0 : SumLoopState := { n := 5#64, i := 0#64, acc := 0#64, cs := 7#64 }
+    have h := (hSeg2 s0 s0 () rfl (by decide)).2.1
+    have hne : (sumKirSys.step s0 ()).1 ≠ (sumMcClobberCs.step s0 ()).1 := by decide
+    exact hne h
+  · intro hSeg1
+    have h := (hSeg1 (5#64, 0#64) ()).1
+    have hne : (sumKirSys.entryInit (5#64, 0#64) ()).1 ≠ (sumMcBadInit.entryInit (5#64, 0#64) ()).1 := by decide
+    exact hne h
+
+/-- Exact model of `verify/cert/mc_loop_cert_v2.taut::mc_loop_cert_v2_classify_verdict`. -/
+def mcLoopCertV2ClassifyVerdict
+    (schemaV2Ok sealOk objShaOk codeShaOk kirShaOk cutpointOk
+     seg1SatOk seg1UnsatOk seg2SatOk seg2UnsatOk seg3SatOk seg3UnsatOk : Bool)
+    : McCertV2Verdict :=
+  if schemaV2Ok && sealOk && objShaOk && codeShaOk && kirShaOk && cutpointOk &&
+      seg1SatOk && seg1UnsatOk && seg2SatOk && seg2UnsatOk && seg3SatOk && seg3UnsatOk
+  then .refinedMachineCode
+  else .unsupported
+
+/-- Fail-closed soundness & necessity theorem for `kova-mc-cert-v2` loop cut-point replay:
+    verdict is `refinedMachineCode` IFF ALL 12 independent obligations hold (schema, SHA-256 seal,
+    object/code/KIR hashes, cut-point validation, and SAT+UNSAT replay of all 3 segments); failing
+    ANY single obligation ALWAYS fails closed (`≠ refinedMachineCode`). -/
+theorem mc_loop_cert_v2_replay_sound_and_fail_closed
+    (schemaV2Ok sealOk objShaOk codeShaOk kirShaOk cutpointOk
+     seg1SatOk seg1UnsatOk seg2SatOk seg2UnsatOk seg3SatOk seg3UnsatOk : Bool) :
+    (mcLoopCertV2ClassifyVerdict schemaV2Ok sealOk objShaOk codeShaOk kirShaOk cutpointOk
+        seg1SatOk seg1UnsatOk seg2SatOk seg2UnsatOk seg3SatOk seg3UnsatOk
+        = .refinedMachineCode ↔
+      schemaV2Ok = true ∧ sealOk = true ∧ objShaOk = true ∧ codeShaOk = true ∧
+      kirShaOk = true ∧ cutpointOk = true ∧ seg1SatOk = true ∧ seg1UnsatOk = true ∧
+      seg2SatOk = true ∧ seg2UnsatOk = true ∧ seg3SatOk = true ∧ seg3UnsatOk = true) ∧
+    (cutpointOk = false →
+      mcLoopCertV2ClassifyVerdict schemaV2Ok sealOk objShaOk codeShaOk kirShaOk cutpointOk
+        seg1SatOk seg1UnsatOk seg2SatOk seg2UnsatOk seg3SatOk seg3UnsatOk ≠ .refinedMachineCode) ∧
+    (seg1SatOk = false ∨ seg1UnsatOk = false ∨ seg2SatOk = false ∨ seg2UnsatOk = false ∨
+      seg3SatOk = false ∨ seg3UnsatOk = false →
+      mcLoopCertV2ClassifyVerdict schemaV2Ok sealOk objShaOk codeShaOk kirShaOk cutpointOk
+        seg1SatOk seg1UnsatOk seg2SatOk seg2UnsatOk seg3SatOk seg3UnsatOk ≠ .refinedMachineCode) := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold mcLoopCertV2ClassifyVerdict
+    simp only [ite_eq_left_iff, Bool.and_eq_true, reduceCtorEq, imp_false, Classical.not_not, and_assoc]
+  · intro hcut
+    unfold mcLoopCertV2ClassifyVerdict
+    simp [hcut]
+  · intro hbad
+    unfold mcLoopCertV2ClassifyVerdict
+    rcases hbad with h | h | h | h | h | h <;> simp [h]
+
 end LeafMcRefinement
