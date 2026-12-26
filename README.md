@@ -251,7 +251,7 @@ Frontend (Taut / Tiny-C / Custom)
 
 **Verification & Quality Gates:**
 - **`20,337`** compile-time Taut proofs (`19,703 L0-fast + 634 L1-Z3`, 0 taint, SHA-256 receipt audited in CI)
-- **`1,744 / 1,744`** Lean 4 instruction encoder & rule-prover theorems (`scripts/verify_lean4.py`, `0 sorry`)
+- **`1,744 / 1,744`** Lean 4 instruction encoder & rule-prover theorems (`kova_scripts verify-lean4`, `0 sorry`)
 - **`15 / 15`** QF_BV rewrite rules + **`5 / 5`** live Z3 `2⁶⁴` proofs (`scripts/verify_smt_z3.py`)
 - **`87 / 87`** zero-leak AOT tests (`live=0`), `87/87` ASan+UBSan, `87/87` self-hosted `--backend kova`, Stage-0 == Stage-1 bit-identical `__TEXT,__text`
 - **6/6** real emulation & verification suite (`scripts/run_qemu_tests.sh`: Apple Silicon RW `__DATA`, QEMU `riscv32` / `riscv64c` / `xtensa`, `wasmtime`, `llvm-dwarfdump --verify`)
@@ -292,7 +292,7 @@ Frontend (Taut / Tiny-C / Custom)
 taut fmt --check .                                      # Formatting check
 taut check --tests main.taut                            # Full 20,337-proof formal verification
 taut test --backend aot main_test.taut                  # 87/87 zero-leak AOT tests
-python3 scripts/verify_lean4.py                         # 1,744/1,744 Lean 4 machine-checked proofs
+taut build tools/kova_scripts/main.taut --opt O2 -o /tmp/kova_scripts && /tmp/kova_scripts verify-lean4  # 1,744/1,744 Lean 4 machine-checked proofs
 kova pack-check && kova verify-rules && kova fuzz-opt 100 && kova tck 30
 bash scripts/run_qemu_tests.sh                          # 6/6 Hardware / QEMU / Wasm / DWARF suite
 ```

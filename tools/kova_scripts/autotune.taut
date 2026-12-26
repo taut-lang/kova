@@ -1,0 +1,340 @@
+// autotune.taut — Pure-Taut replacement for `scripts/autotune.py`
+// Zero-dependency multi-round strategy autotuner exploring Kova's `OptTuning` (`--tune`) & `.kpgo`.
+
+import std.os.args
+import std.os.fs
+import std.os.io
+import std.os.path
+import std.text
+import std.time
+
+const AUTOTUNE_DEFAULT_KIR Text = """module "autotune_kernel"
+fn @mix_step(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %acc, i64 %i, i64 %k):
+    %m = mul.i64 %i, %k
+    %x = xor.i64 %acc, %m
+    %c7 = const.i64 7
+    %r = add.ovf.i64 %x, %c7
+    ret %r
+}
+fn @main() -> (i64) cc(c) {
+entry():
+    %c0 = const.i64 0
+    %c1 = const.i64 1
+    %c13 = const.i64 13
+    %n = const.i64 30000000
+    jmp loop(%c0, %c0)
+loop(i64 %i, i64 %acc):
+    %cond = icmp.slt %i, %n
+    br %cond, body(), exit(%acc)
+body():
+    %acc2 = call.i64 @mix_step(%acc, %i, %c13)
+    %i2 = add.ovf.i64 %i, %c1
+    jmp loop(%i2, %acc2)
+exit(i64 %res):
+    ret %res
+}
+"""
+
+const AUTOTUNE_DEFAULT_KPGO Text = """# Go-style offline sample profile for autotune_kernel
+fn @main 1000
+fn @mix_step 950
+edge @main @mix_step 950
+branch @main 1 99
+"""
+
+record AutotuneResult {
+    name       Text
+    args       List[Text]
+    ok         Bool
+    error      Text
+    compile_ms Float
+    bin_bytes  Int
+    run_ms     Float
+    rc         Int
+    stdout     Text
+}
+
+record AutotuneCandidate {
+    name Text
+    args List[Text]
+}
+
+fn eval_autotune_candidate(
+    kova Text,
+    kir_path Text,
+    target Text,
+    cand_id Int,
+    name Text,
+    extra_args List[Text],
+    runs Int,
+    tmp TempDir,
+    has_expected Bool,
+    expected_rc Int,
+    expected_out Text
+) AutotuneResult {
+    let out_bin = tmp.join(f"cand_{cand_id}")
+    var cmd_args List[Text] = ["exe", kir_path, target, out_bin, "--print-ret"]
+    for a in extra_args {
+        cmd_args.push(a)
+    }
+    let t0 = time.monotonic_ns()
+    let cproc = run_prog(kova, cmd_args)
+    let compile_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+    if cproc.exit_code != 0 {
+        let raw_err = if !cproc.stderr.trim().is_empty() { cproc.stderr } else { cproc.stdout }
+        let msg = last_non_empty_line(raw_err)
+        let err_s = if msg.is_empty() { f"rc={cproc.exit_code}" } else { msg }
+        return AutotuneResult {
+            name,
+            args = extra_args,
+            ok = false,
+            error = err_s,
+            compile_ms = 0.0,
+            bin_bytes = 0,
+            run_ms = 0.0,
+            rc = cproc.exit_code,
+            stdout = ""
+        }
+    }
+    let bin_bytes = fs.stat(out_bin).size
+    var timings_ms List[Float] = []
+    var last_out = ""
+    var last_rc = 0
+    var r = 0
+    let total_runs = if runs < 1 { 1 } else { runs }
+    while r <= total_runs {
+        let rt0 = time.monotonic_ns()
+        let rproc = run_prog(out_bin, [])
+        let dt = (time.monotonic_ns() - rt0).as(Float) / 1000000.0
+        last_rc = rproc.exit_code
+        last_out = rproc.stdout.trim()
+        if has_expected && (last_rc != expected_rc || last_out != expected_out) {
+            discard fs.remove_file(out_bin)
+            return AutotuneResult {
+                name,
+                args = extra_args,
+                ok = false,
+                error = f"PARITY MISMATCH: got rc={last_rc} out=`{last_out}` != baseline rc={expected_rc} out=`{expected_out}`",
+                compile_ms,
+                bin_bytes,
+                run_ms = 0.0,
+                rc = last_rc,
+                stdout = last_out
+            }
+        }
+        if r > 0 {
+            timings_ms.push(dt)
+        }
+        r += 1
+    }
+    discard fs.remove_file(out_bin)
+    AutotuneResult {
+        name,
+        args = extra_args,
+        ok = true,
+        error = "",
+        compile_ms,
+        bin_bytes,
+        run_ms = median_float(timings_ms),
+        rc = last_rc,
+        stdout = last_out
+    }
+}
+
+pure fn sort_autotune_results(inout xs List[AutotuneResult]) {
+    let n = len(xs)
+    var i = 1
+    while i < n {
+        let key = xs[i]
+        var j = i - 1
+        while j >= 0 && xs[j].run_ms > key.run_ms {
+            xs[j + 1] = xs[j]
+            j -= 1
+        }
+        xs[j + 1] = key
+        i += 1
+    }
+}
+
+pub fn cmd_autotune(argv List[Text]) Int {
+    let parsed = args.parse_args(argv, ["kova", "target", "pgo", "runs"])
+    let kova = default_kova_bin(parsed.get_opt("kova"))
+    let target = parsed.get_opt_or("target", default_host_target())
+    let runs = match parsed.get_int_opt("runs", 3) {
+        Ok(v) => v
+        Err(e) => {
+            io.eprintln(f"ERROR: invalid --runs: {e}")
+            return 1
+        }
+    }
+    let pos = parsed.positionals()
+    let explicit_kir = if len(pos) > 0 { Some(pos[0]) } else { None }
+    let explicit_pgo = parsed.get_opt("pgo")
+
+    let tmp = match TempDir.create("kova_autotune_") {
+        Ok(d) => d
+        Err(e) => {
+            io.eprintln(f"ERROR: {e}")
+            return 1
+        }
+    }
+
+    var kir_path = ""
+    var pgo_path Option[Text] = explicit_pgo
+    match explicit_kir {
+        Some(p) => {
+            kir_path = p
+        }
+        None => {
+            kir_path = tmp.join("autotune_kernel.kir")
+            match write_text_file(kir_path, AUTOTUNE_DEFAULT_KIR) {
+                Ok(_) => {}
+                Err(e) => {
+                    io.eprintln(f"ERROR: {e}")
+                    return 1
+                }
+            }
+            if pgo_path.is_none() {
+                let dp = tmp.join("autotune_kernel.kpgo")
+                match write_text_file(dp, AUTOTUNE_DEFAULT_KPGO) {
+                    Ok(_) => {
+                        pgo_path = Some(dp)
+                    }
+                    Err(e) => {
+                        io.eprintln(f"ERROR: {e}")
+                        return 1
+                    }
+                }
+            }
+        }
+    }
+
+    // Round 0: Baseline
+    let base = eval_autotune_candidate(
+        kova,
+        kir_path,
+        target,
+        0,
+        "baseline (-O2)",
+        ["-O2"],
+        runs,
+        tmp,
+        false,
+        0,
+        ""
+    )
+    if !base.ok {
+        io.eprintln(f"ERROR: baseline failed: {base.error}")
+        return 1
+    }
+    let exp_rc = base.rc
+    let exp_out = base.stdout
+    var results List[AutotuneResult] = [base]
+
+    // Round 1: Curated strategy presets
+    var r1_cands List[AutotuneCandidate] = [
+        AutotuneCandidate { name = "o2 + pre-ra sched", args = ["-O2", "--tune", "enable_sched=true"] },
+        AutotuneCandidate { name = "o2 + 2x unroll(8)", args = ["-O2", "--tune", "unroll_max_insts=8"] },
+        AutotuneCandidate { name = "o2 - cold traps", args = ["-O2", "--tune", "cold_trap_outlining=false"] },
+        AutotuneCandidate { name = "o2 tight inline(16)", args = ["-O2", "--tune", "inline_budget=16"] },
+        AutotuneCandidate { name = "o2 wide inline(128)", args = ["-O2", "--tune", "inline_budget=128"] },
+        AutotuneCandidate { name = "o2 no loop-opt", args = ["-O2", "--tune", "enable_loop_opt=false"] },
+        AutotuneCandidate { name = "o2 no cfg-opt", args = ["-O2", "--tune", "enable_cfg_opt=false"] },
+        AutotuneCandidate { name = "oz size mode", args = ["-Oz"] }
+    ]
+    match pgo_path {
+        Some(pp) => {
+            r1_cands.push(AutotuneCandidate { name = "o2 + .kpgo profile", args = ["-O2", "--pgo", pp] })
+        }
+        None => {}
+    }
+
+    var cid = 1
+    for cand in r1_cands {
+        let res = eval_autotune_candidate(
+            kova,
+            kir_path,
+            target,
+            cid,
+            cand.name,
+            cand.args,
+            runs,
+            tmp,
+            true,
+            exp_rc,
+            exp_out
+        )
+        cid += 1
+        if !res.ok {
+            io.eprintln(f"FAIL-CLOSED REJECT [{cand.name}]: {res.error}")
+            return 2
+        }
+        results.push(res)
+    }
+
+    // Round 2: Local coordinate refinement around fastest Round-1 winner
+    var best_r1 = results[0]
+    var ri = 1
+    while ri < len(results) {
+        if results[ri].run_ms < best_r1.run_ms {
+            best_r1 = results[ri]
+        }
+        ri += 1
+    }
+    let r2_probes List[AutotuneCandidate] = [
+        AutotuneCandidate { name = "r2: lsr=2,licm=4", args = ["--tune", "lsr_max_loop_params=2,licm_max_nonconst=4"] },
+        AutotuneCandidate { name = "r2: lsr=6,licm=12", args = ["--tune", "lsr_max_loop_params=6,licm_max_nonconst=12"] },
+        AutotuneCandidate { name = "r2: ifcvt_bias=false", args = ["--tune", "ifcvt_respect_bias=false"] }
+    ]
+    for probe in r2_probes {
+        var combined List[Text] = []
+        for a in best_r1.args {
+            combined.push(a)
+        }
+        for a in probe.args {
+            combined.push(a)
+        }
+        let res = eval_autotune_candidate(
+            kova,
+            kir_path,
+            target,
+            cid,
+            probe.name,
+            combined,
+            runs,
+            tmp,
+            true,
+            exp_rc,
+            exp_out
+        )
+        cid += 1
+        if !res.ok {
+            io.eprintln(f"FAIL-CLOSED REJECT [{probe.name}]: {res.error}")
+            return 2
+        }
+        results.push(res)
+    }
+
+    let base_ms = base.run_ms
+    let base_name = path.Path.file_name(kir_path)
+    io.println(f"Kova Autotuner — workload={base_name} target={target} baseline_out=`{exp_out}`")
+    io.println("Candidate                Compile(ms)   Size(B)    Run(ms)   Speedup")
+    io.println("--------------------------------------------------------------------")
+    sort_autotune_results(results)
+    for r in results {
+        let sp = if r.run_ms > 0.0 { base_ms / r.run_ms } else { 1.0 }
+        let name_col = r.name.pad_right(24, 32)
+        let cmp_col = fmt_fixed(r.compile_ms, 2).pad_left(11, 32)
+        let sz_col = text.from_int(r.bin_bytes).pad_left(9, 32)
+        let run_col = fmt_fixed(r.run_ms, 2).pad_left(10, 32)
+        let sp_col = (fmt_fixed(sp, 2) ++ "x").pad_left(9, 32)
+        io.println(f"{name_col} {cmp_col} {sz_col} {run_col} {sp_col}")
+    }
+    let best = results[0]
+    let best_sp = if best.run_ms > 0.0 { base_ms / best.run_ms } else { 1.0 }
+    io.println("--------------------------------------------------------------------")
+    io.println(f"BEST: {best.name} ({fmt_fixed(best.run_ms, 2)}ms, {fmt_fixed(best_sp, 2)}x vs baseline)")
+    io.println("FLAGS: " ++ text.join_text(best.args, " "))
+    0
+}

@@ -18,7 +18,7 @@
 | **Phase 6** | `0.7.0` | 补齐 `call_indirect`/`switch`/`data.mut`/`bss`/`atomic_*`、纯函数内联器、完整 DWARF v4（`llvm-dwarfdump --verify` 0 错）、Unix `ar` 归档检视、`libkova` ABI v700 与 6/6 真机/QEMU 回归套件 |
 | **Phase 7 – 7.5** | `0.8.0–0.8.2` | 重构严格无环 DAG 与 Taut D-26 纯目录包（31 包零环）；落地多类 `FPR` 银行、多块内联、Win64 SEH、统一 XLEN `RV32/RV64GC`、外部 `.o`/`.a` 二进制段合并、`.kbc` 进程内 FFI，并达成 **Stage-0 == Stage-1 比特级自举不动点** |
 | **Phase 8** | `0.9.0` | 升级 D-27 元编程底座（`@derive(FromRepr, Name)` + `pack_bits` + `comptime` 表生成）；落地 `M_CMP_BR`/`M_MADD`、AArch64 `+lse`、x86_64 `+bmi1`/`+avx2`、16-bit RV64C + `+zbb`、Xtensa 硬件循环 + `+esp-pie`、`.kplat`/`kova-builtins`、动态 `--target-pack` 与 C/Python/Rust 三语言绑定 |
-| **Phase 9** | `0.10–0.11` | 建立 **4 阶段单调 Pass Manager**、集中 `OptTuning` + 硬件预算收敛、自然循环分析、通用 LICM/`mem_opt`/If-Conversion/循环旋转/IV-LSR、4 通道 SLP 自动向量化、Go 风格 `.kpgo` PGO 与 `scripts/autotune.py` |
+| **Phase 9** | `0.10–0.11` | 建立 **4 阶段单调 Pass Manager**、集中 `OptTuning` + 硬件预算收敛、自然循环分析、通用 LICM/`mem_opt`/If-Conversion/循环旋转/IV-LSR、4 通道 SLP 自动向量化、Go 风格 `.kpgo` PGO 与 `kova_scripts autotune` |
 | **Phase 10** | `1.0.0` | 落地 `M_LOAD_IDX`/`M_FMADD`、2× 有界循环展开、持久化 `KMIR` v1 磁盘缓存、**零 `cc`/`ld` 跨平台动态可执行直出（`--dynamic`）**、Track-B+ 64-bit Z3 证明、二进制 SPIR-V 1.3 + CUDA PTX 8.0、真实 C 移动式 GC 演练、**非 Taut Tiny-C 第二前端**与 [v1.0 稳定协议](spec/v1.0-stability.md) |
 | **Phase 11** | **`1.1–1.3.4`** | **全栈指令集扩展、形式化验证、LLVM 级性能打平与全平台工程交付**（详见下方分解） |
 
