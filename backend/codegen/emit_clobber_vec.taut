@@ -1,0 +1,857 @@
+// backend/codegen/emit_clobber_vec.taut — Track-C Emitted-Machine-Code FP/SIMD/VEC Clobber Verifier
+//
+// Closes the A-08 FP/SIMD spill-scratch clobber blindspot across BOTH AArch64 (v0..v31, scratches
+// v16/v17) and x86_64 (xmm0..xmm15, scratches xmm14/xmm15) at emit time by decoding the actual
+// emitted FP/NEON/Crypto/SSE/AVX/AES/SHA instructions for each post-RA MIR instruction slice
+// `[start_off, end_off)` and verifying fail-closed:
+//   1. Input Preservation (Zero RAW Clobber): Every FP/VEC input `r` of a MIR instruction MUST be
+//      read uncorrupted BEFORE `r` is overwritten (catching e.g. `eor v16, v16, v16` wiping spilled
+//      `rn=v16`/`rm=v16`, `orr v17, rm, rm` wiping `rn=v17`, `pxor xmm15, xmm15` wiping `rn=xmm15`,
+//      or 2-addr `movdqa xmm14, xmm15` wiping `rm=xmm14`!).
+//   2. Physical-Write Containment: Every written FP/VEC register `r` MUST belong to
+//      `mir_fp_dst_mask | arch_fp_scratch_mask` OR be stack-saved before write and restored before
+//      `end_off` (`dirty_saved == 0`, balanced `sp_depth == 0`).
+//
+// Zero heap allocations on the hot path; immediate O(1) bypass for pure-GPR MIR ops.
+
+import ir
+import target
+import backend.mir
+
+// =========================================================================
+// 1. Formally Pinned & Lean-4-Verified Helpers (0 sorry in `KovaMetatheory.lean`)
+// =========================================================================
+
+// Pure per-instruction FP/VEC RAW-clobber & write-containment invariant:
+// Reading happens BEFORE writing within a single hardware instruction (`unread_after_read`),
+// so in-place RMW (`aese v16, v17`, `dup v17.4s, v17.s[0]`) consumes `r` first, whereas a pure
+// write / zeroing idiom (`eor v16, v16, v16`, `pxor xmm15, xmm15`, `movdqa xmm14, xmm15`) leaves
+// unread `r` set and fails closed immediately!
+pub pure fn vec_slice_step_clobber_ok(
+    read_mask Int,
+    write_mask Int,
+    unread_before Int,
+    allowed_write Int,
+    saved_mask Int
+) Bool {
+    let unread_after_read = unread_before & (~read_mask)
+    let raw_clobber = (write_mask & unread_after_read) != 0
+    let unauth_write = (write_mask & (~(allowed_write | saved_mask))) != 0
+    !raw_clobber && !unauth_write
+}
+
+// Pure alias-proof AArch64 AES round register plan `(st_reg, z_reg, rk_reg, save_reg)` across ALL
+// `32^3` triples `(rd, rn, rm)` (`save_reg == -1` on the zero-stack fast path, else `18` saved on `[sp]`):
+//   - Always guarantees `st_reg != z_reg`, `z_reg != rm`, `st_reg != rm`
+//   - Copies `rn -> st_reg` (when `st_reg != rn`) BEFORE zeroing `z_reg`, so `rn` is NEVER clobbered
+//   - Every written reg outside `{rd, 16, 17}` equals `save_reg` (`18 != rd && 18 != rm && 18 != st_reg`)!
+pub pure fn a64_aes_round_plan(rd Int, rn Int, rm Int) (Int, Int, Int, Int)
+    requires rd >= 0 && rd <= 31 && rn >= 0 && rn <= 31 && rm >= 0 && rm <= 31
+    ensures result.0 >= 0 && result.0 <= 31
+    ensures result.1 >= 0 && result.1 <= 31
+    ensures result.2 >= 0 && result.2 <= 31
+    ensures result.3 == -1 || result.3 == 18
+    ensures result.0 != result.1 && result.1 != rm && result.0 != rm
+{
+    if rd != rm {
+        if rd != 16 && rm != 16 {
+            (rd, 16, rm, -1)
+        } else if rd != 17 && rm != 17 {
+            (rd, 17, rm, -1)
+        } else {
+            // `{rd, rm} == {16, 17}` -> save/restore `v18` as zero reg (`18` disjoint from `rd` & `rm`!)
+            (rd, 18, rm, 18)
+        }
+    } else if rd != 16 && rd != 17 {
+        let st = if rn == 17 { 17 } else { 16 }
+        let z = if st == 16 { 17 } else { 16 }
+        (st, z, rm, -1)
+    } else {
+        // `rd == rm` and `rd in {16, 17}` -> use the other arch scratch as `st`, stack-saved `v18` as `z`!
+        let st = if rd == 16 { 17 } else { 16 }
+        (st, 18, rm, 18)
+    }
+}
+
+// Pure alias-proof x86_64 2-address XMM staging plan `(tmp_reg, save_xmm0)` when `rd == rm && rd != rn`:
+//   - Guarantees `tmp_reg != rd && tmp_reg != rn` across ALL `16^3` triples `(rd, rn, rm)`
+//   - Uses `xmm14` / `xmm15` with zero stack traffic whenever possible, and stack-saved `xmm0` ONLY
+//     when `{rd, rn} == {14, 15}` (`0` is guaranteed disjoint from `{14, 15}` and volatile on Win64/SysV!).
+pub pure fn x64_xmm2_stage_plan(rd Int, rn Int) (Int, Bool)
+    requires rd >= 0 && rd <= 15 && rn >= 0 && rn <= 15
+    ensures result.0 >= 0 && result.0 <= 15
+    ensures result.0 != rd && result.0 != rn
+{
+    if rd != 14 && rn != 14 {
+        (14, false)
+    } else if rd != 15 && rn != 15 {
+        (15, false)
+    } else {
+        (0, true)
+    }
+}
+
+// =========================================================================
+// 2. MIR-Level FP/VEC Input & Allowed-Write Contracts
+// =========================================================================
+pure fn fp_bit_a64(raw_r Int) Int
+    ensures result >= 0
+{
+    let fr = raw_r - target.FPR_REG_BASE
+    if fr >= 0 && fr < 32 { 1 << fr } else { 0 }
+}
+
+pure fn fp_bit_x64(raw_r Int) Int
+    ensures result >= 0
+{
+    let fr = raw_r - target.FPR_REG_BASE
+    if fr >= 0 && fr < 16 { 1 << fr } else { 0 }
+}
+
+pure fn fp_bit_arch(raw_r Int, is_a64 Bool) Int
+    ensures result >= 0
+{
+    if is_a64 { fp_bit_a64(raw_r) } else { fp_bit_x64(raw_r) }
+}
+
+pure fn mir_op_needs_vec_clobber_verify(
+    op Int,
+    raw_rd Int,
+    raw_rn Int,
+    raw_rm Int,
+    a0 Int
+) Bool {
+    if raw_rd >= target.FPR_REG_BASE || raw_rn >= target.FPR_REG_BASE || raw_rm >= target.FPR_REG_BASE {
+        return !op.match(
+            target.M_CALL
+            | target.M_CALL_INDIRECT
+            | target.M_INVOKE
+            | target.M_TAILCALL
+            | target.M_TAILCALL_INDIRECT
+            | target.M_RET
+            | target.M_NOP
+            | target.M_JMP
+            | target.M_BR_NZ
+            | target.M_CMP_BR
+            | target.M_CMP_IMM_BR
+            | target.M_SWITCH
+            | target.M_TRAP
+            | target.M_BARRIER
+            | target.M_EXT_OP
+            | target.M_LANDINGPAD
+        )
+    }
+    if op == target.M_INTRIN3 && a0 >= target.FPR_REG_BASE {
+        return true
+    }
+    if op == target.M_FMADD && a0 >= target.FPR_REG_BASE {
+        return true
+    }
+    if op == target.M_INTRIN && a0.match(ir.INTRIN_CLMUL_LO | ir.INTRIN_CLMUL_HI | ir.INTRIN_V128_CMPEQ_MASK16) {
+        return true
+    }
+    false
+}
+
+pure fn mir_compute_vec_contract(
+    op Int,
+    raw_rd Int,
+    raw_rn Int,
+    raw_rm Int,
+    a0 Int,
+    a1 Int,
+    is_a64 Bool
+) (Int, Int) {
+    let arch_sc = if is_a64 { (1 << 16) | (1 << 17) } else { (1 << 14) | (1 << 15) }
+    var allowed = arch_sc | fp_bit_arch(raw_rd, is_a64)
+    var inputs = 0
+    if op.match(target.M_RELOAD | target.M_MOV_IMM | mir.M_STACK_ARG_IN | target.M_LOAD | target.M_LOAD_IDX) {
+        return (allowed, 0)
+    }
+    if op == target.M_SPILL || op == mir.M_STACK_ARG_OUT {
+        return (allowed, fp_bit_arch(raw_rn, is_a64))
+    }
+    if op == target.M_STORE {
+        return (allowed, fp_bit_arch(raw_rm, is_a64))
+    }
+    if op == target.M_STORE_IDX {
+        return (allowed, fp_bit_arch(a0, is_a64))
+    }
+    if op == target.M_SELECT {
+        inputs = fp_bit_arch(raw_rn, is_a64) | fp_bit_arch(raw_rm, is_a64)
+        return (allowed, inputs)
+    }
+    if op == target.M_FMADD {
+        inputs = fp_bit_arch(raw_rn, is_a64) | fp_bit_arch(raw_rm, is_a64) | fp_bit_arch(a0, is_a64)
+        return (allowed, inputs)
+    }
+    if op == target.M_INTRIN3 {
+        let iid = mir.intrin3_id(a1)
+        inputs = fp_bit_arch(raw_rn, is_a64) | fp_bit_arch(raw_rm, is_a64)
+        if iid != ir.INTRIN_V128_SHUFFLE {
+            inputs = inputs | fp_bit_arch(a0, is_a64)
+        }
+        return (allowed, inputs)
+    }
+    if op == target.M_INTRIN {
+        if a0.match(
+            ir.INTRIN_V128_LOAD | ir.INTRIN_CLMUL_LO | ir.INTRIN_CLMUL_HI
+            | ir.INTRIN_V128_CMPEQ_MASK16 | ir.INTRIN_V128_SPLAT_I8 | ir.INTRIN_V128_SPLAT_I64
+        ) {
+            return (allowed, 0)
+        }
+        if a0 == ir.INTRIN_V128_STORE {
+            return (allowed, fp_bit_arch(raw_rm, is_a64))
+        }
+        inputs = fp_bit_arch(raw_rn, is_a64) | fp_bit_arch(raw_rm, is_a64)
+        return (allowed, inputs)
+    }
+    if op == target.M_V128_SPLAT_I32 {
+        return (allowed, 0)
+    }
+    inputs = fp_bit_arch(raw_rn, is_a64) | fp_bit_arch(raw_rm, is_a64)
+    (allowed, inputs)
+}
+
+// =========================================================================
+// 3. AArch64 FP/NEON/Crypto Instruction Decoder
+// =========================================================================
+record DecodedVecInst {
+    next_off    Int
+    read_mask   Int
+    write_mask  Int
+    save_reg    Int // >= 0 when 128-bit `STR Qt, [SP, #slot*16]` or `MOVDQU [RSP + slot*16], xmmR`
+    restore_reg Int // >= 0 when 128-bit `LDR Qt, [SP, #slot*16]` or `MOVDQU xmmR, [RSP + slot*16]`
+    stack_slot  Int // 16-byte slot index `[sp + slot*16]`, or -1
+    sp_delta    Int // signed SP byte delta (`-16` on sub sp, +16 on add sp)
+    unknown     Bool
+}
+
+pure fn mk_vdec(next_off Int, r Int, w Int) DecodedVecInst {
+    DecodedVecInst {
+        next_off = next_off, read_mask = r, write_mask = w,
+        save_reg = -1, restore_reg = -1, stack_slot = -1, sp_delta = 0, unknown = false,
+    }
+}
+
+pure fn decode_a64_inst_vec(code Bytes, pos Int) DecodedVecInst {
+    let w = code.read_u32_le(pos).as(Int)
+    let next = pos + 4
+    let rd = w & 31
+    let rn = (w >> 5) & 31
+    let rm = (w >> 16) & 31
+
+    // 1. SP stack-frame adjustment (`SUB SP, SP, #imm12` / `ADD SP, SP, #imm12`)
+    if (w & 0xffc003ff) == 0xd10003ff {
+        let imm12 = (w >> 10) & 4095
+        return DecodedVecInst {
+            next_off = next, read_mask = 0, write_mask = 0,
+            save_reg = -1, restore_reg = -1, stack_slot = -1, sp_delta = 0 - imm12, unknown = false,
+        }
+    }
+    if (w & 0xffc003ff) == 0x910003ff {
+        let imm12 = (w >> 10) & 4095
+        return DecodedVecInst {
+            next_off = next, read_mask = 0, write_mask = 0,
+            save_reg = -1, restore_reg = -1, stack_slot = -1, sp_delta = imm12, unknown = false,
+        }
+    }
+
+    // 2. 128-bit Q-register `[sp, #imm]` save / restore (`STR Qt, [SP, #uimm]` / `LDR Qt, [SP, #uimm]`)
+    if (w & 0xffc003e0) == 0x3d8003e0 {
+        let slot = (w >> 10) & 4095
+        return DecodedVecInst {
+            next_off = next, read_mask = 1 << rd, write_mask = 0,
+            save_reg = rd, restore_reg = -1, stack_slot = slot, sp_delta = 0, unknown = false,
+        }
+    }
+    if (w & 0xffc003e0) == 0x3dc003e0 {
+        let slot = (w >> 10) & 4095
+        return DecodedVecInst {
+            next_off = next, read_mask = 0, write_mask = 1 << rd,
+            save_reg = -1, restore_reg = rd, stack_slot = slot, sp_delta = 0, unknown = false,
+        }
+    }
+
+    // 3. General FP/SIMD Load / Store (`V == 1`, `bits[29:25]`):
+    //    - Single-register FP/SIMD load/store (unsigned imm12, unscaled imm9, pre/post-idx, reg-offset):
+    //      `bits[29:25] == 0b11110` (`0x1e`), load iff bit 22 == 1!
+    //    - Load/Store Pair FP/SIMD (`LDP`/`STP` `S`/`D`/`Q`):
+    //      `bits[29:25] == 0b10110` (`0x16`), load iff bit 22 == 1!
+    let ls_grp = (w >> 25) & 0x1f
+    if ls_grp == 0x1e {
+        let is_ld = ((w >> 22) & 1) == 1
+        if is_ld {
+            return mk_vdec(next, 0, 1 << rd)
+        } else {
+            return mk_vdec(next, 1 << rd, 0)
+        }
+    }
+    if ls_grp == 0x16 {
+        let rt2 = (w >> 10) & 31
+        let is_ld = ((w >> 22) & 1) == 1
+        let m = (1 << rd) | (1 << rt2)
+        if is_ld { return mk_vdec(next, 0, m) } else { return mk_vdec(next, m, 0) }
+    }
+
+    // 4. Scalar FP (`(w & 0x5f000000) == 0x1e000000` or `FMADD` `(w & 0x5f000000) == 0x1f000000`)
+    let top7 = (w >> 24) & 0x7f
+    if top7 == 0x1f {
+        // FMADD / FMSUB / FNMADD / FNMSUB: reads vn, vm, va=(w>>10)&31; writes vd
+        let va = (w >> 10) & 31
+        return mk_vdec(next, (1 << rn) | (1 << rm) | (1 << va), 1 << rd)
+    }
+    if top7 == 0x1e {
+        let b21 = (w >> 21) & 1
+        let op10_15 = (w >> 10) & 63
+        if b21 == 1 {
+            // Bit 21 == 1: FP data-processing 1-src / 2-src / FCMP / FCSEL / GPR<->FP
+            if op10_15 == 0 {
+                // Conversion between FP & Integer / GPR<->FP FMOV (`bits[15:10] == 0`):
+                //   `rmode == 0 && opc in {2, 3, 7}` (`SCVTF`/`UCVTF`/`FMOV D/S, X/W`): writes FP `rd`, reads GPR
+                //   `opc in {0, 1, 6}` (`FCVT*`/`FMOV X/W, D/S`): reads FP `rn`, writes GPR
+                let opc = (w >> 16) & 7
+                let rmode = (w >> 19) & 3
+                if rmode == 0 && opc.match(2 | 3 | 7) {
+                    return mk_vdec(next, 0, 1 << rd)
+                }
+                if opc.match(0 | 1 | 6) {
+                    return mk_vdec(next, 1 << rn, 0)
+                }
+                return mk_vdec(next, 1 << rn, 1 << rd)
+            }
+            if (op10_15 & 3) == 3 {
+                // FCSEL: reads vn, vm; writes vd
+                return mk_vdec(next, (1 << rn) | (1 << rm), 1 << rd)
+            }
+            if (op10_15 & 15) == 8 {
+                // FCMP: reads vn and (vm unless bit 3 == 1 for #0.0)
+                let r_m = if ((w >> 3) & 1) != 0 { 1 << rn } else { (1 << rn) | (1 << rm) }
+                return mk_vdec(next, r_m, 0)
+            }
+            if (op10_15 & 3) == 2 {
+                // 2-source FP ALU (FADD/FSUB/FMUL/FDIV/FNMUL/FMIN/FMAX/FMINNM/FMAXNM): reads vn, vm; writes vd
+                return mk_vdec(next, (1 << rn) | (1 << rm), 1 << rd)
+            }
+            if op10_15 == 0x10 {
+                // 1-source FP (FMOV/FABS/FNEG/FSQRT/FRINT*/FCVT): reads vn; writes vd
+                return mk_vdec(next, 1 << rn, 1 << rd)
+            }
+            return mk_vdec(next, (1 << rn) | (1 << rm), 1 << rd)
+        }
+        return mk_vdec(next, 0, 0)
+    }
+
+    // 5. Advanced SIMD & ARMv8 Crypto (`bits[28:25] == 0b0111` or `0b1111`, i.e., `((w >> 25) & 7) == 7`)
+    if ((w >> 25) & 7) == 7 {
+        let hi22 = (w >> 10) & 0x3fffff
+        let hi11 = (w >> 21) & 0x7ff
+        let mid6 = (w >> 10) & 63
+        let mid10 = (w >> 10) & 0x3ff
+
+        // Crypto 2-reg RMW (`AESE`, `AESD`, `SHA256SU0`) + Widening Accumulate (`UADALP.2D`):
+        // Reads BOTH `vd` AND `vn`, writes `vd`!
+        if hi22.match(0x138A12 | 0x138A16 | 0x178A0A | 0x1ba81a) {
+            return mk_vdec(next, (1 << rd) | (1 << rn), 1 << rd)
+        }
+        // Crypto 2-reg non-RMW (`AESMC`, `AESIMC`) + Unary NEON (`UADDLP`, `ADDV`, `ADDP`, `FADDP_2D/2S`, `SMINV`, `SMAXV`)
+        if hi22.match(
+            0x138A1A | 0x138A1E | 0x1b880a | 0x1b980a | 0x13ac6e
+            | 0x1f9c36 | 0x1f8c36 | 0x17bc6e | 0x13ac6a | 0x13ac2a
+        ) {
+            return mk_vdec(next, 1 << rn, 1 << rd)
+        }
+        // Crypto 3-reg RMW (`SHA256H`, `SHA256H2`, `SHA256SU1`): reads `vd`, `vn`, `vm`; writes `vd`!
+        if hi11 == 0x2F0 && mid6.match(0x10 | 0x14 | 0x18) {
+            return mk_vdec(next, (1 << rd) | (1 << rn) | (1 << rm), 1 << rd)
+        }
+        // Indexed `FMLA.4S[0]` (4-bit `rm` in bits[19:16]) & `FMLA.2D[0]` (5-bit `rm`): RMW `vd`!
+        if ((w >> 20) & 0xfff) == 0x4f8 && mid6 == 0x04 {
+            let rm4 = (w >> 16) & 15
+            return mk_vdec(next, (1 << rd) | (1 << rn) | (1 << rm4), 1 << rd)
+        }
+        if hi11 == 0x27e && mid6 == 0x04 {
+            return mk_vdec(next, (1 << rd) | (1 << rn) | (1 << rm), 1 << rd)
+        }
+        // Vector `FMLA.4S`/`FMLA.2D`, `SDOT.4S`/`UDOT.4S`, `BSL`/`BIT`/`BIF`: RMW `vd`!
+        if ((hi11 == 0x271 || hi11 == 0x273) && mid6 == 0x33)
+            || ((hi11 == 0x274 || hi11 == 0x374) && mid6 == 0x25)
+            || (hi11.match(0x373 | 0x375 | 0x377) && mid6 == 0x07)
+        {
+            return mk_vdec(next, (1 << rd) | (1 << rn) | (1 << rm), 1 << rd)
+        }
+        // `TBL2.16B`: reads TWO consecutive table regs `vn` & `(vn+1)&31` PLUS index `vm`; writes `vd`!
+        if hi11 == 0x270 && mid6 == 0x08 {
+            let vn1 = (rn + 1) & 31
+            return mk_vdec(next, (1 << rn) | (1 << vn1) | (1 << rm), 1 << rd)
+        }
+        // `EOR.16B`: zeroing idiom `eor vd, vn, vn` reads NO input reg (catches `eor v16, v16, v16`!)
+        if hi11 == 0x371 && mid6 == 0x07 {
+            if rn == rm {
+                return mk_vdec(next, 0, 1 << rd)
+            }
+            return mk_vdec(next, (1 << rn) | (1 << rm), 1 << rd)
+        }
+        // `INS Vd.D[lane], Xn`: RMW `vd` (preserves other 64b lane), reads GPR `rn` (not V-reg)
+        if hi11 == 0x270 && mid10 == 0x207 {
+            return mk_vdec(next, 1 << rd, 1 << rd)
+        }
+        // `UMOV Xd, Vn.D[lane]` / `UMOV Wd, Vn.S[lane]`: reads `vn`, writes GPR (0 V-reg write)
+        if (hi11 == 0x270 && mid10 == 0x20f) || (hi11 == 0x070 && mid6 == 0x0f) {
+            return mk_vdec(next, 1 << rn, 0)
+        }
+        // `DUP Vd.<T>, Rn` (GPR broadcast to NEON): reads GPR (0 V-reg read), writes `vd`
+        if (w & 0xffe0fc00) == 0x4e000c00 {
+            return mk_vdec(next, 0, 1 << rd)
+        }
+        // `DUP Vd.<T>, Vn.<Ts>[lane]` (scalar/element broadcast): reads `vn`, writes `vd`
+        if (w & 0xbfe0fc00) == 0x0e000400 || (w & 0xffe0fc00) == 0x5e000400 {
+            return mk_vdec(next, 1 << rn, 1 << rd)
+        }
+        // All remaining 3-reg NEON ALU (`ORR`, `AND`, `ADD`, `SUB`, `MUL`, `FADD`, `FSUB`, `FMUL`,
+        // `FDIV`, `FADDP.4S`, `SMIN`, `SMAX`, `CMGT`, `CMEQ`, `FCMEQ`, `FCMGT`, `FCMGE`, `PMULL`, `TBL`, `EXT`)
+        return mk_vdec(next, (1 << rn) | (1 << rm), 1 << rd)
+    }
+
+    // Pure GPR / branch / NOP instruction: touches 0 FP/VEC registers
+    mk_vdec(next, 0, 0)
+}
+
+// =========================================================================
+// 4. x86_64 SSE/AVX/FMA/AES/SHA XMM Instruction Decoder
+// =========================================================================
+pure fn decode_x64_inst_vec(code Bytes, pos Int, lim Int) DecodedVecInst {
+    let dg = decode_x64_inst_gpr(code, pos, lim)
+    if dg.unknown || dg.next_off <= pos {
+        return DecodedVecInst {
+            next_off = pos + 1, read_mask = 0, write_mask = 0,
+            save_reg = -1, restore_reg = -1, stack_slot = -1, sp_delta = 0, unknown = true,
+        }
+    }
+    let next = dg.next_off
+
+    // 1. Track `sub rsp, imm` / `add rsp, imm` (`48 83 EC/C4 imm8` or `48 81 EC/C4 imm32`)
+    if pos + 4 <= next && (code[pos].as(Int)) == 0x48 && (code[pos + 1].as(Int)) == 0x83 {
+        let mrm = code[pos + 2].as(Int)
+        let imm8 = code[pos + 3].as(Int)
+        let s8 = if imm8 >= 128 { imm8 - 256 } else { imm8 }
+        if mrm == 0xec {
+            return DecodedVecInst {
+                next_off = next, read_mask = 0, write_mask = 0,
+                save_reg = -1, restore_reg = -1, stack_slot = -1, sp_delta = 0 - s8, unknown = false,
+            }
+        }
+        if mrm == 0xc4 {
+            return DecodedVecInst {
+                next_off = next, read_mask = 0, write_mask = 0,
+                save_reg = -1, restore_reg = -1, stack_slot = -1, sp_delta = s8, unknown = false,
+            }
+        }
+    }
+    if pos + 7 <= next && (code[pos].as(Int)) == 0x48 && (code[pos + 1].as(Int)) == 0x81 {
+        let mrm = code[pos + 2].as(Int)
+        let imm32 = code.read_u32_le(pos + 3).as(Int)
+        let s32 = if imm32 >= 2147483648 { imm32 - 4294967296 } else { imm32 }
+        if mrm == 0xec {
+            return DecodedVecInst {
+                next_off = next, read_mask = 0, write_mask = 0,
+                save_reg = -1, restore_reg = -1, stack_slot = -1, sp_delta = 0 - s32, unknown = false,
+            }
+        }
+        if mrm == 0xc4 {
+            return DecodedVecInst {
+                next_off = next, read_mask = 0, write_mask = 0,
+                save_reg = -1, restore_reg = -1, stack_slot = -1, sp_delta = s32, unknown = false,
+            }
+        }
+    }
+
+    var p = pos
+    var pfx_66 = false
+    var pfx_f2 = false
+    var pfx_f3 = false
+    while p < next {
+        let b = code[p].as(Int)
+        if b == 0x66 {
+            pfx_66 = true
+            p += 1
+        }
+        else if b == 0xf2 {
+            pfx_f2 = true
+            p += 1
+        }
+        else if b == 0xf3 {
+            pfx_f3 = true
+            p += 1
+        }
+        else if b.match(0x64 | 0x65 | 0x67 | 0xf0) { p += 1 }
+        else { break }
+    }
+    if p >= next {
+        return mk_vdec(next, 0, 0)
+    }
+    let b0 = code[p].as(Int)
+
+    // 2. VEX3 (`0xC4`) AVX2 / FMA3
+    if b0 == 0xc4 && p + 4 < next {
+        let vb1 = code[p + 1].as(Int)
+        let vb2 = code[p + 2].as(Int)
+        let mm = vb1 & 31
+        let vopc = code[p + 3].as(Int)
+        let r_bit = 1 - ((vb1 >> 7) & 1)
+        let b_bit = 1 - ((vb1 >> 5) & 1)
+        let vvvv = ((vb2 >> 3) & 15) ^ 15
+        let is_bmi_gpr = (mm == 2 && vopc.match(0xf2 | 0xf3 | 0xf5 | 0xf6 | 0xf7))
+            || (mm == 3 && vopc == 0xf0)
+        if is_bmi_gpr || (mm == 1 && vopc == 0x77) {
+            return mk_vdec(next, 0, 0)
+        }
+        let modrm = code[p + 4].as(Int)
+        let mod_b = (modrm >> 6) & 3
+        let reg_f = (r_bit << 3) | ((modrm >> 3) & 7)
+        let rm_f = (b_bit << 3) | (modrm & 7)
+        let rm_read = if mod_b == 3 { 1 << rm_f } else { 0 }
+        if mm == 2 && (vopc == 0xb8 || vopc == 0xb9) {
+            // VFMADD231PS/PD/SS/SD reg, vvvv, rm: reads reg, vvvv, (rm if reg); writes reg!
+            return mk_vdec(next, (1 << reg_f) | (1 << vvvv) | rm_read, 1 << reg_f)
+        }
+        if (mm == 2 && vopc == 0x18) || (mm == 1 && vopc == 0x12) {
+            // VBROADCASTSS / VMOVDDUP: reads rm (if reg), writes reg
+            return mk_vdec(next, rm_read, 1 << reg_f)
+        }
+        return mk_vdec(next, (1 << vvvv) | rm_read, 1 << reg_f)
+    }
+    // VEX2 (`0xC5`)
+    if b0 == 0xc5 && p + 3 < next {
+        let vb1 = code[p + 1].as(Int)
+        let vopc = code[p + 2].as(Int)
+        if vopc == 0x77 { return mk_vdec(next, 0, 0) }
+        let r_bit = 1 - ((vb1 >> 7) & 1)
+        let vvvv = ((vb1 >> 3) & 15) ^ 15
+        let modrm = code[p + 3].as(Int)
+        let mod_b = (modrm >> 6) & 3
+        let reg_f = (r_bit << 3) | ((modrm >> 3) & 7)
+        let rm_f = modrm & 7
+        let rm_read = if mod_b == 3 { 1 << rm_f } else { 0 }
+        return mk_vdec(next, (1 << vvvv) | rm_read, 1 << reg_f)
+    }
+
+    var rex_r = 0
+    var rex_x = 0
+    var rex_b = 0
+    if b0 >= 0x40 && b0 <= 0x4f {
+        rex_r = (b0 >> 2) & 1
+        rex_x = (b0 >> 1) & 1
+        rex_b = b0 & 1
+        p += 1
+    }
+    if p + 2 >= next || (code[p].as(Int)) != 0x0f {
+        return mk_vdec(next, 0, 0)
+    }
+    let op2 = code[p + 1].as(Int)
+
+    // 3. Three-byte `0F 38` (SSE4 / AES-NI / SHA-NI / CRC32)
+    if op2 == 0x38 && p + 3 < next {
+        let op3 = code[p + 2].as(Int)
+        if pfx_f2 && (op3 == 0xf0 || op3 == 0xf1) {
+            return mk_vdec(next, 0, 0) // GPR CRC32
+        }
+        let modrm = code[p + 3].as(Int)
+        let mod_b = (modrm >> 6) & 3
+        let reg_f = (rex_r << 3) | ((modrm >> 3) & 7)
+        let rm_f = (rex_b << 3) | (modrm & 7)
+        let rm_read = if mod_b == 3 { 1 << rm_f } else { 0 }
+        if op3 == 0x20 || op3 == 0xdb {
+            // Non-destructive unary: PMOVSXBW (`20`), AESIMC (`DB`)
+            return mk_vdec(next, rm_read, 1 << reg_f)
+        }
+        if op3 == 0xcb {
+            // SHA256RNDS2: reads reg, rm, AND implicit XMM0; writes reg
+            return mk_vdec(next, (1 << reg_f) | rm_read | 1, 1 << reg_f)
+        }
+        // Destructive 2-op (`AESENC/LAST/DEC/LAST`, `SHA256MSG1/2`, `PMULLD`, `PMINSD`, `PMAXSD`, `PHADDD`, `PSHUFB`)
+        return mk_vdec(next, (1 << reg_f) | rm_read, 1 << reg_f)
+    }
+
+    // 4. Three-byte `0F 3A` (SSE4.1 ROUND / PCLMULQDQ / PEXTR*)
+    if op2 == 0x3a && p + 3 < next {
+        let op3 = code[p + 2].as(Int)
+        let modrm = code[p + 3].as(Int)
+        let mod_b = (modrm >> 6) & 3
+        let reg_f = (rex_r << 3) | ((modrm >> 3) & 7)
+        let rm_f = (rex_b << 3) | (modrm & 7)
+        let rm_read = if mod_b == 3 { 1 << rm_f } else { 0 }
+        if op3 == 0x44 {
+            // PCLMULQDQ: destructive 2-op
+            return mk_vdec(next, (1 << reg_f) | rm_read, 1 << reg_f)
+        }
+        if op3 == 0x0a || op3 == 0x0b {
+            // ROUNDSS / ROUNDSD: non-destructive unary
+            return mk_vdec(next, rm_read, 1 << reg_f)
+        }
+        if op3 >= 0x14 && op3 <= 0x17 {
+            // PEXTRB/W/D/Q -> GPR
+            return mk_vdec(next, 1 << reg_f, 0)
+        }
+        return mk_vdec(next, (1 << reg_f) | rm_read, 1 << reg_f)
+    }
+
+    // 5. Two-byte `0F <op2>` SSE / SSE2
+    let modrm = code[p + 2].as(Int)
+    let mod_b = (modrm >> 6) & 3
+    let reg_f = (rex_r << 3) | ((modrm >> 3) & 7)
+    let rm_f = (rex_b << 3) | (modrm & 7)
+    let rm_read = if mod_b == 3 { 1 << rm_f } else { 0 }
+
+    // Store-direction SSE (`MOVDQU`/`MOVDQA`/`MOVUPS`/`MOVSD`/`MOVSS` `0F 7F`/`11`/`29`)
+    if op2.match(0x7f | 0x11 | 0x29) {
+        if mod_b == 3 {
+            return mk_vdec(next, 1 << reg_f, 1 << rm_f)
+        }
+        if op2 == 0x7f && pfx_f3 {
+            let (ok_sp, disp) = x64_decode_rsp_mem_disp(code, p + 2, rex_x, rex_b, next)
+            if ok_sp && disp >= 0 && (disp % 16) == 0 {
+                return DecodedVecInst {
+                    next_off = next, read_mask = 1 << reg_f, write_mask = 0,
+                    save_reg = reg_f, restore_reg = -1, stack_slot = disp / 16, sp_delta = 0, unknown = false,
+                }
+            }
+        }
+        return mk_vdec(next, 1 << reg_f, 0)
+    }
+    // Load/move-direction SSE (`MOVDQU`/`MOVDQA`/`MOVUPS`/`MOVAPS`/`MOVSD`/`MOVSS` `0F 6F`/`10`/`28`)
+    if op2.match(0x6f | 0x10 | 0x28) {
+        if mod_b == 3 {
+            return mk_vdec(next, 1 << rm_f, 1 << reg_f)
+        }
+        if op2 == 0x6f && pfx_f3 {
+            let (ok_sp, disp) = x64_decode_rsp_mem_disp(code, p + 2, rex_x, rex_b, next)
+            if ok_sp && disp >= 0 && (disp % 16) == 0 {
+                return DecodedVecInst {
+                    next_off = next, read_mask = 0, write_mask = 1 << reg_f,
+                    save_reg = -1, restore_reg = reg_f, stack_slot = disp / 16, sp_delta = 0, unknown = false,
+                }
+            }
+        }
+        return mk_vdec(next, 0, 1 << reg_f)
+    }
+    // `MOVD`/`MOVQ xmm, r/m` (`66 0F 6E`) vs `MOVD`/`MOVQ r/m, xmm` (`66 0F 7E`) vs `MOVQ xmm, xmm/m64` (`F3 0F 7E`)
+    if op2 == 0x6e && pfx_66 {
+        return mk_vdec(next, 0, 1 << reg_f)
+    }
+    if op2 == 0x7e {
+        if pfx_f3 {
+            return mk_vdec(next, rm_read, 1 << reg_f)
+        }
+        return mk_vdec(next, 1 << reg_f, 0)
+    }
+    // `PMOVMSKB r, xmm` (`66 0F D7`) -> reads `rm_f`, writes GPR
+    if op2 == 0xd7 && pfx_66 {
+        return mk_vdec(next, rm_read, 0)
+    }
+    // `UCOMISS`/`UCOMISD` (`0F 2E`) -> reads `reg_f` & `rm_f`, writes flags only
+    if op2 == 0x2e {
+        return mk_vdec(next, (1 << reg_f) | rm_read, 0)
+    }
+    // `CVTSI2SS`/`CVTSI2SD` (`F2/F3 0F 2A`) -> reads GPR, writes `reg_f`
+    if op2 == 0x2a && (pfx_f2 || pfx_f3) {
+        return mk_vdec(next, 0, 1 << reg_f)
+    }
+    // `CVTTSS2SI`/`CVTTSD2SI` (`F2/F3 0F 2C`) -> reads `rm_f`, writes GPR
+    if op2 == 0x2c && (pfx_f2 || pfx_f3) {
+        return mk_vdec(next, rm_read, 0)
+    }
+    // Non-destructive unary SSE (`SQRT` `51`, `CVTS*` `5A`, `PSHUFD` `70`): reads `rm_f`, writes `reg_f`
+    if op2 == 0x51 || op2 == 0x5a || (op2 == 0x70 && pfx_66) {
+        return mk_vdec(next, rm_read, 1 << reg_f)
+    }
+    // Shift-by-imm (`PSRLDQ`/`PSLLDQ` `66 0F 71..73 /r imm8` with `mod==3`): RMW `rm_f`
+    if op2.match(0x71 | 0x72 | 0x73) && mod_b == 3 {
+        return mk_vdec(next, 1 << rm_f, 1 << rm_f)
+    }
+    // Zeroing idioms (`PXOR`/`XORPS`/`XORPD` `0F EF` / `0F 57` with `mod==3 && reg == rm`): reads 0, writes `reg_f`!
+    if (op2 == 0xef || op2 == 0x57) && mod_b == 3 && reg_f == rm_f {
+        return mk_vdec(next, 0, 1 << reg_f)
+    }
+    // Destructive 2-op SSE ALU / CMP / UNPCK / PACK (`0F 14..15`, `0F 54..5F`, `0F 60..6D`, `0F 74..76`, `0F C2`, `0F D4..FF`)
+    if op2 == 0x14 || op2 == 0x15
+        || (op2 >= 0x54 && op2 <= 0x5f)
+        || (op2 >= 0x60 && op2 <= 0x6d)
+        || (op2 >= 0x74 && op2 <= 0x76)
+        || op2 == 0xc2
+        || (op2 >= 0xd4 && op2 <= 0xff && op2 != 0xd6 && op2 != 0xd7)
+    {
+        return mk_vdec(next, (1 << reg_f) | rm_read, 1 << reg_f)
+    }
+    mk_vdec(next, 0, 0)
+}
+
+// =========================================================================
+// 5. Core Emitted-Slice FP/VEC Clobber Verifier (`AArch64` & `x86_64`)
+// =========================================================================
+pub pure fn verify_emitted_vec_slice_clobbers(
+    code Bytes,
+    start_off Int,
+    end_off Int,
+    allowed_writes Int,
+    input_vecs Int,
+    is_a64 Bool,
+    ctx_name Text
+) Result[Bool, Text] {
+    if start_off >= end_off {
+        return Ok(true)
+    }
+    let all_vecs = if is_a64 { (1 << 32) - 1 } else { (1 << 16) - 1 }
+    var live_uncorrupted = all_vecs
+    var unread_inputs = input_vecs & all_vecs
+    var saved_mask = 0
+    var dirty_saved = 0
+    var vslots = 0 // up to 10 × 6-bit packed 16-byte stack slots `[sp + slot*16]`
+    var sp_depth = 0
+
+    var pos = start_off
+    var steps = 0
+    while pos < end_off {
+        steps += 1
+        if steps > 512 {
+            return Err(f"track-c vec-clobber ({ctx_name}): exceeded decode step cap")
+        }
+        let d = if is_a64 {
+            if pos + 4 > end_off {
+                return Err(f"track-c vec-clobber ({ctx_name}): unaligned AArch64 slice")
+            }
+            decode_a64_inst_vec(code, pos)
+        } else {
+            decode_x64_inst_vec(code, pos, end_off)
+        }
+        if d.unknown {
+            return Err(f"track-c vec-clobber ({ctx_name}): unrecognized opcode at +{pos - start_off}")
+        }
+        let next_p = if d.next_off > pos { d.next_off } else { end_off }
+
+        if d.sp_delta != 0 {
+            let d_slots = d.sp_delta / 16
+            if d_slots < 0 {
+                let sh = 0 - d_slots
+                vslots = if sh >= 10 { 0 } else { (vslots << (sh * 6)) & ((1 << 60) - 1) }
+            } else if d_slots > 0 {
+                vslots = if d_slots >= 10 { 0 } else { (vslots >> (d_slots * 6)) & ((1 << 60) - 1) }
+            }
+            sp_depth -= d.sp_delta
+            pos = next_p
+            continue
+        }
+
+        // 128-bit `[sp + slot*16]` stack save inside a local temporary stack frame (`sp_depth > 0`)
+        if d.save_reg >= 0 && sp_depth > 0 {
+            let r = d.save_reg
+            let br = 1 << r
+            let orig = if (live_uncorrupted & br) != 0 { r } else { -1 }
+            if d.stack_slot >= 0 && d.stack_slot < 10 {
+                vslots = vstack_set(vslots, d.stack_slot, orig)
+            }
+            if orig >= 0 {
+                saved_mask = saved_mask | br
+                // Capturing an input safely onto the local stack satisfies preservation even if `r` is reused!
+                unread_inputs = unread_inputs & (~br)
+            }
+            pos = next_p
+            continue
+        }
+
+        // 128-bit `[sp + slot*16]` stack load / restore inside a local temporary stack frame (`sp_depth > 0`)
+        if d.restore_reg >= 0 && sp_depth > 0 {
+            let dst = d.restore_reg
+            let bd = 1 << dst
+            let saved_r = if d.stack_slot >= 0 && d.stack_slot < 10 { vstack_get(vslots, d.stack_slot) } else { -1 }
+            if saved_r == dst {
+                dirty_saved = dirty_saved & (~bd)
+                live_uncorrupted = live_uncorrupted | bd
+            } else {
+                if saved_r >= 0 {
+                    unread_inputs = unread_inputs & (~(1 << saved_r))
+                }
+                if !vec_slice_step_clobber_ok(0, bd, unread_inputs, allowed_writes, saved_mask) {
+                    return Err(
+                        f"track-c vec-clobber ({ctx_name}): illegal FP/VEC restore/load into v{dst} at +{pos - start_off}"
+                    )
+                }
+                if (bd & allowed_writes) == 0 {
+                    dirty_saved = dirty_saved | bd
+                }
+                live_uncorrupted = live_uncorrupted & (~bd)
+            }
+            pos = next_p
+            continue
+        }
+
+        // Normal FP/VEC instruction step: check reads against `live_uncorrupted`, then check writes!
+        let valid_reads = d.read_mask & live_uncorrupted
+        if !vec_slice_step_clobber_ok(valid_reads, d.write_mask, unread_inputs, allowed_writes, saved_mask) {
+            let unread_after = unread_inputs & (~valid_reads)
+            let raw_hit = d.write_mask & unread_after
+            if raw_hit != 0 {
+                return Err(
+                    f"track-c vec-clobber ({ctx_name}): RAW clobber of unread FP/VEC input mask=0x{raw_hit:x} at +{pos - start_off}"
+                )
+            }
+            return Err(
+                f"track-c vec-clobber ({ctx_name}): unallowed FP/VEC write mask=0x{d.write_mask & (~(allowed_writes | saved_mask)):x} (allowed=0x{allowed_writes:x}) at +{pos - start_off}"
+            )
+        }
+        unread_inputs = unread_inputs & (~valid_reads)
+        let extra_w = d.write_mask & (~allowed_writes)
+        if extra_w != 0 {
+            dirty_saved = dirty_saved | extra_w
+        }
+        live_uncorrupted = live_uncorrupted & (~d.write_mask)
+        pos = next_p
+    }
+
+    if sp_depth != 0 {
+        return Err(f"track-c vec-clobber ({ctx_name}): unbalanced SP delta {sp_depth}")
+    }
+    if dirty_saved != 0 {
+        return Err(f"track-c vec-clobber ({ctx_name}): saved FP/VEC mask=0x{dirty_saved:x} not restored")
+    }
+    if unread_inputs != 0 {
+        return Err(f"track-c vec-clobber ({ctx_name}): unread/clobbered FP/VEC input mask=0x{unread_inputs:x}")
+    }
+    Ok(true)
+}
+
+pub pure fn verify_a64_inst_vec_clobbers(
+    code Bytes,
+    start_off Int,
+    end_off Int,
+    op Int,
+    raw_rd Int,
+    raw_rn Int,
+    raw_rm Int,
+    a0 Int,
+    a1 Int
+) Result[Bool, Text] {
+    if start_off >= end_off || !mir_op_needs_vec_clobber_verify(op, raw_rd, raw_rn, raw_rm, a0) {
+        return Ok(true)
+    }
+    let (allowed, inputs) = mir_compute_vec_contract(op, raw_rd, raw_rn, raw_rm, a0, a1, true)
+    verify_emitted_vec_slice_clobbers(code, start_off, end_off, allowed, inputs, true, f"a64 op={op} a0={a0}")
+}
+
+pub pure fn verify_x64_inst_vec_clobbers(
+    code Bytes,
+    start_off Int,
+    end_off Int,
+    op Int,
+    raw_rd Int,
+    raw_rn Int,
+    raw_rm Int,
+    a0 Int,
+    a1 Int
+) Result[Bool, Text] {
+    if start_off >= end_off || !mir_op_needs_vec_clobber_verify(op, raw_rd, raw_rn, raw_rm, a0) {
+        return Ok(true)
+    }
+    let (allowed, inputs) = mir_compute_vec_contract(op, raw_rd, raw_rn, raw_rm, a0, a1, false)
+    verify_emitted_vec_slice_clobbers(code, start_off, end_off, allowed, inputs, false, f"x64 op={op} a0={a0}")
+}
