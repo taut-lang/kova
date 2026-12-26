@@ -1,0 +1,863 @@
+// verify/cert/bv_ext_a64.taut — Extended AArch64 Typed-Memory & IEEE-754 FP Decoder + BV Lifter
+//
+// Zero-Z3 offline machine-code refinement engine for AArch64 (`Mach-O` / `ELF64` / `WinARM64`)
+// supporting:
+//   - All base integer ALU / branch / compare / shift / mul / div / csel / bitfield ops
+//     (delegated directly to `verify.A64LeafDecoder.decode_word`)
+//   - Full typed integer + FP loads/stores (`1/2/4/8B`, `s`/`d`, uimm/ldur/post-idx/reg-off/ldp/stp)
+//   - Dynamic base+scaled-index addressing (`ADD Xd, Xn, Wm, UXTW/SXTW #imm3`, `ADD Xd, Xn, Xm, LSL #sh`,
+//     register-offset `LDR`/`STR` integer & FP) verified against exact 64-bit BV caller region bases
+//   - Full IEEE-754 scalar `f32`/`f64` ISA (`FADD/FSUB/FMUL/FDIV/FNMUL`, `FNEG/FABS/FSQRT/FMOV`,
+//     `ORR.16B`, `FCVT`, `FMOV GPR<->FPR`, `FCMP`, `FCSEL`, `SCVTF/UCVTF/FCVTZS/FCVTZU`, and
+//     `FMADD/FMSUB` strictly tagged as `FpUfOp.Fmadd`/`Fmsub` to reject silent contraction!)
+//   - Balanced frame validation + strict callee-saved enforcement (`x19..x30`, `v8..v15` forbidden!)
+//   - Single-header natural loop CFG + GPR/FPR backward liveness for `ExtLoopCutpointInferer`.
+
+import std.ffi
+import taut_lean.formal_core.{BvTermId}
+import verify
+
+@derive(Eq, FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum ExtA64Op {
+    Base = 0
+    AddExtReg = 1
+    FpBin = 2
+    FpFma = 3
+    FpUn = 4
+    FpOrrCopy = 5
+    FpMovGpr = 6
+    FpCmp = 7
+    FpCsel = 8
+    FpCvtFromInt = 9
+    FpCvtToInt = 10
+    FpLoadImm = 11
+    FpStoreImm = 12
+    FpLoadIdx = 13
+    FpStoreIdx = 14
+    FpLdpOff = 15
+    FpStpOff = 16
+}
+
+pub record ExtA64Inst {
+    pub kind  ExtA64Op
+    pub base  verify.A64LeafInst
+    pub is_64 Bool
+    pub rd    Int
+    pub rn    Int
+    pub rm    Int
+    pub ra    Int
+    pub cond  Int
+    pub imm   Int
+    pub aux   Int
+}
+
+pub record ExtA64Prog {
+    pub insts        List[ExtA64Inst]
+    pub step_rel_off List[Int]
+    pub local_lo     Int
+    pub local_hi     Int
+    pub has_fp       Bool
+    pub fp_sp_off    Int
+}
+
+pure fn ext_a64_dummy_base() verify.A64LeafInst {
+    verify.A64LeafInst {
+        op = verify.A64LeafOp.Nop,
+        is_64 = true,
+        rd = 31,
+        rn = 31,
+        rm = 31,
+        ra = 31,
+        cond = 0,
+        imm = 0,
+        aux = 0,
+    }
+}
+
+pure fn ext_a64_sext(val Int, bits Int) Int {
+    let sign = 1 << (bits - 1)
+    let mask = (1 << bits) - 1
+    let v = val & mask
+    if (v & sign) != 0 { v - (1 << bits) } else { v }
+}
+
+pure fn ext_a64_is_callee_fp(r Int) Bool {
+    r >= 8 && r <= 15
+}
+
+pure fn ext_a64_mk_ext(
+    kind ExtA64Op,
+    is_64 Bool,
+    rd Int,
+    rn Int,
+    rm Int,
+    ra Int,
+    cond Int,
+    imm Int,
+    aux Int
+) ExtA64Inst {
+    ExtA64Inst { kind, base = ext_a64_dummy_base(), is_64, rd, rn, rm, ra, cond, imm, aux }
+}
+
+pure fn ext_a64_ldst_size_opc(size Int, opc Int, w Int) Result[(Bool, Int, Bool, Bool), Text] {
+    let nbytes = 1 << size
+    if opc == 0 { return Ok((true, nbytes, false, size == 3)) }
+    if opc == 1 { return Ok((false, nbytes, false, size == 3)) }
+    if opc == 2 {
+        if size == 3 { return Err(f"ext-a64: unsupported PRFM 0x{verify.a64_hex_u32(w)}") }
+        return Ok((false, nbytes, true, true))
+    }
+    if size >= 2 { return Err(f"ext-a64: illegal load/store size={size} opc=3 in 0x{verify.a64_hex_u32(w)}") }
+    Ok((false, nbytes, true, false))
+}
+
+pure fn ext_a64_decode_word(w Int, allow_frame_regs Bool) Result[ExtA64Inst, Text] {
+    // 0. Fast path: delegate standard scalar ALU/branch/ret/brk/nop to `verify.A64LeafDecoder`
+    match verify.A64LeafDecoder.decode_word(w) {
+        Ok(bi) => {
+            return Ok(ExtA64Inst {
+                    kind = ExtA64Op.Base,
+                    base = bi,
+                    is_64 = bi.is_64,
+                    rd = bi.rd,
+                    rn = bi.rn,
+                    rm = bi.rm,
+                    ra = bi.ra,
+                    cond = bi.cond,
+                    imm = bi.imm,
+                    aux = bi.aux,
+            })
+        }
+        Err(_) => {}
+    }
+
+    // 1. Extended-register 64-bit ADD (`ADD Xd, Xn, Wm/Xm, UXTW/SXTW/UXTX/SXTX #imm3`):
+    //    `sf=1, op=0, S=0, [28:21]=0b01011001` -> `(w & 0xffe00000) == 0x8b200000`
+    if (w & 0xffe00000) == 0x8b200000 {
+        let opt = (w >> 13) & 7
+        let imm3 = (w >> 10) & 7
+        let rm = (w >> 16) & 31
+        let rn = (w >> 5) & 31
+        let rd = w & 31
+        if !opt.match(2 | 3 | 6 | 7) || imm3 > 4 {
+            return Err(f"ext-a64: unsupported ADD extended opt={opt} imm3={imm3} in 0x{verify.a64_hex_u32(w)}")
+        }
+        if !allow_frame_regs && rd >= 19 && rd <= 30 {
+            return Err(f"ext-a64: ADD ext writes callee-saved x{rd}")
+        }
+        return Ok(ext_a64_mk_ext(ExtA64Op.AddExtReg, true, rd, rn, rm, 0, opt, 0, imm3))
+    }
+
+    // 2. Integer memory loads/stores & frame ops (mirrors `leaf_mc_a64_mem.taut` exactly)
+    if (w & 0x3f000000) == 0x39000000 {
+        let size = (w >> 30) & 3
+        let opc = (w >> 22) & 3
+        let (is_st, nb, is_s, d64) = ext_a64_ldst_size_opc(size, opc, w)?
+        let byte_off = ((w >> 10) & 0xfff) << size
+        let rn = (w >> 5) & 31
+        let rt = w & 31
+        if !is_st && !allow_frame_regs && rt >= 19 && rt <= 30 {
+            return Err(f"ext-a64: load writes callee-saved x{rt}")
+        }
+        let op = if is_st { verify.A64LeafOp.MemStoreImm } else { verify.A64LeafOp.MemLoadImm }
+        let bi = verify.A64LeafInst {
+            op, is_64 = d64, rd = rt, rn, rm = 31, ra = nb, cond = if is_s { 1 } else { 0 }, imm = byte_off, aux = 0,
+        }
+        return Ok(ExtA64Inst {
+                kind = ExtA64Op.Base, base = bi, is_64 = d64, rd = rt, rn, rm = 31, ra = nb, cond = bi.cond, imm = byte_off, aux = 0,
+        })
+    }
+    if (w & 0x3f200c00) == 0x38000000 || (w & 0x3f200c00) == 0x38000400 {
+        let is_post = (w & 0x00000400) != 0
+        let size = (w >> 30) & 3
+        let opc = (w >> 22) & 3
+        let (is_st, nb, is_s, d64) = ext_a64_ldst_size_opc(size, opc, w)?
+        let imm9 = ext_a64_sext((w >> 12) & 0x1ff, 9)
+        let rn = (w >> 5) & 31
+        let rt = w & 31
+        if is_post && (rn == 31 || (!is_st && rt == rn) || (!allow_frame_regs && rn >= 19 && rn <= 30)) {
+            return Err(f"ext-a64: invalid post-index integer load/store 0x{verify.a64_hex_u32(w)}")
+        }
+        if !is_st && !allow_frame_regs && rt >= 19 && rt <= 30 {
+            return Err(f"ext-a64: ldur writes callee-saved x{rt}")
+        }
+        let op = if is_st { verify.A64LeafOp.MemStoreImm } else { verify.A64LeafOp.MemLoadImm }
+        let bi = verify.A64LeafInst {
+            op, is_64 = d64, rd = rt, rn, rm = 31, ra = nb,
+            cond = if is_s { 1 } else { 0 }, imm = imm9, aux = if is_post { 1 } else { 0 },
+        }
+        return Ok(ExtA64Inst {
+                kind = ExtA64Op.Base, base = bi, is_64 = d64, rd = rt, rn, rm = 31, ra = nb,
+                cond = bi.cond, imm = imm9, aux = bi.aux,
+        })
+    }
+    if (w & 0x3f200c00) == 0x38200800 {
+        let size = (w >> 30) & 3
+        let opc = (w >> 22) & 3
+        let (is_st, nb, is_s, d64) = ext_a64_ldst_size_opc(size, opc, w)?
+        let opt = (w >> 13) & 7
+        if !opt.match(2 | 3 | 6 | 7) {
+            return Err(f"ext-a64: reserved reg-off option={opt}")
+        }
+        let sh = if ((w >> 12) & 1) == 1 { size } else { 0 }
+        let rm = (w >> 16) & 31
+        let rn = (w >> 5) & 31
+        let rt = w & 31
+        if !is_st && !allow_frame_regs && rt >= 19 && rt <= 30 {
+            return Err(f"ext-a64: indexed load writes callee-saved x{rt}")
+        }
+        let op = if is_st { verify.A64LeafOp.MemStoreIdx } else { verify.A64LeafOp.MemLoadIdx }
+        let pc = ((if is_s { 1 } else { 0 }) << 4) | opt
+        let bi = verify.A64LeafInst { op, is_64 = d64, rd = rt, rn, rm, ra = nb, cond = pc, imm = 0, aux = sh }
+        return Ok(ExtA64Inst {
+                kind = ExtA64Op.Base, base = bi, is_64 = d64, rd = rt, rn, rm, ra = nb, cond = pc, imm = 0, aux = sh,
+        })
+    }
+    if (w & 0x3f800000) == 0x29000000 {
+        let opc = (w >> 30) & 3
+        let is_ld = ((w >> 22) & 1) == 1
+        if opc == 3 || (opc == 1 && !is_ld) {
+            return Err(f"ext-a64: invalid integer LDP/STP 0x{verify.a64_hex_u32(w)}")
+        }
+        let elem = if opc == 2 { 8 } else { 4 }
+        let is_s = opc == 1
+        let d64 = opc == 2 || opc == 1
+        let imm7 = ext_a64_sext((w >> 15) & 0x7f, 7)
+        let rt2 = (w >> 10) & 31
+        let rn = (w >> 5) & 31
+        let rt1 = w & 31
+        if is_ld && !allow_frame_regs && ((rt1 >= 19 && rt1 <= 30) || (rt2 >= 19 && rt2 <= 30)) {
+            return Err(f"ext-a64: LDP writes callee-saved reg in 0x{verify.a64_hex_u32(w)}")
+        }
+        if is_ld && rt1 == rt2 && rt1 != 31 {
+            return Err(f"ext-a64: UNPREDICTABLE LDP duplicate rt1==rt2==x{rt1}")
+        }
+        let op = if is_ld { verify.A64LeafOp.LdpOff } else { verify.A64LeafOp.StpOff }
+        let bi = verify.A64LeafInst {
+            op, is_64 = d64, rd = rt1, rn, rm = rt2, ra = elem, cond = if is_s { 1 } else { 0 }, imm = imm7 * elem, aux = 0,
+        }
+        return Ok(ExtA64Inst {
+                kind = ExtA64Op.Base, base = bi, is_64 = d64, rd = rt1, rn, rm = rt2, ra = elem,
+                cond = bi.cond, imm = bi.imm, aux = 0,
+        })
+    }
+    if allow_frame_regs && ((w & 0xffc00000) == 0xa9800000 || (w & 0xffc00000) == 0xa8c00000) {
+        let is_post = (w & 0xffc00000) == 0xa8c00000
+        let imm7 = ext_a64_sext((w >> 15) & 0x7f, 7)
+        let rt2 = (w >> 10) & 31
+        let rn = (w >> 5) & 31
+        let rt1 = w & 31
+        let op = if is_post { verify.A64LeafOp.LdpPost } else { verify.A64LeafOp.StpPre }
+        let bi = verify.A64LeafInst { op, is_64 = true, rd = rt1, rn, rm = rt2, ra = 8, cond = 0, imm = imm7 * 8, aux = 0 }
+        return Ok(ExtA64Inst {
+                kind = ExtA64Op.Base, base = bi, is_64 = true, rd = rt1, rn, rm = rt2, ra = 8, cond = 0, imm = bi.imm, aux = 0,
+        })
+    }
+    if (w & 0x3f800000) == 0x11000000 && ((w >> 31) & 1) == 1 {
+        let is_sub = ((w >> 30) & 1) == 1
+        let rd = w & 31
+        let rn = (w >> 5) & 31
+        let sh = (w >> 22) & 1
+        let imm12 = (w >> 10) & 0xfff
+        let val = if sh == 1 { imm12 << 12 } else { imm12 }
+        if rn == 31 && rd == 31 {
+            let op = if is_sub { verify.A64LeafOp.SubSpImm } else { verify.A64LeafOp.AddSpImm }
+            let bi = verify.A64LeafInst { op, is_64 = true, rd = 31, rn = 31, rm = 31, ra = 31, cond = 0, imm = val, aux = 0 }
+            return Ok(ExtA64Inst {
+                    kind = ExtA64Op.Base, base = bi, is_64 = true, rd = 31, rn = 31, rm = 31, ra = 31, cond = 0, imm = val, aux = 0,
+            })
+        }
+        if !is_sub && rn == 31 && rd != 31 {
+            if !allow_frame_regs && rd >= 19 && rd <= 30 {
+                return Err(f"ext-a64: add rd, sp writes callee-saved x{rd}")
+            }
+            let bi = verify.A64LeafInst {
+                op = verify.A64LeafOp.AddSpToReg, is_64 = true, rd, rn = 31, rm = 31, ra = 31, cond = 0, imm = val, aux = 0,
+            }
+            return Ok(ExtA64Inst {
+                    kind = ExtA64Op.Base, base = bi, is_64 = true, rd, rn = 31, rm = 31, ra = 31, cond = 0, imm = val, aux = 0,
+            })
+        }
+    }
+
+    // 3. Scalar FP Binary Ops (`FADD/FSUB/FMUL/FDIV/FNMUL`, `ftype in {0=s, 1=d}`)
+    let ftype = (w >> 22) & 3
+    let rd = w & 31
+    let rn = (w >> 5) & 31
+    let rm = (w >> 16) & 31
+    if (w & 0xff200c00) == 0x1e200800 && ftype <= 1 {
+        let op4 = (w >> 12) & 15
+        let fkind = if op4 == 2 {
+            0 // FADD
+        } else if op4 == 3 {
+            1 // FSUB
+        } else if op4 == 0 {
+            2 // FMUL
+        } else if op4 == 1 {
+            3 // FDIV
+        } else if op4 == 8 {
+            4 // FNMUL
+        } else {
+            -1
+        }
+        if fkind >= 0 {
+            if ext_a64_is_callee_fp(rd) {
+                return Err(f"ext-a64: FP binop writes callee-saved v{rd}")
+            }
+            return Ok(ext_a64_mk_ext(ExtA64Op.FpBin, ftype == 1, rd, rn, rm, 0, fkind, 0, 0))
+        }
+    }
+
+    // 4. Scalar FP FMA (`FMADD`/`FMSUB`: `(w & 0xff200000) == 0x1f000000`, `o1=0`)
+    if (w & 0xff200000) == 0x1f000000 && ftype <= 1 {
+        let o0 = (w >> 15) & 1
+        let ra = (w >> 10) & 31
+        if ext_a64_is_callee_fp(rd) {
+            return Err(f"ext-a64: FMADD/FMSUB writes callee-saved v{rd}")
+        }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpFma, ftype == 1, rd, rn, rm, ra, o0, 0, 0))
+    }
+
+    // 5. Scalar FP Unary Ops (`FMOV/FABS/FNEG/FSQRT/FCVT d<-s / FCVT s<-d`)
+    if (w & 0xff3ffc00) == 0x1e204000 || (w & 0xff3ffc00) == 0x1e604000 {
+        if ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: FMOV writes callee-saved v{rd}") }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpUn, ftype == 1, rd, rn, 0, 0, 0, 0, 0))
+    }
+    if (w & 0xff3ffc00) == 0x1e20c000 || (w & 0xff3ffc00) == 0x1e60c000 {
+        if ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: FABS writes callee-saved v{rd}") }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpUn, ftype == 1, rd, rn, 0, 0, 1, 0, 0))
+    }
+    if (w & 0xff3ffc00) == 0x1e214000 || (w & 0xff3ffc00) == 0x1e614000 {
+        if ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: FNEG writes callee-saved v{rd}") }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpUn, ftype == 1, rd, rn, 0, 0, 2, 0, 0))
+    }
+    if (w & 0xff3ffc00) == 0x1e21c000 || (w & 0xff3ffc00) == 0x1e61c000 {
+        if ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: FSQRT writes callee-saved v{rd}") }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpUn, ftype == 1, rd, rn, 0, 0, 3, 0, 0))
+    }
+    if (w & 0xfffffc00) == 0x1e22c000 {
+        if ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: FCVT d<-s writes callee-saved v{rd}") }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpUn, true, rd, rn, 0, 0, 4, 0, 0))
+    }
+    if (w & 0xfffffc00) == 0x1e624000 {
+        if ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: FCVT s<-d writes callee-saved v{rd}") }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpUn, false, rd, rn, 0, 0, 5, 0, 0))
+    }
+
+    // 6. NEON `ORR Vd.16B, Vn.16B, Vn.16B` (FP reg copy emitted by Kova!)
+    if (w & 0xffe0fc00) == 0x4ea01c00 && rm == rn {
+        if ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: ORR.16B copy writes callee-saved v{rd}") }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpOrrCopy, true, rd, rn, rm, 0, 0, 0, 0))
+    }
+
+    // 7. `FMOV` GPR <-> FPR (`w<-s`: 0x1e260000, `s<-w`: 0x1e270000, `x<-d`: 0x9e660000, `d<-x`: 0x9e670000)
+    let m_fmov = w & 0xfffffc00
+    if m_fmov.match(0x1e260000 | 0x9e660000) {
+        if !allow_frame_regs && rd >= 19 && rd <= 30 {
+            return Err(f"ext-a64: FMOV gpr<-fp writes callee-saved x{rd}")
+        }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpMovGpr, m_fmov == 0x9e660000, rd, rn, 0, 0, 0, 0, 0))
+    }
+    if m_fmov.match(0x1e270000 | 0x9e670000) {
+        if ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: FMOV fp<-gpr writes callee-saved v{rd}") }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpMovGpr, m_fmov == 0x9e670000, rd, rn, 0, 0, 1, 0, 0))
+    }
+
+    // 8. `FCMP` (reg: `(w & 0xff20fc1f) == 0x1e202000`; #0.0: `(w & 0xff3ffc1f) == 0x1e202008`)
+    if (w & 0xff20fc1f) == 0x1e202000 && ftype <= 1 {
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpCmp, ftype == 1, 0, rn, rm, 0, 0, 0, 0))
+    }
+    if (w & 0xff3ffc1f) == 0x1e202008 && ftype <= 1 {
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpCmp, ftype == 1, 0, rn, 0, 0, 1, 0, 0))
+    }
+
+    // 9. `FCSEL` (`(w & 0xff200c00) == 0x1e200c00`)
+    if (w & 0xff200c00) == 0x1e200c00 && ftype <= 1 {
+        let cc = (w >> 12) & 15
+        if ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: FCSEL writes callee-saved v{rd}") }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpCsel, ftype == 1, rd, rn, rm, 0, cc, 0, 0))
+    }
+
+    // 10. Int <-> FP conversions (`SCVTF`/`UCVTF` and `FCVTZS`/`FCVTZU`)
+    let m_cvt = w & 0x7fbffc00
+    let sf = (w >> 31) & 1
+    if (m_cvt == 0x1e220000 || m_cvt == 0x1e230000) && ftype <= 1 {
+        if ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: SCVTF/UCVTF writes callee-saved v{rd}") }
+        let is_u = if m_cvt == 0x1e230000 { 1 } else { 0 }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpCvtFromInt, ftype == 1, rd, rn, 0, 0, is_u, 0, sf))
+    }
+    if (m_cvt == 0x1e380000 || m_cvt == 0x1e390000) && ftype <= 1 {
+        if !allow_frame_regs && rd >= 19 && rd <= 30 {
+            return Err(f"ext-a64: FCVTZS/U writes callee-saved x{rd}")
+        }
+        let is_u = if m_cvt == 0x1e390000 { 1 } else { 0 }
+        return Ok(ext_a64_mk_ext(ExtA64Op.FpCvtToInt, ftype == 1, rd, rn, 0, 0, is_u, 0, sf))
+    }
+
+    // 11. Scalar FP Loads/Stores (`V=1`, `size in {2=4B s, 3=8B d}`, `opc in {0=STR, 1=LDR}`)
+    if (w & 0x3f000000) == 0x3d000000 {
+        let size = (w >> 30) & 3
+        let opc = (w >> 22) & 3
+        if (size == 2 || size == 3) && (opc == 0 || opc == 1) {
+            let nb = 1 << size
+            let off = ((w >> 10) & 0xfff) << size
+            if opc == 1 && ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: FP LDR writes callee-saved v{rd}") }
+            let kind = if opc == 0 { ExtA64Op.FpStoreImm } else { ExtA64Op.FpLoadImm }
+            return Ok(ext_a64_mk_ext(kind, size == 3, rd, rn, 31, nb, 0, off, 0))
+        }
+    }
+    if (w & 0x3f200c00) == 0x3c000000 || (w & 0x3f200c00) == 0x3c000400 {
+        let is_post = (w & 0x00000400) != 0
+        let size = (w >> 30) & 3
+        let opc = (w >> 22) & 3
+        if (size == 2 || size == 3) && (opc == 0 || opc == 1) {
+            let nb = 1 << size
+            let imm9 = ext_a64_sext((w >> 12) & 0x1ff, 9)
+            if is_post && (rn == 31 || (!allow_frame_regs && rn >= 19 && rn <= 30)) {
+                return Err(f"ext-a64: invalid FP post-index base x{rn}")
+            }
+            if opc == 1 && ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: FP LDUR writes callee-saved v{rd}") }
+            let kind = if opc == 0 { ExtA64Op.FpStoreImm } else { ExtA64Op.FpLoadImm }
+            return Ok(ext_a64_mk_ext(kind, size == 3, rd, rn, 31, nb, 0, imm9, if is_post { 1 } else { 0 }))
+        }
+    }
+    if (w & 0x3f200c00) == 0x3c200800 {
+        let size = (w >> 30) & 3
+        let opc = (w >> 22) & 3
+        let opt = (w >> 13) & 7
+        if (size == 2 || size == 3) && (opc == 0 || opc == 1) && opt.match(2 | 3 | 6 | 7) {
+            let nb = 1 << size
+            let sh = if ((w >> 12) & 1) == 1 { size } else { 0 }
+            if opc == 1 && ext_a64_is_callee_fp(rd) { return Err(f"ext-a64: FP indexed LDR writes callee-saved v{rd}") }
+            let kind = if opc == 0 { ExtA64Op.FpStoreIdx } else { ExtA64Op.FpLoadIdx }
+            return Ok(ext_a64_mk_ext(kind, size == 3, rd, rn, rm, nb, opt, 0, sh))
+        }
+    }
+    if (w & 0x3f800000) == 0x2d000000 {
+        let opc = (w >> 30) & 3
+        let is_ld = ((w >> 22) & 1) == 1
+        if opc == 0 || opc == 1 {
+            let elem = if opc == 1 { 8 } else { 4 }
+            let imm7 = ext_a64_sext((w >> 15) & 0x7f, 7)
+            let rt2 = (w >> 10) & 31
+            if is_ld && (ext_a64_is_callee_fp(rd) || ext_a64_is_callee_fp(rt2) || rd == rt2) {
+                return Err(f"ext-a64: invalid FP LDP registers v{rd}, v{rt2}")
+            }
+            let kind = if is_ld { ExtA64Op.FpLdpOff } else { ExtA64Op.FpStpOff }
+            return Ok(ext_a64_mk_ext(kind, opc == 1, rd, rn, rt2, elem, 0, imm7 * elem, 0))
+        }
+    }
+
+    Err(f"ext-a64: unsupported AArch64 word 0x{verify.a64_hex_u32(w)} rejected fail-closed")
+}
+
+pure fn ext_a64_is_base_op(ins ExtA64Inst, op verify.A64LeafOp) Bool {
+    ins.kind == ExtA64Op.Base && ins.base.op == op
+}
+
+pure fn ext_a64_is_fp_restore(ins ExtA64Inst, save_off Int) Bool {
+    ext_a64_is_base_op(ins, verify.A64LeafOp.LdpOff)
+        && ins.base.is_64
+        && ins.base.rd == 29
+        && ins.base.rm == 30
+        && ins.base.rn == 31
+        && ins.base.imm == save_off
+}
+
+/// Decode + validate balanced frame for extended AArch64 instruction stream.
+pub pure fn ext_a64_decode_and_validate(words List[Int]) Result[ExtA64Prog, Text] {
+    let n = len(words)
+    if n == 0 { return Err("ext-a64: empty instruction sequence") }
+    var raw List[ExtA64Inst] = []
+    var i = 0
+    while i < n {
+        raw.push(ext_a64_decode_word(words[i], true)?)
+        i += 1
+    }
+
+    var frame_kind = 0
+    var frame_size = 0
+    var local_sub = 0
+    var save_off = -1
+    var pro_len = 0
+    var has_fp = false
+    var fp_sp_off = 0
+
+    if n >= 3 && ext_a64_is_base_op(raw[0], verify.A64LeafOp.SubSpImm) {
+        let fsz = raw[0].imm
+        if fsz < 16 || fsz > 128 || (fsz % 16) != 0 {
+            return Err(f"ext-a64: frame size {fsz} outside 16..128")
+        }
+        if n >= 5 && ext_a64_is_base_op(raw[1], verify.A64LeafOp.StpOff) && raw[1].is_64
+            && raw[1].rd == 29 && raw[1].rm == 30 && raw[1].rn == 31
+        {
+            let so = raw[1].imm
+            if so < 0 || so + 16 > fsz || (so % 8) != 0 {
+                return Err(f"ext-a64: invalid fp/lr save offset {so}")
+            }
+            if n >= 8 && so == 0 && ext_a64_is_base_op(raw[2], verify.A64LeafOp.AddSpToReg)
+                && raw[2].rd == 29 && raw[2].imm == 0 && ext_a64_is_base_op(raw[3], verify.A64LeafOp.SubSpImm)
+            {
+                let lsz = raw[3].imm
+                if lsz < 16 || lsz > 112 || (lsz % 16) != 0 || fsz + lsz > 128 {
+                    return Err(f"ext-a64: win-seh local size {lsz} outside 16..112")
+                }
+                frame_kind = 4; frame_size = fsz; local_sub = lsz; save_off = 0
+                has_fp = true; fp_sp_off = lsz; pro_len = 4
+            } else {
+                frame_kind = 1; frame_size = fsz; save_off = so; pro_len = 2
+                if ext_a64_is_base_op(raw[2], verify.A64LeafOp.AddSpToReg) && raw[2].rd == 29 && raw[2].imm == so {
+                    has_fp = true; fp_sp_off = so; pro_len = 3
+                }
+            }
+        } else {
+            frame_kind = 3; frame_size = fsz; pro_len = 1
+        }
+    } else if n >= 3 && ext_a64_is_base_op(raw[0], verify.A64LeafOp.StpPre)
+        && raw[0].rd == 29 && raw[0].rm == 30 && raw[0].rn == 31
+    {
+        let fsz = 0 - raw[0].imm
+        if fsz < 16 || fsz > 128 || (fsz % 16) != 0 {
+            return Err(f"ext-a64: pre-index frame size {fsz} outside 16..128")
+        }
+        frame_kind = 2; frame_size = fsz; save_off = 0; pro_len = 1
+        if ext_a64_is_base_op(raw[1], verify.A64LeafOp.AddSpToReg) && raw[1].rd == 29 && raw[1].imm == 0 {
+            has_fp = true; fp_sp_off = 0; pro_len = 2
+        }
+    }
+
+    var local_lo = 0
+    var local_hi = 0
+    if frame_kind == 3 {
+        local_hi = frame_size
+    } else if frame_kind == 4 {
+        local_hi = local_sub
+    } else if frame_kind == 1 || frame_kind == 2 {
+        if save_off == 0 {
+            local_lo = 16; local_hi = frame_size
+        } else if save_off + 16 == frame_size {
+            local_hi = save_off
+        } else {
+            return Err(f"ext-a64: unsupported interior save offset {save_off}")
+        }
+    }
+
+    var skip = List.filled(n, false)
+    var k = 0
+    while k < pro_len && k < n {
+        skip[k] = true
+        k += 1
+    }
+    var ret_count = 0
+    var i1 = pro_len
+    while i1 < n {
+        if ext_a64_is_base_op(raw[i1], verify.A64LeafOp.Ret) {
+            ret_count += 1
+            if frame_kind == 1 {
+                if i1 - 2 < pro_len || !ext_a64_is_fp_restore(raw[i1 - 2], save_off)
+                    || !ext_a64_is_base_op(raw[i1 - 1], verify.A64LeafOp.AddSpImm) || raw[i1 - 1].imm != frame_size
+                {
+                    return Err(f"ext-a64: RET at word {i1} missing balanced epilogue")
+                }
+                skip[i1 - 2] = true; skip[i1 - 1] = true
+            } else if frame_kind == 2 {
+                if i1 - 1 < pro_len || !ext_a64_is_base_op(raw[i1 - 1], verify.A64LeafOp.LdpPost)
+                    || raw[i1 - 1].rd != 29 || raw[i1 - 1].rm != 30 || raw[i1 - 1].rn != 31 || raw[i1 - 1].imm != frame_size
+                {
+                    return Err(f"ext-a64: RET at word {i1} missing balanced post-idx epilogue")
+                }
+                skip[i1 - 1] = true
+            } else if frame_kind == 3 {
+                if i1 - 1 < pro_len || !ext_a64_is_base_op(raw[i1 - 1], verify.A64LeafOp.AddSpImm)
+                    || raw[i1 - 1].imm != frame_size {
+                    return Err(f"ext-a64: RET at word {i1} missing balanced add sp epilogue")
+                }
+                skip[i1 - 1] = true
+            } else if frame_kind == 4 {
+                if i1 - 3 < pro_len
+                    || !ext_a64_is_base_op(raw[i1 - 3], verify.A64LeafOp.AddSpImm) || raw[i1 - 3].imm != local_sub
+                    || !ext_a64_is_fp_restore(raw[i1 - 2], 0)
+                    || !ext_a64_is_base_op(raw[i1 - 1], verify.A64LeafOp.AddSpImm) || raw[i1 - 1].imm != frame_size
+                {
+                    return Err(f"ext-a64: RET at word {i1} missing balanced WinARM64 epilogue")
+                }
+                skip[i1 - 3] = true; skip[i1 - 2] = true; skip[i1 - 1] = true
+            }
+        }
+        i1 += 1
+    }
+    if ret_count == 0 { return Err("ext-a64: symbol contains no RET") }
+
+    var body List[ExtA64Inst] = []
+    var body_off List[Int] = []
+    var old_to_new = List.filled(n, -1)
+    var i2 = pro_len
+    while i2 < n {
+        if !skip[i2] {
+            let ins = raw[i2]
+            if ins.kind == ExtA64Op.Base {
+                if ins.base.op.match(
+                    verify.A64LeafOp.SubSpImm | verify.A64LeafOp.AddSpImm
+                    | verify.A64LeafOp.StpPre | verify.A64LeafOp.LdpPost
+                ) {
+                    return Err(f"ext-a64: unexpected SP op in body at word {i2}")
+                }
+                if ins.base.op.writes_rd() && ins.rd >= 19 && ins.rd <= 30 {
+                    return Err(f"ext-a64: body writes callee-saved x{ins.rd} at word {i2}")
+                }
+                if ins.base.op == verify.A64LeafOp.LdpOff && ins.rm >= 19 && ins.rm <= 30 {
+                    return Err(f"ext-a64: body LDP writes callee-saved x{ins.rm}")
+                }
+                if ins.base.op.match(verify.A64LeafOp.MemLoadImm | verify.A64LeafOp.MemStoreImm)
+                    && ins.aux == 1 && ins.rn >= 19 && ins.rn <= 30
+                {
+                    return Err(f"ext-a64: body post-idx writes callee-saved x{ins.rn}")
+                }
+            } else if ins.kind == ExtA64Op.AddExtReg && ins.rd >= 19 && ins.rd <= 30 {
+                return Err(f"ext-a64: body ADD ext writes callee-saved x{ins.rd}")
+            } else if ins.kind == ExtA64Op.FpMovGpr && ins.cond == 0 && ins.rd >= 19 && ins.rd <= 30 {
+                return Err(f"ext-a64: body FMOV writes callee-saved x{ins.rd}")
+            } else if ins.kind == ExtA64Op.FpCvtToInt && ins.rd >= 19 && ins.rd <= 30 {
+                return Err(f"ext-a64: body FCVTZ writes callee-saved x{ins.rd}")
+            } else if ins.kind.match(ExtA64Op.FpLoadImm | ExtA64Op.FpStoreImm)
+                && ins.aux == 1 && ins.rn >= 19 && ins.rn <= 30
+            {
+                return Err(f"ext-a64: body FP post-idx writes callee-saved x{ins.rn}")
+            }
+            old_to_new[i2] = len(body)
+            body.push(ins)
+            body_off.push(i2 * 4)
+        }
+        i2 += 1
+    }
+    // Redirect branch targets landing on epilogue start to their `Ret`
+    var i3 = pro_len
+    while i3 < n {
+        if skip[i3] {
+            var rj = i3 + 1
+            while rj < n && skip[rj] { rj += 1 }
+            if rj < n && ext_a64_is_base_op(raw[rj], verify.A64LeafOp.Ret) && old_to_new[rj] >= 0 {
+                old_to_new[i3] = old_to_new[rj]
+            }
+        }
+        i3 += 1
+    }
+    var bi = 0
+    while bi < len(body) {
+        let ins = body[bi]
+        if ins.kind == ExtA64Op.Base && ins.base.op.is_branch() {
+            let old_i = body_off[bi] / 4
+            let old_tgt = old_i + ins.imm
+            if old_tgt < 0 || old_tgt >= n || old_to_new[old_tgt] < 0 {
+                return Err(f"ext-a64: branch target {old_tgt} out of validated body")
+            }
+            let new_rel = old_to_new[old_tgt] - bi
+            let nb = verify.A64LeafInst {
+                op = ins.base.op, is_64 = ins.base.is_64, rd = ins.base.rd, rn = ins.base.rn,
+                rm = ins.base.rm, ra = ins.base.ra, cond = ins.base.cond, imm = new_rel, aux = ins.base.aux,
+            }
+            body[bi] = ExtA64Inst {
+                kind = ExtA64Op.Base, base = nb, is_64 = ins.is_64, rd = ins.rd, rn = ins.rn,
+                rm = ins.rm, ra = ins.ra, cond = ins.cond, imm = new_rel, aux = ins.aux,
+            }
+        }
+        bi += 1
+    }
+    Ok(ExtA64Prog { insts = body, step_rel_off = body_off, local_lo, local_hi, has_fp, fp_sp_off })
+}
+
+pub pure fn ext_a64_loop_cfg(prog ExtA64Prog) Result[verify.McLoopCfg, Text] {
+    let n = len(prog.insts)
+    var sa List[Int] = []
+    var sb List[Int] = []
+    var is_ret List[Bool] = []
+    var i = 0
+    while i < n {
+        let ins = prog.insts[i]
+        let fall = if i + 1 < n { i + 1 } else { verify.LEAF_MC_SUCC_FALL_OFF }
+        if ins.kind == ExtA64Op.Base {
+            if ins.base.op == verify.A64LeafOp.Ret {
+                sa.push(verify.LEAF_MC_SUCC_NONE); sb.push(verify.LEAF_MC_SUCC_NONE); is_ret.push(true)
+            } else if ins.base.op == verify.A64LeafOp.Brk {
+                sa.push(verify.LEAF_MC_SUCC_NONE); sb.push(verify.LEAF_MC_SUCC_NONE); is_ret.push(false)
+            } else if ins.base.op == verify.A64LeafOp.BranchUncond {
+                sa.push(i + ins.imm); sb.push(verify.LEAF_MC_SUCC_NONE); is_ret.push(false)
+            } else if ins.base.op.is_branch() {
+                sa.push(fall); sb.push(i + ins.imm); is_ret.push(false)
+            } else {
+                sa.push(fall); sb.push(verify.LEAF_MC_SUCC_NONE); is_ret.push(false)
+            }
+        } else {
+            sa.push(fall); sb.push(verify.LEAF_MC_SUCC_NONE); is_ret.push(false)
+        }
+        i += 1
+    }
+    verify.McLoopCfg.analyze(verify.McTargetArch.Aarch64, n, sa, sb, prog.step_rel_off, is_ret, "ext-a64-loop")
+}
+
+/// Backward liveness returning `(live_in_gprs, live_in_fprs)` at loop header `cfg.header_step`.
+pub pure fn ext_a64_loop_live_in(prog ExtA64Prog, cfg verify.McLoopCfg) (List[Int], List[Int]) {
+    let n = len(prog.insts)
+    var g_in = List.filled(n, 0)
+    var f_in = List.filled(n, 0)
+    var changed = true
+    var iter = 0
+    while changed && iter < n + 8 {
+        changed = false
+        iter += 1
+        var i = n - 1
+        while i >= 0 {
+            let ins = prog.insts[i]
+            var g_out = 0
+            var f_out = 0
+            let sa = cfg.succ_a[i]
+            let sb = cfg.succ_b[i]
+            if sa >= 0 && sa < n {
+                g_out = g_out | g_in[sa]
+                f_out = f_out | f_in[sa]
+            }
+            if sb >= 0 && sb < n {
+                g_out = g_out | g_in[sb]
+                f_out = f_out | f_in[sb]
+            }
+            var g_use = 0
+            var g_def = 0
+            var f_use = 0
+            var f_def = 0
+            match ins.kind {
+                ExtA64Op.Base => {
+                    let b = ins.base
+                    if b.op == verify.A64LeafOp.Ret {
+                        g_use = 1; f_use = 1 // conservatively preserve both x0 and v0
+                    } else if b.op.match(verify.A64LeafOp.Nop | verify.A64LeafOp.Brk | verify.A64LeafOp.BranchUncond |
+                        verify.A64LeafOp.BranchCond) {
+                        // no gpr use/def
+                    } else if b.op.match(verify.A64LeafOp.Cbz | verify.A64LeafOp.Cbnz | verify.A64LeafOp.Tbz |
+                        verify.A64LeafOp.Tbnz) {
+                        if b.rn < 31 { g_use = g_use | (1 << b.rn) }
+                    } else if b.op.match(verify.A64LeafOp.MovzImm | verify.A64LeafOp.MovnImm) {
+                        if b.rd < 31 { g_def = 1 << b.rd }
+                    } else if b.op == verify.A64LeafOp.MovkImm {
+                        if b.rd < 31 {
+                            g_use = 1 << b.rd
+                            g_def = 1 << b.rd
+                        }
+                    } else if b.op == verify.A64LeafOp.MemLoadImm {
+                        if b.rn < 31 { g_use = 1 << b.rn }
+                        if b.rd < 31 { g_def = 1 << b.rd }
+                        if b.aux == 1 && b.rn < 31 { g_def = g_def | (1 << b.rn) }
+                    } else if b.op == verify.A64LeafOp.MemStoreImm {
+                        if b.rn < 31 { g_use = g_use | (1 << b.rn) }
+                        if b.rd < 31 { g_use = g_use | (1 << b.rd) }
+                        if b.aux == 1 && b.rn < 31 { g_def = g_def | (1 << b.rn) }
+                    } else if b.op == verify.A64LeafOp.MemLoadIdx {
+                        if b.rn < 31 { g_use = g_use | (1 << b.rn) }
+                        if b.rm < 31 { g_use = g_use | (1 << b.rm) }
+                        if b.rd < 31 { g_def = 1 << b.rd }
+                    } else if b.op == verify.A64LeafOp.MemStoreIdx {
+                        if b.rn < 31 { g_use = g_use | (1 << b.rn) }
+                        if b.rm < 31 { g_use = g_use | (1 << b.rm) }
+                        if b.rd < 31 { g_use = g_use | (1 << b.rd) }
+                    } else if b.op == verify.A64LeafOp.LdpOff {
+                        if b.rn < 31 { g_use = 1 << b.rn }
+                        if b.rd < 31 { g_def = g_def | (1 << b.rd) }
+                        if b.rm < 31 { g_def = g_def | (1 << b.rm) }
+                    } else if b.op == verify.A64LeafOp.StpOff {
+                        if b.rn < 31 { g_use = g_use | (1 << b.rn) }
+                        if b.rd < 31 { g_use = g_use | (1 << b.rd) }
+                        if b.rm < 31 { g_use = g_use | (1 << b.rm) }
+                    } else if b.op.match(verify.A64LeafOp.Madd | verify.A64LeafOp.Msub) {
+                        if b.rn < 31 { g_use = g_use | (1 << b.rn) }
+                        if b.rm < 31 { g_use = g_use | (1 << b.rm) }
+                        if b.ra < 31 { g_use = g_use | (1 << b.ra) }
+                        if b.rd < 31 { g_def = 1 << b.rd }
+                    } else {
+                        if b.rn < 31 { g_use = g_use | (1 << b.rn) }
+                        if b.rm < 31 { g_use = g_use | (1 << b.rm) }
+                        if b.op.writes_rd() && b.rd < 31 { g_def = 1 << b.rd }
+                    }
+                }
+                ExtA64Op.AddExtReg => {
+                    if ins.rn < 31 { g_use = g_use | (1 << ins.rn) }
+                    if ins.rm < 31 { g_use = g_use | (1 << ins.rm) }
+                    if ins.rd < 31 { g_def = 1 << ins.rd }
+                }
+                ExtA64Op.FpBin | ExtA64Op.FpCsel => {
+                    f_use = (1 << ins.rn) | (1 << ins.rm); f_def = 1 << ins.rd
+                }
+                ExtA64Op.FpFma => {
+                    f_use = (1 << ins.rn) | (1 << ins.rm) | (1 << ins.ra); f_def = 1 << ins.rd
+                }
+                ExtA64Op.FpUn | ExtA64Op.FpOrrCopy => {
+                    f_use = 1 << ins.rn; f_def = 1 << ins.rd
+                }
+                ExtA64Op.FpMovGpr => {
+                    if ins.cond == 0 {
+                        f_use = 1 << ins.rn; if ins.rd < 31 { g_def = 1 << ins.rd }
+                    } else {
+                        if ins.rn < 31 { g_use = 1 << ins.rn }; f_def = 1 << ins.rd
+                    }
+                }
+                ExtA64Op.FpCmp => {
+                    f_use = (1 << ins.rn) | (if ins.cond == 0 { 1 << ins.rm } else { 0 })
+                }
+                ExtA64Op.FpCvtFromInt => {
+                    if ins.rn < 31 { g_use = 1 << ins.rn }; f_def = 1 << ins.rd
+                }
+                ExtA64Op.FpCvtToInt => {
+                    f_use = 1 << ins.rn; if ins.rd < 31 { g_def = 1 << ins.rd }
+                }
+                ExtA64Op.FpLoadImm => {
+                    if ins.rn < 31 { g_use = 1 << ins.rn }
+                    if ins.aux == 1 && ins.rn < 31 { g_def = 1 << ins.rn }
+                    f_def = 1 << ins.rd
+                }
+                ExtA64Op.FpStoreImm => {
+                    if ins.rn < 31 { g_use = 1 << ins.rn }
+                    if ins.aux == 1 && ins.rn < 31 { g_def = 1 << ins.rn }
+                    f_use = 1 << ins.rd
+                }
+                ExtA64Op.FpLoadIdx => {
+                    if ins.rn < 31 { g_use = g_use | (1 << ins.rn) }
+                    if ins.rm < 31 { g_use = g_use | (1 << ins.rm) }
+                    f_def = 1 << ins.rd
+                }
+                ExtA64Op.FpStoreIdx => {
+                    if ins.rn < 31 { g_use = g_use | (1 << ins.rn) }
+                    if ins.rm < 31 { g_use = g_use | (1 << ins.rm) }
+                    f_use = 1 << ins.rd
+                }
+                ExtA64Op.FpLdpOff => {
+                    if ins.rn < 31 { g_use = 1 << ins.rn }
+                    f_def = (1 << ins.rd) | (1 << ins.rm)
+                }
+                ExtA64Op.FpStpOff => {
+                    if ins.rn < 31 { g_use = 1 << ins.rn }
+                    f_use = (1 << ins.rd) | (1 << ins.rm)
+                }
+            }
+            let ng = g_use | (g_out & (0 - 1 - g_def))
+            let nf = f_use | (f_out & (0 - 1 - f_def))
+            if ng != g_in[i] || nf != f_in[i] {
+                g_in[i] = ng; f_in[i] = nf; changed = true
+            }
+            i -= 1
+        }
+    }
+    var live_g List[Int] = []
+    var live_f List[Int] = []
+    let gm = g_in[cfg.header_step]
+    let fm = f_in[cfg.header_step]
+    var r = 0
+    while r < 31 {
+        if ((gm >> r) & 1) != 0 && !(r >= 19 && r <= 30) { live_g.push(r) }
+        r += 1
+    }
+    r = 0
+    while r < 32 {
+        if ((fm >> r) & 1) != 0 && !ext_a64_is_callee_fp(r) { live_f.push(r) }
+        r += 1
+    }
+    (live_g, live_f)
+}

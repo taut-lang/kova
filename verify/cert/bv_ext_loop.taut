@@ -1,0 +1,1062 @@
+// verify/cert/bv_ext_loop.taut — Extended 3-Segment Loop Query Builder & Cut-Point Inferer
+
+import taut_lean.formal_base.{BigNat}
+import taut_lean.formal_core.{BvOp, BvTermId, BvQuery}
+import ir
+import verify
+
+// =========================================================================
+// 3. Extended 3-Segment Loop Query Builder & Cut-Point Inferer (Void + FP + Typed Mem)
+// =========================================================================
+
+record DecodedExtLoopMc {
+    arch     verify.McTargetArch
+    fmt      verify.McObjFormat
+    cfg      verify.McLoopCfg
+    a64      Option[ExtA64Prog]
+    x64      Option[ExtX64Prog]
+    rv64     Option[ExtRv64Prog]
+    x64_abi  verify.X64CallConv
+    local_sz Int
+}
+
+pure fn decode_ext_loop_mc(span verify.ExtractedCodeSpan) Result[DecodedExtLoopMc, Text] {
+    match span.arch {
+        verify.McTargetArch.Aarch64 => {
+            let prog = ext_a64_decode_and_validate(span.a64_words)?
+            let cfg = ext_a64_loop_cfg(prog)?
+            let lsz = if prog.local_hi > prog.local_lo { prog.local_hi - prog.local_lo } else { 0 }
+            Ok(DecodedExtLoopMc { arch = span.arch, fmt = span.format, cfg, a64 = Some(prog), x64 = None, rv64 = None, x64_abi = verify.X64CallConv.SysV, local_sz = lsz })
+        }
+        verify.McTargetArch.X86_64 => {
+            let abi = verify.X64CallConv.from_obj_format(span.format)?
+            let prog = ext_x64_decode_and_validate(span.code_bytes, abi)?
+            let cfg = ext_x64_loop_cfg(prog)?
+            Ok(DecodedExtLoopMc { arch = span.arch, fmt = span.format, cfg, a64 = None, x64 = Some(prog), rv64 = None, x64_abi = abi, local_sz = prog.frame_size })
+        }
+        verify.McTargetArch.Riscv64 => {
+            let prog = ext_rv64_decode_and_validate(span.code_bytes)?
+            let cfg = ext_rv64_loop_cfg(prog)?
+            let lsz = if prog.local_hi > prog.local_lo { prog.local_hi - prog.local_lo } else { 0 }
+            Ok(DecodedExtLoopMc { arch = span.arch, fmt = span.format, cfg, a64 = None, x64 = None, rv64 = Some(prog), x64_abi = verify.X64CallConv.SysV, local_sz = lsz })
+        }
+        verify.McTargetArch.Riscv32 | verify.McTargetArch.Thumbv7em | verify.McTargetArch.Unknown => {
+            Err(f"ext-loop: unsupported target `{span.arch.label()}`")
+        }
+    }
+}
+
+pure fn ext_fp_reg_allowed(arch verify.McTargetArch, fmt verify.McObjFormat, saved_xmm_mask Int, r Int) Bool {
+    match arch {
+        verify.McTargetArch.Aarch64 => r >= 0 && r < 32 && !ext_a64_is_callee_fp(r)
+        verify.McTargetArch.X86_64 => {
+            if fmt == verify.McObjFormat.PeCoff {
+                (r >= 0 && r <= 5) || (r >= 6 && r < 16 && ((saved_xmm_mask >> r) & 1) != 0)
+            } else {
+                r >= 0 && r < 16
+            }
+        }
+        verify.McTargetArch.Riscv64 => r >= 0 && r < 32 && ext_rv64_is_writable_fpr(r)
+        verify.McTargetArch.Riscv32 | verify.McTargetArch.Thumbv7em | verify.McTargetArch.Unknown => false
+    }
+}
+
+pure fn validate_ext_fp_bindings(
+    arch verify.McTargetArch,
+    fmt verify.McObjFormat,
+    saved_xmm_mask Int,
+    fp_bindings List[verify.CutpointBinding],
+    entry_tys List[Int],
+    hdr_tys List[Int]
+) Result[Bool, Text] {
+    if len(fp_bindings) > 16 { return Err("ext-loop: > 16 FP cut-point bindings") }
+    var seen = 0
+    var i = 0
+    while i < len(fp_bindings) {
+        let b = fp_bindings[i]
+        if !ext_fp_reg_allowed(arch, fmt, saved_xmm_mask, b.mc_reg) {
+            return Err(f"ext-loop: forbidden/callee-saved FP cutpoint reg f{b.mc_reg}")
+        }
+        if ((seen >> b.mc_reg) & 1) != 0 {
+            return Err(f"ext-loop: duplicate FP cutpoint reg f{b.mc_reg}")
+        }
+        seen = seen | (1 << b.mc_reg)
+        match b.kind {
+            verify.CutpointExprKind.KirHdrParam => {
+                if b.idx_a < 0 || b.idx_a >= len(hdr_tys) || !kir_type_is_fp(hdr_tys[b.idx_a]) {
+                    return Err(f"ext-loop: FP binding hdr_param[{b.idx_a}] invalid or non-FP")
+                }
+            }
+            verify.CutpointExprKind.KirEntryArg => {
+                if b.idx_a < 0 || b.idx_a >= len(entry_tys) || !kir_type_is_fp(entry_tys[b.idx_a]) {
+                    return Err(f"ext-loop: FP binding entry_arg[{b.idx_a}] invalid or non-FP")
+                }
+            }
+            verify.CutpointExprKind.ConstInt => {}
+            verify.CutpointExprKind.ArgSubHdr => {
+                return Err("ext-loop: arg_sub_hdr unsupported for FP cutpoint binding")
+            }
+        }
+        i += 1
+    }
+    Ok(true)
+}
+
+pure fn run_ext_mc_loop_seg(
+    inout b LeafBvBuilder,
+    inout fp_uf FpUfTable,
+    dm DecodedExtLoopMc,
+    topo List[Int],
+    start_step Int,
+    cut_step Int,
+    stop_imm Bool,
+    ret_kind Int,
+    init ExtMcBvSegmentInit,
+    ext_alias ExtMemAlias
+) Result[ExtMcBvSegmentResult, Text] {
+    match dm.arch {
+        verify.McTargetArch.Aarch64 => {
+            let p = dm.a64 ?? return Err("ext-loop: missing a64 prog")
+            encode_ext_a64_segment_bv(b, fp_uf, p, topo, start_step, cut_step, stop_imm, ret_kind, init, ext_alias)
+        }
+        verify.McTargetArch.X86_64 => {
+            let p = dm.x64 ?? return Err("ext-loop: missing x64 prog")
+            encode_ext_x64_segment_bv(
+                b,
+                fp_uf,
+                p,
+                dm.x64_abi,
+                topo,
+                start_step,
+                cut_step,
+                stop_imm,
+                ret_kind,
+                init,
+                ext_alias
+            )
+        }
+        verify.McTargetArch.Riscv64 => {
+            let p = dm.rv64 ?? return Err("ext-loop: missing rv64 prog")
+            encode_ext_rv64_segment_bv(b, fp_uf, p, topo, start_step, cut_step, stop_imm, ret_kind, init, ext_alias)
+        }
+        verify.McTargetArch.Riscv32 | verify.McTargetArch.Thumbv7em | verify.McTargetArch.Unknown => {
+            Err("ext-loop: unsupported arch")
+        }
+    }
+}
+
+pure fn build_ext_mc_entry_init(
+    inout b LeafBvBuilder,
+    dm DecodedExtLoopMc,
+    param_tys List[Int],
+    param_bvs List[BvTermId],
+    layout ExtKirMemLayout,
+    init_bytes List[List[BvTermId]]
+) Result[ExtMcBvSegmentInit, Text] {
+    let mem = MemState.init_mc(b, init_bytes, dm.local_sz)
+    match dm.arch {
+        verify.McTargetArch.Aarch64 => {
+            var rd = List.filled(31, false); var rv = List.filled(31, b.zero64)
+            var rp = List.filled(31, PtrOrigin.unknown()); var rdr = List.filled(31, -1)
+            var rc = List.filled(31, false); var rcv = List.filled(31, 0)
+            var fd = List.filled(32, false); var fv = List.filled(32, b.zero64)
+            var gp = 0; var fp = 0; var i = 0
+            while i < len(param_tys) && i < len(param_bvs) {
+                if kir_type_is_fp(param_tys[i]) {
+                    if fp >= 8 { return Err("ext-loop(a64): > 8 FP args") }
+                    fd[fp] = true; fv[fp] = param_bvs[i]; fp += 1
+                } else {
+                    if gp >= 8 { return Err("ext-loop(a64): > 8 GPR args") }
+                    rd[gp] = true; rv[gp] = param_bvs[i]
+                    if i < len(layout.param_is_ptr) && layout.param_is_ptr[i] {
+                        rp[gp] = PtrOrigin.caller(layout.param_region[i], 0); rdr[gp] = i
+                    } else { rp[gp] = PtrOrigin.non_ptr() }
+                    gp += 1
+                }
+                i += 1
+            }
+            Ok(ExtMcBvSegmentInit { reg_def = rd, reg_val = rv, reg_ptr = rp, reg_dyn_root = rdr, reg_c_ok = rc, reg_c_val = rcv, fp_def = fd, fp_val = fv, mem })
+        }
+        verify.McTargetArch.X86_64 => {
+            let is_w = dm.x64_abi == verify.X64CallConv.Win64
+            var rd = List.filled(16, false); var rv = List.filled(16, b.zero64)
+            var rp = List.filled(16, PtrOrigin.unknown()); var rdr = List.filled(16, -1)
+            var rc = List.filled(16, false); var rcv = List.filled(16, 0)
+            var fd = List.filled(16, false); var fv = List.filled(16, b.zero64)
+            var gp = 0; var fp = 0; var i = 0
+            while i < len(param_tys) && i < len(param_bvs) {
+                if is_w {
+                    if i >= 4 { return Err("ext-loop(win64): > 4 args") }
+                    if kir_type_is_fp(param_tys[i]) {
+                        fd[i] = true; fv[i] = param_bvs[i]
+                    } else {
+                        let pr = x64_bv_arg_reg(i, true)?
+                        rd[pr] = true; rv[pr] = param_bvs[i]
+                        if i < len(layout.param_is_ptr) && layout.param_is_ptr[i] {
+                            rp[pr] = PtrOrigin.caller(layout.param_region[i], 0); rdr[pr] = i
+                        } else { rp[pr] = PtrOrigin.non_ptr() }
+                    }
+                } else if kir_type_is_fp(param_tys[i]) {
+                    if fp >= 8 { return Err("ext-loop(sysv): > 8 FP args") }
+                    fd[fp] = true; fv[fp] = param_bvs[i]; fp += 1
+                } else {
+                    let pr = x64_bv_arg_reg(gp, false)?
+                    rd[pr] = true; rv[pr] = param_bvs[i]
+                    if i < len(layout.param_is_ptr) && layout.param_is_ptr[i] {
+                        rp[pr] = PtrOrigin.caller(layout.param_region[i], 0); rdr[pr] = i
+                    } else { rp[pr] = PtrOrigin.non_ptr() }
+                    gp += 1
+                }
+                i += 1
+            }
+            Ok(ExtMcBvSegmentInit { reg_def = rd, reg_val = rv, reg_ptr = rp, reg_dyn_root = rdr, reg_c_ok = rc, reg_c_val = rcv, fp_def = fd, fp_val = fv, mem })
+        }
+        verify.McTargetArch.Riscv64 => {
+            var rd = List.filled(32, false); var rv = List.filled(32, b.zero64)
+            var rp = List.filled(32, PtrOrigin.unknown()); var rdr = List.filled(32, -1)
+            var rc = List.filled(32, false); var rcv = List.filled(32, 0)
+            var fd = List.filled(32, false); var fv = List.filled(32, b.zero64)
+            rd[0] = true; rp[0] = PtrOrigin.non_ptr(); rc[0] = true
+            var gp = 0; var fp = 0; var i = 0
+            while i < len(param_tys) && i < len(param_bvs) {
+                if kir_type_is_fp(param_tys[i]) {
+                    if fp >= 8 { return Err("ext-loop(rv64): > 8 FP args") }
+                    fd[10 + fp] = true; fv[10 + fp] = param_bvs[i]; fp += 1
+                } else {
+                    if gp >= 8 { return Err("ext-loop(rv64): > 8 GPR args") }
+                    let pr = 10 + gp
+                    rd[pr] = true; rv[pr] = param_bvs[i]
+                    if i < len(layout.param_is_ptr) && layout.param_is_ptr[i] {
+                        rp[pr] = PtrOrigin.caller(layout.param_region[i], 0); rdr[pr] = i
+                    } else { rp[pr] = PtrOrigin.non_ptr() }
+                    gp += 1
+                }
+                i += 1
+            }
+            Ok(ExtMcBvSegmentInit { reg_def = rd, reg_val = rv, reg_ptr = rp, reg_dyn_root = rdr, reg_c_ok = rc, reg_c_val = rcv, fp_def = fd, fp_val = fv, mem })
+        }
+        verify.McTargetArch.Riscv32 | verify.McTargetArch.Thumbv7em | verify.McTargetArch.Unknown => Err("ext-loop: unsupported arch")
+    }
+}
+
+pure fn build_ext_mc_cutpoint_init(
+    inout b LeafBvBuilder,
+    dm DecodedExtLoopMc,
+    cutpoint verify.LoopCutpointSpec,
+    fp_bindings List[verify.CutpointBinding],
+    reg_args List[BvTermId],
+    hdr_args List[BvTermId],
+    body_layout ExtKirMemLayout,
+    init_bytes List[List[BvTermId]]
+) Result[ExtMcBvSegmentInit, Text] {
+    let np = len(reg_args)
+    let (ng, nf) = match dm.arch {
+        verify.McTargetArch.Aarch64 => (31, 32)
+        verify.McTargetArch.X86_64 => (16, 16)
+        verify.McTargetArch.Riscv64 => (32, 32)
+        verify.McTargetArch.Riscv32 | verify.McTargetArch.Thumbv7em | verify.McTargetArch.Unknown => return Err("ext-loop: unsupported arch")
+    }
+    var rd = List.filled(ng, false); var rv = List.filled(ng, b.zero64)
+    var rp = List.filled(ng, PtrOrigin.unknown()); var rdr = List.filled(ng, -1)
+    var rc = List.filled(ng, false); var rcv = List.filled(ng, 0)
+    var fd = List.filled(nf, false); var fv = List.filled(nf, b.zero64)
+    if dm.arch == verify.McTargetArch.Riscv64 {
+        rd[0] = true; rp[0] = PtrOrigin.non_ptr(); rc[0] = true
+    }
+    var i = 0
+    while i < len(cutpoint.bindings) {
+        let bind = cutpoint.bindings[i]
+        let r = bind.mc_reg
+        let v = eval_cutpoint_binding(b, bind, reg_args, hdr_args)?
+        rd[r] = true; rv[r] = v
+        match bind.kind {
+            verify.CutpointExprKind.KirHdrParam => {
+                let slot = np + bind.idx_a
+                if slot < len(body_layout.param_is_ptr) && body_layout.param_is_ptr[slot] {
+                    rp[r] = PtrOrigin.caller(body_layout.param_region[slot], 0); rdr[r] = slot
+                } else { rp[r] = PtrOrigin.non_ptr() }
+            }
+            verify.CutpointExprKind.KirEntryArg => {
+                let slot = bind.idx_a
+                if slot < len(body_layout.param_is_ptr) && body_layout.param_is_ptr[slot] {
+                    rp[r] = PtrOrigin.caller(body_layout.param_region[slot], 0); rdr[r] = slot
+                } else { rp[r] = PtrOrigin.non_ptr() }
+            }
+            verify.CutpointExprKind.ConstInt => {
+                rp[r] = PtrOrigin.non_ptr(); rc[r] = true; rcv[r] = bind.imm
+            }
+            verify.CutpointExprKind.ArgSubHdr => { rp[r] = PtrOrigin.non_ptr() }
+        }
+        i += 1
+    }
+    i = 0
+    while i < len(fp_bindings) {
+        let fb = fp_bindings[i]
+        let r = fb.mc_reg
+        fd[r] = true
+        fv[r] = eval_cutpoint_binding(b, fb, reg_args, hdr_args)?
+        i += 1
+    }
+    Ok(ExtMcBvSegmentInit {
+            reg_def = rd, reg_val = rv, reg_ptr = rp, reg_dyn_root = rdr, reg_c_ok = rc, reg_c_val = rcv,
+            fp_def = fd, fp_val = fv, mem = MemState.init_mc(b, init_bytes, dm.local_sz),
+    })
+}
+
+pub record ExtLoopMcBvQueryBuilder {}
+
+impl ExtLoopMcBvQueryBuilder {
+    pub pure fn build_refinement_spec(
+        span verify.ExtractedCodeSpan,
+        kir_fn ir.KirFunc,
+        cutpoint verify.LoopCutpointSpec,
+        fp_bindings List[verify.CutpointBinding]
+    ) Result[LoopMcBvRefinementSpec, Text] {
+        let (ret_kind, ret_bw) = ext_kir_ret_kind(kir_fn)?
+        let dm = decode_ext_loop_mc(span)?
+        let kir_loop = verify.KirLoopStructure.analyze(kir_fn)?
+        discard cutpoint.validate(span.arch, span.format, kir_fn, kir_loop, dm.cfg)?
+
+        var entry_tys List[Int] = []
+        var pi = 0
+        while pi < len(kir_fn.param_tys) {
+            entry_tys.push(kir_fn.param_tys[pi].as(Int))
+            pi += 1
+        }
+        let saved_xmm = match dm.x64 {
+            Some(xp) => xp.saved_xmm_mask
+            None => 0
+        }
+        discard validate_ext_fp_bindings(
+            span.arch,
+            span.format,
+            saved_xmm,
+            fp_bindings,
+            entry_tys,
+            kir_loop.hdr_param_tys
+        )?
+
+        let arg_ws = ext_kir_param_widths(entry_tys, kir_fn.name)?
+        let hdr_ws = ext_kir_param_widths(kir_loop.hdr_param_tys, kir_fn.name)?
+        let entry_layout = ExtKirMemLayout.analyze_subset(
+            span.arch, kir_fn, kir_loop.entry_order, kir_loop.header_blk, false, false, entry_tys, []
+        )?
+        let body_layout = ExtKirMemLayout.analyze_subset(
+            span.arch, kir_fn, kir_loop.body_order, kir_loop.header_blk, true, false, entry_tys, kir_loop.hdr_param_tys
+        )?
+        let is_rot = cutpoint.loop_kind == verify.McLoopKind.Rotated
+        let cmp_w = if ret_bw >= 1 && ret_bw < 64 { ret_bw } else { 64 }
+
+        // =================================================================
+        // SEGMENT 1: Entry -> Header Cut-Point (+ Zero-Trip Bypass if Rotated)
+        // =================================================================
+        var b1_nv = LeafBvBuilder.new(); var fp1_nv = FpUfTable.new()
+        let e1_nv_args = alloc_bv_vars(b1_nv, arg_ws)?
+        let e1_nv_al = build_ext_mem_alias(b1_nv, kir_fn, entry_layout, e1_nv_args, -1, [])?
+        let e1_nv_imem = MemState.init_kir(b1_nv, e1_nv_al.init_bytes, [])
+        let k1_nv = encode_ext_kir_segment_bv(
+            b1_nv, fp1_nv, kir_fn, kir_loop.entry_order, kir_loop.header_blk, false, [],
+            e1_nv_args, [], entry_layout, e1_nv_al, e1_nv_imem
+        )?
+        if !b1_nv.is_true(e1_nv_al.alias.precond_ok) { b1_nv.q.assert_eq(e1_nv_al.alias.precond_ok, b1_nv.t1) }
+        b1_nv.q.assert_eq(k1_nv.assume, b1_nv.t1)
+        b1_nv.q.assert_eq(k1_nv.trap, b1_nv.f1)
+        b1_nv.q.assert_eq(k1_nv.cut_cond, b1_nv.t1)
+        if is_rot {
+            let k1_hdr0_nv = encode_ext_kir_segment_bv(
+                b1_nv, fp1_nv, kir_fn, kir_loop.body_order, kir_loop.header_blk, true, kir_loop.in_loop,
+                e1_nv_args, k1_nv.cut_vals, entry_layout, e1_nv_al, k1_nv.cut_mem
+            )?
+            b1_nv.q.assert_eq(k1_hdr0_nv.assume, b1_nv.t1)
+            b1_nv.q.assert_eq(k1_hdr0_nv.trap, b1_nv.f1)
+        }
+        let fp1_nv_ax = fp1_nv.axioms_conj(b1_nv)
+        if !b1_nv.is_true(fp1_nv_ax) { b1_nv.q.assert_eq(fp1_nv_ax, b1_nv.t1) }
+
+        var s1_widths List[Int] = []
+        var wi = 0
+        while wi < len(arg_ws) {
+            s1_widths.push(arg_ws[wi])
+            wi += 1
+        }
+        wi = 0
+        while wi < len(e1_nv_al.byte_var_widths) {
+            s1_widths.push(e1_nv_al.byte_var_widths[wi])
+            wi += 1
+        }
+        wi = 0
+        while wi < len(fp1_nv.var_widths) {
+            s1_widths.push(fp1_nv.var_widths[wi])
+            wi += 1
+        }
+
+        var b1_ref = LeafBvBuilder.new(); var fp1_ref = FpUfTable.new()
+        let e1_args = alloc_bv_vars(b1_ref, arg_ws)?
+        let e1_al = build_ext_mem_alias(b1_ref, kir_fn, entry_layout, e1_args, -1, [])?
+        let e1_imem = MemState.init_kir(b1_ref, e1_al.init_bytes, [])
+        let k1 = encode_ext_kir_segment_bv(
+            b1_ref, fp1_ref, kir_fn, kir_loop.entry_order, kir_loop.header_blk, false, [],
+            e1_args, [], entry_layout, e1_al, e1_imem
+        )?
+        let mc1_init = build_ext_mc_entry_init(b1_ref, dm, entry_tys, e1_args, entry_layout, e1_al.init_bytes)?
+        let mc1 = run_ext_mc_loop_seg(
+            b1_ref, fp1_ref, dm, dm.cfg.entry_order, 0, dm.cfg.header_step, true, ret_kind, mc1_init, e1_al
+        )?
+        if !b1_ref.is_true(e1_al.alias.precond_ok) { b1_ref.q.assert_eq(e1_al.alias.precond_ok, b1_ref.t1) }
+        b1_ref.q.assert_eq(k1.assume, b1_ref.t1)
+        b1_ref.q.assert_eq(k1.trap, b1_ref.f1)
+        b1_ref.q.assert_eq(k1.cut_cond, b1_ref.t1)
+
+        var s1_viols List[BvTermId] = [mc1.trap]
+        let mc1_cc = b1_ref.q.mk_var(1); b1_ref.q.assert_eq(mc1_cc, mc1.cut_cond)
+        let mc1_rc = b1_ref.q.mk_var(1); b1_ref.q.assert_eq(mc1_rc, mc1.ret_cond)
+        if !is_rot {
+            s1_viols.push(b1_ref.b_not(mc1_cc))
+            s1_viols.push(mc1_rc)
+            var bi = 0
+            while bi < len(cutpoint.bindings) {
+                let bind = cutpoint.bindings[bi]
+                if !bv_get_bool(mc1.cut_def, bind.mc_reg) {
+                    return Err(f"ext-loop(seg1): GPR r{bind.mc_reg} undefined")
+                }
+                let exp_v = eval_cutpoint_binding(b1_ref, bind, e1_args, k1.cut_vals)?
+                let mv = b1_ref.q.mk_var(64); b1_ref.q.assert_eq(mv, mc1.cut_val[bind.mc_reg])
+                let eq1 = b1_ref.bv_eq(exp_v, mv)
+                s1_viols.push(b1_ref.b_not(eq1))
+                bi += 1
+            }
+            bi = 0
+            while bi < len(fp_bindings) {
+                let fb = fp_bindings[bi]
+                if !bv_get_bool(mc1.cut_fp_def, fb.mc_reg) { return Err(f"ext-loop(seg1): FPR f{fb.mc_reg} undefined") }
+                let exp_v = eval_cutpoint_binding(b1_ref, fb, e1_args, k1.cut_vals)?
+                let mv = b1_ref.q.mk_var(64); b1_ref.q.assert_eq(mv, mc1.cut_fp_val[fb.mc_reg])
+                let eq1 = b1_ref.bv_eq(exp_v, mv)
+                s1_viols.push(b1_ref.b_not(eq1))
+                bi += 1
+            }
+            let cmvs = collect_mem_diff_viols(b1_ref, k1.cut_mem, mc1.cut_mem, e1_al.init_bytes)?
+            var mi = 0
+            while mi < len(cmvs) {
+                s1_viols.push(cmvs[mi])
+                mi += 1
+            }
+        } else {
+            // Rotated loop: evaluate header guard + exit return ONLY (stopping before loop-body blocks)!
+            let k_hdr0 = encode_ext_kir_segment_bv(
+                b1_ref, fp1_ref, kir_fn, kir_loop.body_order, kir_loop.header_blk, true, kir_loop.in_loop,
+                e1_args, k1.cut_vals, entry_layout, e1_al, k1.cut_mem
+            )?
+            b1_ref.q.assert_eq(k_hdr0.assume, b1_ref.t1)
+            b1_ref.q.assert_eq(k_hdr0.trap, b1_ref.f1)
+            let cond_init = k_hdr0.inner_cond
+            let ncond_init = k_hdr0.ret_cond
+            s1_viols.push(b1_ref.b_xor(mc1_cc, cond_init))
+            s1_viols.push(b1_ref.b_xor(mc1_rc, ncond_init))
+            var bi = 0
+            while bi < len(cutpoint.bindings) {
+                let bind = cutpoint.bindings[bi]
+                if !bv_get_bool(mc1.cut_def, bind.mc_reg) {
+                    return Err(f"ext-loop(seg1-rot): GPR r{bind.mc_reg} undefined")
+                }
+                let exp_v = eval_cutpoint_binding(b1_ref, bind, e1_args, k1.cut_vals)?
+                let mv = b1_ref.q.mk_var(64); b1_ref.q.assert_eq(mv, mc1.cut_val[bind.mc_reg])
+                let eq1 = b1_ref.bv_eq(exp_v, mv)
+                let neq1 = b1_ref.b_not(eq1)
+                s1_viols.push(b1_ref.b_and(cond_init, neq1))
+                bi += 1
+            }
+            bi = 0
+            while bi < len(fp_bindings) {
+                let fb = fp_bindings[bi]
+                if !bv_get_bool(mc1.cut_fp_def, fb.mc_reg) {
+                    return Err(f"ext-loop(seg1-rot): FPR f{fb.mc_reg} undefined")
+                }
+                let exp_v = eval_cutpoint_binding(b1_ref, fb, e1_args, k1.cut_vals)?
+                let mv = b1_ref.q.mk_var(64); b1_ref.q.assert_eq(mv, mc1.cut_fp_val[fb.mc_reg])
+                let eq1 = b1_ref.bv_eq(exp_v, mv)
+                let neq1 = b1_ref.b_not(eq1)
+                s1_viols.push(b1_ref.b_and(cond_init, neq1))
+                bi += 1
+            }
+            if ret_kind > 0 {
+                let kr0 = if cmp_w < 64 { b1_ref.bv_extract_lo(k_hdr0.ret_val, cmp_w) } else { k_hdr0.ret_val }
+                let mr_raw = if ret_kind == 2 { mc1.ret_fp_val } else { mc1.ret_val }
+                let mr0 = if cmp_w < 64 { b1_ref.bv_extract_lo(mr_raw, cmp_w) } else { mr_raw }
+                let m0v = b1_ref.q.mk_var(cmp_w); b1_ref.q.assert_eq(m0v, mr0)
+                let not_p0 = b1_ref.b_not(k_hdr0.ret_poison)
+                let eq0 = b1_ref.bv_eq(kr0, m0v)
+                let neq0 = b1_ref.b_not(eq0)
+                let diff = b1_ref.b_and(not_p0, neq0)
+                s1_viols.push(b1_ref.b_and(ncond_init, diff))
+            }
+            let cmvs = collect_mem_diff_viols(b1_ref, k1.cut_mem, mc1.cut_mem, e1_al.init_bytes)?
+            var mi = 0
+            while mi < len(cmvs) {
+                s1_viols.push(b1_ref.b_and(cond_init, cmvs[mi]))
+                mi += 1
+            }
+            let rmvs = collect_mem_diff_viols(b1_ref, k_hdr0.ret_mem, mc1.ret_mem, e1_al.init_bytes)?
+            mi = 0
+            while mi < len(rmvs) {
+                s1_viols.push(b1_ref.b_and(ncond_init, rmvs[mi]))
+                mi += 1
+            }
+        }
+        let fp1_ax = fp1_ref.axioms_conj(b1_ref)
+        if !b1_ref.is_true(fp1_ax) { b1_ref.q.assert_eq(fp1_ax, b1_ref.t1) }
+        let s1_any = b1_ref.b_or_list(s1_viols)
+        b1_ref.q.assert_eq(s1_any, b1_ref.t1)
+        let seg1 = LoopSegBvSpec { non_vac_query = b1_nv.q, ref_query = b1_ref.q, param_widths = s1_widths }
+
+        // =================================================================
+        // SEGMENT 2: Symbolic Header -> Backedge Step
+        // =================================================================
+        var b2_nv = LeafBvBuilder.new(); var fp2_nv = FpUfTable.new()
+        let s2_nv_args = alloc_bv_vars(b2_nv, arg_ws)?
+        let s2_nv_hdr = alloc_bv_vars(b2_nv, hdr_ws)?
+        var s2_nv_comb List[BvTermId] = []
+        wi = 0; while wi < len(s2_nv_args) {
+            s2_nv_comb.push(s2_nv_args[wi])
+            wi += 1
+        }
+        wi = 0; while wi < len(s2_nv_hdr) {
+            s2_nv_comb.push(s2_nv_hdr[wi])
+            wi += 1
+        }
+        let s2_nv_al = build_ext_mem_alias(b2_nv, kir_fn, body_layout, s2_nv_comb, kir_loop.header_blk, s2_nv_hdr)?
+        let s2_nv_imem = MemState.init_kir(b2_nv, s2_nv_al.init_bytes, [])
+        let k2_nv = encode_ext_kir_segment_bv(
+            b2_nv, fp2_nv, kir_fn, kir_loop.body_order, kir_loop.header_blk, true, [],
+            s2_nv_args, s2_nv_hdr, body_layout, s2_nv_al, s2_nv_imem
+        )?
+        if !b2_nv.is_true(s2_nv_al.alias.precond_ok) { b2_nv.q.assert_eq(s2_nv_al.alias.precond_ok, b2_nv.t1) }
+        b2_nv.q.assert_eq(k2_nv.assume, b2_nv.t1); b2_nv.q.assert_eq(k2_nv.trap, b2_nv.f1)
+        b2_nv.q.assert_eq(k2_nv.cut_cond, b2_nv.t1)
+        if is_rot {
+            let k2_nx = encode_ext_kir_segment_bv(
+                b2_nv, fp2_nv, kir_fn, kir_loop.body_order, kir_loop.header_blk, true, kir_loop.in_loop,
+                s2_nv_args, k2_nv.cut_vals, body_layout, s2_nv_al, k2_nv.cut_mem
+            )?
+            b2_nv.q.assert_eq(k2_nx.assume, b2_nv.t1); b2_nv.q.assert_eq(k2_nx.trap, b2_nv.f1)
+            b2_nv.q.assert_eq(k2_nx.inner_cond, b2_nv.t1)
+            b2_nv.q.assert_eq(k2_nx.ret_cond, b2_nv.f1)
+        }
+        let fp2_nv_ax = fp2_nv.axioms_conj(b2_nv)
+        if !b2_nv.is_true(fp2_nv_ax) { b2_nv.q.assert_eq(fp2_nv_ax, b2_nv.t1) }
+
+        var s2_widths List[Int] = []
+        wi = 0; while wi < len(arg_ws) {
+            s2_widths.push(arg_ws[wi])
+            wi += 1
+        }
+        wi = 0; while wi < len(hdr_ws) {
+            s2_widths.push(hdr_ws[wi])
+            wi += 1
+        }
+        wi = 0; while wi < len(s2_nv_al.byte_var_widths) {
+            s2_widths.push(s2_nv_al.byte_var_widths[wi])
+            wi += 1
+        }
+        wi = 0; while wi < len(fp2_nv.var_widths) {
+            s2_widths.push(fp2_nv.var_widths[wi])
+            wi += 1
+        }
+
+        var b2_ref = LeafBvBuilder.new(); var fp2_ref = FpUfTable.new()
+        let s2_args = alloc_bv_vars(b2_ref, arg_ws)?
+        let s2_hdr = alloc_bv_vars(b2_ref, hdr_ws)?
+        var s2_comb List[BvTermId] = []
+        wi = 0; while wi < len(s2_args) {
+            s2_comb.push(s2_args[wi])
+            wi += 1
+        }
+        wi = 0; while wi < len(s2_hdr) {
+            s2_comb.push(s2_hdr[wi])
+            wi += 1
+        }
+        let s2_al = build_ext_mem_alias(b2_ref, kir_fn, body_layout, s2_comb, kir_loop.header_blk, s2_hdr)?
+        let s2_imem = MemState.init_kir(b2_ref, s2_al.init_bytes, [])
+        let k2 = encode_ext_kir_segment_bv(
+            b2_ref, fp2_ref, kir_fn, kir_loop.body_order, kir_loop.header_blk, true, [],
+            s2_args, s2_hdr, body_layout, s2_al, s2_imem
+        )?
+        let mc2_init = build_ext_mc_cutpoint_init(
+            b2_ref,
+            dm,
+            cutpoint,
+            fp_bindings,
+            s2_args,
+            s2_hdr,
+            body_layout,
+            s2_al.init_bytes
+        )?
+        let mc2 = run_ext_mc_loop_seg(
+            b2_ref, fp2_ref, dm, dm.cfg.body_order, dm.cfg.header_step, dm.cfg.header_step, false, ret_kind, mc2_init, s2_al
+        )?
+        if !b2_ref.is_true(s2_al.alias.precond_ok) { b2_ref.q.assert_eq(s2_al.alias.precond_ok, b2_ref.t1) }
+        b2_ref.q.assert_eq(k2.assume, b2_ref.t1); b2_ref.q.assert_eq(k2.trap, b2_ref.f1)
+        b2_ref.q.assert_eq(k2.cut_cond, b2_ref.t1)
+        if is_rot {
+            let k2_nx = encode_ext_kir_segment_bv(
+                b2_ref, fp2_ref, kir_fn, kir_loop.body_order, kir_loop.header_blk, true, kir_loop.in_loop,
+                s2_args, k2.cut_vals, body_layout, s2_al, k2.cut_mem
+            )?
+            b2_ref.q.assert_eq(k2_nx.assume, b2_ref.t1); b2_ref.q.assert_eq(k2_nx.trap, b2_ref.f1)
+            b2_ref.q.assert_eq(k2_nx.inner_cond, b2_ref.t1)
+            b2_ref.q.assert_eq(k2_nx.ret_cond, b2_ref.f1)
+        }
+        let fp2_ax = fp2_ref.axioms_conj(b2_ref)
+        if !b2_ref.is_true(fp2_ax) { b2_ref.q.assert_eq(fp2_ax, b2_ref.t1) }
+
+        let mc2_cc = b2_ref.q.mk_var(1); b2_ref.q.assert_eq(mc2_cc, mc2.cut_cond)
+        let mc2_rc = b2_ref.q.mk_var(1); b2_ref.q.assert_eq(mc2_rc, mc2.ret_cond)
+        var s2_viols List[BvTermId] = [mc2.trap, b2_ref.b_not(mc2_cc), mc2_rc]
+        var bi2 = 0
+        while bi2 < len(cutpoint.bindings) {
+            let bind = cutpoint.bindings[bi2]
+            if !bv_get_bool(mc2.cut_def, bind.mc_reg) { return Err(f"ext-loop(seg2): GPR r{bind.mc_reg} undefined") }
+            let exp_v = eval_cutpoint_binding(b2_ref, bind, s2_args, k2.cut_vals)?
+            let mv = b2_ref.q.mk_var(64); b2_ref.q.assert_eq(mv, mc2.cut_val[bind.mc_reg])
+            let eq2 = b2_ref.bv_eq(exp_v, mv)
+            s2_viols.push(b2_ref.b_not(eq2))
+            bi2 += 1
+        }
+        bi2 = 0
+        while bi2 < len(fp_bindings) {
+            let fb = fp_bindings[bi2]
+            if !bv_get_bool(mc2.cut_fp_def, fb.mc_reg) { return Err(f"ext-loop(seg2): FPR f{fb.mc_reg} undefined") }
+            let exp_v = eval_cutpoint_binding(b2_ref, fb, s2_args, k2.cut_vals)?
+            let mv = b2_ref.q.mk_var(64); b2_ref.q.assert_eq(mv, mc2.cut_fp_val[fb.mc_reg])
+            let eq2 = b2_ref.bv_eq(exp_v, mv)
+            s2_viols.push(b2_ref.b_not(eq2))
+            bi2 += 1
+        }
+        let s2_mvs = collect_mem_diff_viols(b2_ref, k2.cut_mem, mc2.cut_mem, s2_al.init_bytes)?
+        var mi2 = 0
+        while mi2 < len(s2_mvs) {
+            s2_viols.push(s2_mvs[mi2])
+            mi2 += 1
+        }
+        let s2_any = b2_ref.b_or_list(s2_viols)
+        b2_ref.q.assert_eq(s2_any, b2_ref.t1)
+        let seg2 = LoopSegBvSpec { non_vac_query = b2_nv.q, ref_query = b2_ref.q, param_widths = s2_widths }
+
+        // =================================================================
+        // SEGMENT 3: Symbolic Header -> Exit Return
+        // =================================================================
+        var b3_nv = LeafBvBuilder.new(); var fp3_nv = FpUfTable.new()
+        let s3_nv_args = alloc_bv_vars(b3_nv, arg_ws)?
+        let s3_nv_hdr = alloc_bv_vars(b3_nv, hdr_ws)?
+        var s3_nv_comb List[BvTermId] = []
+        wi = 0; while wi < len(s3_nv_args) {
+            s3_nv_comb.push(s3_nv_args[wi])
+            wi += 1
+        }
+        wi = 0; while wi < len(s3_nv_hdr) {
+            s3_nv_comb.push(s3_nv_hdr[wi])
+            wi += 1
+        }
+        let s3_nv_al = build_ext_mem_alias(b3_nv, kir_fn, body_layout, s3_nv_comb, kir_loop.header_blk, s3_nv_hdr)?
+        let s3_nv_imem = MemState.init_kir(b3_nv, s3_nv_al.init_bytes, [])
+        let k3_nv = encode_ext_kir_segment_bv(
+            b3_nv, fp3_nv, kir_fn, kir_loop.body_order, kir_loop.header_blk, true, [],
+            s3_nv_args, s3_nv_hdr, body_layout, s3_nv_al, s3_nv_imem
+        )?
+        if !b3_nv.is_true(s3_nv_al.alias.precond_ok) { b3_nv.q.assert_eq(s3_nv_al.alias.precond_ok, b3_nv.t1) }
+        b3_nv.q.assert_eq(k3_nv.assume, b3_nv.t1); b3_nv.q.assert_eq(k3_nv.trap, b3_nv.f1)
+        if !is_rot {
+            b3_nv.q.assert_eq(k3_nv.cut_cond, b3_nv.f1); b3_nv.q.assert_eq(k3_nv.ret_cond, b3_nv.t1)
+        } else {
+            b3_nv.q.assert_eq(k3_nv.cut_cond, b3_nv.t1)
+            let k3_nx = encode_ext_kir_segment_bv(
+                b3_nv, fp3_nv, kir_fn, kir_loop.body_order, kir_loop.header_blk, true, kir_loop.in_loop,
+                s3_nv_args, k3_nv.cut_vals, body_layout, s3_nv_al, k3_nv.cut_mem
+            )?
+            b3_nv.q.assert_eq(k3_nx.assume, b3_nv.t1); b3_nv.q.assert_eq(k3_nx.trap, b3_nv.f1)
+            b3_nv.q.assert_eq(k3_nx.ret_cond, b3_nv.t1)
+        }
+        let fp3_nv_ax = fp3_nv.axioms_conj(b3_nv)
+        if !b3_nv.is_true(fp3_nv_ax) { b3_nv.q.assert_eq(fp3_nv_ax, b3_nv.t1) }
+
+        var s3_widths List[Int] = []
+        wi = 0; while wi < len(arg_ws) {
+            s3_widths.push(arg_ws[wi])
+            wi += 1
+        }
+        wi = 0; while wi < len(hdr_ws) {
+            s3_widths.push(hdr_ws[wi])
+            wi += 1
+        }
+        wi = 0; while wi < len(s3_nv_al.byte_var_widths) {
+            s3_widths.push(s3_nv_al.byte_var_widths[wi])
+            wi += 1
+        }
+        wi = 0; while wi < len(fp3_nv.var_widths) {
+            s3_widths.push(fp3_nv.var_widths[wi])
+            wi += 1
+        }
+
+        var b3_ref = LeafBvBuilder.new(); var fp3_ref = FpUfTable.new()
+        let s3_args = alloc_bv_vars(b3_ref, arg_ws)?
+        let s3_hdr = alloc_bv_vars(b3_ref, hdr_ws)?
+        var s3_comb List[BvTermId] = []
+        wi = 0; while wi < len(s3_args) {
+            s3_comb.push(s3_args[wi])
+            wi += 1
+        }
+        wi = 0; while wi < len(s3_hdr) {
+            s3_comb.push(s3_hdr[wi])
+            wi += 1
+        }
+        let s3_al = build_ext_mem_alias(b3_ref, kir_fn, body_layout, s3_comb, kir_loop.header_blk, s3_hdr)?
+        let s3_imem = MemState.init_kir(b3_ref, s3_al.init_bytes, [])
+        let k3 = encode_ext_kir_segment_bv(
+            b3_ref, fp3_ref, kir_fn, kir_loop.body_order, kir_loop.header_blk, true, [],
+            s3_args, s3_hdr, body_layout, s3_al, s3_imem
+        )?
+        let mc3_init = build_ext_mc_cutpoint_init(
+            b3_ref,
+            dm,
+            cutpoint,
+            fp_bindings,
+            s3_args,
+            s3_hdr,
+            body_layout,
+            s3_al.init_bytes
+        )?
+        let mc3 = run_ext_mc_loop_seg(
+            b3_ref, fp3_ref, dm, dm.cfg.body_order, dm.cfg.header_step, dm.cfg.header_step, false, ret_kind, mc3_init, s3_al
+        )?
+        if !b3_ref.is_true(s3_al.alias.precond_ok) { b3_ref.q.assert_eq(s3_al.alias.precond_ok, b3_ref.t1) }
+        b3_ref.q.assert_eq(k3.assume, b3_ref.t1); b3_ref.q.assert_eq(k3.trap, b3_ref.f1)
+
+        var tret_v = k3.ret_val; var tret_p = k3.ret_poison; var tret_m = k3.ret_mem
+        if !is_rot {
+            b3_ref.q.assert_eq(k3.cut_cond, b3_ref.f1); b3_ref.q.assert_eq(k3.ret_cond, b3_ref.t1)
+        } else {
+            b3_ref.q.assert_eq(k3.cut_cond, b3_ref.t1)
+            let k3_nx = encode_ext_kir_segment_bv(
+                b3_ref, fp3_ref, kir_fn, kir_loop.body_order, kir_loop.header_blk, true, kir_loop.in_loop,
+                s3_args, k3.cut_vals, body_layout, s3_al, k3.cut_mem
+            )?
+            b3_ref.q.assert_eq(k3_nx.assume, b3_ref.t1); b3_ref.q.assert_eq(k3_nx.trap, b3_ref.f1)
+            b3_ref.q.assert_eq(k3_nx.ret_cond, b3_ref.t1)
+            tret_v = k3_nx.ret_val; tret_p = k3_nx.ret_poison; tret_m = k3_nx.ret_mem
+            var dci = 0
+            while dci < len(cutpoint.bindings) {
+                let db = cutpoint.bindings[dci]
+                if db.kind == verify.CutpointExprKind.ArgSubHdr && db.idx_a < len(s3_args) && db.idx_b < len(s3_hdr) {
+                    let nt = s3_args[db.idx_a]; let it = s3_hdr[db.idx_b]
+                    let (_, fn1, _, _, fv1) = b3_ref.bv_sub_flags(it, nt)
+                    let slt1 = b3_ref.b_xor(fn1, fv1)
+                    let (inext, _, _, _, _) = b3_ref.bv_add_flags(it, b3_ref.one64)
+                    let (_, fn2, _, _, fv2) = b3_ref.bv_sub_flags(inext, nt)
+                    let slt2 = b3_ref.b_xor(fn2, fv2)
+                    let nslt2 = b3_ref.b_not(slt2)
+                    let ex_cond = b3_ref.b_and(slt1, nslt2)
+                    let eq_step = b3_ref.bv_eq(inext, nt)
+                    let taut = b3_ref.b_implies(ex_cond, eq_step)
+                    b3_ref.q.assert_eq(taut, b3_ref.t1)
+                }
+                dci += 1
+            }
+        }
+        let fp3_ax = fp3_ref.axioms_conj(b3_ref)
+        if !b3_ref.is_true(fp3_ax) { b3_ref.q.assert_eq(fp3_ax, b3_ref.t1) }
+
+        let mc3_cc = b3_ref.q.mk_var(1); b3_ref.q.assert_eq(mc3_cc, mc3.cut_cond)
+        let mc3_rc = b3_ref.q.mk_var(1); b3_ref.q.assert_eq(mc3_rc, mc3.ret_cond)
+        var s3_viols List[BvTermId] = [mc3.trap, mc3_cc, b3_ref.b_not(mc3_rc)]
+        if ret_kind > 0 {
+            let k3_cmp = if cmp_w < 64 { b3_ref.bv_extract_lo(tret_v, cmp_w) } else { tret_v }
+            let mr_raw = if ret_kind == 2 { mc3.ret_fp_val } else { mc3.ret_val }
+            let m3_cmp = if cmp_w < 64 { b3_ref.bv_extract_lo(mr_raw, cmp_w) } else { mr_raw }
+            let m3_out = b3_ref.q.mk_var(cmp_w); b3_ref.q.assert_eq(m3_out, m3_cmp)
+            let not_tp3 = b3_ref.b_not(tret_p)
+            let eq3 = b3_ref.bv_eq(k3_cmp, m3_out)
+            let neq3 = b3_ref.b_not(eq3)
+            s3_viols.push(b3_ref.b_and(not_tp3, neq3))
+        }
+        let s3_mvs = collect_mem_diff_viols(b3_ref, tret_m, mc3.ret_mem, s3_al.init_bytes)?
+        var mi3 = 0
+        while mi3 < len(s3_mvs) {
+            s3_viols.push(s3_mvs[mi3])
+            mi3 += 1
+        }
+        let s3_any = b3_ref.b_or_list(s3_viols)
+        b3_ref.q.assert_eq(s3_any, b3_ref.t1)
+        let seg3 = LoopSegBvSpec { non_vac_query = b3_nv.q, ref_query = b3_ref.q, param_widths = s3_widths }
+
+        var extra List[Text] = [
+            f"loop_cutpoint: {cutpoint.loop_kind.label()} single-header split at pc_H=+0x{verify.a64_hex_u32(cutpoint.mc_header_pc_off)} ({len(cutpoint.bindings)} GPR + {len(fp_bindings)} FPR regs)",
+        ]
+        if body_layout.uses_fp {
+            extra.push("ieee754_fp_loop: strictly-tagged Ackermannized FP UF + exact bitvector fneg/fabs/fcmp across loop iterations")
+        }
+        if body_layout.uses_mem {
+            extra.push("loop_iter_ptr_window: exact byte-window aliasing across static & dynamic loop pointers")
+        }
+        var anchors = verify.LeafMcRefiner.lean4_anchors_for_target(span.arch, span.format)
+        anchors.push("LeafMcRefinement.loop_cutpoint_bisim_inductive")
+        anchors.push("LeafMcRefinement.loop_cutpoint_zero_trip_sound")
+        anchors.push("LeafMcRefinement.mc_loop_cert_v2_replay_sound_and_fail_closed")
+        if is_rot {
+            anchors.push("LeafMcRefinement.loop_cutpoint_rotated_bisim_inductive")
+            anchors.push("LeafMcRefinement.loop_downcounter_step_equiv")
+            anchors.push("LeafMcRefinement.loop_slt_step_exit_eq")
+        }
+        Ok(LoopMcBvRefinementSpec {
+                seg1, seg2, seg3,
+                abi_assumptions = verify.LeafMcRefiner.abi_assumptions_for_target(span.arch, span.format, extra),
+                lean4_anchors = anchors,
+        })
+    }
+}
+
+// =========================================================================
+// 4. Untrusted Extended Prover Cut-Point Inference (`ExtLoopCutpointInferer`)
+// =========================================================================
+
+pub record ExtLoopCandidate {
+    pub cutpoint    verify.LoopCutpointSpec
+    pub fp_bindings List[verify.CutpointBinding]
+}
+
+pure fn ext_eval_sample_models(q BvQuery, n_vars Int, sample_idx Int) List[BigNat] {
+    var m List[BigNat] = []
+    var i = 0
+    while i < n_vars {
+        // Distinct non-trivial values per variable and sample (guaranteed to fit `width`)
+        let base_v = if sample_idx == 0 {
+            17 + i * 13
+        } else if sample_idx == 1 {
+            53 + i * 29
+        } else {
+            101 + i * 41
+        }
+        m.push(BigNat.from_int(base_v))
+        i += 1
+    }
+    m
+}
+
+pure fn ext_match_cutpoint_expr(
+    b LeafBvBuilder,
+    target_term BvTermId,
+    reg_args List[BvTermId],
+    hdr_vals List[BvTermId],
+    entry_tys List[Int],
+    hdr_tys List[Int],
+    want_fp Bool,
+    samples List[List[BigNat]]
+) Option[verify.CutpointBinding] {
+    let t_id = target_term.raw()
+    if t_id < 0 || t_id >= len(b.q.terms) { return None }
+    let ns = len(samples)
+    if ns == 0 { return None }
+
+    // 1. Check `KirHdrParam`
+    var hi = 0
+    while hi < len(hdr_vals) {
+        if kir_type_is_fp(hdr_tys[hi]) == want_fp {
+            let hid = hdr_vals[hi].raw()
+            var ok = hid >= 0 && hid < len(b.q.terms)
+            var si = 0
+            while ok && si < ns {
+                if samples[si][t_id].cmp(samples[si][hid]) != 0 { ok = false }
+                si += 1
+            }
+            if ok {
+                return Some(verify.CutpointBinding { mc_reg = 0, kind = verify.CutpointExprKind.KirHdrParam, idx_a = hi, idx_b = 0, imm = 0 })
+            }
+        }
+        hi += 1
+    }
+
+    // 2. Check `KirEntryArg`
+    var ei = 0
+    while ei < len(reg_args) {
+        if kir_type_is_fp(entry_tys[ei]) == want_fp {
+            let eid = reg_args[ei].raw()
+            var ok = eid >= 0 && eid < len(b.q.terms)
+            var si = 0
+            while ok && si < ns {
+                if samples[si][t_id].cmp(samples[si][eid]) != 0 { ok = false }
+                si += 1
+            }
+            if ok {
+                return Some(verify.CutpointBinding { mc_reg = 0, kind = verify.CutpointExprKind.KirEntryArg, idx_a = ei, idx_b = 0, imm = 0 })
+            }
+        }
+        ei += 1
+    }
+
+    // 3. Check `ConstInt` (constant GPR or hoisted constant float bit pattern — BEFORE `ArgSubHdr`
+    //    so constant `0` is never misclassified as `ptr_arg - ptr_hdr`!)
+    let v0 = samples[0][t_id]
+    var all_eq = true
+    var si = 1
+    while si < ns {
+        if samples[si][t_id].cmp(v0) != 0 { all_eq = false }
+        si += 1
+    }
+    if all_eq {
+        let raw_i = bignat_u64_to_int(v0)
+        return Some(verify.CutpointBinding { mc_reg = 0, kind = verify.CutpointExprKind.ConstInt, idx_a = 0, idx_b = 0, imm = raw_i })
+    }
+
+    // 4. Check `ArgSubHdr` (integer GPR down-counter only — NEVER pointers or FP!)
+    if !want_fp {
+        let mod64 = BigNat.one().shift_left(BigNat.from_int(64)) ?? BigNat.zero()
+        let mask64 = mod64.pred()
+        var ai = 0
+        while ai < len(reg_args) {
+            if ir.is_int_type(entry_tys[ai]) {
+                var bi = 0
+                while bi < len(hdr_vals) {
+                    if ir.is_int_type(hdr_tys[bi]) {
+                        let aid = reg_args[ai].raw(); let bid = hdr_vals[bi].raw()
+                        var ok = aid >= 0 && bid >= 0
+                        var si2 = 0
+                        while ok && si2 < ns {
+                            let diff = mod64.add(samples[si2][aid]).sub(samples[si2][bid]).bit_and(mask64)
+                            if samples[si2][t_id].cmp(diff) != 0 { ok = false }
+                            si2 += 1
+                        }
+                        if ok {
+                            return Some(verify.CutpointBinding { mc_reg = 0, kind = verify.CutpointExprKind.ArgSubHdr, idx_a = ai, idx_b = bi, imm = 0 })
+                        }
+                    }
+                    bi += 1
+                }
+            }
+            ai += 1
+        }
+    }
+    None
+}
+
+pub record ExtLoopCutpointInferer {}
+
+impl ExtLoopCutpointInferer {
+    pub pure fn infer_candidates(
+        span verify.ExtractedCodeSpan,
+        kir_fn ir.KirFunc
+    ) Result[List[ExtLoopCandidate], Text] {
+        let (ret_kind, _) = ext_kir_ret_kind(kir_fn)?
+        let dm = decode_ext_loop_mc(span)?
+        let kir_loop = verify.KirLoopStructure.analyze(kir_fn)?
+        var entry_tys List[Int] = []
+        var pi = 0
+        while pi < len(kir_fn.param_tys) {
+            entry_tys.push(kir_fn.param_tys[pi].as(Int))
+            pi += 1
+        }
+        let arg_ws = ext_kir_param_widths(entry_tys, kir_fn.name)?
+        let entry_layout = ExtKirMemLayout.analyze_subset(
+            span.arch, kir_fn, kir_loop.entry_order, kir_loop.header_blk, false, false, entry_tys, []
+        )?
+
+        let (live_g, live_f) = match dm.arch {
+            verify.McTargetArch.Aarch64 => ext_a64_loop_live_in(dm.a64 ?? return Err("ext-infer: missing a64"), dm.cfg)
+            verify.McTargetArch.X86_64 => ext_x64_loop_live_in(dm.x64 ?? return Err("ext-infer: missing x64"), dm.cfg, dm.x64_abi)
+            verify.McTargetArch.Riscv64 => ext_rv64_loop_live_in(dm.rv64 ?? return Err("ext-infer: missing rv64"), dm.cfg)
+            verify.McTargetArch.Riscv32 | verify.McTargetArch.Thumbv7em | verify.McTargetArch.Unknown => return Err("ext-infer: unsupported arch")
+        }
+
+        // Build Segment 1 symbolic terms and evaluate on 3 concrete sample points
+        var b = LeafBvBuilder.new(); var fp_uf = FpUfTable.new()
+        let args = alloc_bv_vars(b, arg_ws)?
+        let al = build_ext_mem_alias(b, kir_fn, entry_layout, args, -1, [])?
+        let inf_imem = MemState.init_kir(b, al.init_bytes, [])
+        let k1 = encode_ext_kir_segment_bv(
+            b, fp_uf, kir_fn, kir_loop.entry_order, kir_loop.header_blk, false, [],
+            args, [], entry_layout, al, inf_imem
+        )?
+        let mc1_init = build_ext_mc_entry_init(b, dm, entry_tys, args, entry_layout, al.init_bytes)?
+        let mc1 = run_ext_mc_loop_seg(
+            b, fp_uf, dm, dm.cfg.entry_order, 0, dm.cfg.header_step, true, ret_kind, mc1_init, al
+        )?
+
+        var samples List[List[BigNat]] = []
+        var si = 0
+        while si < 3 {
+            let model = ext_eval_sample_models(b.q, b.q.num_vars, si)
+            match loop_eval_bv_terms(b.q, model) {
+                Some(ev) => samples.push(ev)
+                None => {}
+            }
+            si += 1
+        }
+        if len(samples) == 0 { return Err("ext-infer: failed to evaluate sample models") }
+
+        var g_binds List[verify.CutpointBinding] = []
+        var gi = 0
+        while gi < len(live_g) {
+            let r = live_g[gi]
+            if bv_get_bool(mc1.cut_def, r) {
+                match ext_match_cutpoint_expr(
+                    b,
+                    mc1.cut_val[r],
+                    args,
+                    k1.cut_vals,
+                    entry_tys,
+                    kir_loop.hdr_param_tys,
+                    false,
+                    samples
+                ) {
+                    Some(cb) => g_binds.push(verify.CutpointBinding { mc_reg = r, kind = cb.kind, idx_a = cb.idx_a, idx_b = cb.idx_b, imm = cb.imm })
+                    None => {}
+                }
+            }
+            gi += 1
+        }
+        var f_binds List[verify.CutpointBinding] = []
+        var fi = 0
+        while fi < len(live_f) {
+            let r = live_f[fi]
+            if bv_get_bool(mc1.cut_fp_def, r) {
+                match ext_match_cutpoint_expr(
+                    b,
+                    mc1.cut_fp_val[r],
+                    args,
+                    k1.cut_vals,
+                    entry_tys,
+                    kir_loop.hdr_param_tys,
+                    true,
+                    samples
+                ) {
+                    Some(cb) => f_binds.push(verify.CutpointBinding { mc_reg = r, kind = cb.kind, idx_a = cb.idx_a, idx_b = cb.idx_b, imm = cb.imm })
+                    None => {}
+                }
+            }
+            fi += 1
+        }
+
+        var cands List[ExtLoopCandidate] = []
+        let primary_kind = if dm.cfg.entry_has_ret { verify.McLoopKind.Rotated } else { verify.McLoopKind.TopTested }
+        let alt_kind = if dm.cfg.entry_has_ret { verify.McLoopKind.TopTested } else { verify.McLoopKind.Rotated }
+        cands.push(ExtLoopCandidate {
+                cutpoint = verify.LoopCutpointSpec {
+                    loop_kind = primary_kind,
+                    kir_header_blk = kir_loop.header_blk,
+                    mc_header_step = dm.cfg.header_step,
+                    mc_header_pc_off = dm.cfg.header_pc_off,
+                    bindings = g_binds,
+                },
+                fp_bindings = f_binds,
+        })
+        cands.push(ExtLoopCandidate {
+                cutpoint = verify.LoopCutpointSpec {
+                    loop_kind = alt_kind,
+                    kir_header_blk = kir_loop.header_blk,
+                    mc_header_step = dm.cfg.header_step,
+                    mc_header_pc_off = dm.cfg.header_pc_off,
+                    bindings = g_binds,
+                },
+                fp_bindings = f_binds,
+        })
+        Ok(cands)
+    }
+}
