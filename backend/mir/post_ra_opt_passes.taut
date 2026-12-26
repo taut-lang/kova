@@ -1,0 +1,589 @@
+// backend/mir/post_ra_opt_passes.taut — Cohesive Sub-Passes for `fold_post_ra_copy_chains_mod`
+// Factored out of `post_ra_opt.taut` so copy-chain forwarding, physical liveness, load-pair
+// clustering, and backward dead-copy elimination each verify linearly in L0.
+
+import ir
+import target
+
+record PostRaLiveness {
+    live_out_g List[Int]
+    live_out_f List[Int]
+}
+
+pure fn post_ra_chase_copy_chains(
+    inout work MirFunc,
+    p target.TargetPack,
+    is_x64 Bool,
+    has_fp Bool,
+    sp_r Int,
+    fp_r Int,
+    s0_r Int,
+    s1_r Int,
+    fs0_r Int,
+    fs1_r Int
+) {
+    let nb = len(work.blocks)
+    let ni = len(work.insts)
+    var copy_src = List.filled(128, -1i32)
+    var b = 0
+    while b < nb {
+        clear_all_copy_src(copy_src)
+        let st = work.blocks[b].inst_start.as(Int)
+        let ic = work.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let idx = st + k
+            if idx >= 0 && idx < ni {
+                let ins = work.insts[idx]
+                let op = ins.op.as(Int)
+                let d = ins.dst.as(Int)
+                let s0 = ins.src0.as(Int)
+                if op == target.M_COPY && d >= 0 && d < 128 && s0 >= 0 && s0 < 128 {
+                    let same_bank = (d >= target.FPR_REG_BASE) == (s0 >= target.FPR_REG_BASE)
+                    if same_bank {
+                        var orig = s0
+                        var hops = 0
+                        while orig >= 0 && orig < 128 && (copy_src[orig].as(Int)) >= 0 && hops < 16 {
+                            orig = copy_src[orig].as(Int)
+                            hops += 1
+                        }
+                        if orig != s0 {
+                            work.insts[idx] = MirInst.new(target.M_COPY, d, orig, -1, 0, 0)
+                        }
+                        invalidate_copy_reg(copy_src, d)
+                        if d != orig && orig != sp_r && orig != fp_r {
+                            copy_src[d] = orig.as!(Int32)
+                        }
+                    } else {
+                        invalidate_copy_reg(copy_src, d)
+                    }
+                } else if op.match(
+                    target.M_CALL | target.M_CALL_INDIRECT | target.M_INVOKE
+                    | target.M_TAILCALL | target.M_TAILCALL_INDIRECT
+                    | target.M_INTRIN | target.M_INTRIN3 | target.M_EXT_OP
+                    | target.M_LANDINGPAD | target.M_BARRIER | target.M_RET | target.M_SWITCH
+                )
+                    || mir_is_elf_tls_call(p, op, ins.aux1.as(Int))
+                {
+                    clear_all_copy_src(copy_src)
+                } else {
+                    if mir_has_dst(op) && d >= 0 && d < 128 {
+                        invalidate_copy_reg(copy_src, d)
+                    }
+                    if op == target.M_PINNED_SET {
+                        let ps = ins.aux0.as(Int)
+                        if ps >= 0 && ps < len(p.abi.pinned_regs) {
+                            invalidate_copy_reg(copy_src, p.abi.pinned_regs[ps].as(Int))
+                        }
+                    }
+                    invalidate_copy_reg(copy_src, s0_r)
+                    invalidate_copy_reg(copy_src, s1_r)
+                    if has_fp {
+                        invalidate_copy_reg(copy_src, fs0_r)
+                        invalidate_copy_reg(copy_src, fs1_r)
+                    }
+                    if is_x64 {
+                        let cm = mir_x64_implicit_clobber_mask(op, ins.aux0.as(Int))
+                        if (cm & CLOBBER_X64_RAX) != 0 { invalidate_copy_reg(copy_src, 0) }
+                        if (cm & CLOBBER_X64_RCX) != 0 { invalidate_copy_reg(copy_src, 1) }
+                        if (cm & CLOBBER_X64_RDX) != 0 { invalidate_copy_reg(copy_src, 2) }
+                    }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+}
+
+pure fn post_ra_compute_phys_liveness(
+    mod_funcs List[MirFunc],
+    work MirFunc,
+    p target.TargetPack,
+    has_fp Bool,
+    used_pinned_g Int,
+    default_ctx_g Int,
+    special_g Int,
+    gpr_norm Int,
+    gpr_pmost Int,
+    fpr_norm Int,
+    x64_rax_g Int,
+    ret_base_g Int,
+    all_mask Int
+) PostRaLiveness
+    ensures len(result.live_out_g) == len(work.blocks)
+    ensures len(result.live_out_f) == len(work.blocks)
+{
+    let nb = len(work.blocks)
+    let ni = len(work.insts)
+    var s_off = List.filled(nb + 1, 0i32)
+    var succs List[Int32] = []
+    var b = 0
+    while b < nb {
+        s_off[b] = len(succs).as!(Int32)
+        work.push_succs(b, nb, succs)
+        b += 1
+    }
+    s_off[nb] = len(succs).as!(Int32)
+
+    var b_use_g = List.filled(nb, 0)
+    var b_use_f = List.filled(nb, 0)
+    var b_def_g = List.filled(nb, 0)
+    var b_def_f = List.filled(nb, 0)
+    b = 0
+    while b < nb {
+        let st = work.blocks[b].inst_start.as(Int)
+        let ic = work.blocks[b].inst_count.as(Int)
+        var ug = 0
+        var uf = 0
+        var dg = 0
+        var df = 0
+        var k = 0
+        while k < ic {
+            if st + k >= 0 && st + k < ni {
+                let ins = work.insts[st + k]
+                let op = ins.op.as(Int)
+                let d = ins.dst.as(Int)
+                let s0 = ins.src0.as(Int)
+                let s1 = ins.src1.as(Int)
+                let a0 = ins.aux0.as(Int)
+                if op.match(
+                    target.M_CALL | target.M_CALL_INDIRECT | target.M_INVOKE
+                    | target.M_TAILCALL | target.M_TAILCALL_INDIRECT
+                ) {
+                    let (c_arg_g, c_arg_f) = mir_call_arg_masks(ins, p, used_pinned_g, x64_rax_g, has_fp)
+                    let c_live_g = c_arg_g | mir_call_ctx_in_mask(mod_funcs, ins, p, default_ctx_g)
+                    ug = ug | (c_live_g & (~dg))
+                    uf = uf | (c_arg_f & (~df))
+                    if (op == target.M_CALL_INDIRECT || op == target.M_TAILCALL_INDIRECT) && s1 >= 0 && s1 < 62 {
+                        if ((dg >> s1) & 1) == 0 { ug = ug | (1 << s1) }
+                    }
+                    let (kg, kf) = mir_call_keep_masks(
+                        mod_funcs, ins, p, gpr_norm, gpr_pmost, fpr_norm, special_g, all_mask
+                    )
+                    dg = dg | ((~kg) & all_mask)
+                    df = df | ((~kf) & all_mask)
+                } else if mir_is_elf_tls_call(p, op, ins.aux1.as(Int)) {
+                    dg = dg | ((~(gpr_norm | special_g)) & all_mask)
+                    df = df | ((~fpr_norm) & all_mask)
+                    if d >= 0 { phys_reg_set_bit(dg, df, d) }
+                } else if op == target.M_RET {
+                    let nr = ins.aux1.as(Int)
+                    let rg = phys_list_prefix_mask(p.abi.ret_regs, nr) | ret_base_g
+                    let rf = if has_fp { phys_list_prefix_mask(p.abi.fp_ret_regs, nr) } else { 0 }
+                    ug = ug | (rg & (~dg))
+                    uf = uf | (rf & (~df))
+                } else if op.match(target.M_EXT_OP | target.M_LANDINGPAD | target.M_BARRIER) {
+                    ug = ug | (all_mask & (~dg))
+                    uf = uf | (all_mask & (~df))
+                } else {
+                    if !mir_reads_no_vregs(op) {
+                        if s0 >= 0 && !phys_reg_has_bit(dg, df, s0) { phys_reg_set_bit(ug, uf, s0) }
+                        if s1 >= 0 && !phys_reg_has_bit(dg, df, s1) { phys_reg_set_bit(ug, uf, s1) }
+                        if mir_has_aux0_vreg(op) && a0 >= 0 && !phys_reg_has_bit(dg, df, a0) {
+                            phys_reg_set_bit(ug, uf, a0)
+                        }
+                    }
+                    if mir_has_dst(op) && d >= 0 {
+                        phys_reg_set_bit(dg, df, d)
+                    }
+                }
+            }
+            k += 1
+        }
+        b_use_g[b] = ug
+        b_use_f[b] = uf
+        b_def_g[b] = dg
+        b_def_f[b] = df
+        b += 1
+    }
+
+    var live_in_g = List.filled(nb, 0)
+    var live_in_f = List.filled(nb, 0)
+    var live_out_g = List.filled(nb, 0)
+    var live_out_f = List.filled(nb, 0)
+    var iter_changed = true
+    var rounds = 0
+    while iter_changed && rounds < nb * 2 + 8 {
+        iter_changed = false
+        var bi = nb - 1
+        while bi >= 0 {
+            var og = 0
+            var of = 0
+            var si = s_off[bi].as(Int)
+            let se = s_off[bi + 1].as(Int)
+            while si < se && si >= 0 && si < len(succs) {
+                let t = succs[si].as(Int)
+                if t >= 0 && t < nb {
+                    og = og | live_in_g[t]
+                    of = of | live_in_f[t]
+                }
+                si += 1
+            }
+            let ig = b_use_g[bi] | (og & (~b_def_g[bi]))
+            let ifp = b_use_f[bi] | (of & (~b_def_f[bi]))
+            if ig != live_in_g[bi] || ifp != live_in_f[bi] || og != live_out_g[bi] || of != live_out_f[bi] {
+                live_in_g[bi] = ig
+                live_in_f[bi] = ifp
+                live_out_g[bi] = og
+                live_out_f[bi] = of
+                iter_changed = true
+            }
+            bi -= 1
+        }
+        rounds += 1
+    }
+    PostRaLiveness {
+        live_out_g,
+        live_out_f,
+    }
+}
+
+pure fn post_ra_cluster_a64_load_pairs(inout work MirFunc, p target.TargetPack) {
+    if (p.arch_id.as(Int)) != target.ARCH_AARCH64 {
+        return
+    }
+    let nb = len(work.blocks)
+    let ni = len(work.insts)
+    var b = 0
+    while b < nb {
+        let st = work.blocks[b].inst_start.as(Int)
+        let ic = work.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k + 2 < ic && st + k + 1 < ni {
+            let i1 = work.insts[st + k]
+            let op1 = i1.op.as(Int)
+            let a0_1 = i1.aux0.as(Int)
+            let w1 = mir_mem_bytes(a0_1)
+            let rn1 = i1.src0.as(Int)
+            let rd1 = i1.dst.as(Int)
+            let fp1 = rd1 >= target.FPR_REG_BASE
+            let w_ok = w1 == 4 || w1 == 8 || (w1 == 16 && fp1)
+            if op1 == target.M_LOAD && w_ok && !mir_mem_is_volatile(a0_1) && !mir_mem_is_sext(a0_1)
+                && rn1 >= 0 && rn1 <= 31 && rd1 >= 0 && (fp1 || rd1 != rn1)
+            {
+                let off1 = i1.aux1.as(Int)
+                let nxt0 = work.insts[st + k + 1]
+                let already_pair = (nxt0.op.as(Int)) == target.M_LOAD
+                    && (nxt0.src0.as(Int)) == rn1
+                    && mir_mem_bytes(nxt0.aux0.as(Int)) == w1
+                    && ((nxt0.aux1.as(Int)) == off1 + w1 || off1 == (nxt0.aux1.as(Int)) + w1)
+                if !already_pair {
+                    let j_lim = if k + 16 < ic { k + 16 } else { ic - 1 }
+                    var safe_path = true
+                    var found_j = -1
+                    var mid_reads_g = 0
+                    var mid_reads_f = 0
+                    var mid_writes_g = 0
+                    var mid_writes_f = 0
+                    var m_idx = k + 1
+                    while m_idx <= j_lim && st + m_idx < ni && safe_path && found_j < 0 {
+                        let mi = work.insts[st + m_idx]
+                        let mop = mi.op.as(Int)
+                        let md = mi.dst.as(Int)
+                        let ms0 = mi.src0.as(Int)
+                        let ms1 = mi.src1.as(Int)
+                        let ma0 = mi.aux0.as(Int)
+                        if m_idx >= k + 2 && mop == target.M_LOAD
+                            && (mi.src0.as(Int)) == rn1
+                            && !mir_mem_is_volatile(ma0) && !mir_mem_is_sext(ma0)
+                            && mir_mem_bytes(ma0) == w1
+                            && ((md >= target.FPR_REG_BASE) == fp1)
+                            && md >= 0 && md != rd1 && (fp1 || md != rn1)
+                            && ((mi.aux1.as(Int)) == off1 + w1 || off1 == (mi.aux1.as(Int)) + w1)
+                            && !phys_reg_has_bit(mid_reads_g, mid_reads_f, md)
+                            && !phys_reg_has_bit(mid_writes_g, mid_writes_f, md)
+                            && !phys_reg_has_bit(mid_writes_g, mid_writes_f, rn1)
+                        {
+                            found_j = m_idx
+                            break
+                        }
+                        let can_cross = mop == target.M_LOAD && !mir_mem_is_volatile(ma0)
+                        let pure_alu = mir_is_retargetable_3addr_alu(mop)
+                            || mop.match(
+                            target.M_COPY | target.M_MOV_IMM
+                            | target.M_FADD | target.M_FSUB | target.M_FMUL | target.M_FNEG | target.M_FMADD
+                        )
+                        if !can_cross && !pure_alu {
+                            safe_path = false
+                            break
+                        }
+                        if md >= 0 && md < 128 {
+                            if md == rn1 {
+                                safe_path = false
+                                break
+                            }
+                            phys_reg_set_bit(mid_writes_g, mid_writes_f, md)
+                        }
+                        if !mir_reads_no_vregs(mop) {
+                            if ms0 >= 0 && ms0 < 128 { phys_reg_set_bit(mid_reads_g, mid_reads_f, ms0) }
+                            if ms1 >= 0 && ms1 < 128 { phys_reg_set_bit(mid_reads_g, mid_reads_f, ms1) }
+                            if mir_has_aux0_vreg(mop) && ma0 >= 0 && ma0 < 128 {
+                                phys_reg_set_bit(mid_reads_g, mid_reads_f, ma0)
+                            }
+                        }
+                        m_idx += 1
+                    }
+                    if found_j >= k + 2 && st + found_j < ni {
+                        let load2 = work.insts[st + found_j]
+                        var sh = found_j
+                        while sh > k + 1 {
+                            work.insts[st + sh] = work.insts[st + sh - 1]
+                            sh -= 1
+                        }
+                        work.insts[st + k + 1] = load2
+                        k += 2
+                        continue
+                    }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+}
+
+pure fn post_ra_backward_dead_copy_sweep(
+    mod_funcs List[MirFunc],
+    inout work MirFunc,
+    p target.TargetPack,
+    is_3addr Bool,
+    has_fp Bool,
+    sp_r Int,
+    fp_r Int,
+    s0_r Int,
+    s1_r Int,
+    fs0_r Int,
+    fs1_r Int,
+    used_pinned_g Int,
+    default_ctx_g Int,
+    special_g Int,
+    gpr_norm Int,
+    gpr_pmost Int,
+    fpr_norm Int,
+    x64_rax_g Int,
+    ret_base_g Int,
+    all_mask Int,
+    live_out_g List[Int],
+    live_out_f List[Int],
+    inout dead_inst List[Bool]
+) Bool {
+    let nb = len(work.blocks)
+    let ni = len(work.insts)
+    if len(live_out_g) != nb || len(live_out_f) != nb || len(dead_inst) != ni {
+        return false
+    }
+    var any_dead = false
+    var b = 0
+    while b < nb {
+        let st = work.blocks[b].inst_start.as(Int)
+        let ic = work.blocks[b].inst_count.as(Int)
+        var sweep = 0
+        var blk_changed = true
+        while blk_changed && sweep < 2 {
+            blk_changed = false
+            sweep += 1
+            var lg = live_out_g[b]
+            var lf = live_out_f[b]
+            var k = ic - 1
+            while k >= 0 {
+                let idx = st + k
+                if idx < 0 || idx >= ni || dead_inst[idx] {
+                    k -= 1
+                    continue
+                }
+                let ins = work.insts[idx]
+                let op = ins.op.as(Int)
+                let d = ins.dst.as(Int)
+                let s0 = ins.src0.as(Int)
+                let s1 = ins.src1.as(Int)
+                let a0 = ins.aux0.as(Int)
+                if op == target.M_COPY && d >= 0 && d < 128 && s0 >= 0 && s0 < 128 {
+                    let same_bank = (d >= target.FPR_REG_BASE) == (s0 >= target.FPR_REG_BASE)
+                    let is_special = d < target.FPR_REG_BASE && d < 62 && ((special_g >> d) & 1) != 0
+                    if same_bank && !is_special && (d == s0 || !phys_reg_has_bit(lg, lf, d)) {
+                        dead_inst[idx] = true
+                        any_dead = true
+                        blk_changed = true
+                    } else {
+                        let s0_special = s0 < target.FPR_REG_BASE && s0 < 62 && ((special_g >> s0) & 1) != 0
+                        let d_is_scratch = d == s0_r || d == s1_r || d == fs0_r || d == fs1_r
+                        var reordered = false
+                        if same_bank && !is_special && !s0_special && !d_is_scratch && d != s0
+                            && !phys_reg_has_bit(lg, lf, s0)
+                        {
+                            var j = k - 1
+                            let lo_j = if k > 12 { k - 12 } else { 0 }
+                            while j >= lo_j {
+                                let j_idx = st + j
+                                if j_idx >= 0 && j_idx < ni && !dead_inst[j_idx] {
+                                    let ji = work.insts[j_idx]
+                                    let jop = ji.op.as(Int)
+                                    let jd = ji.dst.as(Int)
+                                    let js0 = ji.src0.as(Int)
+                                    if jop == target.M_COPY && jd >= 0 && jd < 128 && js0 >= 0 && js0 < 128 {
+                                        let j_same = (jd >= target.FPR_REG_BASE) == (js0 >= target.FPR_REG_BASE)
+                                        if j_same && jd == s0 && js0 != s0 && js0 != sp_r && js0 != fp_r {
+                                            work.insts[j_idx] = MirInst.new(target.M_COPY, d, js0, -1, 0, 0)
+                                            dead_inst[idx] = true
+                                            any_dead = true
+                                            blk_changed = true
+                                            reordered = true
+                                            break
+                                        }
+                                        if !j_same || jd == d || js0 == d || js0 == s0 { break }
+                                    } else if jop.match(
+                                        target.M_MOV_IMM | target.M_RELOAD | target.M_SLOT_ADDR | target.M_SYM_ADDR
+                                    ) && !mir_is_elf_tls_call(p, jop, ji.aux1.as(Int))
+                                        && jd >= 0 && jd < 128
+                                    {
+                                        if jd == d || jd == s0 { break }
+                                    } else {
+                                        break
+                                    }
+                                }
+                                j -= 1
+                            }
+                        }
+                        var sunk_at_k = false
+                        var sunk_s0 = -1
+                        var sunk_s1 = -1
+                        if !reordered && is_3addr && same_bank && !is_special && !s0_special && !d_is_scratch
+                            && d != s0 && !phys_reg_has_bit(lg, lf, s0)
+                        {
+                            var j = k - 1
+                            var crossed = 0
+                            var d_read_between = false
+                            var wg = 0
+                            var wf = 0
+                            let lo_j = if k > 10 { k - 10 } else { 0 }
+                            while j >= lo_j {
+                                let j_idx = st + j
+                                if j_idx >= 0 && j_idx < ni && !dead_inst[j_idx] {
+                                    let ji = work.insts[j_idx]
+                                    let jop = ji.op.as(Int)
+                                    let jd = ji.dst.as(Int)
+                                    let js0 = ji.src0.as(Int)
+                                    let js1 = ji.src1.as(Int)
+                                    let ja0 = ji.aux0.as(Int)
+                                    let can_retarget_in_place = !d_read_between
+                                        && (mir_is_retargetable_3addr_alu(jop)
+                                        || (crossed <= 4 && jop == target.M_LOAD
+                                            && !mir_mem_is_volatile(ja0) && d != js0))
+                                    let can_sink_retarget = d_read_between
+                                        && mir_is_pure_sinkable_3addr_alu(jop)
+                                        && (js0 < 0 || !phys_reg_has_bit(wg, wf, js0))
+                                        && (js1 < 0 || !phys_reg_has_bit(wg, wf, js1))
+                                    if jd == s0 && ((jd >= target.FPR_REG_BASE) == (d >= target.FPR_REG_BASE)) {
+                                        if can_retarget_in_place {
+                                            work.insts[j_idx] = MirInst.new(jop, d, js0, js1, ja0, ji.aux1.as(Int))
+                                            dead_inst[idx] = true
+                                            any_dead = true
+                                            blk_changed = true
+                                            reordered = true
+                                        } else if can_sink_retarget {
+                                            work.insts[idx] = MirInst.new(jop, d, js0, js1, ja0, ji.aux1.as(Int))
+                                            dead_inst[j_idx] = true
+                                            any_dead = true
+                                            blk_changed = true
+                                            reordered = true
+                                            sunk_at_k = true
+                                            sunk_s0 = js0
+                                            sunk_s1 = js1
+                                        }
+                                        break
+                                    }
+                                    let indep_op = (
+                                        jop.match(target.M_COPY | target.M_SLOT_ADDR | target.M_SYM_ADDR)
+                                        && !mir_is_elf_tls_call(p, jop, ji.aux1.as(Int))
+                                    ) || mir_is_retargetable_3addr_alu(jop)
+                                    let aux_is_v = mir_has_aux0_vreg(jop)
+                                    if !indep_op || jd == d || jd == s0 || js0 == s0 || js1 == s0
+                                        || (aux_is_v && ja0 == s0)
+                                    {
+                                        break
+                                    }
+                                    if js0 == d || js1 == d || (aux_is_v && ja0 == d) {
+                                        d_read_between = true
+                                    }
+                                    if jd >= 0 && jd < 128 { phys_reg_set_bit(wg, wf, jd) }
+                                    crossed += 1
+                                }
+                                j -= 1
+                            }
+                        }
+                        if sunk_at_k {
+                            phys_reg_clear_bit(lg, lf, d)
+                            if sunk_s0 >= 0 { phys_reg_set_bit(lg, lf, sunk_s0) }
+                            if sunk_s1 >= 0 { phys_reg_set_bit(lg, lf, sunk_s1) }
+                        } else if !reordered {
+                            phys_reg_clear_bit(lg, lf, d)
+                            phys_reg_set_bit(lg, lf, s0)
+                        }
+                    }
+                } else if op == target.M_LOAD && !mir_mem_is_volatile(ins.aux0.as(Int))
+                    && d >= 0 && d < 128 && !phys_reg_has_bit(lg, lf, d)
+                    && !(d < target.FPR_REG_BASE && d < 62 && ((special_g >> d) & 1) != 0)
+                {
+                    var nk = k + 1
+                    while nk < ic && st + nk < ni && dead_inst[st + nk] {
+                        nk += 1
+                    }
+                    var same_base_next = false
+                    var off2 = 0
+                    if nk < ic && st + nk < ni {
+                        let nxt = work.insts[st + nk]
+                        let nop = nxt.op.as(Int)
+                        if (nop == target.M_LOAD || nop == target.M_STORE) && (nxt.src0.as(Int)) == s0 {
+                            same_base_next = true
+                            off2 = nxt.aux1.as(Int)
+                        }
+                    }
+                    if mir_dead_load_adj_safe(s0 == sp_r, same_base_next, ins.aux1.as(Int), off2) {
+                        dead_inst[idx] = true
+                        any_dead = true
+                        blk_changed = true
+                    } else {
+                        phys_reg_clear_bit(lg, lf, d)
+                        if s0 >= 0 { phys_reg_set_bit(lg, lf, s0) }
+                    }
+                } else if op.match(
+                    target.M_CALL | target.M_CALL_INDIRECT | target.M_INVOKE
+                    | target.M_TAILCALL | target.M_TAILCALL_INDIRECT
+                ) {
+                    let (kg, kf) = mir_call_keep_masks(
+                        mod_funcs, ins, p, gpr_norm, gpr_pmost, fpr_norm, special_g, all_mask
+                    )
+                    let (c_arg_g, c_arg_f) = mir_call_arg_masks(ins, p, used_pinned_g, x64_rax_g, has_fp)
+                    let c_live_g = c_arg_g | mir_call_ctx_in_mask(mod_funcs, ins, p, default_ctx_g)
+                    lg = (lg & kg) | c_live_g
+                    lf = (lf & kf) | c_arg_f
+                    if (op == target.M_CALL_INDIRECT || op == target.M_TAILCALL_INDIRECT) && s1 >= 0 {
+                        phys_reg_set_bit(lg, lf, s1)
+                    }
+                } else if mir_is_elf_tls_call(p, op, ins.aux1.as(Int)) {
+                    if d >= 0 { phys_reg_clear_bit(lg, lf, d) }
+                    lg = lg & (gpr_norm | special_g)
+                    lf = lf & fpr_norm
+                } else if op == target.M_RET {
+                    let nr = ins.aux1.as(Int)
+                    lg = lg | phys_list_prefix_mask(p.abi.ret_regs, nr) | ret_base_g
+                    if has_fp { lf = lf | phys_list_prefix_mask(p.abi.fp_ret_regs, nr) }
+                } else if op.match(target.M_EXT_OP | target.M_LANDINGPAD | target.M_BARRIER) {
+                    lg = all_mask
+                    lf = all_mask
+                } else {
+                    if mir_has_dst(op) && d >= 0 { phys_reg_clear_bit(lg, lf, d) }
+                    if !mir_reads_no_vregs(op) {
+                        if s0 >= 0 { phys_reg_set_bit(lg, lf, s0) }
+                        if s1 >= 0 { phys_reg_set_bit(lg, lf, s1) }
+                        if mir_has_aux0_vreg(op) && a0 >= 0 { phys_reg_set_bit(lg, lf, a0) }
+                    }
+                }
+                k -= 1
+            }
+        }
+        b += 1
+    }
+    any_dead
+}
