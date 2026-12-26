@@ -1,0 +1,469 @@
+// opt_pass_contracts_and_nbody_test.taut — FTDD Regression & Negative-Control Suite for:
+//   1. Explicit Optimization Pass-Interaction Contracts (`OptPipelineGate` / `OptPipelineStats`,
+//      strict fail-closed mode, and pinned-register `verify_ssa_cfg` preservation)
+//   2. General Scalar FP Bitcast Store-to-Load Forwarding (`f64<->i64`, `f32<->i32`) +
+//      entry `FLAG_NOALIAS` preservation + scalar N-body kernel differential parity
+//   3. Exhaustive `KirOp` / `IcmpPred` helper laws (`A-10` wildcard elimination)
+
+import ir
+import opt
+import target
+import target.aarch64
+import backend.pipeline
+
+pure fn pct_parse(src Text) ir.KirModule {
+    match ir.KirModule.parse(src) {
+        Ok(m) => m
+        Err(e) => { panic(f"pct_parse failed: {e}") }
+    }
+}
+
+pure fn pct_count_op(f ir.KirFunc, want_op Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        if f.insts[i].op() == want_op {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+// Build a 3-block malformed function where sibling block `bb1` defines `%x` and `bb2` returns `%x`
+// (`bb1` does NOT dominate `bb2` -> `SsaCfgRejectReason.NonDominatedUse`).
+pure fn pct_build_non_dominated_mod() ir.KirModule {
+    var m = ir.KirModule.new("non_dom_mod")
+    var f = ir.KirFunc.new("bad_non_dom", ir.CC_C, [ir.TY_I1.as(Int32)], [ir.TY_I64.as(Int32)])
+    discard f.add_block([ir.TY_I1.as(Int32)])
+    let p_cond = f.blocks[0].inst_start.as(Int)
+    let bp = f.push_args([1i32, 0i32, 0i32, 2i32, 0i32, 0i32])
+    discard f.emit(ir.InstData.new(ir.OP_BR, ir.FLAG_NONE, ir.TY_VOID, 0, p_cond, bp))
+
+    discard f.add_block([])
+    let v_bb1 = f.emit_const_int(ir.TY_I64, 42)
+    discard f.emit_with_args(ir.OP_RET, ir.FLAG_NONE, ir.TY_VOID, 0, [v_bb1.as!(Int32)])
+
+    discard f.add_block([])
+    // Deliberately illegal: uses `v_bb1` defined in sibling block bb1!
+    discard f.emit_with_args(ir.OP_RET, ir.FLAG_NONE, ir.TY_VOID, 0, [v_bb1.as!(Int32)])
+
+    discard m.add_func(f)
+    m
+}
+
+// Build a single-block malformed function with use-before-definition (`add %1, %1` before `%1`).
+pure fn pct_build_use_before_def_mod() ir.KirModule {
+    var m = ir.KirModule.new("ubd_mod")
+    var f = ir.KirFunc.new("bad_ubd", ir.CC_C, [], [ir.TY_I64.as(Int32)])
+    discard f.add_block([])
+    // Inst 0 references inst 1 before inst 1 is defined!
+    let bad_add = f.emit(ir.InstData.new(ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, 1, 1))
+    discard f.emit_const_int(ir.TY_I64, 7)
+    discard f.emit_with_args(ir.OP_RET, ir.FLAG_NONE, ir.TY_VOID, 0, [bad_add.as!(Int32)])
+    discard m.add_func(f)
+    m
+}
+
+// Build a function using `intrin.pinned_get` on slot `used_slot` (0..=3) when `declared_pinned <= used_slot`.
+pure fn pct_build_bad_pinned_mod(declared_pinned Int, used_slot Int) ir.KirModule {
+    var m = ir.KirModule.new("bad_pinned_mod")
+    m.pinned_reg_count = declared_pinned
+    var f = ir.KirFunc.new("bad_pinned", ir.CC_C, [], [ir.TY_I64.as(Int32)])
+    discard f.add_block([])
+    let iid = (ir.INTRIN_PINNED_GET + used_slot) & 65535
+    let pg = f.emit_with_args(ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_I64, iid, [])
+    discard f.emit_with_args(ir.OP_RET, ir.FLAG_NONE, ir.TY_VOID, 0, [pg.as!(Int32)])
+    discard m.add_func(f)
+    m
+}
+
+@test
+fn test_opt_contracts_valid_ssa_and_pinned_reg_loop() {
+    let src = """
+        module "pinned_ok"
+        pinned_regs 1
+        fn @sum_with_pinned(i64) -> (i64) cc(c) {
+        entry(i64 %n):
+            %z = const.i64 0
+            jmp loop(%z, %z)
+        loop(i64 %i, i64 %acc):
+            %cond = icmp.slt.i1 %i, %n
+            br %cond, body(), exit(%acc)
+        body():
+            %base = intrin.pinned_get.i64 0
+            %c1 = const.i64 1
+            %c2 = const.i64 2
+            %three = add.wrap.i64 %c1, %c2
+            %step = add.wrap.i64 %base, %three
+            %acc2 = add.wrap.i64 %acc, %step
+            %i2 = add.wrap.i64 %i, %c1
+            jmp loop(%i2, %acc2)
+        exit(i64 %res):
+            ret %res
+        }
+        """
+    let m = pct_parse(src)
+    assert m.verify().is_ok()
+    // Regression guard: `verify_ssa_cfg()` MUST accept valid pinned_get slot 0..=3!
+    assert m.funcs[0].verify_ssa_cfg().is_ok()
+
+    var t = opt.OptTuning.o3(false)
+    t.verify_each = true
+    t.strict_opt_contracts = true
+    let (out_m, _, cstats) = match opt.run_opt_pipeline_with_contracts(m, t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"strict opt contracts rejected valid pinned_reg loop: {e}") }
+    }
+    assert !cstats.has_rejections()
+    assert cstats.ssa_cfg_rejected_fns == 0
+    assert cstats.passes_skipped_count == 0
+    assert cstats.fns_entered == 1
+    assert cstats.fns_optimized == 1
+    assert len(cstats.rejections) == 0
+    // Confirm the loop body was genuinely optimized: `1 + 2` constant-folded to `3`!
+    assert out_m.funcs[0].verify_ssa_cfg().is_ok()
+    var has_const_3 = false
+    var ci = 0
+    while ci < len(out_m.funcs[0].consts) {
+        if out_m.funcs[0].consts[ci] == 3 {
+            has_const_3 = true
+        }
+        ci += 1
+    }
+    if !has_const_3 {
+        panic(f"expected `1 + 2 -> 3` constant fold in pinned-reg loop:\n{out_m.display()}")
+    }
+}
+
+@test
+fn test_opt_contracts_negative_controls_reject_and_fail_closed() {
+    // 1. NonDominatedUse: non-strict tracks rejection; strict fails closed.
+    let m_nd = pct_build_non_dominated_mod()
+    var t_soft = opt.OptTuning.o3(false)
+    t_soft.strict_opt_contracts = false
+    let (_, _, st_nd) = match opt.run_opt_pipeline_with_contracts(m_nd, t_soft, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"non-strict contracts unexpectedly errored on NonDominatedUse: {e}") }
+    }
+    assert st_nd.has_rejections()
+    assert st_nd.ssa_cfg_rejected_fns == 1
+    assert st_nd.passes_skipped_count >= 5
+    assert st_nd.fns_entered == 1
+    assert st_nd.fns_optimized == 0
+    assert len(st_nd.rejections) == 1
+    assert st_nd.rejections[0].reason == opt.SsaCfgRejectReason.NonDominatedUse
+
+    var t_strict = opt.OptTuning.o3(false)
+    t_strict.strict_opt_contracts = true
+    match opt.run_opt_pipeline_with_contracts(m_nd, t_strict, opt.PgoProfile.empty()) {
+        Ok(_) => { panic("strict opt contracts MUST reject NonDominatedUse") }
+        Err(msg) => { assert msg.contains("NonDominatedUse") }
+    }
+
+    // 2. PinnedRegInSsa: both `declared=0, used=0` and `declared=1, used=2` reject with PinnedRegInSsa.
+    let m_pin0 = pct_build_bad_pinned_mod(0, 0)
+    let (_, _, st_pin0) = match opt.run_opt_pipeline_with_contracts(m_pin0, t_soft, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"non-strict contracts unexpectedly errored on PinnedRegInSsa(0,0): {e}") }
+    }
+    assert st_pin0.ssa_cfg_rejected_fns == 1
+    assert st_pin0.passes_skipped_count >= 5
+    assert st_pin0.rejections[0].reason == opt.SsaCfgRejectReason.PinnedRegInSsa
+    match opt.run_opt_pipeline_with_contracts(m_pin0, t_strict, opt.PgoProfile.empty()) {
+        Ok(_) => { panic("strict opt contracts MUST reject PinnedRegInSsa(0,0)") }
+        Err(msg) => { assert msg.contains("PinnedRegInSsa") }
+    }
+
+    let m_pin2 = pct_build_bad_pinned_mod(1, 2)
+    match opt.run_opt_pipeline_with_contracts(m_pin2, t_strict, opt.PgoProfile.empty()) {
+        Ok(_) => { panic("strict opt contracts MUST reject PinnedRegInSsa(1,2)") }
+        Err(msg) => { assert msg.contains("PinnedRegInSsa") }
+    }
+
+    // 3. UseBeforeDef: non-strict tracks rejection; strict fails closed.
+    let m_ubd = pct_build_use_before_def_mod()
+    let (_, _, st_ubd) = match opt.run_opt_pipeline_with_contracts(m_ubd, t_soft, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"non-strict contracts unexpectedly errored on UseBeforeDef: {e}") }
+    }
+    assert st_ubd.ssa_cfg_rejected_fns == 1
+    assert st_ubd.rejections[0].reason == opt.SsaCfgRejectReason.UseBeforeDef
+    match opt.run_opt_pipeline_with_contracts(m_ubd, t_strict, opt.PgoProfile.empty()) {
+        Ok(_) => { panic("strict opt contracts MUST reject UseBeforeDef") }
+        Err(msg) => { assert msg.contains("UseBeforeDef") }
+    }
+
+    // 4. Direct single-function gate (`optimize_func_stage23_with_gate`) telemetry + strict check.
+    var gate_soft = opt.OptPipelineGate.new(false)
+    let f_out = match opt.optimize_func_stage23_with_gate(
+        m_nd.funcs[0], t_soft, opt.PgoProfile.empty(), [], gate_soft
+    ) {
+        Ok(v) => v
+        Err(e) => { panic(f"soft single-fn gate errored: {e}") }
+    }
+    assert len(f_out.insts) == len(m_nd.funcs[0].insts)
+    assert gate_soft.stats.ssa_cfg_rejected_fns == 1
+    assert gate_soft.stats.passes_skipped_count > 0
+
+    var gate_strict = opt.OptPipelineGate.new(true)
+    assert opt.optimize_func_stage23_with_gate(
+        m_nd.funcs[0], t_strict, opt.PgoProfile.empty(), [], gate_strict
+    ).is_err()
+}
+
+@test
+fn test_mem_opt_bitcast_stl_forwarding_and_negative_controls() {
+    // 1. Formal compatibility table check
+    assert opt.mem_types_bitcast_compatible(ir.TY_F64, ir.TY_I64)
+    assert opt.mem_types_bitcast_compatible(ir.TY_I64, ir.TY_F64)
+    assert opt.mem_types_bitcast_compatible(ir.TY_F32, ir.TY_I32)
+    assert opt.mem_types_bitcast_compatible(ir.TY_I32, ir.TY_F32)
+    assert !opt.mem_types_bitcast_compatible(ir.TY_F64, ir.TY_I32)
+    assert !opt.mem_types_bitcast_compatible(ir.TY_F32, ir.TY_I64)
+    assert !opt.mem_types_bitcast_compatible(ir.TY_I64, ir.TY_I64)
+    assert !opt.mem_types_bitcast_compatible(ir.TY_F64, ir.TY_F64)
+    assert !opt.mem_types_bitcast_compatible(ir.TY_I64, ir.TY_PTR_AS0)
+
+    // 2. General scalar FP `store f64; load i64` and `store f32; load i32` roundtrips fold to `bitcast`!
+    let src = """
+        module "bcast_stl"
+        fn @f64_to_bits_via_slot(i64) -> (i64) cc(c) {
+        entry(i64 %in_bits):
+            %x = bitcast.f64 %in_bits
+            %one = const.f64 0x3ff0000000000000
+            %y = fadd.f64 %x, %one
+            %slot = stack_slot.ptr<as0> 8, align 8
+            store %slot, %y
+            %out = load.i64 %slot
+            ret %out
+        }
+        fn @f32_to_bits_via_slot(i64) -> (i64) cc(c) {
+        entry(i64 %in_bits):
+            %lo = trunc.i32 %in_bits
+            %x = bitcast.f32 %lo
+            %two = const.f32 0x40000000
+            %y = fmul.f32 %x, %two
+            %slot = stack_slot.ptr<as0> 4, align 4
+            store %slot, %y
+            %bits32 = load.i32 %slot
+            %out = zext.i64 %bits32
+            ret %out
+        }
+        fn @volatile_slot_no_forward(i64) -> (i64) cc(c) {
+        entry(i64 %in_bits):
+            %x = bitcast.f64 %in_bits
+            %slot = stack_slot.ptr<as0> 8, align 8
+            store.volatile %slot, %x
+            %out = load.volatile.i64 %slot
+            ret %out
+        }
+        """
+    let m0 = pct_parse(src)
+    assert m0.verify().is_ok()
+
+    var t = opt.OptTuning.o3(false)
+    t.verify_each = true
+    t.strict_opt_contracts = true
+    let (m_opt, _, cstats) = match opt.run_opt_pipeline_with_contracts(m0, t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"bcast_stl opt failed: {e}") }
+    }
+    assert cstats.ssa_cfg_rejected_fns == 0
+    // Non-volatile f64->i64 and f32->i32 slots MUST eliminate the store+load roundtrip completely!
+    assert pct_count_op(m_opt.funcs[0], ir.OP_LOAD) == 0
+    assert pct_count_op(m_opt.funcs[0], ir.OP_STORE) == 0
+    assert pct_count_op(m_opt.funcs[0], ir.OP_BITCAST) >= 1
+    assert pct_count_op(m_opt.funcs[1], ir.OP_LOAD) == 0
+    assert pct_count_op(m_opt.funcs[1], ir.OP_STORE) == 0
+    assert pct_count_op(m_opt.funcs[1], ir.OP_BITCAST) >= 1
+    // Negative control: volatile store/load MUST stay intact!
+    assert pct_count_op(m_opt.funcs[2], ir.OP_LOAD) == 1
+    assert pct_count_op(m_opt.funcs[2], ir.OP_STORE) == 1
+
+    // Bit-exact differential parity (KIR interpreter oracle == native AArch64 MAP_JIT)
+    let f64_cases = [
+        0,                        // +0.0
+        -9223372036854775807 - 1, // -0.0
+        0x400921fb54442d18,       // pi
+        0x7ff0000000000000,       // +Inf
+        0x7ff8000000000001,       // qNaN payload
+        1,                        // smallest positive subnormal
+    ]
+    var ci = 0
+    while ci < len(f64_cases) {
+        let bits = f64_cases[ci]
+        let o_ref = match ir.eval_func(m0, "f64_to_bits_via_slot", [bits], 10000) {
+            ir.InterpOutcome.Returned(vs) => vs[0].bits
+            ir.InterpOutcome.Trapped(msg) => { panic(f"oracle trapped: {msg}") }
+        }
+        let o_opt = match ir.eval_func(m_opt, "f64_to_bits_via_slot", [bits], 10000) {
+            ir.InterpOutcome.Returned(vs) => vs[0].bits
+            ir.InterpOutcome.Trapped(msg) => { panic(f"opt oracle trapped: {msg}") }
+        }
+        let jit = match pipeline.jit_exec_aarch64(m0, "f64_to_bits_via_slot", [bits]) {
+            Ok(v) => v[0]
+            Err(e) => { panic(f"jit f64 failed: {e}") }
+        }
+        assert o_opt == o_ref
+        assert jit == o_ref
+        ci += 1
+    }
+
+    let f32_cases = [0x00000000, 0x80000000, 0x3fc00000, 0x7f800000, 0x00000001]
+    ci = 0
+    while ci < len(f32_cases) {
+        let bits = f32_cases[ci]
+        let o_ref = match ir.eval_func(m0, "f32_to_bits_via_slot", [bits], 10000) {
+            ir.InterpOutcome.Returned(vs) => vs[0].bits
+            ir.InterpOutcome.Trapped(msg) => { panic(f"f32 oracle trapped: {msg}") }
+        }
+        let jit = match pipeline.jit_exec_aarch64(m0, "f32_to_bits_via_slot", [bits]) {
+            Ok(v) => v[0]
+            Err(e) => { panic(f"jit f32 failed: {e}") }
+        }
+        assert jit == o_ref
+        ci += 1
+    }
+}
+
+@test
+fn test_noalias_preservation_and_nbody_scalar_fp_kernel_parity() {
+    // Mirrors the exact `pl/nbody` `interact_pair` IR shape: `noalias` body pointers,
+    // `dsq = dx*dx + dy*dy + dz*dz`, stack-slot f64->i64 bitcast before sqrt, and velocity update!
+    let src = """
+        module "nbody_pair_test"
+        fn @fake_sqrt_bits(i64) -> (i64) cc(c) {
+        entry(i64 %bits):
+            %x = bitcast.f64 %bits
+            %r = intrin.fsqrt.f64 %x
+            %out = bitcast.i64 %r
+            ret %out
+        }
+        fn @interact_pair_like(ptr<as0>, ptr<as0>, i64) -> (i64) cc(c) {
+        entry(noalias ptr<as0> %p1, noalias ptr<as0> %p2, i64 %dt_bits):
+            %dt = bitcast.f64 %dt_bits
+            %c8 = const.i64 8
+            %c16 = const.i64 16
+            %x1 = load.f64 %p1
+            %p1y = ptr_add.ptr<as0> %p1, %c8
+            %y1 = load.f64 %p1y
+            %p1z = ptr_add.ptr<as0> %p1, %c16
+            %z1 = load.f64 %p1z
+            %x2 = load.f64 %p2
+            %p2y = ptr_add.ptr<as0> %p2, %c8
+            %y2 = load.f64 %p2y
+            %p2z = ptr_add.ptr<as0> %p2, %c16
+            %z2 = load.f64 %p2z
+            %dx = fsub.f64 %x1, %x2
+            %dy = fsub.f64 %y1, %y2
+            %dz = fsub.f64 %z1, %z2
+            %xx = fmul.f64 %dx, %dx
+            %yy = fmul.f64 %dy, %dy
+            %zz = fmul.f64 %dz, %dz
+            %s1 = fadd.f64 %xx, %yy
+            %dsq = fadd.f64 %s1, %zz
+            %slot = stack_slot.ptr<as0> 8, align 8
+            store %slot, %dsq
+            %dsq_bits = load.i64 %slot
+            %d_bits = call.i64 @fake_sqrt_bits(%dsq_bits)
+            %d = bitcast.f64 %d_bits
+            %d3 = fmul.f64 %dsq, %d
+            %mag = fdiv.f64 %dt, %d3
+            %out = bitcast.i64 %mag
+            ret %out
+        }
+        fn @run_pair() -> (i64) cc(c) {
+        entry():
+            %b1 = stack_slot.ptr<as0> 24, align 8
+            %b2 = stack_slot.ptr<as0> 24, align 8
+            %c8 = const.i64 8
+            %c16 = const.i64 16
+            %v1 = const.f64 0x4008000000000000
+            %v2 = const.f64 0x4010000000000000
+            %v3 = const.f64 0x0000000000000000
+            %dt = const.i64 0x3f847ae147ae147b
+            store %b1, %v1
+            %b1y = ptr_add.ptr<as0> %b1, %c8
+            store %b1y, %v2
+            %b1z = ptr_add.ptr<as0> %b1, %c16
+            store %b1z, %v3
+            store %b2, %v3
+            %b2y = ptr_add.ptr<as0> %b2, %c8
+            store %b2y, %v3
+            %b2z = ptr_add.ptr<as0> %b2, %c16
+            store %b2z, %v3
+            %r = call.i64 @interact_pair_like(%b1, %b2, %dt)
+            ret %r
+        }
+        """
+    var m0 = pct_parse(src)
+    m0.funcs[0].sym_flags = m0.funcs[0].sym_flags | ir.SYM_NO_INLINE
+    assert m0.verify().is_ok()
+    assert (m0.funcs[1].insts[0].flags() & ir.FLAG_NOALIAS) != 0
+    assert (m0.funcs[1].insts[1].flags() & ir.FLAG_NOALIAS) != 0
+
+    var t = opt.OptTuning.o3(false)
+    t.verify_each = true
+    t.strict_opt_contracts = true
+    let (m_opt, _, cstats) = match opt.run_opt_pipeline_with_contracts(m0, t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"nbody_pair opt failed: {e}") }
+    }
+    assert cstats.ssa_cfg_rejected_fns == 0
+    // 1. Entry `FLAG_NOALIAS` MUST survive Stage 0-3 optimization!
+    let f_ip = m_opt.funcs[1]
+    if (f_ip.insts[0].flags() & ir.FLAG_NOALIAS) == 0 || (f_ip.insts[1].flags() & ir.FLAG_NOALIAS) == 0 {
+        panic(f"FLAG_NOALIAS stripped from interact_pair_like:\n{m_opt.display()}")
+    }
+    // 2. Stack-slot bitcast hazard in `interact_pair_like` MUST be completely eliminated (0 stack_slot, 0 store)!
+    if pct_count_op(f_ip, ir.OP_STACK_SLOT) != 0 || pct_count_op(f_ip, ir.OP_STORE) != 0 {
+        panic(f"stack_slot/store not eliminated from interact_pair_like:\n{m_opt.display()}")
+    }
+
+    // 3. Exact bit-identical differential parity between KIR oracle and native AArch64 JIT!
+    let o_ref = match ir.eval_func(m0, "run_pair", [], 20000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => { panic(f"run_pair oracle trapped: {msg}") }
+    }
+    let jit = match pipeline.jit_exec_aarch64(m0, "run_pair", []) {
+        Ok(v) => v[0]
+        Err(e) => { panic(f"run_pair jit failed: {e}") }
+    }
+    assert jit == o_ref
+}
+
+@test
+fn test_exhaustive_icmp_pred_and_kir_op_helpers() {
+    // Involution laws on `IcmpPred.{swap, invert, to_int}` across all 10 predicates
+    var raw = ir.ICMP_EQ
+    while raw <= ir.ICMP_UGE {
+        let Some(p) = ir.IcmpPred.try_from(raw) else { panic(f"missing IcmpPred {raw}") }
+        assert p.to_int() == raw
+        assert p.swap().swap().to_int() == raw
+        assert p.invert().invert().to_int() == raw
+        assert p.invert().to_int() != raw
+        raw += 1
+    }
+    assert ir.IcmpPred.try_from(-1).is_none()
+    assert ir.IcmpPred.try_from(99).is_none()
+
+    // `KirOp.a64_shifted_alu_kind` & `KirOp.v128_lane_op` exhaustive checks
+    assert ir.KirOp.And.a64_shifted_alu_kind() == 0
+    assert ir.KirOp.Or.a64_shifted_alu_kind() == 1
+    assert ir.KirOp.Xor.a64_shifted_alu_kind() == 2
+    assert ir.KirOp.Add.a64_shifted_alu_kind() == 3
+    assert ir.KirOp.PtrAdd.a64_shifted_alu_kind() == 3
+    assert ir.KirOp.Sub.a64_shifted_alu_kind() == 4
+    assert ir.KirOp.Mul.a64_shifted_alu_kind() == -1
+    assert ir.KirOp.Fadd.a64_shifted_alu_kind() == -1
+
+    let (ok_f64, core_f64, id_f64) = ir.KirOp.Fadd.v128_lane_op(ir.TY_F64)
+    assert ok_f64 && !core_f64 && id_f64 == ir.INTRIN_V128_ADD_F64
+    let (ok_f32, core_f32, id_f32) = ir.KirOp.Fadd.v128_lane_op(ir.TY_F32)
+    assert ok_f32 && core_f32 && id_f32 == ir.OP_V128_ADD_F32
+    let (ok_i32, core_i32, id_i32) = ir.KirOp.Mul.v128_lane_op(ir.TY_I32)
+    assert ok_i32 && core_i32 && id_i32 == ir.OP_V128_MUL_I32
+    let (ok_bad, _, _) = ir.KirOp.Mul.v128_lane_op(ir.TY_I64)
+    assert !ok_bad
+}

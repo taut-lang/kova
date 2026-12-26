@@ -5571,4 +5571,65 @@ theorem v128_m2r_slot_access_type_ok_sound
             simp [hPF] at hOk
   · simp [Bool.true_or] at hOk
 
+/-! ### A-10 Soundness Theorems: Bitcast Store-to-Load Forwarding & Strict Opt Pass Contracts -/
+
+/-- Exact model of `opt/mem_opt.taut::mem_types_bitcast_compatible` (TY_I32=4, TY_I64=5, TY_F32=8, TY_F64=9). -/
+def memTypesBitcastCompat (srcTy dstTy : Nat) : Bool :=
+  (srcTy == 9 && dstTy == 5) ||
+  (srcTy == 5 && dstTy == 9) ||
+  (srcTy == 8 && dstTy == 4) ||
+  (srcTy == 4 && dstTy == 8)
+
+def kirScalarByteWidth (ty : Nat) : Nat :=
+  match ty with
+  | 1 | 2 => 1
+  | 3 | 6 | 7 => 2
+  | 4 | 8 => 4
+  | 5 | 9 => 8
+  | _ => 0
+
+/-- Bitcast store-to-load forwarding is symmetric, strictly equal-width (4B or 8B),
+    and never conflates distinct bit-widths or pointers/vectors (`A-10` general scalar FP opt). -/
+theorem mem_bitcast_stl_fwd_sound (s d : Nat) :
+    memTypesBitcastCompat s d = true →
+      memTypesBitcastCompat d s = true ∧
+      kirScalarByteWidth s = kirScalarByteWidth d ∧
+      (kirScalarByteWidth s = 4 ∨ kirScalarByteWidth s = 8) ∧
+      s ≠ d := by
+  intro h
+  unfold memTypesBitcastCompat at h
+  simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at h
+  rcases h with (((⟨rfl, rfl⟩ | ⟨rfl, rfl⟩) | ⟨rfl, rfl⟩) | ⟨rfl, rfl⟩) <;> decide
+
+/-- Exact model of `opt/pass_contracts.taut::OptPipelineGate`:
+    strict mode fails closed (`none`) on any rejected function; non-strict mode
+    always increments `rejected` and `skipped` (zero silent skips). -/
+def optContractStep (strict : Bool) (rejectCode : Nat) (plannedPasses : Nat)
+    (rejected skipped : Nat) : Option (Bool × Nat × Nat) :=
+  if rejectCode == 0 then
+    some (true, rejected, skipped)
+  else if strict then
+    none
+  else
+    some (false, rejected + 1, skipped + plannedPasses)
+
+theorem opt_pass_contract_strict_fail_closed (rejectCode plannedPasses rejected skipped : Nat) :
+    (rejectCode = 0 →
+      optContractStep true rejectCode plannedPasses rejected skipped = some (true, rejected, skipped)) ∧
+    (rejectCode ≠ 0 →
+      optContractStep true rejectCode plannedPasses rejected skipped = none) ∧
+    (rejectCode ≠ 0 →
+      optContractStep false rejectCode plannedPasses rejected skipped =
+        some (false, rejected + 1, skipped + plannedPasses)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro h0; subst h0; rfl
+  · intro hne
+    unfold optContractStep
+    have hF : (rejectCode == 0) = false := by simp [beq_eq_false_iff_ne, hne]
+    simp [hF]
+  · intro hne
+    unfold optContractStep
+    have hF : (rejectCode == 0) = false := by simp [beq_eq_false_iff_ne, hne]
+    simp [hF]
+
 end KovaMetatheory
