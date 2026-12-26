@@ -10,7 +10,7 @@
 2. **IR 100% 目标无关**：无论是多上下文参数 `ctx(0..3)`、全局钉死寄存器 `pinned(0..1)`，还是 `intrin.*`，`.kir` 中绝不硬编码物理寄存器名（如 `x20`/`r13`/`x28`），全部经由 `TargetPack.abi` 映射并由 `verify_target_pack` 静态检验。
 3. **ABI 维度正交分解**：将「参数/返回值/栈布局（`CallConv`）」、「被调寄存器保护级别（`PreserveMode`）」、「固定上下文参数槽（`ctx(k)`）」与「模块级保留寄存器（`pinned_regs` / `reserved_regs`）」彻底解耦，避免调用约定枚举组合爆炸。
 4. **16 字节 `InstData` 与紧凑 `MirOp` 红线**：`InstData` 保持严格 16 字节定长；`MirOp`（`@ffi.repr(UInt8)`）长期控制在 `<= 128`，扩展编码通过 `M_INTRIN` / `M_EXT_OP` + `aux0 = ext_op_id (u16)` 索引数据表，杜绝操作码天花板问题。
-5. **所有新增位域编码必须形式化闭环**：每一条新增的 RISC / CISC 扩展指令编码必须通过 Taut L0 `BvBoundsUnsat` 与 Lean 4 独立内核机检（`scripts/verify_lean4.py`，`0 sorry`）。
+5. **所有新增位域编码必须形式化闭环**：每一条新增的 RISC / CISC 扩展指令编码必须通过 Taut L0 `BvBoundsUnsat` 与 Lean 4 独立内核机检（`tools/kova_scripts/verify_lean4.taut` / `kova_scripts verify-lean4`，`0 sorry`）。
 
 ---
 
@@ -206,7 +206,7 @@
 ### Phase B：AArch64 & x86_64 完整 SIMD / 密码学 / 位操作扩展 + Lean 4 证明
 - **AArch64**：完整 NEON 128-bit ALU/Shuffle/FMA、Crypto（AES/PMULL/SHA256/CRC32）、DotProd/BF16、LSE、`LDP`/`STP` 配对；
 - **x86_64**：SSE4.2 + AVX2 + FMA3 + BMI1/BMI2 + POPCNT/LZCNT/TZCNT + AES-NI + PCLMULQDQ + SHA + CRC32；
-- 全部新增位域编码纳入 `scripts/verify_lean4.py` 独立机检，并在 Apple Silicon 与 Linux x86_64 CI 真机实测。
+- 全部新增位域编码纳入 `kova_scripts verify-lean4`（`tools/kova_scripts/verify_lean4.taut`）独立机检，并在 Apple Silicon 与 Linux x86_64 CI 真机实测。
 
 ### Phase C：中端性能优化跃升、跨语言三档形式化验证（`kova check`）与 `.kbc` LTO
 - **统一抽象域引擎**（区间 + Known-Bits + 差分约束 + 分支窄化）：同时驱动 **CVP/VRP 优化** 与 **`kova check --mode=off|bugfind|strict`（L0-Fast + `--smt` 反例 + `kova verify-equiv` 等价性验证）**，并用 `examples/tiny_c_frontend/` 做非 Taut 前端实测；

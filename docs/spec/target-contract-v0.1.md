@@ -43,7 +43,7 @@
 ## 3. 逐层形式化契约门禁（6 重防线）
 
 1. **Pack Self-Verification (`verify_target_pack`)**：验证寄存器集合无越界/冲突、所有指令操作数位域两两无重叠（`0 bitfield overlaps`）。
-2. **Independent Lean 4 Encoder & Prover Audit (`scripts/verify_lean4.py`)**：全 5 架构编码器与规则证明器共 **`1,744 / 1,744`** 条定理经独立 Lean 4 内核机检通过（`0 sorry`）。
+2. **Independent Lean 4 Encoder & Prover Audit (`tools/kova_scripts/verify_lean4.taut`)**：全 5 架构编码器与规则证明器共 **`1,744 / 1,744`** 条定理经独立 Lean 4 内核机检通过（`0 sorry`）。
 3. **Post-Legalize Legality Gate (`verify_legalized`)**：断言 LIR 中零残余非法操作/位宽。
 4. **Post-RA Symbolic Value-Flow Verifier (`backend/codegen/post_ra_verify.taut`)**：独立 $O(N)$ Kildall 符号数据流检验物理寄存器、溢出槽与跨调用保存不变式。
 5. **Post-Emit Branch/Reloc Bounds Verifier**：硬校验分支/重定位偏移无静默截断，并验证动态加载 `--target-pack` 与内置后端 SHA-256 比特一致。
