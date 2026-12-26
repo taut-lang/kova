@@ -1,0 +1,1325 @@
+// verify/cert/bv_typed_mem.taut — Extended Typed-Memory & IEEE-754 FP KIR Layout + Lowering
+//
+// Extends `kova-mc-cert-v2` (ZERO Z3) with:
+//   1. Void-returning (`-> ()`) memory-mutating functions (acyclic & loop).
+//   2. Full typed loads/stores: `i1/i8/i16/i32/i64`, `f32/f64`, and `ptr` (64-bit).
+//   3. Dynamic base+scaled-index caller regions (`ptr_add(p, idx << s)`, `ptr_add(p, sext/zext(i32) << s)`,
+//      `ptr_add(p, idx)`), backed by exact 64-bit BV region base addresses in `MemAliasTable`
+//      (exact pairwise aliasing across ALL direct & dynamic caller regions, ZERO disjointness shortcuts!).
+//   4. Full IEEE-754 scalar FP KIR ops (`const.f32/f64`, `fadd/fsub/fmul/fdiv`, exact `fneg`,
+//      exact `fabs`/`fcopysign`, exact `fcmp`, `sitofp`/`uitofp`/`fptosi`/`fptoui`/`fext`/`ftrunc`,
+//      `bitcast`, `select`, `fma` intrinsic — with STRICT non-contraction for separate `fmul+fadd`!).
+//   5. Stack slots strictly bounded to `[0..64)` with constant offsets (symbolic stack offsets fail closed!).
+
+import ir
+import verify
+import taut_lean.formal_core.{BvOp, BvTermId}
+
+pub const EXT_MAX_CALLER_REGIONS Int = 8
+
+pub pure fn kir_type_is_fp(ty Int) Bool {
+    ty == ir.TY_F32 || ty == ir.TY_F64
+}
+
+pub pure fn kir_type_is_mem_scalar(ty Int) Bool {
+    ir.is_int_type(ty) || ty.match(ir.TY_F32 | ir.TY_F64 | ir.TY_PTR_AS0)
+}
+
+pub pure fn kir_type_bit_width(ty Int, ptr_bits Int) Int {
+    if ir.is_int_type(ty) {
+        ir.int_bit_width(ty)
+    } else if ty == ir.TY_F32 {
+        32
+    } else if ty == ir.TY_F64 {
+        64
+    } else if ty == ir.TY_PTR_AS0 {
+        ptr_bits
+    } else {
+        0
+    }
+}
+
+pub pure fn kir_func_needs_ext_engine(f ir.KirFunc) Bool {
+    if len(f.ret_tys) == 0 {
+        return true
+    }
+    var i = 0
+    while i < len(f.param_tys) {
+        if kir_type_is_fp(f.param_tys[i].as(Int)) {
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < len(f.ret_tys) {
+        if kir_type_is_fp(f.ret_tys[i].as(Int)) || f.ret_tys[i].as(Int) == ir.TY_PTR_AS0 {
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        let op = ins.op()
+        let ty = ins.ty()
+        if kir_type_is_fp(ty) {
+            return true
+        }
+        if op.match(
+            ir.OP_CONST_FLOAT | ir.OP_FADD | ir.OP_FSUB | ir.OP_FMUL | ir.OP_FDIV | ir.OP_FNEG
+            | ir.OP_FCMP | ir.OP_SITOFP | ir.OP_UITOFP | ir.OP_FPTOSI | ir.OP_FPTOUI
+            | ir.OP_FEXT | ir.OP_FTRUNC | ir.OP_INTRIN
+        ) {
+            return true
+        }
+        if op == ir.OP_LOAD && (kir_type_is_fp(ty) || ty == ir.TY_PTR_AS0) {
+            return true
+        }
+        if op == ir.OP_STORE {
+            let a1 = ins.arg1.as(Int)
+            if a1 >= 0 && a1 < len(f.insts) {
+                let vty = f.insts[a1].ty()
+                if kir_type_is_fp(vty) || vty == ir.TY_PTR_AS0 {
+                    return true
+                }
+            }
+        }
+        if op == ir.OP_PTR_ADD {
+            let a1 = ins.arg1.as(Int)
+            if a1 >= 0 && a1 < len(f.insts) && f.insts[a1].op() != ir.OP_CONST_INT {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Caller memory region descriptor: base address is `param[root_param]` (when `dyn_inst < 0`)
+/// OR `param[root_param] + sext64(val[dyn_inst])` (when `dyn_inst >= 0`, dynamic scaled index!).
+pub record ExtCallerRegionSpec {
+    pub root_param Int
+    pub dyn_inst   Int
+    pub window     Int
+}
+
+pub record ExtKirMemLayout {
+    pub ptr_bits         Int where self == 32 || self == 64
+    pub uses_mem         Bool
+    pub uses_fp          Bool
+    pub uses_dyn_idx     Bool
+    pub param_is_ptr     List[Bool]
+    pub param_region     List[Int]
+    pub regions          List[ExtCallerRegionSpec]
+    pub stack_slot_sizes List[Int]
+    pub inst_slot_id     List[Int]
+    pub ptr_add_dyn_reg  List[Int] // For each KIR inst idx: dynamic region id if `OP_PTR_ADD` created/reused one, else -1
+}
+
+/// Extended alias table carrying exact 64-bit `BvTermId` base address for every caller region
+/// (used both for exact pairwise byte-mux aliasing AND machine-code dynamic address validation!).
+pub record ExtMemAlias {
+    pub alias            MemAliasTable
+    pub region_base_bvs  List[BvTermId]
+    pub region_root_parm List[Int]
+    pub init_bytes       List[List[BvTermId]]
+    pub byte_var_widths  List[Int]
+}
+
+impl ExtMemAlias {
+    /// Build `MemAliasTable` over arbitrary 64-bit BV base addresses `region_base_bvs`!
+    pub pure fn build(
+        inout b LeafBvBuilder,
+        ptr_bits Int,
+        regions List[ExtCallerRegionSpec],
+        region_base_bvs List[BvTermId]
+    ) Result[ExtMemAlias, Text] {
+        let k = len(regions)
+        if k != len(region_base_bvs) {
+            return Err("ext-mem: internal region base count mismatch")
+        }
+        let pb = if ptr_bits == 32 { 32 } else { 64 }
+        var caller_windows List[Int] = []
+        var root_parms List[Int] = []
+        var init_bytes List[List[BvTermId]] = []
+        var byte_var_widths List[Int] = []
+        var caller_ptrs List[BvTermId] = []
+        var preconds List[BvTermId] = []
+
+        var r = 0
+        while r < k
+            invariant r >= 0 && r <= k
+        {
+            let w_r = regions[r].window
+            caller_windows.push(w_r)
+            root_parms.push(regions[r].root_param)
+            let p_raw = region_base_bvs[r]
+            let p_addr = if pb < 64 { b.bv_extract_lo(p_raw, pb) } else { p_raw }
+            caller_ptrs.push(p_addr)
+
+            var bs List[BvTermId] = []
+            var bi = 0
+            while bi < w_r
+                invariant bi >= 0
+            {
+                bs.push(b.q.mk_var(8))
+                byte_var_widths.push(8)
+                bi += 1
+            }
+            init_bytes.push(bs)
+
+            if w_r > 1 {
+                let limit = b.const_w(pb, 0 - w_r)
+                let wraps = b.bv_ult(limit, p_addr)
+                preconds.push(b.b_not(wraps))
+            }
+            r += 1
+        }
+
+        var pair_base List[Int] = []
+        var eq_terms List[BvTermId] = []
+        var pa = 0
+        while pa < k
+            invariant pa >= 0 && pa <= k
+        {
+            var pb_i = pa + 1
+            while pb_i < k
+                invariant pb_i >= 0 && pb_i <= k
+            {
+                let wa = caller_windows[pa]
+                let wb = caller_windows[pb_i]
+                pair_base.push(len(eq_terms))
+                if wa > 0 && wb > 0 {
+                    let diff_ab = b.q.mk_sub(caller_ptrs[pa], caller_ptrs[pb_i])
+                    let d_min = 1 - wa
+                    let d_max = wb - 1
+                    var delta = d_min
+                    let row_a = init_bytes[pa]
+                    let row_b = init_bytes[pb_i]
+                    while delta <= d_max
+                        invariant delta >= d_min
+                    {
+                        let d_const = b.const_w(pb, delta)
+                        let eq_d = b.bv_eq(diff_ab, d_const)
+                        eq_terms.push(eq_d)
+                        var bi = 0
+                        while bi < wa && bi < len(row_a)
+                            invariant bi >= 0
+                        {
+                            let bj = bi + delta
+                            if bj >= 0 && bj < wb && bj < len(row_b) {
+                                let bytes_eq = b.bv_eq(row_a[bi], row_b[bj])
+                                preconds.push(b.b_implies(eq_d, bytes_eq))
+                            }
+                            bi += 1
+                        }
+                        delta += 1
+                    }
+                }
+                pb_i += 1
+            }
+            pa += 1
+        }
+
+        let tbl = MemAliasTable {
+            ptr_bits = pb,
+            caller_windows,
+            pair_base,
+            eq_terms,
+            precond_ok = b.b_and_list(preconds),
+        }
+        Ok(ExtMemAlias {
+                alias = tbl,
+                region_base_bvs,
+                region_root_parm = root_parms,
+                init_bytes,
+                byte_var_widths,
+        })
+    }
+
+    /// Resolve a dynamic machine-code memory access at exact 64-bit BV effective address `mc_addr_bv`
+    /// derived from root caller pointer parameter `root_param` (`-1` searches all caller regions).
+    /// Returns `(matched_region, offset_in_region, addr_ok_cond)`!
+    /// Soundness: if `mc_addr_bv` matches region `r` at offset `off`, `addr_ok_cond` is the exact
+    /// BV equality `bv_eq(mc_addr_bv, region_base_bvs[r] + off)` — ANY scale/offset/sign-extension
+    /// mutation makes `!addr_ok_cond` SAT and triggers a fail-closed `mc.trap` violation!
+    pub pure fn resolve_dynamic_addr(
+        self,
+        inout b LeafBvBuilder,
+        mc_addr_bv BvTermId,
+        root_param Int,
+        nbytes Int,
+        tag Text
+    ) Result[(Int, Int, BvTermId), Text] {
+        let nr = len(self.region_base_bvs)
+        // 1. Fast syntactic hit: `mc_addr_bv == region_base_bvs[r]` (offset 0)
+        var r = 0
+        while r < nr {
+            if (root_param < 0 || self.region_root_parm[r] == root_param)
+                && self.region_base_bvs[r] == mc_addr_bv
+                && mem_window_access_valid(0, nbytes, bv_get_int(self.alias.caller_windows, r))
+            {
+                return Ok((r, 0, b.t1))
+            }
+            r += 1
+        }
+        // 2. Match dynamic region of same `root_param` with constant displacement `0..window-nbytes`
+        var best_r = -1
+        var best_off = 0
+        r = 0
+        while r < nr {
+            let win = bv_get_int(self.alias.caller_windows, r)
+            if (root_param < 0 || self.region_root_parm[r] == root_param) && win >= nbytes {
+                // Prefer a dynamic region (not already zero-window)
+                best_r = r
+                best_off = 0
+                // Check if `mc_addr_bv` is `BvAdd(region_base, const_k)` for exact offset extraction
+                let mi = mc_addr_bv.raw()
+                if mi >= 0 && mi < len(b.q.terms) {
+                    let mt = b.q.terms[mi]
+                    if mt.op == BvOp.BvAdd && mt.a == self.region_base_bvs[r] {
+                        let bi = mt.b.raw()
+                        if bi >= 0 && bi < len(b.q.terms) && b.q.terms[bi].op == BvOp.BvConst {
+                            let c_off = bignat_u64_to_int(b.q.terms[bi].val)
+                            if mem_window_access_valid(c_off, nbytes, win) {
+                                return Ok((r, c_off, b.t1))
+                            }
+                        }
+                    }
+                }
+            }
+            r += 1
+        }
+        if best_r < 0 {
+            return Err(f"{tag}: dynamic memory address matches no verified caller window")
+        }
+        let target_bv = if best_off == 0 {
+            self.region_base_bvs[best_r]
+        } else {
+            let oc = b.const64(best_off)
+            b.q.mk_add(self.region_base_bvs[best_r], oc)
+        }
+        let eq_ok = b.bv_eq(mc_addr_bv, target_bv)
+        Ok((best_r, best_off, eq_ok))
+    }
+}
+
+/// Evaluate a pure index expression DAG (`dyn_inst`) over entry/header params into `LeafBvBuilder`.
+/// Fails closed (`Err`) if the index depends on memory loads or unsupported opcodes!
+pure fn eval_kir_pure_index_bv(
+    inout b LeafBvBuilder,
+    f ir.KirFunc,
+    idx Int,
+    param_bvs List[BvTermId],
+    hdr_blk Int,
+    hdr_bvs List[BvTermId],
+    depth Int
+) Result[BvTermId, Text] {
+    if depth > 24 {
+        return Err(f"ext-mem: dynamic index expression too deep at @{f.name}:%v{idx}")
+    }
+    let ni = len(f.insts)
+    if idx < 0 || idx >= ni {
+        return Err(f"ext-mem: index SSA id %v{idx} out of bounds")
+    }
+    let ins = f.insts[idx]
+    let op = ins.op()
+    let ty = ins.ty()
+    let a0 = ins.arg0.as(Int)
+    let a1 = ins.arg1.as(Int)
+
+    // Check if `idx` is an entry block parameter or loop header block parameter
+    if len(f.blocks) > 0 {
+        let eb = f.blocks[0]
+        let est = eb.inst_start.as(Int)
+        let epc = eb.param_count.as(Int)
+        if idx >= est && idx < est + epc {
+            let pi = idx - est
+            if pi >= 0 && pi < len(param_bvs) {
+                let pbw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
+                return Ok(b.bv_mask_width64(param_bvs[pi], pbw))
+            }
+        }
+    }
+    if hdr_blk >= 0 && hdr_blk < len(f.blocks) {
+        let hb = f.blocks[hdr_blk]
+        let hst = hb.inst_start.as(Int)
+        let hpc = hb.param_count.as(Int)
+        if idx >= hst && idx < hst + hpc {
+            let hi = idx - hst
+            if hi >= 0 && hi < len(hdr_bvs) {
+                let hbw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
+                return Ok(b.bv_mask_width64(hdr_bvs[hi], hbw))
+            }
+        }
+    }
+
+    let bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
+    let eff_w = if bw > 0 && bw < 64 { bw } else { 64 }
+    match op {
+        ir.OP_CONST_INT => {
+            if a0 < 0 || a0 >= len(f.consts) {
+                return Err(f"ext-mem: const index out of bounds at %v{idx}")
+            }
+            let c = if bw > 0 && bw < 64 { f.consts[a0] & ir.width_mask(bw) } else { f.consts[a0] }
+            Ok(b.const64(c))
+        }
+        ir.OP_ZEXT => {
+            let v = eval_kir_pure_index_bv(b, f, a0, param_bvs, hdr_blk, hdr_bvs, depth + 1)?
+            let sw = if a0 >= 0 && a0 < ni && ir.is_int_type(f.insts[a0].ty()) {
+                ir.int_bit_width(f.insts[a0].ty())
+            } else {
+                64
+            }
+            Ok(b.bv_mask_width64(v, sw))
+        }
+        ir.OP_SEXT => {
+            let v = eval_kir_pure_index_bv(b, f, a0, param_bvs, hdr_blk, hdr_bvs, depth + 1)?
+            let sw = if a0 >= 0 && a0 < ni && ir.is_int_type(f.insts[a0].ty()) {
+                ir.int_bit_width(f.insts[a0].ty())
+            } else {
+                64
+            }
+            Ok(b.bv_sext_from_low64(v, sw))
+        }
+        ir.OP_TRUNC => {
+            let v = eval_kir_pure_index_bv(b, f, a0, param_bvs, hdr_blk, hdr_bvs, depth + 1)?
+            Ok(b.bv_mask_width64(v, eff_w))
+        }
+        ir.OP_NEG => {
+            let v = eval_kir_pure_index_bv(b, f, a0, param_bvs, hdr_blk, hdr_bvs, depth + 1)?
+            let lv = if eff_w < 64 { b.bv_extract_lo(v, eff_w) } else { v }
+            let nv = b.q.mk_neg(lv)
+            Ok(if eff_w < 64 { b.q.mk_zext(nv, 64) } else { nv })
+        }
+        ir.OP_ADD | ir.OP_SUB | ir.OP_MUL | ir.OP_AND | ir.OP_OR | ir.OP_XOR | ir.OP_SHL | ir.OP_LSHR | ir.OP_ASHR => {
+            let l = eval_kir_pure_index_bv(b, f, a0, param_bvs, hdr_blk, hdr_bvs, depth + 1)?
+            let r = eval_kir_pure_index_bv(b, f, a1, param_bvs, hdr_blk, hdr_bvs, depth + 1)?
+            let lw = if eff_w < 64 { b.bv_extract_lo(l, eff_w) } else { l }
+            let rw = if eff_w < 64 { b.bv_extract_lo(r, eff_w) } else { r }
+            let res_w = match op {
+                ir.OP_ADD => b.q.mk_add(lw, rw)
+                ir.OP_SUB => b.q.mk_sub(lw, rw)
+                ir.OP_MUL => {
+                    let ri = rw.raw()
+                    let li = lw.raw()
+                    if ri >= 0 && ri < len(b.q.terms) && b.q.terms[ri].op == BvOp.BvConst {
+                        bv_mul_const_small(b, lw, bignat_u64_to_int(b.q.terms[ri].val), eff_w)?
+                    } else if li >= 0 && li < len(b.q.terms) && b.q.terms[li].op == BvOp.BvConst {
+                        bv_mul_const_small(b, rw, bignat_u64_to_int(b.q.terms[li].val), eff_w)?
+                    } else {
+                        return Err(f"ext-mem: non-constant index multiply at @{f.name}:%v{idx} rejected fail-closed")
+                    }
+                }
+                ir.OP_AND => b.q.mk_and(lw, rw)
+                ir.OP_OR => b.q.mk_or(lw, rw)
+                ir.OP_XOR => b.q.mk_xor(lw, rw)
+                ir.OP_SHL => b.q.mk_shl(lw, rw)
+                ir.OP_LSHR => b.q.mk_lshr(lw, rw)
+                // @allow(wildcard_match: outer match restricts op to arithmetic/shift subset)
+                _ => {
+                    let sh_l = if eff_w < 64 { b.bv_sext_from_low64(l, eff_w) } else { l }
+                    let raw = b.q.mk_ashr(sh_l, r)
+                    if eff_w < 64 { b.bv_extract_lo(raw, eff_w) } else { raw }
+                }
+            }
+            Ok(if eff_w < 64 { b.q.mk_zext(res_w, 64) } else { res_w })
+        }
+        // @allow(wildcard_match: fail-closed whitelist for pure index expressions)
+        _ => Err(f"ext-mem: load/effect-dependent dynamic index op {op} at @{f.name}:%v{idx} rejected fail-closed")
+    }
+}
+
+/// Build `ExtMemAlias` from an `ExtKirMemLayout` and entry/header symbolic parameter `BvTermId`s.
+pure fn build_ext_mem_alias(
+    inout b LeafBvBuilder,
+    f ir.KirFunc,
+    layout ExtKirMemLayout,
+    all_param_bvs List[BvTermId],
+    hdr_blk Int,
+    hdr_bvs List[BvTermId]
+) Result[ExtMemAlias, Text] {
+    var base_bvs List[BvTermId] = []
+    var r = 0
+    while r < len(layout.regions) {
+        let reg = layout.regions[r]
+        let p_bv = bv_get_term(all_param_bvs, reg.root_param, b.zero64)
+        let base_p = if layout.ptr_bits < 64 { b.bv_extract_lo(p_bv, layout.ptr_bits) } else { p_bv }
+        if reg.dyn_inst < 0 {
+            base_bvs.push(if layout.ptr_bits < 64 { b.q.mk_zext(base_p, 64) } else { base_p })
+        } else {
+            let off_raw = eval_kir_pure_index_bv(b, f, reg.dyn_inst, all_param_bvs, hdr_blk, hdr_bvs, 0)?
+            let off_ty = f.insts[reg.dyn_inst].ty()
+            let off_bw = if ir.is_int_type(off_ty) { ir.int_bit_width(off_ty) } else { layout.ptr_bits }
+            let off_sext = if off_bw > 0 && off_bw < 64 {
+                b.bv_sext_from_low64(off_raw, off_bw)
+            } else {
+                off_raw
+            }
+            let off_p = if layout.ptr_bits < 64 { b.bv_extract_lo(off_sext, layout.ptr_bits) } else { off_sext }
+            let sum_p = b.q.mk_add(base_p, off_p)
+            base_bvs.push(if layout.ptr_bits < 64 { b.q.mk_zext(sum_p, 64) } else { sum_p })
+        }
+        r += 1
+    }
+    ExtMemAlias.build(b, layout.ptr_bits, layout.regions, base_bvs)
+}
+
+pure fn ext_find_or_add_dyn_region(
+    inout regions List[ExtCallerRegionSpec],
+    root_param Int,
+    dyn_inst Int,
+    fn_name Text
+) Result[Int, Text] {
+    var i = 0
+    while i < len(regions) {
+        if regions[i].root_param == root_param && regions[i].dyn_inst == dyn_inst {
+            return Ok(i)
+        }
+        i += 1
+    }
+    if len(regions) >= EXT_MAX_CALLER_REGIONS {
+        return Err(f"ext-mem: @{fn_name} exceeds max {EXT_MAX_CALLER_REGIONS} caller memory regions")
+    }
+    let rid = len(regions)
+    regions.push(ExtCallerRegionSpec { root_param, dyn_inst, window = 0 })
+    Ok(rid)
+}
+
+impl ExtKirMemLayout {
+    /// Deterministic layout analysis for an acyclic block order `order` (supports BOTH leaf
+    /// functions and loop entry/body segments, typed `i1..i64`/`f32`/`f64`/`ptr`, and dynamic
+    /// base+scaled-index caller regions!).
+    pub pure fn analyze_subset(
+        arch verify.McTargetArch,
+        f ir.KirFunc,
+        order List[Int],
+        hdr_blk Int,
+        start_at_hdr Bool,
+        allow_stack_slots Bool,
+        entry_param_tys List[Int],
+        hdr_param_tys List[Int]
+    ) Result[ExtKirMemLayout, Text] {
+        let max_bits = verify.LeafMcRefiner.max_int_bits_for(arch)
+        if max_bits != 64 {
+            return Err(f"ext-mem: extended typed-mem/FP verifier requires 64-bit target (got `{arch.label()}`)")
+        }
+        if f.is_extern {
+            return Err(f"ext-mem: extern function @{f.name} has no body")
+        }
+        if verify.func_uses_volatile(f) {
+            return Err(f"ext-mem: @{f.name} uses volatile ops (rejected fail-closed)")
+        }
+
+        let np = len(entry_param_tys)
+        let nh = len(hdr_param_tys)
+        var param_is_ptr List[Bool] = []
+        var param_region List[Int] = []
+        var regions List[ExtCallerRegionSpec] = []
+        var uses_mem = false
+        var uses_fp = false
+        var uses_dyn_idx = false
+
+        var pi = 0
+        while pi < np {
+            let pty = entry_param_tys[pi]
+            if pty == ir.TY_PTR_AS0 {
+                if len(regions) >= EXT_MAX_CALLER_REGIONS {
+                    return Err(f"ext-mem: @{f.name} exceeds max caller regions")
+                }
+                param_is_ptr.push(true)
+                param_region.push(len(regions))
+                regions.push(ExtCallerRegionSpec { root_param = pi, dyn_inst = -1, window = 0 })
+                uses_mem = true
+            } else if ir.is_int_type(pty) {
+                param_is_ptr.push(false)
+                param_region.push(-1)
+            } else if kir_type_is_fp(pty) {
+                param_is_ptr.push(false)
+                param_region.push(-1)
+                uses_fp = true
+            } else {
+                return Err(f"ext-mem: @{f.name} unsupported entry param {pi} type {pty}")
+            }
+            pi += 1
+        }
+        var hi = 0
+        while hi < nh {
+            let hty = hdr_param_tys[hi]
+            if hty == ir.TY_PTR_AS0 {
+                if len(regions) >= EXT_MAX_CALLER_REGIONS {
+                    return Err(f"ext-mem: @{f.name} exceeds max caller regions")
+                }
+                param_is_ptr.push(true)
+                param_region.push(len(regions))
+                regions.push(ExtCallerRegionSpec { root_param = np + hi, dyn_inst = -1, window = 0 })
+                uses_mem = true
+            } else if ir.is_int_type(hty) {
+                param_is_ptr.push(false)
+                param_region.push(-1)
+            } else if kir_type_is_fp(hty) {
+                param_is_ptr.push(false)
+                param_region.push(-1)
+                uses_fp = true
+            } else {
+                return Err(f"ext-mem: @{f.name} unsupported header param {hi} type {hty}")
+            }
+            hi += 1
+        }
+
+        let nb = len(f.blocks)
+        let ni = len(f.insts)
+        var inst_slot_id = List.filled(ni, -1)
+        var ptr_add_dyn_reg = List.filled(ni, -1)
+        var stack_slot_sizes List[Int] = []
+        var total_stack_bytes = 0
+        var val_ptr = List.filled(ni, PtrOrigin.unknown())
+        var val_c_ok = List.filled(ni, false)
+        var val_c_v = List.filled(ni, 0)
+
+        // Pre-populate entry args & entry integer constants so loop bodies can use them
+        if nb > 0 {
+            let eb = f.blocks[0]
+            let est = eb.inst_start.as(Int)
+            let epc = eb.param_count.as(Int)
+            var ep = 0
+            while ep < epc && ep < np {
+                let pidx = est + ep
+                if pidx >= 0 && pidx < ni {
+                    val_ptr[pidx] = if param_is_ptr[ep] {
+                        PtrOrigin.caller(param_region[ep], 0)
+                    } else {
+                        PtrOrigin.non_ptr()
+                    }
+                }
+                ep += 1
+            }
+            var ek = epc
+            let eic = eb.inst_count.as(Int)
+            while ek < eic {
+                let idx = est + ek
+                if idx >= 0 && idx < ni && f.insts[idx].op() == ir.OP_CONST_INT {
+                    let cidx = f.insts[idx].arg0.as(Int)
+                    if cidx >= 0 && cidx < len(f.consts) {
+                        let bw = if ir.is_int_type(f.insts[idx].ty()) { ir.int_bit_width(f.insts[idx].ty()) } else { 64 }
+                        val_ptr[idx] = PtrOrigin.non_ptr()
+                        val_c_ok[idx] = true
+                        val_c_v[idx] = mem_zext_int(f.consts[cidx], bw)
+                    }
+                }
+                ek += 1
+            }
+        }
+
+        var inc_arg_starts List[List[Int]] = []
+        var bi = 0
+        while bi < nb {
+            inc_arg_starts.push([])
+            bi += 1
+        }
+
+        var oi = 0
+        while oi < len(order) {
+            let blk_id = order[oi]
+            if blk_id < 0 || blk_id >= nb {
+                return Err(f"ext-mem: block id {blk_id} out of bounds")
+            }
+            let blk = f.blocks[blk_id]
+            let st = blk.inst_start.as(Int)
+            let ic = blk.inst_count.as(Int)
+            let pc = blk.param_count.as(Int)
+
+            var p_i = 0
+            while p_i < pc {
+                let pidx = st + p_i
+                if pidx >= 0 && pidx < ni {
+                    if blk_id == 0 && !start_at_hdr {
+                        if p_i < np && param_is_ptr[p_i] {
+                            val_ptr[pidx] = PtrOrigin.caller(param_region[p_i], 0)
+                        } else {
+                            val_ptr[pidx] = PtrOrigin.non_ptr()
+                        }
+                    } else if blk_id == hdr_blk && start_at_hdr {
+                        let slot = np + p_i
+                        if slot < len(param_is_ptr) && param_is_ptr[slot] {
+                            val_ptr[pidx] = PtrOrigin.caller(param_region[slot], 0)
+                        } else {
+                            val_ptr[pidx] = PtrOrigin.non_ptr()
+                        }
+                    } else {
+                        let starts = inc_arg_starts[blk_id]
+                        if len(starts) > 0 && starts[0] + p_i >= 0 && starts[0] + p_i < len(f.arg_pool) {
+                            let fv = f.arg_pool[starts[0] + p_i].as(Int)
+                            if fv >= 0 && fv < ni {
+                                var same_p = true
+                                var same_c = val_c_ok[fv]
+                                let p0 = val_ptr[fv]
+                                let c0 = val_c_v[fv]
+                                var ei = 1
+                                while ei < len(starts) {
+                                    let ap_i = starts[ei] + p_i
+                                    if ap_i >= 0 && ap_i < len(f.arg_pool) {
+                                        let ev = f.arg_pool[ap_i].as(Int)
+                                        if ev >= 0 && ev < ni {
+                                            if !val_ptr[ev].same_as(p0) { same_p = false }
+                                            if !val_c_ok[ev] || val_c_v[ev] != c0 { same_c = false }
+                                        } else {
+                                            same_p = false
+                                            same_c = false
+                                        }
+                                    }
+                                    ei += 1
+                                }
+                                val_ptr[pidx] = if same_p { p0 } else { PtrOrigin.unknown() }
+                                val_c_ok[pidx] = same_c
+                                val_c_v[pidx] = if same_c { c0 } else { 0 }
+                            }
+                        }
+                    }
+                }
+                p_i += 1
+            }
+
+            var k = pc
+            while k < ic {
+                let idx = st + k
+                if idx < 0 || idx >= ni {
+                    return Err(f"ext-mem: inst index {idx} out of bounds")
+                }
+                let ins = f.insts[idx]
+                let op = ins.op()
+                let flags = ins.flags()
+                let ty = ins.ty()
+                let extra = ins.extra()
+                let a0 = ins.arg0.as(Int)
+                let a1 = ins.arg1.as(Int)
+                if (flags & ir.FLAG_VOLATILE) != 0 {
+                    return Err(f"ext-mem: volatile op at @{f.name}:%v{idx} rejected fail-closed")
+                }
+                if kir_type_is_fp(ty) { uses_fp = true }
+
+                match op {
+                    ir.OP_CONST_INT => {
+                        if a0 < 0 || a0 >= len(f.consts) {
+                            return Err(f"ext-mem: const index out of bounds at @{f.name}:%v{idx}")
+                        }
+                        let bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
+                        val_ptr[idx] = PtrOrigin.non_ptr()
+                        val_c_ok[idx] = true
+                        val_c_v[idx] = mem_zext_int(f.consts[a0], bw)
+                    }
+                    ir.OP_CONST_FLOAT => {
+                        uses_fp = true
+                        val_ptr[idx] = PtrOrigin.non_ptr()
+                    }
+                    ir.OP_STACK_SLOT => {
+                        if !allow_stack_slots {
+                            return Err(f"ext-mem: stack_slot inside loop @{f.name}:%v{idx} unsupported")
+                        }
+                        if len(stack_slot_sizes) >= MEM_MAX_STACK_SLOTS {
+                            return Err(f"ext-mem: @{f.name} exceeds max {MEM_MAX_STACK_SLOTS} stack slots")
+                        }
+                        let sz = a0
+                        if sz <= 0 || sz > MEM_MAX_STACK_BYTES || total_stack_bytes + sz > MEM_MAX_STACK_BYTES {
+                            return Err(f"ext-mem: stack_slot size {sz} exceeds {MEM_MAX_STACK_BYTES}B")
+                        }
+                        let sid = len(stack_slot_sizes)
+                        stack_slot_sizes.push(sz)
+                        total_stack_bytes += sz
+                        inst_slot_id[idx] = sid
+                        val_ptr[idx] = PtrOrigin.stack(sid, 0)
+                        uses_mem = true
+                    }
+                    ir.OP_PTR_ADD => {
+                        uses_mem = true
+                        if a0 < 0 || a0 >= ni || a1 < 0 || a1 >= ni {
+                            return Err(f"ext-mem: malformed OP_PTR_ADD at @{f.name}:%v{idx}")
+                        }
+                        if val_c_ok[a1] {
+                            let off_ty = f.insts[a1].ty()
+                            let off_bw = if ir.is_int_type(off_ty) { ir.int_bit_width(off_ty) } else { 64 }
+                            let delta = mem_sext_int(val_c_v[a1], off_bw)
+                            val_ptr[idx] = val_ptr[a0].add_off(delta)
+                        } else {
+                            // Dynamic offset ONLY permitted on direct base caller pointers (NEVER stack slots!)
+                            let bp = val_ptr[a0]
+                            if bp.kind == MemOriginKind.CallerPtr && bp.off == 0
+                                && bp.region >= 0 && bp.region < len(regions)
+                                && regions[bp.region].dyn_inst < 0
+                            {
+                                let root_p = regions[bp.region].root_param
+                                let drid = ext_find_or_add_dyn_region(regions, root_p, a1, f.name)?
+                                ptr_add_dyn_reg[idx] = drid
+                                val_ptr[idx] = PtrOrigin.caller(drid, 0)
+                                uses_dyn_idx = true
+                            } else {
+                                val_ptr[idx] = PtrOrigin.unknown()
+                            }
+                        }
+                    }
+                    ir.OP_LOAD => {
+                        uses_mem = true
+                        if !kir_type_is_mem_scalar(ty) {
+                            return Err(f"ext-mem: @{f.name}:%v{idx} unsupported load type {ty}")
+                        }
+                        let nb_ld = ir.type_byte_size(ty)
+                        if !nb_ld.match(1 | 2 | 4 | 8) {
+                            return Err(f"ext-mem: @{f.name}:%v{idx} unsupported load width {nb_ld}B")
+                        }
+                        if a0 < 0 || a0 >= ni {
+                            return Err(f"ext-mem: @{f.name}:%v{idx} invalid load addr")
+                        }
+                        let orig = val_ptr[a0]
+                        match orig.kind {
+                            MemOriginKind.CallerPtr => {
+                                let end_off = orig.off + nb_ld
+                                if orig.off < 0 || end_off > MEM_MAX_WINDOW_BYTES {
+                                    return Err(
+                                        f"ext-mem: @{f.name}:%v{idx} load [{orig.off}..{end_off}) outside window [0..{MEM_MAX_WINDOW_BYTES})"
+                                    )
+                                }
+                                if orig.region >= 0 && orig.region < len(regions)
+                                    && end_off > regions[orig.region].window {
+                                    regions[orig.region] = ExtCallerRegionSpec {
+                                        root_param = regions[orig.region].root_param,
+                                        dyn_inst = regions[orig.region].dyn_inst,
+                                        window = end_off,
+                                    }
+                                }
+                            }
+                            MemOriginKind.StackSlot => {
+                                let ssz = bv_get_int(stack_slot_sizes, orig.region)
+                                if !mem_window_access_valid(orig.off, nb_ld, ssz) {
+                                    return Err(
+                                        f"ext-mem: @{f.name}:%v{idx} stack load [{orig.off}..{orig.off + nb_ld}) outside slot [0..{ssz})"
+                                    )
+                                }
+                            }
+                            MemOriginKind.NonPtr | MemOriginKind.Unknown => {
+                                return Err(
+                                    f"ext-mem: @{f.name}:%v{idx} load from symbolic/untracked pointer rejected fail-closed"
+                                )
+                            }
+                        }
+                        val_ptr[idx] = PtrOrigin.non_ptr()
+                    }
+                    ir.OP_STORE => {
+                        uses_mem = true
+                        if a0 < 0 || a0 >= ni || a1 < 0 || a1 >= ni {
+                            return Err(f"ext-mem: @{f.name}:%v{idx} invalid store operands")
+                        }
+                        let vty = f.insts[a1].ty()
+                        if !kir_type_is_mem_scalar(vty) {
+                            return Err(f"ext-mem: @{f.name}:%v{idx} unsupported store value type {vty}")
+                        }
+                        if kir_type_is_fp(vty) { uses_fp = true }
+                        let nb_st = ir.type_byte_size(vty)
+                        if !nb_st.match(1 | 2 | 4 | 8) {
+                            return Err(f"ext-mem: @{f.name}:%v{idx} unsupported store width {nb_st}B")
+                        }
+                        let orig = val_ptr[a0]
+                        match orig.kind {
+                            MemOriginKind.CallerPtr => {
+                                let end_off = orig.off + nb_st
+                                if orig.off < 0 || end_off > MEM_MAX_WINDOW_BYTES {
+                                    return Err(
+                                        f"ext-mem: @{f.name}:%v{idx} store [{orig.off}..{end_off}) outside window [0..{MEM_MAX_WINDOW_BYTES})"
+                                    )
+                                }
+                                if orig.region >= 0 && orig.region < len(regions)
+                                    && end_off > regions[orig.region].window {
+                                    regions[orig.region] = ExtCallerRegionSpec {
+                                        root_param = regions[orig.region].root_param,
+                                        dyn_inst = regions[orig.region].dyn_inst,
+                                        window = end_off,
+                                    }
+                                }
+                            }
+                            MemOriginKind.StackSlot => {
+                                let ssz = bv_get_int(stack_slot_sizes, orig.region)
+                                if !mem_window_access_valid(orig.off, nb_st, ssz) {
+                                    return Err(
+                                        f"ext-mem: @{f.name}:%v{idx} stack store [{orig.off}..{orig.off + nb_st}) outside slot [0..{ssz})"
+                                    )
+                                }
+                            }
+                            MemOriginKind.NonPtr | MemOriginKind.Unknown => {
+                                return Err(
+                                    f"ext-mem: @{f.name}:%v{idx} store to symbolic/untracked pointer rejected fail-closed"
+                                )
+                            }
+                        }
+                    }
+                    ir.OP_ADD | ir.OP_SUB | ir.OP_SHL | ir.OP_ZEXT | ir.OP_SEXT | ir.OP_TRUNC => {
+                        val_ptr[idx] = PtrOrigin.non_ptr()
+                        let bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
+                        if op == ir.OP_ZEXT && a0 >= 0 && a0 < ni && val_c_ok[a0] {
+                            let sw = ir.int_bit_width(f.insts[a0].ty())
+                            val_c_ok[idx] = true
+                            val_c_v[idx] = mem_zext_int(val_c_v[a0], sw)
+                        } else if op == ir.OP_SEXT && a0 >= 0 && a0 < ni && val_c_ok[a0] {
+                            let sw = ir.int_bit_width(f.insts[a0].ty())
+                            val_c_ok[idx] = true
+                            val_c_v[idx] = mem_zext_int(mem_sext_int(val_c_v[a0], sw), bw)
+                        } else if op == ir.OP_TRUNC && a0 >= 0 && a0 < ni && val_c_ok[a0] {
+                            val_c_ok[idx] = true
+                            val_c_v[idx] = mem_zext_int(val_c_v[a0], bw)
+                        } else if op == ir.OP_ADD && a0 >= 0 && a0 < ni && a1 >= 0 && a1 < ni
+                            && val_c_ok[a0] && val_c_ok[a1]
+                        {
+                            val_c_ok[idx] = true
+                            val_c_v[idx] = mem_zext_int(val_c_v[a0] + val_c_v[a1], bw)
+                        } else if op == ir.OP_SUB && a0 >= 0 && a0 < ni && a1 >= 0 && a1 < ni
+                            && val_c_ok[a0] && val_c_ok[a1]
+                        {
+                            val_c_ok[idx] = true
+                            val_c_v[idx] = mem_zext_int(val_c_v[a0] - val_c_v[a1], bw)
+                        } else if op == ir.OP_SHL && a0 >= 0 && a0 < ni && a1 >= 0 && a1 < ni
+                            && val_c_ok[a0] && val_c_ok[a1]
+                        {
+                            let sh = val_c_v[a1]
+                            if sh >= 0 && sh < bw {
+                                val_c_ok[idx] = true
+                                val_c_v[idx] = mem_zext_int(val_c_v[a0] << sh, bw)
+                            }
+                        }
+                    }
+                    ir.OP_BITCAST => {
+                        if a0 >= 0 && a0 < ni && ir.is_ptr_type(ty) && ir.is_ptr_type(f.insts[a0].ty()) {
+                            val_ptr[idx] = val_ptr[a0]
+                        } else {
+                            val_ptr[idx] = PtrOrigin.non_ptr()
+                        }
+                    }
+                    ir.OP_FREEZE => {
+                        if a0 >= 0 && a0 < ni { val_ptr[idx] = val_ptr[a0] }
+                    }
+                    ir.OP_JMP => {
+                        let dst = extra
+                        if dst >= 0 && dst < nb && dst != hdr_blk && a1 > 0 {
+                            var es = inc_arg_starts[dst]
+                            es.push(a0)
+                            inc_arg_starts[dst] = es
+                        }
+                    }
+                    ir.OP_BR => {
+                        let bp = a1
+                        if bp < 0 || bp + 5 >= len(f.arg_pool) {
+                            return Err(f"ext-mem: malformed OP_BR at @{f.name}:%v{idx}")
+                        }
+                        let t_blk = f.arg_pool[bp].as(Int)
+                        let t_st = f.arg_pool[bp + 1].as(Int)
+                        let t_n = f.arg_pool[bp + 2].as(Int)
+                        let f_blk = f.arg_pool[bp + 3].as(Int)
+                        let f_st = f.arg_pool[bp + 4].as(Int)
+                        let f_n = f.arg_pool[bp + 5].as(Int)
+                        if t_blk >= 0 && t_blk < nb && t_blk != hdr_blk && t_n > 0 {
+                            var es = inc_arg_starts[t_blk]
+                            es.push(t_st)
+                            inc_arg_starts[t_blk] = es
+                        }
+                        if f_blk >= 0 && f_blk < nb && f_blk != hdr_blk && f_n > 0 {
+                            var es = inc_arg_starts[f_blk]
+                            es.push(f_st)
+                            inc_arg_starts[f_blk] = es
+                        }
+                    }
+                    ir.OP_INTRIN => {
+                        let iid = extra
+                        if iid.match(ir.INTRIN_FABS | ir.INTRIN_FSQRT | ir.INTRIN_FCOPYSIGN | ir.INTRIN_FMA) {
+                            uses_fp = true
+                            val_ptr[idx] = PtrOrigin.non_ptr()
+                        } else {
+                            return Err(f"ext-mem: unsupported intrinsic {iid} at @{f.name}:%v{idx} rejected fail-closed")
+                        }
+                    }
+                    ir.OP_POISON
+                        | ir.OP_NEG
+                        | ir.OP_MUL
+                        | ir.OP_SDIV
+                        | ir.OP_UDIV
+                        | ir.OP_SREM
+                        | ir.OP_UREM
+                        | ir.OP_AND
+                        | ir.OP_OR
+                        | ir.OP_XOR
+                        | ir.OP_LSHR
+                        | ir.OP_ASHR
+                        | ir.OP_ICMP
+                        | ir.OP_SELECT
+                        | ir.OP_FADD
+                        | ir.OP_FSUB
+                        | ir.OP_FMUL
+                        | ir.OP_FDIV
+                        | ir.OP_FNEG
+                        | ir.OP_FCMP
+                        | ir.OP_SITOFP
+                        | ir.OP_UITOFP
+                        | ir.OP_FPTOSI
+                        | ir.OP_FPTOUI
+                        | ir.OP_FEXT
+                        | ir.OP_FTRUNC
+                        | ir.OP_ASSUME
+                        | ir.OP_ASSERT
+                        | ir.OP_TRAP
+                        | ir.OP_UNREACHABLE
+                        | ir.OP_RESUME
+                        | ir.OP_SWITCH
+                        | ir.OP_RET => {
+                        val_ptr[idx] = PtrOrigin.non_ptr()
+                    }
+                    // @allow(wildcard_match: fail-closed whitelist over integer ir.OP_* constants)
+                    _ => return Err(f"ext-mem: unsupported KIR opcode {op} at @{f.name}:%v{idx} rejected fail-closed")
+                }
+                k += 1
+            }
+            oi += 1
+        }
+
+        Ok(ExtKirMemLayout {
+                ptr_bits = 64,
+                uses_mem,
+                uses_fp,
+                uses_dyn_idx,
+                param_is_ptr,
+                param_region,
+                regions,
+                stack_slot_sizes,
+                inst_slot_id,
+                ptr_add_dyn_reg,
+        })
+    }
+
+    pub pure fn to_base_layout(self) KirMemLayout {
+        var c_pidx List[Int] = []
+        var c_win List[Int] = []
+        var total = 0
+        var i = 0
+        while i < len(self.regions) {
+            c_pidx.push(self.regions[i].root_param)
+            c_win.push(self.regions[i].window)
+            total += self.regions[i].window
+            i += 1
+        }
+        KirMemLayout {
+            ptr_bits = self.ptr_bits,
+            uses_mem = self.uses_mem,
+            param_is_ptr = self.param_is_ptr,
+            param_region = self.param_region,
+            caller_param_idx = c_pidx,
+            caller_window = c_win,
+            stack_slot_sizes = self.stack_slot_sizes,
+            inst_slot_id = self.inst_slot_id,
+            total_caller_bytes = total,
+        }
+    }
+}
+
+// =========================================================================
+// 2. Extended KIR FP + Typed-Memory Op Lowering Helpers
+// =========================================================================
+
+pure fn bv_kir_lower_ext_fp_op(
+    inout b LeafBvBuilder,
+    inout fp_uf FpUfTable,
+    f ir.KirFunc,
+    ni Int,
+    idx Int,
+    op Int,
+    ty Int,
+    extra Int,
+    a0 Int,
+    a1 Int,
+    inout vals List[BvTermId],
+    inout pois List[BvTermId],
+    inout ptrs List[PtrOrigin]
+) Result[Bool, Text] {
+    if ni != len(f.insts) || idx < 0 || idx >= ni || len(vals) != ni || len(pois) != ni || len(ptrs) != ni {
+        return Err(f"ext-kir: FP bounds mismatch at @{f.name}:%v{idx}")
+    }
+    if op == ir.OP_CONST_FLOAT {
+        if a0 < 0 || a0 >= len(f.consts) {
+            return Err(f"ext-kir: float const index out of bounds at @{f.name}:%v{idx}")
+        }
+        let raw_bits = f.consts[a0]
+        if ty == ir.TY_F32 {
+            vals[idx] = b.const64(raw_bits & 0xffffffff)
+        } else if ty == ir.TY_F64 {
+            vals[idx] = b.const64(raw_bits)
+        } else {
+            return Err(f"ext-kir: unsupported float const type {ty}")
+        }
+        pois[idx] = b.f1
+        ptrs[idx] = PtrOrigin.non_ptr()
+        return Ok(true)
+    }
+    if op == ir.OP_INTRIN {
+        let iid = extra
+        let nap = len(f.arg_pool)
+        if iid == ir.INTRIN_FABS {
+            if a1 != 1 || a0 < 0 || a0 >= nap {
+                return Err(f"ext-kir: malformed fabs intrinsic at @{f.name}:%v{idx}")
+            }
+            let v0 = f.arg_pool[a0].as(Int)
+            if v0 < 0 || v0 >= ni { return Err("ext-kir: fabs operand out of range") }
+            let is64 = ty == ir.TY_F64
+            let res = bv_fp_fabs(b, vals[v0], is64)
+            vals[idx] = bv_fp_to64(b, res, is64)
+            pois[idx] = pois[v0]
+            ptrs[idx] = PtrOrigin.non_ptr()
+            return Ok(true)
+        }
+        if iid == ir.INTRIN_FSQRT {
+            if a1 != 1 || a0 < 0 || a0 >= nap {
+                return Err(f"ext-kir: malformed fsqrt intrinsic at @{f.name}:%v{idx}")
+            }
+            let v0 = f.arg_pool[a0].as(Int)
+            if v0 < 0 || v0 >= ni { return Err("ext-kir: fsqrt operand out of range") }
+            let is64 = ty == ir.TY_F64
+            let uo = if is64 { FpUfOp.Fsqrt64 } else { FpUfOp.Fsqrt32 }
+            let nv0 = bv_fp_norm(b, vals[v0], is64)
+            let res = fp_uf.apply1(b, uo, nv0)
+            vals[idx] = bv_fp_to64(b, res, is64)
+            pois[idx] = pois[v0]
+            ptrs[idx] = PtrOrigin.non_ptr()
+            return Ok(true)
+        }
+        if iid == ir.INTRIN_FCOPYSIGN {
+            if a1 != 2 || a0 < 0 || a0 + 1 >= nap {
+                return Err(f"ext-kir: malformed fcopysign intrinsic at @{f.name}:%v{idx}")
+            }
+            let v0 = f.arg_pool[a0].as(Int)
+            let v1 = f.arg_pool[a0 + 1].as(Int)
+            if v0 < 0 || v0 >= ni || v1 < 0 || v1 >= ni { return Err("ext-kir: fcopysign operand out of range") }
+            let is64 = ty == ir.TY_F64
+            let res = bv_fp_fcopysign(b, vals[v0], vals[v1], is64)
+            vals[idx] = bv_fp_to64(b, res, is64)
+            pois[idx] = b.b_or(pois[v0], pois[v1])
+            ptrs[idx] = PtrOrigin.non_ptr()
+            return Ok(true)
+        }
+        if iid == ir.INTRIN_FMA {
+            if a1 != 3 || a0 < 0 || a0 + 2 >= nap {
+                return Err(f"ext-kir: malformed fma intrinsic at @{f.name}:%v{idx}")
+            }
+            let v0 = f.arg_pool[a0].as(Int)
+            let v1 = f.arg_pool[a0 + 1].as(Int)
+            let v2 = f.arg_pool[a0 + 2].as(Int)
+            if v0 < 0 || v0 >= ni || v1 < 0 || v1 >= ni || v2 < 0 || v2 >= ni {
+                return Err("ext-kir: fma operand out of range")
+            }
+            let is64 = ty == ir.TY_F64
+            let uo = if is64 { FpUfOp.Fmadd64 } else { FpUfOp.Fmadd32 }
+            let nv0 = bv_fp_norm(b, vals[v0], is64)
+            let nv1 = bv_fp_norm(b, vals[v1], is64)
+            let nv2 = bv_fp_norm(b, vals[v2], is64)
+            let res = fp_uf.apply3(b, uo, nv0, nv1, nv2)
+            vals[idx] = bv_fp_to64(b, res, is64)
+            let p12 = b.b_or(pois[v1], pois[v2])
+            pois[idx] = b.b_or(pois[v0], p12)
+            ptrs[idx] = PtrOrigin.non_ptr()
+            return Ok(true)
+        }
+        return Err(f"ext-kir: unsupported intrinsic {iid} at @{f.name}:%v{idx}")
+    }
+
+    if a0 < 0 || a0 >= ni {
+        return Err(f"ext-kir: invalid FP a0 at @{f.name}:%v{idx}")
+    }
+    match op {
+        ir.OP_FADD | ir.OP_FSUB | ir.OP_FMUL | ir.OP_FDIV => {
+            if a1 < 0 || a1 >= ni { return Err(f"ext-kir: invalid FP a1 at @{f.name}:%v{idx}") }
+            let is64 = ty == ir.TY_F64
+            let uo = if op == ir.OP_FADD {
+                if is64 { FpUfOp.Fadd64 } else { FpUfOp.Fadd32 }
+            } else if op == ir.OP_FSUB {
+                if is64 { FpUfOp.Fsub64 } else { FpUfOp.Fsub32 }
+            } else if op == ir.OP_FMUL {
+                if is64 { FpUfOp.Fmul64 } else { FpUfOp.Fmul32 }
+            } else {
+                if is64 { FpUfOp.Fdiv64 } else { FpUfOp.Fdiv32 }
+            }
+            let na0 = bv_fp_norm(b, vals[a0], is64)
+            let na1 = bv_fp_norm(b, vals[a1], is64)
+            let res = fp_uf.apply2(b, uo, na0, na1)
+            vals[idx] = bv_fp_to64(b, res, is64)
+            pois[idx] = b.b_or(pois[a0], pois[a1])
+            ptrs[idx] = PtrOrigin.non_ptr()
+        }
+        ir.OP_FNEG => {
+            let is64 = ty == ir.TY_F64
+            let res = bv_fp_fneg(b, vals[a0], is64)
+            vals[idx] = bv_fp_to64(b, res, is64)
+            pois[idx] = pois[a0]
+            ptrs[idx] = PtrOrigin.non_ptr()
+        }
+        ir.OP_FCMP => {
+            if a1 < 0 || a1 >= ni { return Err(f"ext-kir: invalid fcmp a1 at @{f.name}:%v{idx}") }
+            let pred = ir.FcmpPred.try_from(extra) ?? return Err(f"ext-kir: invalid fcmp pred {extra}")
+            let is64 = f.insts[a0].ty() == ir.TY_F64
+            let cmp_b = bv_fp_fcmp(b, pred, vals[a0], vals[a1], is64)
+            vals[idx] = b.bv_bool_to_i64(cmp_b)
+            pois[idx] = b.b_or(pois[a0], pois[a1])
+            ptrs[idx] = PtrOrigin.non_ptr()
+        }
+        ir.OP_SITOFP | ir.OP_UITOFP => {
+            let is64 = ty == ir.TY_F64
+            let sw = ir.int_bit_width(f.insts[a0].ty())
+            let in64 = if op == ir.OP_SITOFP {
+                if sw > 0 && sw < 64 { b.bv_sext_from_low64(vals[a0], sw) } else { vals[a0] }
+            } else {
+                if sw > 0 && sw < 64 { b.bv_mask_width64(vals[a0], sw) } else { vals[a0] }
+            }
+            let uo = if op == ir.OP_SITOFP {
+                if is64 { FpUfOp.Sitofp64 } else { FpUfOp.Sitofp32 }
+            } else {
+                if is64 { FpUfOp.Uitofp64 } else { FpUfOp.Uitofp32 }
+            }
+            let res = fp_uf.apply1(b, uo, in64)
+            vals[idx] = bv_fp_to64(b, res, is64)
+            pois[idx] = pois[a0]
+            ptrs[idx] = PtrOrigin.non_ptr()
+        }
+        ir.OP_FPTOSI | ir.OP_FPTOUI => {
+            let src64 = f.insts[a0].ty() == ir.TY_F64
+            let dw = ir.int_bit_width(ty)
+            let dst64 = dw > 32
+            let uo = if op == ir.OP_FPTOSI {
+                if src64 {
+                    if dst64 { FpUfOp.Fptosi64To64 } else { FpUfOp.Fptosi64To32 }
+                } else {
+                    if dst64 { FpUfOp.Fptosi32To64 } else { FpUfOp.Fptosi32To32 }
+                }
+            } else {
+                if src64 {
+                    if dst64 { FpUfOp.Fptoui64To64 } else { FpUfOp.Fptoui64To32 }
+                } else {
+                    if dst64 { FpUfOp.Fptoui32To64 } else { FpUfOp.Fptoui32To32 }
+                }
+            }
+            let na0 = bv_fp_norm(b, vals[a0], src64)
+            let raw = fp_uf.apply1(b, uo, na0)
+            let wide = if dst64 { raw } else { b.q.mk_zext(raw, 64) }
+            vals[idx] = b.bv_mask_width64(wide, dw)
+            pois[idx] = pois[a0]
+            ptrs[idx] = PtrOrigin.non_ptr()
+        }
+        ir.OP_FEXT => {
+            let na0 = bv_fp_norm(b, vals[a0], false)
+            let res = fp_uf.apply1(b, FpUfOp.Fext32To64, na0)
+            vals[idx] = res
+            pois[idx] = pois[a0]
+            ptrs[idx] = PtrOrigin.non_ptr()
+        }
+        ir.OP_FTRUNC => {
+            let na0 = bv_fp_norm(b, vals[a0], true)
+            let res = fp_uf.apply1(b, FpUfOp.Ftrunc64To32, na0)
+            vals[idx] = b.q.mk_zext(res, 64)
+            pois[idx] = pois[a0]
+            ptrs[idx] = PtrOrigin.non_ptr()
+        }
+        // @allow(wildcard_match: subset filter over FP KIR opcodes)
+        _ => return Err(f"ext-kir: unexpected FP op {op}")
+    }
+    Ok(true)
+}
+
+/// Extended typed-memory op lowering supporting `i1..i64`, `f32`, `f64`, `ptr`, and dynamic scaled-index `OP_PTR_ADD`.
+pure fn bv_kir_lower_ext_mem_op(
+    inout b LeafBvBuilder,
+    f ir.KirFunc,
+    ni Int,
+    idx Int,
+    op Int,
+    flags Int,
+    ty Int,
+    a0 Int,
+    a1 Int,
+    reach BvTermId,
+    layout ExtKirMemLayout,
+    ext_alias ExtMemAlias,
+    inout vals List[BvTermId],
+    inout pois List[BvTermId],
+    inout ptrs List[PtrOrigin],
+    val_c_ok List[Bool],
+    val_c_v List[Int],
+    inout cur_mem MemState,
+    inout traps List[BvTermId]
+) Result[Bool, Text] {
+    if ni != len(f.insts) || idx < 0 || idx >= ni || len(vals) != ni || len(pois) != ni
+        || len(ptrs) != ni || len(val_c_ok) != ni || len(val_c_v) != ni
+    {
+        return Err(f"ext-kir: mem bounds mismatch at @{f.name}:%v{idx}")
+    }
+    if op == ir.OP_STACK_SLOT {
+        let sid = bv_get_int(layout.inst_slot_id, idx)
+        if sid < 0 || sid >= len(layout.stack_slot_sizes) {
+            return Err(f"ext-kir: unanalyzed stack_slot at @{f.name}:%v{idx}")
+        }
+        vals[idx] = b.zero64
+        pois[idx] = b.f1
+        ptrs[idx] = PtrOrigin.stack(sid, 0)
+        return Ok(true)
+    }
+    if op == ir.OP_PTR_ADD {
+        if a0 < 0 || a0 >= ni || a1 < 0 || a1 >= ni {
+            return Err(f"ext-kir: malformed OP_PTR_ADD at @{f.name}:%v{idx}")
+        }
+        let off_ty = f.insts[a1].ty()
+        let off_bw = if ir.is_int_type(off_ty) { ir.int_bit_width(off_ty) } else { 64 }
+        if val_c_ok[a1] {
+            let delta = mem_sext_int(val_c_v[a1], off_bw)
+            let off_bv = b.const64(delta)
+            vals[idx] = b.q.mk_add(vals[a0], off_bv)
+            pois[idx] = b.b_or(pois[a0], pois[a1])
+            ptrs[idx] = ptrs[a0].add_off(delta)
+            return Ok(true)
+        }
+        let drid = bv_get_int(layout.ptr_add_dyn_reg, idx)
+        if drid < 0 || drid >= len(ext_alias.region_base_bvs) {
+            return Err(f"ext-kir: unanalyzed dynamic OP_PTR_ADD at @{f.name}:%v{idx} rejected fail-closed")
+        }
+        let off_sext = if off_bw > 0 && off_bw < 64 {
+            b.bv_sext_from_low64(vals[a1], off_bw)
+        } else {
+            vals[a1]
+        }
+        vals[idx] = b.q.mk_add(vals[a0], off_sext)
+        pois[idx] = b.b_or(pois[a0], pois[a1])
+        ptrs[idx] = PtrOrigin.caller(drid, 0)
+        return Ok(true)
+    }
+    if op == ir.OP_LOAD {
+        if (flags & ir.FLAG_VOLATILE) != 0 {
+            return Err(f"ext-kir: volatile OP_LOAD at @{f.name}:%v{idx} rejected fail-closed")
+        }
+        if !kir_type_is_mem_scalar(ty) {
+            return Err(f"ext-kir: unsupported OP_LOAD type {ty} at @{f.name}:%v{idx}")
+        }
+        if a0 < 0 || a0 >= ni { return Err("ext-kir: load a0 out of bounds") }
+        let nb_ld = ir.type_byte_size(ty)
+        traps.push(b.b_and(reach, pois[a0]))
+        let ld = cur_mem.load_le(b, ptrs[a0], nb_ld, false, 64, 64, false, "ext-kir")?
+        let bw = kir_type_bit_width(ty, 64)
+        vals[idx] = b.bv_mask_width64(ld.val, bw)
+        pois[idx] = b.b_or(pois[a0], ld.pois)
+        ptrs[idx] = PtrOrigin.non_ptr()
+        return Ok(true)
+    }
+    // OP_STORE
+    if (flags & ir.FLAG_VOLATILE) != 0 {
+        return Err(f"ext-kir: volatile OP_STORE at @{f.name}:%v{idx} rejected fail-closed")
+    }
+    if a0 < 0 || a0 >= ni || a1 < 0 || a1 >= ni {
+        return Err("ext-kir: store operands out of bounds")
+    }
+    let vty = f.insts[a1].ty()
+    if !kir_type_is_mem_scalar(vty) {
+        return Err(f"ext-kir: unsupported OP_STORE value type {vty} at @{f.name}:%v{idx}")
+    }
+    let nb_st = ir.type_byte_size(vty)
+    traps.push(b.b_and(reach, pois[a0]))
+    let st_v = if vty == ir.TY_I1 { b.bv_mask_width64(vals[a1], 1) } else { vals[a1] }
+    discard cur_mem.store_le(b, ext_alias.alias, ptrs[a0], nb_st, st_v, pois[a1], "ext-kir")?
+    Ok(true)
+}

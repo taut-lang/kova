@@ -1,0 +1,676 @@
+// verify/cert/bv_ext_spec.taut — Extended Typed-Memory & IEEE-754 FP Leaf + 3-Segment Loop Query Builder
+//
+// Zero-Z3 deterministic query builder & untrusted cut-point inferer unifying:
+//   - Acyclic leaf functions (`ExtMcBvQueryBuilder.build_leaf_spec`)
+//   - Unbounded single-header natural loops (`ExtLoopMcBvQueryBuilder.build_refinement_spec`,
+//     `ExtLoopCutpointInferer.infer_candidates`)
+// Supports void return (`-> ()`), GPR return (`i1..i64`/`ptr`), FPR return (`f32`/`f64`),
+// typed scalar/FP/pointer memory loads & stores, dynamic base+scaled-index caller regions
+// with exact pairwise byte-mux aliasing, and full IEEE-754 scalar FP with Ackermannized UF
+// congruence & strict non-contraction across AArch64, x86_64 (SysV/Win64), and RV64!
+
+import taut_lean.formal_base.{BigNat}
+import taut_lean.formal_core.{BvOp, BvTermId, BvQuery}
+import ir
+import verify
+
+// =========================================================================
+// 1. Extended KIR Acyclic & Loop-Segment Lowering (Void + FP + Typed Mem)
+// =========================================================================
+
+pub record ExtKirLowerResult {
+    pub ret_cond    BvTermId
+    pub ret_val     BvTermId
+    pub ret_poison  BvTermId
+    pub ret_mem     MemState
+    pub cut_cond    BvTermId
+    pub cut_vals    List[BvTermId]
+    pub cut_poisons List[BvTermId]
+    pub cut_mem     MemState
+    pub inner_cond  BvTermId
+    pub trap        BvTermId
+    pub assume      BvTermId
+}
+
+pure fn ext_kir_ret_kind(f ir.KirFunc) Result[(Int, Int), Text] {
+    let nr = len(f.ret_tys)
+    if nr == 0 {
+        return Ok((0, 0)) // void
+    }
+    if nr > 1 {
+        return Err(f"ext-kir: @{f.name} multi-value return ({nr}) unsupported")
+    }
+    let rty = f.ret_tys[0].as(Int)
+    if ir.is_int_type(rty) {
+        let bw = ir.int_bit_width(rty)
+        if bw < 1 || bw > 64 { return Err(f"ext-kir: invalid int ret width i{bw}") }
+        return Ok((1, bw))
+    }
+    if rty == ir.TY_PTR_AS0 {
+        return Ok((1, 64))
+    }
+    if rty == ir.TY_F32 {
+        return Ok((2, 32))
+    }
+    if rty == ir.TY_F64 {
+        return Ok((2, 64))
+    }
+    Err(f"ext-kir: @{f.name} unsupported return type {rty}")
+}
+
+pure fn ext_kir_param_widths(param_tys List[Int], fn_name Text) Result[List[Int], Text] {
+    var out List[Int] = []
+    var i = 0
+    while i < len(param_tys) {
+        let ty = param_tys[i]
+        if ir.is_int_type(ty) {
+            let bw = ir.int_bit_width(ty)
+            if bw < 1 || bw > 64 { return Err(f"ext-kir: @{fn_name} invalid int param width i{bw}") }
+            out.push(bw)
+        } else if ty == ir.TY_PTR_AS0 {
+            out.push(64)
+        } else if ty == ir.TY_F32 {
+            out.push(32)
+        } else if ty == ir.TY_F64 {
+            out.push(64)
+        } else {
+            return Err(f"ext-kir: @{fn_name} unsupported param {i} type {ty}")
+        }
+        i += 1
+    }
+    Ok(out)
+}
+
+pure fn ext_kir_lower_mul_div_op(
+    inout b LeafBvBuilder,
+    f ir.KirFunc,
+    ni Int,
+    idx Int,
+    op Int,
+    flags Int,
+    ty Int,
+    a0 Int,
+    a1 Int,
+    reach BvTermId,
+    inout vals List[BvTermId],
+    inout pois List[BvTermId],
+    inout ptrs List[PtrOrigin],
+    inout val_c_ok List[Bool],
+    inout val_c_v List[Int],
+    inout traps List[BvTermId]
+) Result[Bool, Text] {
+    if a0 < 0 || a0 >= ni || a1 < 0 || a1 >= ni {
+        return Err(f"ext-kir: mul/div operand out of range at @{f.name}:%v{idx}")
+    }
+    let bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
+    let ew = if bw > 0 && bw < 64 { bw } else { 64 }
+    let l = if ew < 64 { b.bv_extract_lo(vals[a0], ew) } else { vals[a0] }
+    let r = if ew < 64 { b.bv_extract_lo(vals[a1], ew) } else { vals[a1] }
+    let lp = pois[a0]
+    let rp = pois[a1]
+    if op == ir.OP_MUL {
+        let res = if val_c_ok[a1] {
+            bv_mul_const_small(b, l, val_c_v[a1], ew)?
+        } else if val_c_ok[a0] {
+            bv_mul_const_small(b, r, val_c_v[a0], ew)?
+        } else {
+            return Err(f"ext-kir: non-constant OP_MUL at @{f.name}:%v{idx} outside Z3-free linear BV subset")
+        }
+        vals[idx] = if ew < 64 { b.q.mk_zext(res, 64) } else { res }
+        pois[idx] = b.b_or(lp, rp)
+        ptrs[idx] = PtrOrigin.non_ptr()
+        if val_c_ok[a0] && val_c_ok[a1] && (flags & ir.FLAG_OVF) == 0 {
+            val_c_ok[idx] = true
+            val_c_v[idx] = mem_zext_int(val_c_v[a0] * val_c_v[a1], ew)
+        }
+        return Ok(true)
+    }
+    Err(f"ext-kir: integer div/rem op {op} at @{f.name}:%v{idx} outside Z3-free linear BV subset")
+}
+
+/// Unified extended KIR lowering for acyclic leaf functions (`hdr_blk = -1`) AND loop entry/body segments!
+/// When `stop_in_loop` is non-empty (`len == nb`), edges into inner loop blocks (`dst != hdr_blk && stop_in_loop[dst]`)
+/// are captured into `inner_cond` instead of executing loop body blocks (exact rotated-loop header-exit check!).
+pure fn encode_ext_kir_segment_bv(
+    inout b LeafBvBuilder,
+    inout fp_uf FpUfTable,
+    f ir.KirFunc,
+    order List[Int],
+    hdr_blk Int,
+    start_at_hdr Bool,
+    stop_in_loop List[Bool],
+    entry_args List[BvTermId],
+    hdr_args List[BvTermId],
+    layout ExtKirMemLayout,
+    ext_alias ExtMemAlias,
+    init_mem MemState
+) Result[ExtKirLowerResult, Text] {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    let nap = len(f.arg_pool)
+    let np = len(entry_args)
+    let stop_inner = len(stop_in_loop) == nb
+    let base_layout = layout.to_base_layout()
+
+    var inc_edges List[List[KirBvEdge]] = []
+    var bi = 0
+    while bi < nb {
+        inc_edges.push([])
+        bi += 1
+    }
+
+    var vals = List.filled(ni, b.zero64)
+    var pois = List.filled(ni, b.f1)
+    var ptrs = List.filled(ni, PtrOrigin.unknown())
+    var val_c_ok = List.filled(ni, false)
+    var val_c_v = List.filled(ni, 0)
+    var traps List[BvTermId] = []
+    var assumes List[BvTermId] = []
+    var ret_conds List[BvTermId] = []
+    var ret_vals List[BvTermId] = []
+    var ret_poisons List[BvTermId] = []
+    var ret_mems List[MemState] = []
+    var cut_edges List[KirBvEdge] = []
+    var inner_conds List[BvTermId] = []
+
+    // Pre-populate entry args & entry integer/float constants so loop bodies can reference them directly
+    if nb > 0 {
+        let eb = f.blocks[0]
+        let est = eb.inst_start.as(Int)
+        let epc = eb.param_count.as(Int)
+        let eic = eb.inst_count.as(Int)
+        var ep = 0
+        while ep < epc && ep < np {
+            let pidx = est + ep
+            if pidx >= 0 && pidx < ni {
+                let pty = f.insts[pidx].ty()
+                let bw = kir_type_bit_width(pty, 64)
+                vals[pidx] = b.bv_mask_width64(entry_args[ep], bw)
+                pois[pidx] = b.f1
+                ptrs[pidx] = if ep < len(layout.param_is_ptr) && layout.param_is_ptr[ep] {
+                    PtrOrigin.caller(layout.param_region[ep], 0)
+                } else {
+                    PtrOrigin.non_ptr()
+                }
+            }
+            ep += 1
+        }
+        var ek = epc
+        while ek < eic {
+            let idx = est + ek
+            if idx >= 0 && idx < ni {
+                let ins = f.insts[idx]
+                let op = ins.op()
+                let a0 = ins.arg0.as(Int)
+                if op == ir.OP_CONST_INT && a0 >= 0 && a0 < len(f.consts) {
+                    let bw = if ir.is_int_type(ins.ty()) { ir.int_bit_width(ins.ty()) } else { 64 }
+                    let tc = if bw > 0 && bw < 64 { f.consts[a0] & ir.width_mask(bw) } else { f.consts[a0] }
+                    vals[idx] = b.const64(tc); pois[idx] = b.f1; ptrs[idx] = PtrOrigin.non_ptr()
+                    val_c_ok[idx] = true; val_c_v[idx] = tc
+                } else if op == ir.OP_CONST_FLOAT && a0 >= 0 && a0 < len(f.consts) {
+                    let bits = f.consts[a0]
+                    vals[idx] = b.const64(if ins.ty() == ir.TY_F32 { bits & 0xffffffff } else { bits })
+                    pois[idx] = b.f1; ptrs[idx] = PtrOrigin.non_ptr()
+                }
+            }
+            ek += 1
+        }
+    }
+
+    // Immediate cut when `start_at_hdr == false && hdr_blk == 0` (entry block IS the header!)
+    if !start_at_hdr && hdr_blk == 0 {
+        return Ok(ExtKirLowerResult {
+                ret_cond = b.f1, ret_val = b.zero64, ret_poison = b.f1, ret_mem = init_mem.clone_state(),
+                cut_cond = b.t1, cut_vals = a64_bv_clone_terms(entry_args),
+                cut_poisons = List.filled(len(entry_args), b.f1), cut_mem = init_mem.clone_state(),
+                inner_cond = b.f1, trap = b.f1, assume = b.t1,
+        })
+    }
+
+    let start_blk = if start_at_hdr { hdr_blk } else { 0 }
+    var oi = 0
+    while oi < len(order) {
+        let blk_id = order[oi]
+        if blk_id < 0 || blk_id >= nb {
+            oi += 1
+            continue
+        }
+        if stop_inner && blk_id != hdr_blk && stop_in_loop[blk_id] {
+            oi += 1
+            continue
+        }
+        if blk_id != start_blk && len(inc_edges[blk_id]) == 0 {
+            oi += 1
+            continue
+        }
+        let blk = f.blocks[blk_id]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+
+        let reach = if blk_id == start_blk {
+            b.t1
+        } else {
+            let es = inc_edges[blk_id]
+            var cs List[BvTermId] = []
+            var ei = 0
+            while ei < len(es) {
+                cs.push(es[ei].cond)
+                ei += 1
+            }
+            b.b_or_list(cs)
+        }
+        var cur_mem = if blk_id == start_blk {
+            init_mem.clone_state()
+        } else {
+            let es = inc_edges[blk_id]
+            if len(es) == 0 {
+                init_mem.clone_state()
+            } else {
+                var cs List[BvTermId] = []; var ms List[MemState] = []
+                var ei = 0
+                while ei < len(es) {
+                    cs.push(es[ei].cond)
+                    ms.push(es[ei].mem)
+                    ei += 1
+                }
+                MemState.merge_edges(b, cs, ms)
+            }
+        }
+
+        var pi = 0
+        while pi < pc {
+            let pidx = st + pi
+            if pidx >= 0 && pidx < ni {
+                if blk_id == 0 && !start_at_hdr {
+                    // already populated above
+                } else if blk_id == hdr_blk && start_at_hdr {
+                    if pi >= len(hdr_args) { return Err("ext-kir: header param out of bounds") }
+                    let pty = f.insts[pidx].ty()
+                    let bw = kir_type_bit_width(pty, 64)
+                    vals[pidx] = b.bv_mask_width64(hdr_args[pi], bw)
+                    pois[pidx] = b.f1
+                    let slot = np + pi
+                    ptrs[pidx] = if slot < len(layout.param_is_ptr) && layout.param_is_ptr[slot] {
+                        PtrOrigin.caller(layout.param_region[slot], 0)
+                    } else {
+                        PtrOrigin.non_ptr()
+                    }
+                } else {
+                    let es = inc_edges[blk_id]
+                    if len(es) > 0 {
+                        let last = es[len(es) - 1]
+                        let loff = last.arg_start + pi
+                        let lv = if loff >= 0 && loff < nap { f.arg_pool[loff].as(Int) } else { -1 }
+                        if lv >= 0 && lv < ni {
+                            var vacc = vals[lv]; var pacc = pois[lv]; var ptr_acc = ptrs[lv]
+                            var cok = val_c_ok[lv]; let cv = val_c_v[lv]
+                            var j = len(es) - 2
+                            while j >= 0 {
+                                let ej = es[j]; let eoff = ej.arg_start + pi
+                                let av = if eoff >= 0 && eoff < nap { f.arg_pool[eoff].as(Int) } else { -1 }
+                                if av >= 0 && av < ni {
+                                    vacc = b.bv_ite(ej.cond, vals[av], vacc)
+                                    pacc = b.b_ite(ej.cond, pois[av], pacc)
+                                    ptr_acc = ptrs[av].merge(ptr_acc)
+                                    if !val_c_ok[av] || val_c_v[av] != cv { cok = false }
+                                }
+                                j -= 1
+                            }
+                            vals[pidx] = vacc; pois[pidx] = pacc; ptrs[pidx] = ptr_acc
+                            val_c_ok[pidx] = cok; val_c_v[pidx] = if cok { cv } else { 0 }
+                        }
+                    }
+                }
+            }
+            pi += 1
+        }
+
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            let op = ins.op()
+            let flags = ins.flags()
+            let ty = ins.ty()
+            let extra = ins.extra()
+            let a0 = ins.arg0.as(Int)
+            let a1 = ins.arg1.as(Int)
+
+            if op == ir.OP_CONST_INT {
+                let bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
+                let tc = if a0 >= 0 && a0 < len(f.consts) {
+                    if bw > 0 && bw < 64 { f.consts[a0] & ir.width_mask(bw) } else { f.consts[a0] }
+                } else { 0 }
+                vals[idx] = b.const64(tc); pois[idx] = b.f1; ptrs[idx] = PtrOrigin.non_ptr()
+                val_c_ok[idx] = true; val_c_v[idx] = tc
+            } else if op == ir.OP_POISON {
+                vals[idx] = b.zero64; pois[idx] = b.t1; ptrs[idx] = PtrOrigin.non_ptr()
+            } else if op.match(
+                ir.OP_CONST_FLOAT | ir.OP_FADD | ir.OP_FSUB | ir.OP_FMUL | ir.OP_FDIV | ir.OP_FNEG
+                | ir.OP_FCMP | ir.OP_SITOFP | ir.OP_UITOFP | ir.OP_FPTOSI | ir.OP_FPTOUI
+                | ir.OP_FEXT | ir.OP_FTRUNC | ir.OP_INTRIN
+            ) {
+                discard bv_kir_lower_ext_fp_op(b, fp_uf, f, ni, idx, op, ty, extra, a0, a1, vals, pois, ptrs)?
+            } else if op.match(ir.OP_STACK_SLOT | ir.OP_PTR_ADD | ir.OP_LOAD | ir.OP_STORE) {
+                discard bv_kir_lower_ext_mem_op(
+                    b, f, ni, idx, op, flags, ty, a0, a1, reach, layout, ext_alias,
+                    vals, pois, ptrs, val_c_ok, val_c_v, cur_mem, traps
+                )?
+            } else if op.match(ir.OP_MUL | ir.OP_SDIV | ir.OP_UDIV | ir.OP_SREM | ir.OP_UREM) {
+                discard ext_kir_lower_mul_div_op(
+                    b, f, ni, idx, op, flags, ty, a0, a1, reach, vals, pois, ptrs, val_c_ok, val_c_v, traps
+                )?
+            } else if op.match(
+                ir.OP_FREEZE | ir.OP_BITCAST | ir.OP_NEG | ir.OP_ADD | ir.OP_SUB
+                | ir.OP_AND | ir.OP_OR | ir.OP_XOR | ir.OP_SHL | ir.OP_LSHR | ir.OP_ASHR
+                | ir.OP_ICMP | ir.OP_SELECT | ir.OP_ZEXT | ir.OP_SEXT | ir.OP_TRUNC
+            ) {
+                discard bv_kir_lower_arith_op(
+                    b, f, ni, idx, op, flags, ty, extra, a0, a1, reach, base_layout,
+                    vals, pois, ptrs, val_c_ok, val_c_v, traps
+                )?
+            } else if op == ir.OP_JMP {
+                let dst = extra
+                let edge = KirBvEdge { cond = reach, arg_start = a0, arg_count = a1, mem = cur_mem.clone_state() }
+                if hdr_blk >= 0 && dst == hdr_blk {
+                    cut_edges.push(edge)
+                } else if stop_inner && dst >= 0 && dst < nb && stop_in_loop[dst] {
+                    inner_conds.push(reach)
+                } else if dst >= 0 && dst < nb {
+                    var es = inc_edges[dst]; es.push(edge); inc_edges[dst] = es
+                }
+            } else if op == ir.OP_BR {
+                if a0 < 0 || a0 >= ni || a1 < 0 || a1 + 5 >= nap { return Err("ext-kir: malformed OP_BR") }
+                traps.push(b.b_and(reach, pois[a0]))
+                let cond_t = b.bv_is_nonzero(vals[a0])
+                let t_blk = f.arg_pool[a1].as(Int); let t_st = f.arg_pool[a1 + 1].as(Int); let t_n = f.arg_pool[a1 + 2].as(Int)
+                let f_blk = f.arg_pool[a1 + 3].as(Int); let f_st = f.arg_pool[a1 + 4].as(Int); let f_n = f.arg_pool[a1 + 5].as(Int)
+                let tc = b.b_and(reach, cond_t)
+                let not_ct = b.b_not(cond_t)
+                let fc = b.b_and(reach, not_ct)
+                let te = KirBvEdge { cond = tc, arg_start = t_st, arg_count = t_n, mem = cur_mem.clone_state() }
+                let fe = KirBvEdge { cond = fc, arg_start = f_st, arg_count = f_n, mem = cur_mem.clone_state() }
+                if hdr_blk >= 0 && t_blk == hdr_blk { cut_edges.push(te) }
+                else if stop_inner && t_blk >= 0 && t_blk < nb && stop_in_loop[t_blk] { inner_conds.push(tc) }
+                else if t_blk >= 0 && t_blk < nb {
+                    var es = inc_edges[t_blk]
+                    es.push(te)
+                    inc_edges[t_blk] = es
+                }
+                if hdr_blk >= 0 && f_blk == hdr_blk { cut_edges.push(fe) }
+                else if stop_inner && f_blk >= 0 && f_blk < nb && stop_in_loop[f_blk] { inner_conds.push(fc) }
+                else if f_blk >= 0 && f_blk < nb {
+                    var es = inc_edges[f_blk]
+                    es.push(fe)
+                    inc_edges[f_blk] = es
+                }
+            } else if op.match(
+                ir.OP_ASSUME | ir.OP_ASSERT | ir.OP_TRAP | ir.OP_UNREACHABLE
+                | ir.OP_RESUME | ir.OP_SWITCH | ir.OP_RET
+            ) {
+                discard bv_kir_lower_term_op(
+                    b, f, nb, ni, op, flags, extra, a0, a1, reach, vals, pois, cur_mem,
+                    inc_edges, traps, assumes, ret_conds, ret_vals, ret_poisons, ret_mems
+                )?
+            } else {
+                return Err(f"ext-kir: unsupported KIR opcode {op} at @{f.name}:%v{idx}")
+            }
+            k += 1
+        }
+        oi += 1
+    }
+
+    var ret_c = b.f1; var ret_v = b.zero64; var ret_p = b.f1; var ret_m = init_mem.clone_state()
+    if len(ret_conds) > 0 {
+        ret_c = b.b_or_list(ret_conds)
+        let lr = len(ret_conds) - 1
+        ret_v = ret_vals[lr]; ret_p = ret_poisons[lr]
+        var ri = lr - 1
+        while ri >= 0 {
+            ret_v = b.bv_ite(ret_conds[ri], ret_vals[ri], ret_v)
+            ret_p = b.b_ite(ret_conds[ri], ret_poisons[ri], ret_p)
+            ri -= 1
+        }
+        ret_m = MemState.merge_edges(b, ret_conds, ret_mems)
+    }
+
+    var cut_c = b.f1
+    var cut_vs List[BvTermId] = []
+    var cut_ps List[BvTermId] = []
+    var cut_m = init_mem.clone_state()
+    if hdr_blk >= 0 && hdr_blk < nb && len(cut_edges) > 0 {
+        let hpc = f.blocks[hdr_blk].param_count.as(Int)
+        var ccs List[BvTermId] = []; var cms List[MemState] = []
+        var ci = 0
+        while ci < len(cut_edges) {
+            ccs.push(cut_edges[ci].cond)
+            cms.push(cut_edges[ci].mem)
+            ci += 1
+        }
+        cut_c = b.b_or_list(ccs); cut_m = MemState.merge_edges(b, ccs, cms)
+        var hp = 0
+        while hp < hpc {
+            let last = cut_edges[len(cut_edges) - 1]
+            let loff = last.arg_start + hp
+            let lv = if loff >= 0 && loff < nap { f.arg_pool[loff].as(Int) } else { -1 }
+            var vacc = if lv >= 0 && lv < ni { vals[lv] } else { b.zero64 }
+            var pacc = if lv >= 0 && lv < ni { pois[lv] } else { b.f1 }
+            var j = len(cut_edges) - 2
+            while j >= 0 {
+                let ej = cut_edges[j]; let eoff = ej.arg_start + hp
+                let av = if eoff >= 0 && eoff < nap { f.arg_pool[eoff].as(Int) } else { -1 }
+                if av >= 0 && av < ni {
+                    vacc = b.bv_ite(ej.cond, vals[av], vacc)
+                    pacc = b.b_ite(ej.cond, pois[av], pacc)
+                }
+                j -= 1
+            }
+            cut_vs.push(vacc); cut_ps.push(pacc)
+            hp += 1
+        }
+    }
+
+    Ok(ExtKirLowerResult {
+            ret_cond = ret_c, ret_val = ret_v, ret_poison = ret_p, ret_mem = ret_m,
+            cut_cond = cut_c, cut_vals = cut_vs, cut_poisons = cut_ps, cut_mem = cut_m,
+            inner_cond = b.b_or_list(inner_conds), trap = b.b_or_list(traps), assume = b.b_and_list(assumes),
+    })
+}
+
+// =========================================================================
+// 2. Acyclic Extended Leaf Query Builder (`ExtMcBvQueryBuilder`)
+// =========================================================================
+
+pub record ExtMcBvQueryBuilder {}
+
+impl ExtMcBvQueryBuilder {
+    pub pure fn build_leaf_spec(
+        span verify.ExtractedCodeSpan,
+        kir_fn ir.KirFunc
+    ) Result[LeafMcBvRefinementSpec, Text] {
+        if !span.arch.match(verify.McTargetArch.Aarch64 | verify.McTargetArch.X86_64 | verify.McTargetArch.Riscv64) {
+            return Err(f"ext-leaf: typed-mem/FP verifier supports aarch64/x86_64/riscv64 (got `{span.arch.label()}`)")
+        }
+        let (ret_kind, ret_bw) = ext_kir_ret_kind(kir_fn)?
+        let order = verify.topo_sort_acyclic_blocks(kir_fn)?
+        var param_tys List[Int] = []
+        var pi = 0
+        while pi < len(kir_fn.param_tys) {
+            param_tys.push(kir_fn.param_tys[pi].as(Int))
+            pi += 1
+        }
+        let pws = ext_kir_param_widths(param_tys, kir_fn.name)?
+        let layout = ExtKirMemLayout.analyze_subset(span.arch, kir_fn, order, -1, false, true, param_tys, [])?
+
+        // 1. Non-vacuity query (KIR-only): `precond_ok && kir.assume && !kir.trap && fp_uf.axioms`
+        var b_nv = LeafBvBuilder.new()
+        var fp_nv = FpUfTable.new()
+        let nv_args = alloc_bv_vars(b_nv, pws)?
+        let nv_alias = build_ext_mem_alias(b_nv, kir_fn, layout, nv_args, -1, [])?
+        let nv_imem = MemState.init_kir(b_nv, nv_alias.init_bytes, layout.stack_slot_sizes)
+        let k_nv = encode_ext_kir_segment_bv(
+            b_nv,
+            fp_nv,
+            kir_fn,
+            order,
+            -1,
+            false,
+            [],
+            nv_args,
+            [],
+            layout,
+            nv_alias,
+            nv_imem
+        )?
+        if !b_nv.is_true(nv_alias.alias.precond_ok) { b_nv.q.assert_eq(nv_alias.alias.precond_ok, b_nv.t1) }
+        b_nv.q.assert_eq(k_nv.assume, b_nv.t1)
+        b_nv.q.assert_eq(k_nv.trap, b_nv.f1)
+        let nv_fp_ax = fp_nv.axioms_conj(b_nv)
+        if !b_nv.is_true(nv_fp_ax) { b_nv.q.assert_eq(nv_fp_ax, b_nv.t1) }
+
+        var all_widths List[Int] = []
+        var wi = 0
+        while wi < len(pws) {
+            all_widths.push(pws[wi])
+            wi += 1
+        }
+        wi = 0
+        while wi < len(nv_alias.byte_var_widths) {
+            all_widths.push(nv_alias.byte_var_widths[wi])
+            wi += 1
+        }
+        wi = 0
+        while wi < len(fp_nv.var_widths) {
+            all_widths.push(fp_nv.var_widths[wi])
+            wi += 1
+        }
+
+        // 2. Refinement query (KIR vs real emitted MC sharing `fp_uf` and `ext_alias`!)
+        var b = LeafBvBuilder.new()
+        var fp_uf = FpUfTable.new()
+        let reg_args = alloc_bv_vars(b, pws)?
+        let ext_alias = build_ext_mem_alias(b, kir_fn, layout, reg_args, -1, [])?
+        let k_imem = MemState.init_kir(b, ext_alias.init_bytes, layout.stack_slot_sizes)
+        let k = encode_ext_kir_segment_bv(
+            b,
+            fp_uf,
+            kir_fn,
+            order,
+            -1,
+            false,
+            [],
+            reg_args,
+            [],
+            layout,
+            ext_alias,
+            k_imem
+        )?
+        let mc = match span.arch {
+            verify.McTargetArch.Aarch64 => encode_ext_a64_leaf_bv(b, fp_uf, span.a64_words, param_tys, reg_args, ret_kind, layout, ext_alias)?
+            verify.McTargetArch.X86_64 => {
+                let abi = verify.X64CallConv.from_obj_format(span.format)?
+                encode_ext_x64_leaf_bv(
+                    b,
+                    fp_uf,
+                    span.code_bytes,
+                    abi,
+                    param_tys,
+                    reg_args,
+                    ret_kind,
+                    layout,
+                    ext_alias
+                )?
+            }
+            verify.McTargetArch.Riscv64 => encode_ext_rv64_leaf_bv(b, fp_uf, span.code_bytes, param_tys, reg_args, ret_kind, layout, ext_alias)?
+            verify.McTargetArch.Riscv32 | verify.McTargetArch.Thumbv7em | verify.McTargetArch.Unknown => {
+                return Err("ext-leaf: unsupported target architecture")
+            }
+        }
+
+        if !b.is_true(ext_alias.alias.precond_ok) { b.q.assert_eq(ext_alias.alias.precond_ok, b.t1) }
+        b.q.assert_eq(k.assume, b.t1)
+        b.q.assert_eq(k.trap, b.f1)
+        let fp_ax = fp_uf.axioms_conj(b)
+        if !b.is_true(fp_ax) { b.q.assert_eq(fp_ax, b.t1) }
+
+        var viols List[BvTermId] = []
+        if !b.is_false(mc.trap) { viols.push(mc.trap) }
+        if ret_kind > 0 {
+            let cmp_w = if ret_bw >= 1 && ret_bw < 64 { ret_bw } else { 64 }
+            let k_raw = k.ret_val
+            let m_raw = if ret_kind == 2 { mc.ret_fp_val } else { mc.ret_val }
+            let k_cmp = if cmp_w < 64 { b.bv_extract_lo(k_raw, cmp_w) } else { k_raw }
+            let m_cmp = if cmp_w < 64 { b.bv_extract_lo(m_raw, cmp_w) } else { m_raw }
+            let m_out = b.q.mk_var(cmp_w)
+            b.q.assert_eq(m_out, m_cmp)
+            let eq_r = b.bv_eq(k_cmp, m_out)
+            let ret_diff = b.b_not(eq_r)
+            let not_rp = b.b_not(k.ret_poison)
+            viols.push(b.b_and(not_rp, ret_diff))
+        }
+
+        // Exact post-state caller memory refinement across ALL static & dynamic caller regions!
+        if len(k.ret_mem.caller_bytes) != len(mc.mem_bytes) {
+            return Err("ext-leaf: internal caller region count mismatch")
+        }
+        var r = 0
+        while r < len(k.ret_mem.caller_bytes) {
+            let kr = k.ret_mem.caller_bytes[r]
+            let mr = mc.mem_bytes[r]
+            let ib = ext_alias.init_bytes[r]
+            let kp = k.ret_mem.caller_pois[r]
+            var j = 0
+            while j < len(kr) && j < len(mr) && j < len(ib) && j < len(kp) {
+                if kr[j] != ib[j] || mr[j] != ib[j] {
+                    let mb = b.q.mk_var(8)
+                    b.q.assert_eq(mb, mr[j])
+                    let beq = b.bv_eq(kr[j], mb)
+                    let diff = b.b_not(beq)
+                    let not_kp = b.b_not(kp[j])
+                    viols.push(b.b_and(not_kp, diff))
+                }
+                j += 1
+            }
+            r += 1
+        }
+        if len(viols) == 0 {
+            // Void function with zero observable memory mutation and zero trap: bind tautological false violation
+            let dummy = b.q.mk_var(1)
+            b.q.assert_eq(dummy, b.f1)
+            b.q.assert_eq(dummy, b.t1)
+        } else {
+            let any_v = b.b_or_list(viols)
+            b.q.assert_eq(any_v, b.t1)
+        }
+
+        var extra List[Text] = []
+        if ret_kind == 0 {
+            extra.push("void_return: pure memory-effect refinement verified across all modified caller bytes")
+        }
+        if layout.uses_fp {
+            extra.push("ieee754_fp: exact binary32/64 bitvector fneg/fabs/fcopysign/fcmp + strictly-tagged Ackermannized FP UF (strict non-contraction: fmadd != fadd(fmul))")
+        }
+        if layout.uses_dyn_idx {
+            extra.push("dynamic_indexed_mem: exact 64-bit BV address refinement + pairwise byte-mux aliasing across caller regions")
+        }
+        if len(layout.regions) >= 2 {
+            extra.push("multi_ptr_aliasing: exact little-endian byte-mux aliasing modeled (no disjointness assumed)")
+        }
+        var anchors = verify.LeafMcRefiner.lean4_anchors_for_target(span.arch, span.format)
+        anchors.push("LeafMcRefinement.mc_cert_v2_replay_sound_and_fail_closed")
+        anchors.push("LeafMcRefinement.bv_sub_flags_ult_and_slt_exact")
+        if layout.uses_mem {
+            anchors.push("LeafMcRefinement.le32_store_byte1_overwrite_reload_exact")
+            anchors.push("LeafMcRefinement.narrow_load_sext_vs_zext_disjoint")
+        }
+
+        Ok(LeafMcBvRefinementSpec {
+                non_vac_query = b_nv.q,
+                ref_query = b.q,
+                param_widths = all_widths,
+                abi_assumptions = verify.LeafMcRefiner.abi_assumptions_for_target(span.arch, span.format, extra),
+                lean4_anchors = anchors,
+        })
+    }
+}

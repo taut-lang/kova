@@ -1,0 +1,1078 @@
+// verify/cert/bv_ext_x64.taut — Extended x86_64 (SysV AMD64 & Win64) Typed-Memory & IEEE-754 FP Lifter
+//
+// Zero-Z3 offline machine-code refinement engine for x86_64 (`ELF64` / `Mach-O` SysV & `PE-COFF` Win64):
+//   - Delegates standard scalar integer ALU/branch/frame ops to `verify.X64LeafDecoder.decode_one_abi`
+//   - Full typed integer + FP loads/stores (`1/2/4/8B`, `MOVSS`/`MOVSD`, SIB scaled index `[base+idx*sc+disp]`)
+//   - Parity-aware `SETP`/`SETNP`/`JP`/`JNP` + `AND r/m8, r8` + `SHL/SHR/SAR r, 1` (`D1`)
+//   - Full IEEE-754 SSE2 scalar FP (`ADDSS/SD`, `SUBSS/SD`, `MULSS/SD`, `DIVSS/SD`, `SQRTSS/SD`,
+//     `MOVAPS/APD`, `PXOR`, `XORPS/PD`, `MOVD/MOVQ` XMM<->GPR, `UCOMISS/SD`, `CVTSI2SS/SD`,
+//     `CVTTSS/SD2SI` [strictly rejecting rounding `0F 2D`!], `CVTSS2SD`/`CVTSD2SS`)
+//   - VEX 3-byte FMA3 (`VFMADD`/`VFMSUB` `132/213/231` `SS/SD`) strictly tagged as `FpUfOp.Fmadd`/`Fmsub`
+//     so unauthorized FMA contraction on strict KIR `fmul+fadd` is ALWAYS REFUTED!
+//   - Enforces Win64 positional arg slots `0..3` AND Win64 callee-saved `xmm6..xmm15` protection!
+
+import std.ffi
+import taut_lean.formal_core.{BvTermId}
+import verify
+
+@derive(Eq, FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum ExtX64Op {
+    Base = 0
+    AndRR8 = 1
+    ShiftOne = 2
+    FpMovRR = 3
+    FpLoad = 4
+    FpStore = 5
+    FpBinRR = 6
+    FpBinRM = 7
+    FpSqrt = 8
+    FpXorRR = 9
+    FpMovFromGpr = 10
+    FpMovToGpr = 11
+    FpUcomis = 12
+    FpCvtSiToFp = 13
+    FpCvtFpToSi = 14
+    FpCvtFpToFp = 15
+    FpFma3 = 16
+    FpSaveXmm128 = 17
+    FpLoadXmm128 = 18
+}
+
+pub record ExtX64Inst {
+    pub kind  ExtX64Op
+    pub base  verify.X64LeafInst
+    pub is_64 Bool // f64 (SSE2) or 64-bit GPR
+    pub dst   Int  // 0..15 (GPR or XMM depending on kind)
+    pub src   Int  // 0..15 (src reg / base reg / vvvv for FMA3)
+    pub idx   Int  // -1 or 0..15 (SIB index reg or FMA3 rm reg)
+    pub scale Int  // SIB scale 0..3 or FMA3 order (0=132, 1=213, 2=231)
+    pub cc    Int  // sub-opcode tag
+    pub imm   Int  // immediate / aux
+    pub disp  Int  // signed memory displacement
+}
+
+pub record ExtX64Step {
+    pub rel_off    Int
+    pub byte_len   Int
+    pub inst       ExtX64Inst
+    pub target_idx Option[Int]
+}
+
+pub record ExtX64Prog {
+    pub steps          List[ExtX64Step]
+    pub frame_size     Int
+    pub has_rbp        Bool
+    pub saved_xmm_mask Int
+}
+
+pure fn ext_x64_dummy_base() verify.X64LeafInst {
+    verify.X64LeafInst {
+        op = verify.X64LeafOp.Nop, is_64 = true, dst = 0, src = 0, idx = -1, scale = 0, cc = 0, imm = 0, disp = 0,
+    }
+}
+
+pure fn ext_x64_b(code Bytes, i Int) Int {
+    if i >= 0 && i < code.len() { code.get(i).as(Int) & 255 } else { 0 }
+}
+
+pure fn ext_x64_u16(code Bytes, i Int) Int {
+    ext_x64_b(code, i) | (ext_x64_b(code, i + 1) << 8)
+}
+
+pure fn ext_x64_u32(code Bytes, i Int) Int {
+    ext_x64_b(code, i) |
+    (ext_x64_b(code, i + 1) << 8) |
+    (ext_x64_b(code, i + 2) << 16) |
+    (ext_x64_b(code, i + 3) << 24)
+}
+
+pure fn ext_x64_s8(u Int) Int {
+    let v = u & 255
+    if v >= 128 { v - 256 } else { v }
+}
+pure fn ext_x64_s16(u Int) Int {
+    let v = u & 65535
+    if v >= 32768 { v - 65536 } else { v }
+}
+pure fn ext_x64_s32(u Int) Int {
+    let v = u & 4294967295
+    if v >= 2147483648 { v - 4294967296 } else { v }
+}
+
+pure fn ext_x64_is_forbidden_xmm(r Int, abi verify.X64CallConv) Bool {
+    abi == verify.X64CallConv.Win64 && r >= 6 && r <= 15
+}
+
+pure fn ext_x64_is_forbidden_xmm_with_saved(r Int, abi verify.X64CallConv, saved_mask Int) Bool {
+    abi == verify.X64CallConv.Win64 && r >= 6 && r <= 15 && ((saved_mask >> r) & 1) == 0
+}
+
+pure fn ext_x64_mk_base(
+    rel_off Int,
+    byte_len Int,
+    base verify.X64LeafInst,
+    abi verify.X64CallConv
+) Result[ExtX64Step, Text] {
+    if base.op.writes_dst() && abi.is_forbidden_body_reg(base.dst) {
+        return Err(f"ext-x64({abi.label()}): writes forbidden GPR r{base.dst} at +0x{verify.a64_hex_u32(rel_off)}")
+    }
+    Ok(ExtX64Step {
+            rel_off, byte_len, target_idx = None,
+            inst = ExtX64Inst {
+                kind = ExtX64Op.Base, base, is_64 = base.is_64, dst = base.dst, src = base.src,
+                idx = base.idx, scale = base.scale, cc = base.cc, imm = base.imm, disp = base.disp,
+            },
+    })
+}
+
+pure fn ext_x64_mk_ext(
+    rel_off Int,
+    byte_len Int,
+    kind ExtX64Op,
+    is_64 Bool,
+    dst Int,
+    src Int,
+    idx Int,
+    scale Int,
+    cc Int,
+    imm Int,
+    disp Int,
+    dst_is_xmm Bool,
+    abi verify.X64CallConv
+) Result[ExtX64Step, Text] {
+    if !dst_is_xmm && kind.match(ExtX64Op.AndRR8 | ExtX64Op.ShiftOne | ExtX64Op.FpMovToGpr | ExtX64Op.FpCvtFpToSi) {
+        if abi.is_forbidden_body_reg(dst) {
+            return Err(f"ext-x64({abi.label()}): writes forbidden GPR r{dst} at +0x{verify.a64_hex_u32(rel_off)}")
+        }
+    }
+    Ok(ExtX64Step {
+            rel_off, byte_len, target_idx = None,
+            inst = ExtX64Inst { kind, base = ext_x64_dummy_base(), is_64, dst, src, idx, scale, cc, imm, disp },
+    })
+}
+
+pure fn ext_x64_step_written_xmm(st ExtX64Step) Int {
+    match st.inst.kind {
+        ExtX64Op.FpMovRR
+            | ExtX64Op.FpLoad
+            | ExtX64Op.FpBinRR
+            | ExtX64Op.FpBinRM
+            | ExtX64Op.FpSqrt
+            | ExtX64Op.FpXorRR
+            | ExtX64Op.FpMovFromGpr
+            | ExtX64Op.FpCvtSiToFp
+            | ExtX64Op.FpCvtFpToFp
+            | ExtX64Op.FpFma3 => st.inst.dst
+        ExtX64Op.Base
+            | ExtX64Op.AndRR8
+            | ExtX64Op.ShiftOne
+            | ExtX64Op.FpStore
+            | ExtX64Op.FpMovToGpr
+            | ExtX64Op.FpUcomis
+            | ExtX64Op.FpCvtFpToSi
+            | ExtX64Op.FpSaveXmm128
+            | ExtX64Op.FpLoadXmm128 => -1
+    }
+}
+
+pure fn ext_x64_decode_modrm_mem(
+    code Bytes,
+    pos Int,
+    cur_in Int,
+    modrm Int,
+    rex_b Int,
+    rex_x Int,
+    abi verify.X64CallConv
+) Result[(Int, Int, Int, Int, Int), Text] {
+    let m_mod = (modrm >> 6) & 3
+    let rm_lo = modrm & 7
+    if m_mod == 3 { return Err(f"ext-x64: expected memory ModRM at +0x{verify.a64_hex_u32(pos)}") }
+    if m_mod == 0 && rm_lo == 5 {
+        return Err(f"ext-x64: RIP-relative memory operand forbidden at +0x{verify.a64_hex_u32(pos)}")
+    }
+    let (base_r, idx_r, sc, cur1) = if rm_lo == 4 {
+        if cur_in >= code.len() { return Err("ext-x64: truncated SIB") }
+        let sib = ext_x64_b(code, cur_in)
+        let sib_sc = (sib >> 6) & 3
+        let idx_raw = ((sib >> 3) & 7) | (rex_x << 3)
+        let base_lo = sib & 7
+        if m_mod == 0 && base_lo == 5 { return Err("ext-x64: disp32-only SIB forbidden") }
+        (base_lo | (rex_b << 3), if idx_raw != 4 { idx_raw } else { -1 }, sib_sc, cur_in + 1)
+    } else {
+        (rm_lo | (rex_b << 3), -1, 0, cur_in)
+    }
+    let (disp, cur2) = if m_mod == 1 {
+        if cur1 >= code.len() { return Err("ext-x64: truncated disp8") }
+        (ext_x64_s8(ext_x64_b(code, cur1)), cur1 + 1)
+    } else if m_mod == 2 {
+        if cur1 + 4 > code.len() { return Err("ext-x64: truncated disp32") }
+        (ext_x64_s32(ext_x64_u32(code, cur1)), cur1 + 4)
+    } else {
+        (0, cur1)
+    }
+    if base_r != 4 && base_r != 5 && abi.is_forbidden_body_reg(base_r) {
+        return Err(f"ext-x64({abi.label()}): forbidden base r{base_r}")
+    }
+    if idx_r >= 0 && abi.is_forbidden_body_reg(idx_r) {
+        return Err(f"ext-x64({abi.label()}): forbidden index r{idx_r}")
+    }
+    Ok((base_r, idx_r, sc, disp, cur2))
+}
+
+pure fn ext_x64_decode_one(code Bytes, pos Int, abi verify.X64CallConv) Result[ExtX64Step, Text] {
+    let n = code.len()
+    if pos < 0 || pos >= n { return Err("ext-x64: offset out of range") }
+    let b0 = ext_x64_b(code, pos)
+
+    // 0. VEX 3-byte FMA3 (`C4 [RXB mmmmm==2] [W vvvv L==0 pp==1] [99|A9|B9|9B|AB|BB] /r`)
+    if b0 == 0xc4 && pos + 4 < n {
+        let v1 = ext_x64_b(code, pos + 1)
+        let v2 = ext_x64_b(code, pos + 2)
+        let vop = ext_x64_b(code, pos + 3)
+        let modrm = ext_x64_b(code, pos + 4)
+        let mmmmm = v1 & 31
+        let vex_l = (v2 >> 2) & 1
+        let vex_pp = v2 & 3
+        if mmmmm == 2 && vex_l == 0 && vex_pp == 1 && ((modrm >> 6) & 3) == 3 {
+            let rex_r = ((v1 >> 7) & 1) ^ 1
+            let rex_b = ((v1 >> 5) & 1) ^ 1
+            let is64 = ((v2 >> 7) & 1) == 1
+            let vvvv = (((v2 >> 3) & 15) ^ 15)
+            let dst = ((modrm >> 3) & 7) | (rex_r << 3)
+            let rm = (modrm & 7) | (rex_b << 3)
+            let (is_sub, ord) = match vop {
+                0x99 => (0, 0) // 132: dst = dst * rm + vvvv
+                0xa9 => (0, 1) // 213: dst = vvvv * dst + rm
+                0xb9 => (0, 2) // 231: dst = vvvv * rm + dst
+                0x9b => (1, 0)
+                0xab => (1, 1)
+                0xbb => (1, 2)
+                _ => (-1, 0)
+            }
+            if is_sub >= 0 {
+                return ext_x64_mk_ext(pos, 5, ExtX64Op.FpFma3, is64, dst, vvvv, rm, ord, is_sub, 0, 0, true, abi)
+            }
+        }
+    }
+
+    // 1. SSE2 `F2` (f64) / `F3` (f32) scalar floating-point instructions
+    if (b0 == 0xf2 || b0 == 0xf3) && pos + 2 < n {
+        let is64 = b0 == 0xf2
+        var cur = pos + 1
+        let rb = ext_x64_b(code, cur)
+        let has_rex = rb >= 0x40 && rb <= 0x4f
+        let rex_w = has_rex && (((rb >> 3) & 1) == 1)
+        let rex_r = if has_rex { (rb >> 2) & 1 } else { 0 }
+        let rex_x = if has_rex { (rb >> 1) & 1 } else { 0 }
+        let rex_b = if has_rex { rb & 1 } else { 0 }
+        if has_rex { cur += 1 }
+        if cur + 2 < n && ext_x64_b(code, cur) == 0x0f {
+            let op2 = ext_x64_b(code, cur + 1)
+            let modrm = ext_x64_b(code, cur + 2)
+            let c_after = cur + 3
+            let m_mod = (modrm >> 6) & 3
+            let r_reg = ((modrm >> 3) & 7) | (rex_r << 3)
+            let r_rm = (modrm & 7) | (rex_b << 3)
+            if op2 == 0x10 {
+                if m_mod == 3 {
+                    return ext_x64_mk_ext(
+                        pos,
+                        c_after - pos,
+                        ExtX64Op.FpMovRR,
+                        is64,
+                        r_reg,
+                        r_rm,
+                        -1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        true,
+                        abi
+                    )
+                }
+                let (br, ir, sc, disp, nxt) = ext_x64_decode_modrm_mem(code, pos, c_after, modrm, rex_b, rex_x, abi)?
+                return ext_x64_mk_ext(
+                    pos,
+                    nxt - pos,
+                    ExtX64Op.FpLoad,
+                    is64,
+                    r_reg,
+                    br,
+                    ir,
+                    sc,
+                    if is64 { 8 } else { 4 },
+                    0,
+                    disp,
+                    true,
+                    abi
+                )
+            }
+            if op2 == 0x11 {
+                if m_mod == 3 {
+                    return ext_x64_mk_ext(
+                        pos,
+                        c_after - pos,
+                        ExtX64Op.FpMovRR,
+                        is64,
+                        r_rm,
+                        r_reg,
+                        -1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        true,
+                        abi
+                    )
+                }
+                let (br, ir, sc, disp, nxt) = ext_x64_decode_modrm_mem(code, pos, c_after, modrm, rex_b, rex_x, abi)?
+                return ext_x64_mk_ext(
+                    pos,
+                    nxt - pos,
+                    ExtX64Op.FpStore,
+                    is64,
+                    r_reg,
+                    br,
+                    ir,
+                    sc,
+                    if is64 { 8 } else { 4 },
+                    0,
+                    disp,
+                    false,
+                    abi
+                )
+            }
+            if op2.match(0x58 | 0x5c | 0x59 | 0x5e) {
+                let fk = if op2 == 0x58 { 0 } else if op2 == 0x5c { 1 } else if op2 == 0x59 { 2 } else { 3 }
+                if m_mod == 3 {
+                    return ext_x64_mk_ext(
+                        pos,
+                        c_after - pos,
+                        ExtX64Op.FpBinRR,
+                        is64,
+                        r_reg,
+                        r_rm,
+                        -1,
+                        0,
+                        fk,
+                        0,
+                        0,
+                        true,
+                        abi
+                    )
+                }
+                let (br, ir, sc, disp, nxt) = ext_x64_decode_modrm_mem(code, pos, c_after, modrm, rex_b, rex_x, abi)?
+                return ext_x64_mk_ext(pos, nxt - pos, ExtX64Op.FpBinRM, is64, r_reg, br, ir, sc, fk, 0, disp, true, abi)
+            }
+            if op2 == 0x51 && m_mod == 3 {
+                return ext_x64_mk_ext(pos, c_after - pos, ExtX64Op.FpSqrt, is64, r_reg, r_rm, -1, 0, 0, 0, 0, true, abi)
+            }
+            if op2 == 0x2a && m_mod == 3 {
+                return ext_x64_mk_ext(
+                    pos,
+                    c_after - pos,
+                    ExtX64Op.FpCvtSiToFp,
+                    is64,
+                    r_reg,
+                    r_rm,
+                    -1,
+                    0,
+                    if rex_w { 1 } else { 0 },
+                    0,
+                    0,
+                    true,
+                    abi
+                )
+            }
+            if op2 == 0x2c && m_mod == 3 {
+                // Strictly truncating CVTTSS2SI / CVTTSD2SI (0F 2D rounding is rejected!)
+                return ext_x64_mk_ext(
+                    pos,
+                    c_after - pos,
+                    ExtX64Op.FpCvtFpToSi,
+                    is64,
+                    r_reg,
+                    r_rm,
+                    -1,
+                    0,
+                    if rex_w { 1 } else { 0 },
+                    0,
+                    0,
+                    false,
+                    abi
+                )
+            }
+            if op2 == 0x5a && m_mod == 3 {
+                // F3 0F 5A = CVTSS2SD (f32->f64), F2 0F 5A = CVTSD2SS (f64->f32)
+                return ext_x64_mk_ext(
+                    pos,
+                    c_after - pos,
+                    ExtX64Op.FpCvtFpToFp,
+                    is64,
+                    r_reg,
+                    r_rm,
+                    -1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    true,
+                    abi
+                )
+            }
+            if !is64 && (op2 == 0x7f || op2 == 0x6f) && m_mod != 3 {
+                // Win64 callee-saved XMM128 save/restore: MOVDQU [rsp+off], xmm / MOVDQU xmm, [rsp+off]
+                let (br, ir, sc, disp, nxt) = ext_x64_decode_modrm_mem(code, pos, c_after, modrm, rex_b, rex_x, abi)?
+                let kind = if op2 == 0x7f { ExtX64Op.FpSaveXmm128 } else { ExtX64Op.FpLoadXmm128 }
+                return ext_x64_mk_ext(pos, nxt - pos, kind, true, r_reg, br, ir, sc, 16, 0, disp, false, abi)
+            }
+        }
+    }
+
+    // 2. Check optional 0x66 prefix + REX prefix
+    let has_66 = b0 == 0x66
+    let cur0 = if has_66 { pos + 1 } else { pos }
+    if cur0 >= n { return Err(f"ext-x64: dangling 0x66 at +0x{verify.a64_hex_u32(pos)}") }
+    let rb = ext_x64_b(code, cur0)
+    let has_rex = rb >= 0x40 && rb <= 0x4f
+    let rex_w = has_rex && (((rb >> 3) & 1) == 1)
+    let rex_r = if has_rex { (rb >> 2) & 1 } else { 0 }
+    let rex_x = if has_rex { (rb >> 1) & 1 } else { 0 }
+    let rex_b = if has_rex { rb & 1 } else { 0 }
+    let cur = if has_rex { cur0 + 1 } else { cur0 }
+    if cur >= n { return Err(f"ext-x64: dangling REX at +0x{verify.a64_hex_u32(pos)}") }
+    let op1 = ext_x64_b(code, cur)
+
+    // 2a. `[66] [REX] 0F ...` SSE2 ops (`2E/2F` UCOMIS, `28` MOVAPS/D, `EF` PXOR, `57` XORPS/D, `6E/7E` MOVD/Q)
+    if op1 == 0x0f && cur + 2 < n {
+        let op2 = ext_x64_b(code, cur + 1)
+        let modrm = ext_x64_b(code, cur + 2)
+        let c_after = cur + 3
+        let m_mod = (modrm >> 6) & 3
+        let r_reg = ((modrm >> 3) & 7) | (rex_r << 3)
+        let r_rm = (modrm & 7) | (rex_b << 3)
+        if op2 == 0x2e || op2 == 0x2f {
+            if m_mod == 3 {
+                return ext_x64_mk_ext(
+                    pos,
+                    c_after - pos,
+                    ExtX64Op.FpUcomis,
+                    has_66,
+                    r_reg,
+                    r_rm,
+                    -1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    abi
+                )
+            }
+            let (br, ir, sc, disp, nxt) = ext_x64_decode_modrm_mem(code, pos, c_after, modrm, rex_b, rex_x, abi)?
+            return ext_x64_mk_ext(pos, nxt - pos, ExtX64Op.FpUcomis, has_66, r_reg, br, ir, sc, 1, 0, disp, false, abi)
+        }
+        if op2 == 0x28 && m_mod == 3 {
+            return ext_x64_mk_ext(pos, c_after - pos, ExtX64Op.FpMovRR, has_66, r_reg, r_rm, -1, 0, 0, 0, 0, true, abi)
+        }
+        if (op2 == 0xef && has_66 && m_mod == 3) || (op2 == 0x57 && m_mod == 3) {
+            return ext_x64_mk_ext(pos, c_after - pos, ExtX64Op.FpXorRR, has_66, r_reg, r_rm, -1, 0, 0, 0, 0, true, abi)
+        }
+        if has_66 && op2 == 0x6e && m_mod == 3 {
+            return ext_x64_mk_ext(
+                pos,
+                c_after - pos,
+                ExtX64Op.FpMovFromGpr,
+                rex_w,
+                r_reg,
+                r_rm,
+                -1,
+                0,
+                0,
+                0,
+                0,
+                true,
+                abi
+            )
+        }
+        if has_66 && op2 == 0x7e && m_mod == 3 {
+            return ext_x64_mk_ext(
+                pos,
+                c_after - pos,
+                ExtX64Op.FpMovToGpr,
+                rex_w,
+                r_rm,
+                r_reg,
+                -1,
+                0,
+                0,
+                0,
+                0,
+                false,
+                abi
+            )
+        }
+        // Parity `SETP`/`SETNP` (`0F 9A` / `0F 9B`) & `JP`/`JNP` (`0F 8A` / `0F 8B`)
+        if !has_66 && (op2 == 0x9a || op2 == 0x9b) && m_mod == 3 {
+            if !has_rex && r_rm >= 4 && r_rm <= 7 { return Err("ext-x64: AH..BH unsupported in SETP/SETNP") }
+            let bi = verify.X64LeafInst {
+                op = verify.X64LeafOp.Setcc, is_64 = false, dst = r_rm, src = 0, idx = -1, scale = 0, cc = op2 & 15, imm = 0, disp = 0,
+            }
+            return ext_x64_mk_base(pos, c_after - pos, bi, abi)
+        }
+        if !has_66 && (op2 == 0x8a || op2 == 0x8b) && cur + 6 <= n {
+            let rel32 = ext_x64_s32(ext_x64_u32(code, cur + 2))
+            let nxt = cur + 6
+            let bi = verify.X64LeafInst {
+                op = verify.X64LeafOp.JccFwd, is_64 = true, dst = 0, src = 0, idx = -1, scale = 0, cc = op2 & 15, imm = nxt + rel32, disp = 0,
+            }
+            return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+        }
+        // `MOVZX`/`MOVSX` memory loads (`0F B6/B7/BE/BF` with `mod != 3`)
+        if !has_66 && op2.match(0xb6 | 0xb7 | 0xbe | 0xbf) && m_mod != 3 {
+            let (br, ir, sc, disp, nxt) = ext_x64_decode_modrm_mem(code, pos, c_after, modrm, rex_b, rex_x, abi)?
+            let nb = if op2 == 0xb6 || op2 == 0xbe { 1 } else { 2 }
+            let is_s = op2 == 0xbe || op2 == 0xbf
+            let bi = verify.X64LeafInst {
+                op = verify.X64LeafOp.MemLoad, is_64 = rex_w, dst = r_reg, src = br, idx = ir, scale = sc,
+                cc = nb | (if is_s { 16 } else { 0 }), imm = 0, disp,
+            }
+            return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+        }
+    }
+
+    // 2b. Short `JP`/`JNP` (`7A` / `7B rel8`)
+    if !has_66 && !has_rex && (op1 == 0x7a || op1 == 0x7b) && cur + 1 < n {
+        let rel8 = ext_x64_s8(ext_x64_b(code, cur + 1))
+        let nxt = cur + 2
+        let bi = verify.X64LeafInst {
+            op = verify.X64LeafOp.JccFwd, is_64 = true, dst = 0, src = 0, idx = -1, scale = 0, cc = op1 & 15, imm = nxt + rel8, disp = 0,
+        }
+        return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+    }
+
+    // 2c. 8-bit `AND r/m8, r8` (`20 /r`) & `AND r8, r/m8` (`22 /r`) (used by `OEQ`!)
+    if !has_66 && (op1 == 0x20 || op1 == 0x22) && cur + 1 < n {
+        let modrm = ext_x64_b(code, cur + 1)
+        if ((modrm >> 6) & 3) == 3 {
+            let r_reg = ((modrm >> 3) & 7) | (rex_r << 3)
+            let r_rm = (modrm & 7) | (rex_b << 3)
+            if !has_rex && ((r_reg >= 4 && r_reg <= 7) || (r_rm >= 4 && r_rm <= 7)) {
+                return Err("ext-x64: AH..BH unsupported in 8-bit AND")
+            }
+            let dst = if op1 == 0x20 { r_rm } else { r_reg }
+            let src = if op1 == 0x20 { r_reg } else { r_rm }
+            return ext_x64_mk_ext(pos, (cur + 2) - pos, ExtX64Op.AndRR8, false, dst, src, -1, 0, 0, 0, 0, false, abi)
+        }
+    }
+
+    // 2d. Shift by 1 (`D1 /4` SHL, `D1 /5` SHR, `D1 /7` SAR) (used by `INTRIN_FABS`/`FCOPYSIGN`!)
+    if !has_66 && op1 == 0xd1 && cur + 1 < n {
+        let modrm = ext_x64_b(code, cur + 1)
+        let ext = (modrm >> 3) & 7
+        if ((modrm >> 6) & 3) == 3 && ext.match(4 | 5 | 7) {
+            let dst = (modrm & 7) | (rex_b << 3)
+            return ext_x64_mk_ext(
+                pos,
+                (cur + 2) - pos,
+                ExtX64Op.ShiftOne,
+                rex_w,
+                dst,
+                dst,
+                -1,
+                0,
+                ext,
+                1,
+                0,
+                false,
+                abi
+            )
+        }
+    }
+
+    // 2e. 16-bit `0x66` integer memory & CMP ops
+    if has_66 && !rex_w && cur + 1 < n {
+        let modrm = ext_x64_b(code, cur + 1)
+        let m_mod = (modrm >> 6) & 3
+        let ext = (modrm >> 3) & 7
+        let r_reg = ext | (rex_r << 3)
+        let r_rm = (modrm & 7) | (rex_b << 3)
+        if m_mod == 3 && (op1 == 0x39 || op1 == 0x3b) {
+            let bi = verify.X64LeafInst {
+                op = verify.X64LeafOp.CmpRR16, is_64 = false,
+                dst = if op1 == 0x39 { r_rm } else { r_reg }, src = if op1 == 0x39 { r_reg } else { r_rm },
+                idx = -1, scale = 0, cc = 0, imm = 0, disp = 0,
+            }
+            return ext_x64_mk_base(pos, (cur + 2) - pos, bi, abi)
+        }
+        if m_mod != 3 && op1.match(0x89 | 0x8b | 0xc7) {
+            let (br, ir, sc, disp, nxt) = ext_x64_decode_modrm_mem(code, pos, cur + 2, modrm, rex_b, rex_x, abi)?
+            if op1 == 0x89 {
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.MemStore, is_64 = false, dst = r_reg, src = br, idx = ir, scale = sc, cc = 2, imm = 0, disp }
+                return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+            }
+            if op1 == 0x8b {
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.MemLoad, is_64 = false, dst = r_reg, src = br, idx = ir, scale = sc, cc = 2 | 32, imm = 0, disp }
+                return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+            }
+            if op1 == 0xc7 && ext == 0 && nxt + 2 <= n {
+                let imm16 = ext_x64_s16(ext_x64_u16(code, nxt))
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.MemStoreImm, is_64 = false, dst = 0, src = br, idx = ir, scale = sc, cc = 2, imm = imm16, disp }
+                return ext_x64_mk_base(pos, nxt + 2 - pos, bi, abi)
+            }
+        }
+    }
+
+    // 2f. `LEA` (`8D`), 8-bit `CMP` (`38/3A`), and single-byte memory ops (`88/89/8A/8B/63/C6/C7/ALU/CMP`)
+    if !has_66 && cur + 1 < n {
+        let modrm = ext_x64_b(code, cur + 1)
+        let m_mod = (modrm >> 6) & 3
+        let ext = (modrm >> 3) & 7
+        let r_reg = ext | (rex_r << 3)
+        let r_rm = (modrm & 7) | (rex_b << 3)
+        if op1 == 0x8d && m_mod != 3 {
+            let (br, ir, sc, disp, nxt) = ext_x64_decode_modrm_mem(code, pos, cur + 2, modrm, rex_b, rex_x, abi)?
+            let bi = verify.X64LeafInst {
+                op = if ir >= 0 { verify.X64LeafOp.LeaScaled } else { verify.X64LeafOp.LeaBaseDisp },
+                is_64 = rex_w, dst = r_reg, src = br, idx = ir, scale = sc, cc = 0, imm = disp, disp = 0,
+            }
+            return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+        }
+        if (op1 == 0x38 || op1 == 0x3a) && m_mod == 3 {
+            if !has_rex && ((r_reg >= 4 && r_reg <= 7) || (r_rm >= 4 && r_rm <= 7)) {
+                return Err("ext-x64: AH..BH unsupported in 8-bit CMP")
+            }
+            let bi = verify.X64LeafInst {
+                op = verify.X64LeafOp.CmpRR8, is_64 = false,
+                dst = if op1 == 0x38 { r_rm } else { r_reg }, src = if op1 == 0x38 { r_reg } else { r_rm },
+                idx = -1, scale = 0, cc = 0, imm = 0, disp = 0,
+            }
+            return ext_x64_mk_base(pos, (cur + 2) - pos, bi, abi)
+        }
+        if m_mod != 3
+            && op1.match(0x88 | 0x89 | 0x8a | 0x8b | 0x63 | 0xc6 | 0xc7 | 0x03 | 0x0b | 0x23 | 0x2b | 0x33 | 0x3b | 0x39 |
+            0x81 | 0x83) {
+            let (br, ir, sc, disp, nxt) = ext_x64_decode_modrm_mem(code, pos, cur + 2, modrm, rex_b, rex_x, abi)?
+            if op1 == 0x88 {
+                if !has_rex && r_reg >= 4 && r_reg <= 7 { return Err("ext-x64: AH..BH in MOV m8, r8") }
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.MemStore, is_64 = false, dst = r_reg, src = br, idx = ir, scale = sc, cc = 1, imm = 0, disp }
+                return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+            }
+            if op1 == 0x89 {
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.MemStore, is_64 = rex_w, dst = r_reg, src = br, idx = ir, scale = sc, cc = if rex_w { 8 } else { 4 }, imm = 0, disp }
+                return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+            }
+            if op1 == 0x8a {
+                if !has_rex && r_reg >= 4 && r_reg <= 7 { return Err("ext-x64: AH..BH in MOV r8, m8") }
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.MemLoad, is_64 = false, dst = r_reg, src = br, idx = ir, scale = sc, cc = 1 | 32, imm = 0, disp }
+                return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+            }
+            if op1 == 0x8b {
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.MemLoad, is_64 = rex_w, dst = r_reg, src = br, idx = ir, scale = sc, cc = if rex_w { 8 } else { 4 }, imm = 0, disp }
+                return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+            }
+            if op1 == 0x63 && rex_w {
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.MemLoad, is_64 = true, dst = r_reg, src = br, idx = ir, scale = sc, cc = 4 | 16, imm = 0, disp }
+                return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+            }
+            if op1 == 0xc6 && ext == 0 && nxt + 1 <= n {
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.MemStoreImm, is_64 = false, dst = 0, src = br, idx = ir, scale = sc, cc = 1, imm = ext_x64_s8(ext_x64_b(code, nxt)), disp }
+                return ext_x64_mk_base(pos, nxt + 1 - pos, bi, abi)
+            }
+            if op1 == 0xc7 && ext == 0 && nxt + 4 <= n {
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.MemStoreImm, is_64 = rex_w, dst = 0, src = br, idx = ir, scale = sc, cc = if rex_w { 8 } else { 4 }, imm = ext_x64_s32(ext_x64_u32(code, nxt)), disp }
+                return ext_x64_mk_base(pos, nxt + 4 - pos, bi, abi)
+            }
+            if op1.match(0x03 | 0x0b | 0x23 | 0x2b | 0x33) {
+                let ak = if op1 == 0x03 { 0 } else if op1 == 0x2b { 1 } else if op1 == 0x23 { 2 } else if op1 == 0x0b { 3 } else { 4 }
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.AluRegMem, is_64 = rex_w, dst = r_reg, src = br, idx = ir, scale = sc, cc = ak, imm = 0, disp }
+                return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+            }
+            if op1 == 0x3b {
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.CmpRegMem, is_64 = rex_w, dst = r_reg, src = br, idx = ir, scale = sc, cc = 0, imm = 0, disp }
+                return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+            }
+            if op1 == 0x39 {
+                let bi = verify.X64LeafInst { op = verify.X64LeafOp.CmpMemReg, is_64 = rex_w, dst = r_reg, src = br, idx = ir, scale = sc, cc = 0, imm = 0, disp }
+                return ext_x64_mk_base(pos, nxt - pos, bi, abi)
+            }
+            if (op1 == 0x81 || op1 == 0x83) && ext == 7 {
+                let need = if op1 == 0x83 { 1 } else { 4 }
+                if nxt + need <= n {
+                    let iv = if op1 == 0x83 { ext_x64_s8(ext_x64_b(code, nxt)) } else { ext_x64_s32(ext_x64_u32(code, nxt)) }
+                    let bi = verify.X64LeafInst { op = verify.X64LeafOp.CmpMemImm, is_64 = rex_w, dst = 0, src = br, idx = ir, scale = sc, cc = 0, imm = iv, disp }
+                    return ext_x64_mk_base(pos, nxt + need - pos, bi, abi)
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to verified base scalar x86_64 decoder
+    let st = verify.X64LeafDecoder.decode_one_abi(code, pos, abi)?
+    Ok(ExtX64Step {
+            rel_off = st.rel_off, byte_len = st.byte_len, target_idx = None,
+            inst = ExtX64Inst {
+                kind = ExtX64Op.Base, base = st.inst, is_64 = st.inst.is_64, dst = st.inst.dst,
+                src = st.inst.src, idx = st.inst.idx, scale = st.inst.scale, cc = st.inst.cc,
+                imm = st.inst.imm, disp = st.inst.disp,
+            },
+    })
+}
+
+pure fn ext_x64_find_step(steps List[ExtX64Step], off Int) Option[Int] {
+    var i = 0
+    while i < len(steps) {
+        if steps[i].rel_off == off { return Some(i) }
+        i += 1
+    }
+    None
+}
+
+pure fn ext_x64_is_base_op(st ExtX64Step, op verify.X64LeafOp) Bool {
+    st.inst.kind == ExtX64Op.Base && st.inst.base.op == op
+}
+
+pub pure fn ext_x64_decode_and_validate(code Bytes, abi verify.X64CallConv) Result[ExtX64Prog, Text] {
+    if code.len() <= 0 { return Err("ext-x64: empty code stream") }
+    var raw List[ExtX64Step] = []
+    var pos = 0
+    while pos < code.len() {
+        let st = ext_x64_decode_one(code, pos, abi)?
+        if st.byte_len < 1 { return Err("ext-x64: non-positive byte_len") }
+        raw.push(st)
+        pos += st.byte_len
+    }
+    let nr = len(raw)
+    if nr == 0 { return Err("ext-x64: empty decoded stream") }
+
+    var has_rbp = false
+    var frame_sz = 0
+    var start_idx = 0
+    var saved_xmm_regs List[Int] = []
+    var saved_xmm_offs List[Int] = []
+    var saved_xmm_mask = 0
+    if ext_x64_is_base_op(raw[0], verify.X64LeafOp.PushRbp) {
+        if nr < 3 || !ext_x64_is_base_op(raw[1], verify.X64LeafOp.MovRbpRsp) {
+            return Err("ext-x64: malformed rbp prologue")
+        }
+        has_rbp = true; start_idx = 2
+        if ext_x64_is_base_op(raw[2], verify.X64LeafOp.SubRspImm) {
+            frame_sz = raw[2].inst.imm
+            if frame_sz < 0 || frame_sz > 256 || (frame_sz % 16) != 0 {
+                return Err(f"ext-x64: frame size {frame_sz} outside 0..256")
+            }
+            start_idx = 3
+            // Optional balanced Win64 callee-saved XMM6..XMM15 `MOVDQU [rsp+off], xmmK` prologue saves
+            if abi == verify.X64CallConv.Win64 {
+                while start_idx < nr && raw[start_idx].inst.kind == ExtX64Op.FpSaveXmm128 {
+                    let s = raw[start_idx].inst
+                    if s.src != 4 || s.idx >= 0 || s.dst < 6 || s.dst > 15 || s.disp < 0 || s.disp + 16 > frame_sz {
+                        return Err("ext-x64(win64): malformed XMM callee-save in prologue")
+                    }
+                    if ((saved_xmm_mask >> s.dst) & 1) != 0 {
+                        return Err("ext-x64(win64): duplicate XMM callee-save in prologue")
+                    }
+                    saved_xmm_mask = saved_xmm_mask | (1 << s.dst)
+                    saved_xmm_regs.push(s.dst)
+                    saved_xmm_offs.push(s.disp)
+                    start_idx += 1
+                }
+            }
+        }
+    } else if ext_x64_is_base_op(raw[0], verify.X64LeafOp.SubRspImm) {
+        frame_sz = raw[0].inst.imm
+        if frame_sz <= 0 || frame_sz > 128 || (frame_sz % 8) != 0 {
+            return Err(f"ext-x64: frameless sub rsp, {frame_sz} outside 8..128")
+        }
+        start_idx = 1
+    }
+
+    let n_saved_xmm = len(saved_xmm_regs)
+    var dag List[ExtX64Step] = []
+    var i = start_idx
+    while i < nr {
+        let cur = raw[i]
+        if has_rbp && n_saved_xmm > 0 && cur.inst.kind == ExtX64Op.FpLoadXmm128 {
+            if i + n_saved_xmm + 2 >= nr { return Err("ext-x64(win64): truncated XMM restore epilogue") }
+            var si_r = 0
+            while si_r < n_saved_xmm {
+                let r_st = raw[i + si_r].inst
+                if r_st.kind != ExtX64Op.FpLoadXmm128 || r_st.src != 4 || r_st.idx >= 0
+                    || r_st.dst != saved_xmm_regs[si_r] || r_st.disp != saved_xmm_offs[si_r]
+                {
+                    return Err("ext-x64(win64): mismatched XMM restore in epilogue")
+                }
+                si_r += 1
+            }
+            let add_st = raw[i + n_saved_xmm]
+            let pop_st = raw[i + n_saved_xmm + 1]
+            let ret_st = raw[i + n_saved_xmm + 2]
+            if !ext_x64_is_base_op(add_st, verify.X64LeafOp.AddRspImm) || add_st.inst.imm != frame_sz
+                || !ext_x64_is_base_op(pop_st, verify.X64LeafOp.PopRbp)
+                || !ext_x64_is_base_op(ret_st, verify.X64LeafOp.Ret)
+            {
+                return Err("ext-x64(win64): malformed XMM epilogue tail")
+            }
+            dag.push(ExtX64Step { rel_off = cur.rel_off, byte_len = ret_st.byte_len, inst = ret_st.inst, target_idx = None })
+            i += n_saved_xmm + 3; continue
+        }
+        if has_rbp {
+            if n_saved_xmm > 0 && (ext_x64_is_base_op(cur, verify.X64LeafOp.AddRspImm)
+                || ext_x64_is_base_op(cur, verify.X64LeafOp.PopRbp)
+                || ext_x64_is_base_op(cur, verify.X64LeafOp.Ret))
+            {
+                return Err("ext-x64(win64): epilogue missing callee-saved XMM restores")
+            }
+            if frame_sz > 0 && ext_x64_is_base_op(cur, verify.X64LeafOp.AddRspImm) {
+                if cur.inst.imm != frame_sz || i + 2 >= nr
+                    || !ext_x64_is_base_op(raw[i + 1], verify.X64LeafOp.PopRbp)
+                    || !ext_x64_is_base_op(raw[i + 2], verify.X64LeafOp.Ret)
+                {
+                    return Err(f"ext-x64: mismatched rbp epilogue at +0x{verify.a64_hex_u32(cur.rel_off)}")
+                }
+                dag.push(ExtX64Step { rel_off = cur.rel_off, byte_len = raw[i + 2].byte_len, inst = raw[i + 2].inst, target_idx = None })
+                i += 3; continue
+            }
+            if frame_sz == 0 && ext_x64_is_base_op(cur, verify.X64LeafOp.PopRbp) {
+                if i + 1 >= nr || !ext_x64_is_base_op(raw[i + 1], verify.X64LeafOp.Ret) {
+                    return Err("ext-x64: pop rbp without ret")
+                }
+                dag.push(ExtX64Step { rel_off = cur.rel_off, byte_len = raw[i + 1].byte_len, inst = raw[i + 1].inst, target_idx = None })
+                i += 2; continue
+            }
+            if ext_x64_is_base_op(cur, verify.X64LeafOp.Ret) {
+                return Err("ext-x64: unbalanced RET without rbp epilogue")
+            }
+        } else if frame_sz > 0 {
+            if ext_x64_is_base_op(cur, verify.X64LeafOp.AddRspImm) {
+                if cur.inst.imm != frame_sz || i + 1 >= nr || !ext_x64_is_base_op(raw[i + 1], verify.X64LeafOp.Ret) {
+                    return Err("ext-x64: mismatched frameless epilogue")
+                }
+                dag.push(ExtX64Step { rel_off = cur.rel_off, byte_len = raw[i + 1].byte_len, inst = raw[i + 1].inst, target_idx = None })
+                i += 2; continue
+            }
+            if ext_x64_is_base_op(cur, verify.X64LeafOp.Ret) { return Err("ext-x64: unbalanced RET without add rsp") }
+        }
+        if cur.inst.kind.match(ExtX64Op.FpSaveXmm128 | ExtX64Op.FpLoadXmm128) {
+            return Err("ext-x64: unexpected MOVDQU XMM128 save/restore in body")
+        }
+        let wx = ext_x64_step_written_xmm(cur)
+        if wx >= 0 && ext_x64_is_forbidden_xmm_with_saved(wx, abi, saved_xmm_mask) {
+            return Err(f"ext-x64({abi.label()}): writes unsaved Win64 callee-saved xmm{wx} at +0x{verify.a64_hex_u32(cur.rel_off)}")
+        }
+        if cur.inst.kind == ExtX64Op.Base && cur.inst.base.op.is_frame_op() {
+            return Err("ext-x64: unexpected frame op in body")
+        }
+        dag.push(cur)
+        i += 1
+    }
+    if len(dag) == 0 { return Err("ext-x64: empty body") }
+    var si = 0
+    while si < len(dag) {
+        let st = dag[si]
+        if st.inst.kind == ExtX64Op.Base && st.inst.base.op.match(verify.X64LeafOp.JmpFwd | verify.X64LeafOp.JccFwd) {
+            let tgt = ext_x64_find_step(dag, st.inst.imm)
+                ?? return Err(f"ext-x64: branch targets invalid offset +0x{verify.a64_hex_u32(st.inst.imm)}")
+            if tgt == si { return Err("ext-x64: self-loop branch") }
+            dag[si] = ExtX64Step { rel_off = st.rel_off, byte_len = st.byte_len, inst = st.inst, target_idx = Some(tgt) }
+        }
+        si += 1
+    }
+    Ok(ExtX64Prog { steps = dag, frame_size = frame_sz, has_rbp, saved_xmm_mask })
+}
+
+pub pure fn ext_x64_loop_cfg(prog ExtX64Prog) Result[verify.McLoopCfg, Text] {
+    let n = len(prog.steps)
+    var sa List[Int] = []
+    var sb List[Int] = []
+    var offs List[Int] = []
+    var is_ret List[Bool] = []
+    var i = 0
+    while i < n {
+        let st = prog.steps[i]
+        offs.push(st.rel_off)
+        let fall = if i + 1 < n { i + 1 } else { verify.LEAF_MC_SUCC_FALL_OFF }
+        if st.inst.kind == ExtX64Op.Base {
+            if st.inst.base.op == verify.X64LeafOp.Ret {
+                sa.push(verify.LEAF_MC_SUCC_NONE); sb.push(verify.LEAF_MC_SUCC_NONE); is_ret.push(true)
+            } else if st.inst.base.op == verify.X64LeafOp.Ud2 {
+                sa.push(verify.LEAF_MC_SUCC_NONE); sb.push(verify.LEAF_MC_SUCC_NONE); is_ret.push(false)
+            } else if st.inst.base.op == verify.X64LeafOp.JmpFwd {
+                let t = st.target_idx ?? verify.LEAF_MC_SUCC_NONE
+                sa.push(t); sb.push(verify.LEAF_MC_SUCC_NONE); is_ret.push(false)
+            } else if st.inst.base.op == verify.X64LeafOp.JccFwd {
+                let t = st.target_idx ?? verify.LEAF_MC_SUCC_NONE
+                sa.push(fall); sb.push(t); is_ret.push(false)
+            } else {
+                sa.push(fall); sb.push(verify.LEAF_MC_SUCC_NONE); is_ret.push(false)
+            }
+        } else {
+            sa.push(fall); sb.push(verify.LEAF_MC_SUCC_NONE); is_ret.push(false)
+        }
+        i += 1
+    }
+    verify.McLoopCfg.analyze(verify.McTargetArch.X86_64, n, sa, sb, offs, is_ret, "ext-x64-loop")
+}
+
+pub pure fn ext_x64_loop_live_in(prog ExtX64Prog, cfg verify.McLoopCfg, abi verify.X64CallConv) (List[Int], List[Int]) {
+    let n = len(prog.steps)
+    var g_in = List.filled(n, 0)
+    var f_in = List.filled(n, 0)
+    var changed = true
+    var iter = 0
+    while changed && iter < n + 8 {
+        changed = false; iter += 1
+        var i = n - 1
+        while i >= 0 {
+            let ins = prog.steps[i].inst
+            var g_out = 0; var f_out = 0
+            let sa = cfg.succ_a[i]; let sb = cfg.succ_b[i]
+            if sa >= 0 && sa < n {
+                g_out = g_out | g_in[sa]
+                f_out = f_out | f_in[sa]
+            }
+            if sb >= 0 && sb < n {
+                g_out = g_out | g_in[sb]
+                f_out = f_out | f_in[sb]
+            }
+            var gu = 0; var gd = 0; var fu = 0; var fd = 0
+            match ins.kind {
+                ExtX64Op.Base => {
+                    let b = ins.base
+                    if b.op == verify.X64LeafOp.Ret {
+                        gu = 1; fu = 1
+                    } else if b.op.match(verify.X64LeafOp.Nop | verify.X64LeafOp.Ud2 | verify.X64LeafOp.JmpFwd |
+                        verify.X64LeafOp.JccFwd) {
+                        // control only
+                    } else if b.op.match(verify.X64LeafOp.MovImm | verify.X64LeafOp.Setcc) {
+                        gd = 1 << b.dst
+                    } else if b.op.match(verify.X64LeafOp.MovRR | verify.X64LeafOp.MovzxB | verify.X64LeafOp.MovzxW |
+                        verify.X64LeafOp.MovsxB | verify.X64LeafOp.MovsxW | verify.X64LeafOp.Movsxd) {
+                        gu = 1 << b.src; gd = 1 << b.dst
+                    } else if b.op == verify.X64LeafOp.LeaBaseDisp {
+                        if b.src != 4 && b.src != 5 { gu = 1 << b.src }; gd = 1 << b.dst
+                    } else if b.op == verify.X64LeafOp.LeaScaled {
+                        if b.src != 4 && b.src != 5 { gu = gu | (1 << b.src) }
+                        if b.idx >= 0 { gu = gu | (1 << b.idx) }
+                        gd = 1 << b.dst
+                    } else if b.op == verify.X64LeafOp.MemLoad {
+                        if b.src != 4 && b.src != 5 { gu = gu | (1 << b.src) }
+                        if b.idx >= 0 { gu = gu | (1 << b.idx) }
+                        if (b.cc & 32) != 0 { gu = gu | (1 << b.dst) }
+                        gd = 1 << b.dst
+                    } else if b.op == verify.X64LeafOp.MemStore {
+                        gu = 1 << b.dst
+                        if b.src != 4 && b.src != 5 { gu = gu | (1 << b.src) }
+                        if b.idx >= 0 { gu = gu | (1 << b.idx) }
+                    } else if b.op == verify.X64LeafOp.MemStoreImm {
+                        if b.src != 4 && b.src != 5 { gu = gu | (1 << b.src) }
+                        if b.idx >= 0 { gu = gu | (1 << b.idx) }
+                    } else if b.op.match(verify.X64LeafOp.CmpRR | verify.X64LeafOp.CmpRR8 | verify.X64LeafOp.CmpRR16 |
+                        verify.X64LeafOp.TestRR) {
+                        gu = (1 << b.dst) | (1 << b.src)
+                    } else if b.op == verify.X64LeafOp.CmpImm {
+                        gu = 1 << b.dst
+                    } else if b.op.match(verify.X64LeafOp.CmpRegMem | verify.X64LeafOp.CmpMemReg) {
+                        gu = 1 << b.dst
+                        if b.src != 4 && b.src != 5 { gu = gu | (1 << b.src) }
+                        if b.idx >= 0 { gu = gu | (1 << b.idx) }
+                    } else if b.op == verify.X64LeafOp.CmpMemImm {
+                        if b.src != 4 && b.src != 5 { gu = gu | (1 << b.src) }
+                        if b.idx >= 0 { gu = gu | (1 << b.idx) }
+                    } else if b.op == verify.X64LeafOp.CdqCqo {
+                        gu = 1; gd = 4
+                    } else if b.op.match(verify.X64LeafOp.UdivR | verify.X64LeafOp.SdivR) {
+                        gu = 1 | 4 | (1 << b.src); gd = 1 | 4
+                    } else if b.op.match(verify.X64LeafOp.ShlCl | verify.X64LeafOp.ShrCl | verify.X64LeafOp.SarCl) {
+                        gu = (1 << b.dst) | 2; gd = 1 << b.dst
+                    } else if b.op.match(verify.X64LeafOp.Neg | verify.X64LeafOp.Not | verify.X64LeafOp.AddImm |
+                        verify.X64LeafOp.SubImm | verify.X64LeafOp.AndImm | verify.X64LeafOp.OrImm |
+                        verify.X64LeafOp.XorImm | verify.X64LeafOp.ShlImm | verify.X64LeafOp.ShrImm |
+                        verify.X64LeafOp.SarImm) {
+                        gu = 1 << b.dst; gd = 1 << b.dst
+                    } else {
+                        gu = (1 << b.dst) | (1 << b.src); gd = 1 << b.dst
+                        if b.idx >= 0 { gu = gu | (1 << b.idx) }
+                    }
+                }
+                ExtX64Op.AndRR8 => {
+                    gu = (1 << ins.dst) | (1 << ins.src)
+                    gd = 1 << ins.dst
+                }
+                ExtX64Op.ShiftOne => {
+                    gu = 1 << ins.dst
+                    gd = 1 << ins.dst
+                }
+                ExtX64Op.FpMovRR | ExtX64Op.FpSqrt | ExtX64Op.FpCvtFpToFp => {
+                    fu = 1 << ins.src
+                    fd = 1 << ins.dst
+                }
+                ExtX64Op.FpXorRR => {
+                    if ins.dst != ins.src { fu = (1 << ins.dst) | (1 << ins.src) }
+                    fd = 1 << ins.dst
+                }
+                ExtX64Op.FpBinRR => {
+                    fu = (1 << ins.dst) | (1 << ins.src)
+                    fd = 1 << ins.dst
+                }
+                ExtX64Op.FpBinRM => {
+                    fu = 1 << ins.dst; fd = 1 << ins.dst
+                    if ins.src != 4 && ins.src != 5 { gu = gu | (1 << ins.src) }
+                    if ins.idx >= 0 { gu = gu | (1 << ins.idx) }
+                }
+                ExtX64Op.FpLoad => {
+                    if ins.src != 4 && ins.src != 5 { gu = gu | (1 << ins.src) }
+                    if ins.idx >= 0 { gu = gu | (1 << ins.idx) }
+                    fd = 1 << ins.dst
+                }
+                ExtX64Op.FpStore => {
+                    fu = 1 << ins.dst
+                    if ins.src != 4 && ins.src != 5 { gu = gu | (1 << ins.src) }
+                    if ins.idx >= 0 { gu = gu | (1 << ins.idx) }
+                }
+                ExtX64Op.FpMovFromGpr | ExtX64Op.FpCvtSiToFp => {
+                    gu = 1 << ins.src
+                    fd = 1 << ins.dst
+                }
+                ExtX64Op.FpMovToGpr | ExtX64Op.FpCvtFpToSi => {
+                    fu = 1 << ins.src
+                    gd = 1 << ins.dst
+                }
+                ExtX64Op.FpUcomis => {
+                    fu = 1 << ins.dst
+                    if ins.cc == 0 {
+                        fu = fu | (1 << ins.src)
+                    } else {
+                        if ins.src != 4 && ins.src != 5 { gu = gu | (1 << ins.src) }
+                        if ins.idx >= 0 { gu = gu | (1 << ins.idx) }
+                    }
+                }
+                ExtX64Op.FpFma3 => {
+                    fu = (1 << ins.dst) | (1 << ins.src) | (1 << ins.idx)
+                    fd = 1 << ins.dst
+                }
+                ExtX64Op.FpSaveXmm128 | ExtX64Op.FpLoadXmm128 => {}
+            }
+            let ng = gu | (g_out & (0 - 1 - gd))
+            let nf = fu | (f_out & (0 - 1 - fd))
+            if ng != g_in[i] || nf != f_in[i] {
+                g_in[i] = ng
+                f_in[i] = nf
+                changed = true
+            }
+            i -= 1
+        }
+    }
+    var live_g List[Int] = []
+    var live_f List[Int] = []
+    let gm = g_in[cfg.header_step]; let fm = f_in[cfg.header_step]
+    var r = 0
+    while r < 16 {
+        if ((gm >> r) & 1) != 0 && !abi.is_forbidden_body_reg(r) { live_g.push(r) }
+        if ((fm >> r) & 1) != 0 && !ext_x64_is_forbidden_xmm_with_saved(r, abi, prog.saved_xmm_mask) { live_f.push(r) }
+        r += 1
+    }
+    (live_g, live_f)
+}
