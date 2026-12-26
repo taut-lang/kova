@@ -5374,4 +5374,201 @@ theorem x86_32_cdecl_frame_and_em386_reloc_sound
       rw [hMod]
       omega
 
+-- =============================================================================
+-- V128 Mem2Reg SSA Promotion & A64/x64 SIMD Spill-Scratch Clobber Formal Proofs
+-- (0 sorry, standard axioms only, with explicit A-08 fail-closed negative controls)
+-- =============================================================================
+
+/-- Model of `backend/codegen/emit_clobber_vec.taut::a64_aes_round_plan`. -/
+def a64AesRoundPlan (rd rn rm : Nat) : Nat × Nat × Nat × Int :=
+  if rd != rm then
+    if rd != 16 && rm != 16 then (rd, 16, rm, -1)
+    else if rd != 17 && rm != 17 then (rd, 17, rm, -1)
+    else (rd, 18, rm, 18)
+  else if rd != 16 && rd != 17 then
+    let st := if rn == 17 then 17 else 16
+    let z := if st == 16 then 17 else 16
+    (st, z, rm, -1)
+  else
+    let st := if rd == 16 then 17 else 16
+    (st, 18, rm, 18)
+
+/-- Model of `backend/codegen/emit_clobber_vec.taut::x64_xmm2_stage_plan`. -/
+def x64Xmm2StagePlan (rd rn : Nat) : Nat × Bool :=
+  if rd != 14 && rn != 14 then (14, false)
+  else if rd != 15 && rn != 15 then (15, false)
+  else (0, true)
+
+/-- Model of `backend/codegen/emit_clobber_vec.taut::vec_slice_step_clobber_ok`. -/
+def vecSliceStepClobberOk (readMask writeMask unreadBefore allowedWrite savedMask : BitVec 32) : Bool :=
+  let unreadAfterRead := unreadBefore &&& (~~~readMask)
+  let rawClobber := (writeMask &&& unreadAfterRead) != 0#32
+  let unauthWrite := (writeMask &&& (~~~(allowedWrite ||| savedMask))) != 0#32
+  !rawClobber && !unauthWrite
+
+/-- Model of `opt/mem2reg_passes.taut::m2r_slot_access_type_ok` (TY_V128=15, TY_I64=5, TY_PTR_AS0=12). -/
+def m2rV128AccessOk (slotSz accTy prevTy : Int) (isVolatile isV128Intrin : Bool) : Int :=
+  if isVolatile || slotSz ≤ 0 then -2
+  else if isV128Intrin || accTy == 15 then
+    if accTy != 15 || slotSz < 16 then -2
+    else if prevTy == -1 || prevTy == 15 then 15
+    else -2
+  else
+    if prevTy == 15 then -2
+    else if prevTy == -1 || prevTy == accTy then accTy
+    else if (prevTy == 12 && accTy == 5) || (prevTy == 5 && accTy == 12) then 12
+    else -2
+
+/-- Exhaustive kernel-checked soundness of `a64_aes_round_plan` over ALL `32^3 = 32,768`
+    register triples `(rd, rn, rm)` and `x64_xmm2_stage_plan` over ALL `16^2 = 256` pairs:
+    (1) `st != z`, `z != rm`, `st != rm`, `rk = rm`, and every written register outside
+        `{rd, 16, 17}` is strictly `saveReg = 18` with `18 != rd`, `18 != rm`, `18 != st`;
+    (2) `x64_xmm2_stage_plan` always picks `tmp < 16` disjoint from BOTH `rd` and `rn`,
+        using `xmm0` stack-save iff `{rd, rn} = {14, 15}`. -/
+theorem v128_a64_aes_and_x64_xmm2_plans_sound :
+    (∀ rd : Fin 32, ∀ rn : Fin 32, ∀ rm : Fin 32,
+      let (st, z, rk, sv) := a64AesRoundPlan rd.val rn.val rm.val
+      st < 32 ∧ z < 32 ∧ rk = rm.val ∧
+      st ≠ z ∧ z ≠ rm.val ∧ st ≠ rm.val ∧
+      (st = rd.val ∨ st = 16 ∨ st = 17) ∧
+      ((sv = -1 ∧ (z = 16 ∨ z = 17)) ∨
+       (sv = 18 ∧ z = 18 ∧ rd.val ≠ 18 ∧ rm.val ≠ 18 ∧ st ≠ 18))) ∧
+    (∀ rd : Fin 16, ∀ rn : Fin 16,
+      let (tmp, save0) := x64Xmm2StagePlan rd.val rn.val
+      tmp < 16 ∧ tmp ≠ rd.val ∧ tmp ≠ rn.val ∧
+      ((save0 = false ∧ (tmp = 14 ∨ tmp = 15)) ∨
+       (save0 = true ∧ tmp = 0 ∧ ((rd.val = 14 ∧ rn.val = 15) ∨ (rd.val = 15 ∧ rn.val = 14))))) := by
+  constructor
+  · intro rd rn rm
+    have hrd : rd.val < 32 := rd.isLt
+    have hrn : rn.val < 32 := rn.isLt
+    have hrm : rm.val < 32 := rm.isLt
+    unfold a64AesRoundPlan
+    by_cases hEq : rd.val = rm.val
+    · simp only [hEq, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      by_cases h16 : rm.val = 16
+      · simp [h16]
+      · by_cases h17 : rm.val = 17
+        · simp [h17]
+        · have hNe : (rm.val != 16 && rm.val != 17) = true := by
+            simp only [Bool.and_eq_true, bne_iff_ne]; exact ⟨h16, h17⟩
+          simp only [hNe, ↓reduceIte]
+          by_cases hrn17 : rn.val = 17
+          · simp [hrn17]; omega
+          · have hrnF : (rn.val == 17) = false := by simp [beq_eq_false_iff_ne, hrn17]
+            simp [hrnF]; omega
+    · have hNe : (rd.val != rm.val) = true := by simp [bne_iff_ne, hEq]
+      simp only [hNe, ↓reduceIte]
+      by_cases h16 : rd.val ≠ 16 ∧ rm.val ≠ 16
+      · have h16T : (rd.val != 16 && rm.val != 16) = true := by
+          simp only [Bool.and_eq_true, bne_iff_ne]; exact h16
+        simp [h16T]; omega
+      · have h16F : (rd.val != 16 && rm.val != 16) = false := by
+          simp only [Bool.and_eq_false_iff, bne_eq_false_iff_eq]; omega
+        simp only [h16F, Bool.false_eq_true, ↓reduceIte]
+        by_cases h17 : rd.val ≠ 17 ∧ rm.val ≠ 17
+        · have h17T : (rd.val != 17 && rm.val != 17) = true := by
+            simp only [Bool.and_eq_true, bne_iff_ne]; exact h17
+          simp [h17T]; omega
+        · have h17F : (rd.val != 17 && rm.val != 17) = false := by
+            simp only [Bool.and_eq_false_iff, bne_eq_false_iff_eq]; omega
+          simp [h17F]; omega
+  · decide
+
+/-- Universal Track-C FP/VEC step soundness (`backend/codegen/emit_clobber_vec.taut::vec_slice_step_clobber_ok`):
+    (1) Passing guarantees ZERO RAW clobbers (`writeMask &&& (unreadBefore &&& ~~~readMask) = 0`)
+        AND ZERO unauthorized writes outside `allowedWrite ||| savedMask`;
+    (2) Explicit A-08 negative controls:
+        - `eor v16, v16, v16` (`read=0, write=1<<16`) with unread `rn=v16` or `rm=v16` is REJECTED;
+        - `orr v17, rm, rm` (`read=1<<rm, write=1<<17`) with unread `rn=v17` is REJECTED;
+        - `pxor xmm15, xmm15` (`read=0, write=1<<15`) with unread `rn=xmm15` is REJECTED;
+        - `movdqa xmm14, xmm15` (`read=1<<15, write=1<<14`) with unread `rm=xmm14` is REJECTED. -/
+theorem trackc_vec_slice_step_clobber_sound
+    (readMask writeMask unreadBefore allowedWrite savedMask : BitVec 32) :
+    (vecSliceStepClobberOk readMask writeMask unreadBefore allowedWrite savedMask = true →
+      (writeMask &&& (unreadBefore &&& ~~~readMask)) = 0#32 ∧
+      (writeMask &&& ~~~(allowedWrite ||| savedMask)) = 0#32) ∧
+    vecSliceStepClobberOk 0#32 (1#32 <<< 16) (1#32 <<< 16) ((1#32 <<< 16) ||| (1#32 <<< 17)) 0#32 = false ∧
+    vecSliceStepClobberOk (1#32 <<< 1) (1#32 <<< 17) ((1#32 <<< 17) ||| (1#32 <<< 1)) ((1#32 <<< 16) ||| (1#32 <<< 17)) 0#32 = false ∧
+    vecSliceStepClobberOk 0#32 (1#32 <<< 15) (1#32 <<< 15) ((1#32 <<< 14) ||| (1#32 <<< 15)) 0#32 = false ∧
+    vecSliceStepClobberOk (1#32 <<< 15) (1#32 <<< 14) ((1#32 <<< 14) ||| (1#32 <<< 15)) ((1#32 <<< 14) ||| (1#32 <<< 15)) 0#32 = false := by
+  refine ⟨?_, by decide, by decide, by decide, by decide⟩
+  intro hOk
+  unfold vecSliceStepClobberOk at hOk
+  simp only [Bool.and_eq_true, Bool.not_eq_true', bne_eq_false_iff_eq] at hOk
+  exact hOk
+
+/-- Universal soundness of `opt/mem2reg_passes.taut::m2r_slot_access_type_ok` for `TY_V128` (`15`) promotion:
+    (1) Promoting a `TY_V128` slot guarantees `!isVolatile`, `slotSz ≥ 16`, `accTy = 15`, and
+        `prevTy ∈ {-1, 15}` (never mixed with any scalar/pointer type!);
+    (2) Negative controls: volatile V128 access, undersized `< 16B` slot, mixed `V128 + scalar`
+        (in either order), and non-V128 typed `INTRIN_V128_*` are ALL rejected (`-2`). -/
+theorem v128_m2r_slot_access_type_ok_sound
+    (slotSz accTy prevTy : Int) (isVolatile isV128Intrin : Bool) :
+    (m2rV128AccessOk slotSz accTy prevTy isVolatile isV128Intrin = 15 →
+      isVolatile = false ∧ slotSz ≥ 16 ∧ accTy = 15 ∧ (prevTy = -1 ∨ prevTy = 15)) ∧
+    m2rV128AccessOk 16 15 (-1) true true = -2 ∧
+    m2rV128AccessOk 8 15 (-1) false true = -2 ∧
+    m2rV128AccessOk 16 5 15 false false = -2 ∧
+    m2rV128AccessOk 16 15 5 false true = -2 ∧
+    m2rV128AccessOk 16 5 (-1) false true = -2 := by
+  refine ⟨?_, by decide, by decide, by decide, by decide, by decide⟩
+  intro hOk
+  unfold m2rV128AccessOk at hOk
+  cases isVolatile
+  · cases isV128Intrin
+    · simp only [Bool.false_or] at hOk
+      by_cases hLe : slotSz ≤ 0
+      · simp [hLe] at hOk
+      · simp only [hLe] at hOk
+        by_cases hAcc : accTy = 15
+        · subst hAcc
+          simp only [beq_self_eq_true, ↓reduceIte, bne_self_eq_false, Bool.false_or] at hOk
+          by_cases hLt : slotSz < 16
+          · simp [hLt] at hOk
+          · simp only [hLt] at hOk
+            by_cases hPrev : prevTy = -1 ∨ prevTy = 15
+            · exact ⟨rfl, by omega, rfl, hPrev⟩
+            · have hP : (prevTy == -1 || prevTy == 15) = false := by
+                simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+                exact ⟨fun h => hPrev (Or.inl h), fun h => hPrev (Or.inr h)⟩
+              simp [hP] at hOk
+        · have hAccF : (accTy == 15) = false := by simp [beq_eq_false_iff_ne, hAcc]
+          simp only [hAccF, Bool.false_eq_true, ↓reduceIte] at hOk
+          by_cases hP15 : prevTy = 15
+          · simp [hP15] at hOk
+          · have hP15F : (prevTy == 15) = false := by simp [beq_eq_false_iff_ne, hP15]
+            simp only [hP15F, Bool.false_eq_true, ↓reduceIte] at hOk
+            by_cases hEq : prevTy = -1 ∨ prevTy = accTy
+            · have hEqT : (prevTy == -1 || prevTy == accTy) = true := by
+                simp only [Bool.or_eq_true, beq_iff_eq]; exact hEq
+              simp [hEqT] at hOk
+              exact absurd hOk hAcc
+            · have hEqF : (prevTy == -1 || prevTy == accTy) = false := by
+                simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+                exact ⟨fun h => hEq (Or.inl h), fun h => hEq (Or.inr h)⟩
+              simp only [hEqF, Bool.false_eq_true, ↓reduceIte] at hOk
+              split at hOk <;> omega
+    · simp only [Bool.false_or, Bool.true_or, ↓reduceIte] at hOk
+      by_cases hLe : slotSz ≤ 0
+      · simp [hLe] at hOk
+      · simp only [hLe] at hOk
+        by_cases hBad : accTy ≠ 15 ∨ slotSz < 16
+        · have hBadT : (accTy != 15 || decide (slotSz < 16)) = true := by
+            simp only [Bool.or_eq_true, bne_iff_ne, decide_eq_true_eq]; exact hBad
+          simp [hBadT] at hOk
+        · have hAcc : accTy = 15 := by omega
+          have hGe : slotSz ≥ 16 := by omega
+          have hBadF : (accTy != 15 || decide (slotSz < 16)) = false := by
+            simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not]
+            exact ⟨hAcc, by omega⟩
+          simp only [hBadF, Bool.false_eq_true, ↓reduceIte] at hOk
+          by_cases hPrev : prevTy = -1 ∨ prevTy = 15
+          · exact ⟨rfl, hGe, hAcc, hPrev⟩
+          · have hPF : (prevTy == -1 || prevTy == 15) = false := by
+              simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+              exact ⟨fun h => hPrev (Or.inl h), fun h => hPrev (Or.inr h)⟩
+            simp [hPF] at hOk
+  · simp [Bool.true_or] at hOk
+
 end KovaMetatheory
