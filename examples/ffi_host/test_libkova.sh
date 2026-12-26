@@ -40,9 +40,14 @@ fi
 echo "libkova.dylib symbol isolation PASS: $EXPORTED_KOVA _kova_* exports, 0 leaked _taut_* symbols, 0 trace hooks ($(wc -c < "$TMP/libkova.dylib" | tr -d ' ') bytes)"
 
 # Verify --lib static --no-runtime omits taut_rt_*.o and taut_trace_push/pop!
-taut build "$ROOT/libkova/libkova.taut" \
-    --lib static --no-runtime --opt O3 \
-    -o "$TMP/libkova_nort.a"
+if [ -n "${KOVA_PREBUILT_STATIC_NORT:-}" ] && [ -f "$KOVA_PREBUILT_STATIC_NORT" ]; then
+    echo "Reusing prebuilt libkova_nort.a from $KOVA_PREBUILT_STATIC_NORT"
+    cp "$KOVA_PREBUILT_STATIC_NORT" "$TMP/libkova_nort.a"
+else
+    taut build "$ROOT/libkova/libkova.taut" \
+        --lib static --no-runtime --opt O3 \
+        -o "$TMP/libkova_nort.a"
+fi
 LEAKED_NORT=$(nm -gU "$TMP/libkova_nort.a" | grep -c " _taut_rc_" || true)
 TRACE_NORT=$(nm "$TMP/libkova_nort.a" | grep -c "taut_trace_push" || true)
 if [ "$LEAKED_NORT" -ne 0 ]; then

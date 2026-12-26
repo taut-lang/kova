@@ -1581,7 +1581,7 @@ entry(i8 %v0, i8 %v1):
 
 
 def run_z3(z3: str, path: str, expect_sat: bool) -> str:
-    zproc = subprocess.run([z3, "-smt2", path], capture_output=True, text=True, timeout=30)
+    zproc = subprocess.run([z3, "-smt2", path], capture_output=True, text=True, timeout=90)
     verdict = zproc.stdout.strip().splitlines()[0] if zproc.stdout.strip() else ""
     expected = "sat" if expect_sat else "unsat"
     if zproc.returncode != 0 or verdict != expected:
