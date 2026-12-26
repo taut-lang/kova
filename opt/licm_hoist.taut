@@ -1,0 +1,491 @@
+// opt/licm_hoist.taut — Cohesive LICM Fixpoint, Selection & Function Rebuild Helpers
+// Factored out of `hoist_loop_constants_func_with_rodata` (`opt/licm.taut`) so each phase
+// verifies linearly in L0 without O(N^3) premise accumulation.
+
+import ir
+
+record LicmLoopMeta {
+    pinned_inv   List[Bool]
+    has_barrier  List[Bool]
+    has_mut_call List[Bool]
+    has_store    List[Bool]
+    large_or_sw  List[Bool]
+    direct_pre   List[Bool]
+}
+
+pure fn licm_build_loop_meta(
+    f ir.KirFunc,
+    li LoopInfo,
+    pred_start List[Int32],
+    pred_count List[Int32],
+    pred_pool List[Int32]
+) LicmLoopMeta
+    ensures len(result.pinned_inv) == len(li.loops)
+{
+    let nl = len(li.loops)
+    let nb = len(f.blocks)
+    var loop_pinned_inv = List.filled(nl, false)
+    var loop_has_barrier = List.filled(nl, false)
+    var loop_has_mut_call = List.filled(nl, false)
+    var loop_has_store = List.filled(nl, false)
+    var loop_large_or_sw = List.filled(nl, false)
+    var loop_direct_pre = List.filled(nl, false)
+
+    var lpi = 0
+    while lpi < nl {
+        let lp0 = li.loops[lpi]
+        let (pi_ok, hb, hmc, hst, lsw) = licm_loop_mem_summary(f, lp0)
+        loop_pinned_inv[lpi] = pi_ok
+        loop_has_barrier[lpi] = hb
+        loop_has_mut_call[lpi] = hmc
+        loop_has_store[lpi] = hst
+        loop_large_or_sw[lpi] = lsw
+        let hdr0 = lp0.header.as_int()
+        let pre0 = lp0.preheader.as_int()
+        var out_cnt = 0
+        var only_out = -1
+        if hdr0 >= 0 && hdr0 < len(pred_start) && hdr0 < len(pred_count) {
+            let ps = pred_start[hdr0].as(Int)
+            let pc = pred_count[hdr0].as(Int)
+            var pi = 0
+            while pi < pc {
+                if ps + pi >= 0 && ps + pi < len(pred_pool) {
+                    let pb = pred_pool[ps + pi].as(Int)
+                    if pb >= 0 && pb < nb && pb < len(lp0.blocks) && !lp0.blocks[pb] {
+                        if out_cnt == 0 {
+                            only_out = pb
+                            out_cnt = 1
+                        } else if pb != only_out {
+                            out_cnt += 1
+                        }
+                    }
+                }
+                pi += 1
+            }
+        }
+        var pre_jmp = false
+        if pre0 >= 0 && pre0 < nb {
+            let pic0 = f.blocks[pre0].inst_count.as(Int)
+            let pst0 = f.blocks[pre0].inst_start.as(Int)
+            if pic0 > 0 && pst0 + pic0 - 1 >= 0 && pst0 + pic0 - 1 < len(f.insts) {
+                let pterm0 = f.insts[pst0 + pic0 - 1]
+                pre_jmp = ((pterm0.op_flags.as(Int)) & 65535) == ir.OP_JMP
+                    && (((pterm0.ty_extra.as(Int)) >> 16) & 65535) == hdr0
+            }
+        }
+        loop_direct_pre[lpi] = licm_direct_preheader_safe(out_cnt, only_out, pre0, pre_jmp)
+        lpi += 1
+    }
+
+    LicmLoopMeta {
+        pinned_inv = loop_pinned_inv,
+        has_barrier = loop_has_barrier,
+        has_mut_call = loop_has_mut_call,
+        has_store = loop_has_store,
+        large_or_sw = loop_large_or_sw,
+        direct_pre = loop_direct_pre,
+    }
+}
+
+pure fn licm_loop_eff_max_nonconst(meta LicmLoopMeta, lidx Int, max_nonconst Int) Int
+    ensures result >= 0
+{
+    if max_nonconst <= 0 || lidx < 0 || lidx >= len(meta.pinned_inv) || lidx >= len(meta.has_barrier)
+        || lidx >= len(meta.has_mut_call) || lidx >= len(meta.has_store)
+        || lidx >= len(meta.large_or_sw)
+    {
+        return 0
+    }
+    if meta.pinned_inv[lidx] {
+        return if meta.large_or_sw[lidx] && max_nonconst > 4 { 4 } else { max_nonconst }
+    }
+    let ro_loop = !meta.has_barrier[lidx] && !meta.has_mut_call[lidx] && !meta.has_store[lidx]
+    let c_lim = if ro_loop {
+        if meta.large_or_sw[lidx] { 4 } else { 6 }
+    } else if meta.large_or_sw[lidx] { 2 } else { 3 }
+    if max_nonconst > c_lim { c_lim } else { max_nonconst }
+}
+
+pure fn licm_try_hoist_one_inst(
+    f ir.KirFunc,
+    li LoopInfo,
+    meta LicmLoopMeta,
+    b Int,
+    lidx Int,
+    pre Int,
+    vid Int,
+    max_nonconst Int,
+    escaped List[Bool],
+    fusible_ptr List[Bool],
+    rodata_lens List[Int32],
+    inout eff_blk List[Int32],
+    inout is_hoisted List[Bool],
+    inout load_rejected List[Bool],
+    inout hoist_vids List[Int32],
+    inout hoist_dest List[Int32],
+    inout hoist_orig List[Int32],
+    inout loop_nonconst_cnt List[Int32],
+    inout loop_rodata_cnt List[Int32],
+    inout hoisted_rodata_keys List[Int]
+) Bool {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    let nl = len(li.loops)
+    if vid < 0 || vid >= ni || lidx < 0 || lidx >= nl
+        || len(eff_blk) != ni || len(is_hoisted) != ni || len(load_rejected) != ni
+        || len(fusible_ptr) != ni || len(loop_nonconst_cnt) != nl || len(loop_rodata_cnt) != nl
+        || len(meta.pinned_inv) != nl || len(meta.has_barrier) != nl || len(meta.has_mut_call) != nl
+        || len(meta.has_store) != nl || len(meta.large_or_sw) != nl || len(meta.direct_pre) != nl
+        || len(li.inner_loop) != nb
+    {
+        return false
+    }
+    let lp = li.loops[lidx]
+    let ins = f.insts[vid]
+    let op = ((ins.op_flags.as(Int)) & 65535)
+    let fl = (((ins.op_flags.as(Int)) >> 16) & 65535)
+    let is_pinned_hoist = op == ir.OP_INTRIN
+        && ir.intrin_is_pinned_get((((ins.ty_extra.as(Int)) >> 16) & 65535))
+        && meta.pinned_inv[lidx]
+    let is_pure_hoist = ir.is_licm_hoistable_op(op, fl) || is_pinned_hoist || licm_is_splat_intrin(ins)
+    var is_load_hoist = false
+    var is_ro_call_hoist = false
+    var is_rodata_hoist = false
+    var rodata_key = -1
+    var rodata_already_seen = false
+
+    if !is_pure_hoist
+        && op == ir.OP_CALL
+        && (fl & ir.FLAG_READONLY) != 0
+        && licm_operands_dominate(f, vid, eff_blk, li.idom, pre)
+        && licm_ro_call_can_hoist(
+        f, lp, b, vid, pre,
+        meta.has_barrier[lidx], meta.has_mut_call[lidx], meta.has_store[lidx]
+    )
+    {
+        is_ro_call_hoist = true
+    }
+
+    let eff_max_nc = licm_loop_eff_max_nonconst(meta, lidx, max_nonconst)
+    if !is_pure_hoist
+        && !is_ro_call_hoist
+        && op == ir.OP_LOAD
+        && !load_rejected[vid]
+        && licm_operands_dominate(f, vid, eff_blk, li.idom, pre)
+    {
+        let (rl_slot, rl_off) = resolve_mem_loc(f, ins.arg0.as(Int))
+        let rl_sz = ir.type_byte_size(((ins.ty_extra.as(Int)) & 65535))
+        if rl_slot >= 0 && rl_slot < ni
+            && f.insts[rl_slot].op() == ir.OP_SYM_ADDR
+            && (f.insts[rl_slot].arg0.as(Int)) == 0
+            && (fl & ir.FLAG_VOLATILE) == 0
+        {
+            let rsidx = f.insts[rl_slot].extra()
+            if rsidx >= 0 && rsidx < len(rodata_lens)
+                && licm_rodata_bounds_safe(rodata_lens[rsidx].as(Int), rl_off, rl_sz)
+            {
+                is_rodata_hoist = true
+                rodata_key = (lidx << 32) | ((rsidx & 65535) << 16) | (rl_off & 65535)
+                var rki = 0
+                while rki < len(hoisted_rodata_keys) {
+                    if hoisted_rodata_keys[rki] == rodata_key {
+                        rodata_already_seen = true
+                        break
+                    }
+                    rki += 1
+                }
+            }
+        }
+        let eff_max_rodata = if meta.pinned_inv[lidx] { 8 } else { 4 }
+        let load_budget_ok = (loop_nonconst_cnt[lidx].as(Int)) < eff_max_nc
+            || (is_rodata_hoist && (rodata_already_seen || (loop_rodata_cnt[lidx].as(Int)) < eff_max_rodata))
+        if load_budget_ok {
+            if licm_load_can_hoist(
+                f, lp, b, vid, pre, meta.direct_pre[lidx], escaped, is_hoisted, eff_blk, li.idom, rodata_lens,
+                meta.has_barrier[lidx], meta.has_mut_call[lidx], meta.has_store[lidx]
+            ) {
+                is_load_hoist = true
+            } else if b != lp.header.as_int() {
+                load_rejected[vid] = true
+            }
+        }
+    }
+
+    if !(is_pure_hoist || is_load_hoist || is_ro_call_hoist) {
+        return false
+    }
+    let is_stack_ptr_add = op != ir.OP_STACK_SLOT && licm_is_stack_slot_addr_depth(f, vid, 4)
+    let is_cheap_const = op.match(ir.OP_CONST_INT | ir.OP_CONST_FLOAT | ir.OP_SYM_ADDR)
+        || is_pinned_hoist
+        || (meta.pinned_inv[lidx] && licm_is_const_splat(f, vid))
+        || fusible_ptr[vid]
+        || is_stack_ptr_add
+    let under_budget = is_cheap_const
+        || is_rodata_hoist
+        || (loop_nonconst_cnt[lidx].as(Int)) < eff_max_nc
+    var dest = if !under_budget {
+        -1
+    } else if is_pinned_hoist {
+        if pre >= 0 { pre } else { -1 }
+    } else if is_load_hoist || is_ro_call_hoist {
+        pre
+    } else if pre > 0 && licm_operands_dominate(f, vid, eff_blk, li.idom, pre) {
+        pre
+    } else if licm_operands_dominate(f, vid, eff_blk, li.idom, 0) {
+        0
+    } else {
+        -1
+    }
+
+    var walk = 0
+    while walk < 4 && dest > 0 && dest < nb && (li.inner_loop[dest].as(Int)) >= 0 {
+        let olidx = li.inner_loop[dest].as(Int)
+        if olidx < 0 || olidx >= nl {
+            break
+        }
+        let olp = li.loops[olidx]
+        let opre = olp.preheader.as_int()
+        var outer_call_ok = !is_ro_call_hoist
+        if is_ro_call_hoist
+            && !meta.has_barrier[olidx] && !meta.has_mut_call[olidx] && !meta.has_store[olidx]
+            && dest == olp.header.as_int() && opre >= 0 && opre < nb
+        {
+            let oic = f.blocks[opre].inst_count.as(Int)
+            let ost = f.blocks[opre].inst_start.as(Int)
+            if oic > 0 && ost + oic - 1 >= 0 && ost + oic - 1 < ni {
+                let oterm = f.insts[ost + oic - 1]
+                outer_call_ok = ((oterm.op_flags.as(Int)) & 65535) == ir.OP_JMP
+                    && (((oterm.ty_extra.as(Int)) >> 16) & 65535) == dest
+            }
+        }
+        if opre >= 0
+            && opre != dest
+            && licm_operands_dominate(f, vid, eff_blk, li.idom, opre)
+            && (!is_pinned_hoist || meta.pinned_inv[olidx])
+            && outer_call_ok
+            && (!is_load_hoist || licm_load_can_hoist(
+                f, olp, b, vid, opre, meta.direct_pre[olidx], escaped, is_hoisted, eff_blk, li.idom, rodata_lens,
+                meta.has_barrier[olidx], meta.has_mut_call[olidx], meta.has_store[olidx]
+        ))
+        {
+            dest = opre
+            walk += 1
+        } else {
+            walk = 4
+        }
+    }
+
+    if dest >= 0 && dest != b {
+        is_hoisted[vid] = true
+        eff_blk[vid] = dest.as!(Int32)
+        hoist_vids.push(vid.as!(Int32))
+        hoist_dest.push(dest.as!(Int32))
+        hoist_orig.push(b.as!(Int32))
+        if is_rodata_hoist {
+            if !rodata_already_seen && rodata_key >= 0 {
+                hoisted_rodata_keys.push(rodata_key)
+                loop_rodata_cnt[lidx] = ((loop_rodata_cnt[lidx].as(Int)) + 1).as!(Int32)
+            }
+        } else if !is_cheap_const {
+            loop_nonconst_cnt[lidx] = ((loop_nonconst_cnt[lidx].as(Int)) + 1).as!(Int32)
+        }
+        return true
+    }
+    false
+}
+
+pure fn licm_select_kept_hoists(
+    f ir.KirFunc,
+    li LoopInfo,
+    meta LicmLoopMeta,
+    fusible_ptr List[Bool],
+    hoist_vids List[Int32],
+    hoist_dest List[Int32],
+    hoist_orig List[Int32],
+    inout is_hoisted List[Bool]
+) (Int, List[Bool], List[Bool]) {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    let nh = len(hoist_vids)
+    let nl = len(li.loops)
+    var sym_hoist_ok = List.filled(nh, false)
+    var loop_sym_cnt = List.filled(nl, 0i32)
+    var hoisted_sym_keys List[Int] = []
+
+    if len(hoist_dest) != nh || len(hoist_orig) != nh || len(is_hoisted) != ni
+        || len(fusible_ptr) != ni || len(li.inner_loop) != nb || len(meta.pinned_inv) != nl
+    {
+        return (0, List.filled(nh, false), List.filled(nb, false))
+    }
+
+    var spass = 0
+    while spass < 2 {
+        var shi = 0
+        while shi < nh {
+            let hv = hoist_vids[shi].as(Int)
+            if hv >= 0 && hv < ni {
+                let hins = f.insts[hv]
+                if ((hins.op_flags.as(Int)) & 65535) == ir.OP_SYM_ADDR {
+                    let ob = hoist_orig[shi].as(Int)
+                    if ob >= 0 && ob < nb {
+                        let ol = li.inner_loop[ob].as(Int)
+                        if ol >= 0 && ol < nl {
+                            let is_hdr = ob == li.loops[ol].header.as_int()
+                            let ob_ic = f.blocks[ob].inst_count.as(Int)
+                            let ob_st = f.blocks[ob].inst_start.as(Int)
+                            let ob_trap = ob_ic > 0 && ob_st + ob_ic - 1 >= 0 && ob_st + ob_ic - 1 < ni
+                                && ((f.insts[ob_st + ob_ic - 1].op_flags.as(Int)) & 65535).match(
+                                ir.OP_TRAP | ir.OP_UNREACHABLE
+                            )
+                            if (spass == 0 && is_hdr) || (spass == 1 && !is_hdr && !ob_trap) {
+                                if meta.pinned_inv[ol] {
+                                    sym_hoist_ok[shi] = true
+                                } else {
+                                    let sex = (((hins.ty_extra.as(Int)) >> 16) & 65535)
+                                    let skey = ((ol & 16383) << 32) | (sex << 16) | ((hins.arg0.as(Int)) & 65535)
+                                    var seen_s = false
+                                    var ski = 0
+                                    while ski < len(hoisted_sym_keys) {
+                                        if hoisted_sym_keys[ski] == skey {
+                                            seen_s = true
+                                            break
+                                        }
+                                        ski += 1
+                                    }
+                                    if seen_s {
+                                        sym_hoist_ok[shi] = true
+                                    } else if (loop_sym_cnt[ol].as(Int)) < 4 {
+                                        hoisted_sym_keys.push(skey)
+                                        loop_sym_cnt[ol] = ((loop_sym_cnt[ol].as(Int)) + 1).as!(Int32)
+                                        sym_hoist_ok[shi] = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            shi += 1
+        }
+        spass += 1
+    }
+
+    var needed_by_hoisted = List.filled(ni, false)
+    var keep_hoist = List.filled(nh, false)
+    var kept_cnt = 0
+    var has_hoist_to = List.filled(nb, false)
+    var rhi = nh - 1
+    while rhi >= 0 {
+        let hv = hoist_vids[rhi].as(Int)
+        let ob = hoist_orig[rhi].as(Int)
+        if hv >= 0 && hv < ni && ob >= 0 && ob < nb {
+            let ol = li.inner_loop[ob].as(Int)
+            let in_leaf_hdr = sym_hoist_ok[rhi]
+                || (ol >= 0 && ol < nl && meta.pinned_inv[ol] && ob == li.loops[ol].header.as_int())
+            if needed_by_hoisted[hv] || (!fusible_ptr[hv] && !licm_is_cheap_remat(f, hv, in_leaf_hdr)) {
+                keep_hoist[rhi] = true
+                kept_cnt += 1
+                let hd = hoist_dest[rhi].as(Int)
+                if hd >= 0 && hd < nb { has_hoist_to[hd] = true }
+                licm_mark_operands_needed(f, hv, needed_by_hoisted)
+            } else {
+                is_hoisted[hv] = false
+            }
+        }
+        rhi -= 1
+    }
+    (kept_cnt, keep_hoist, has_hoist_to)
+}
+
+pure fn licm_rebuild_func(
+    f ir.KirFunc,
+    li LoopInfo,
+    rodata_lens List[Int32],
+    hoist_vids List[Int32],
+    hoist_dest List[Int32],
+    keep_hoist List[Bool],
+    has_hoist_to List[Bool],
+    is_hoisted List[Bool]
+) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    let nh = len(hoist_vids)
+    if len(hoist_dest) != nh || len(keep_hoist) != nh || len(has_hoist_to) != nb || len(is_hoisted) != ni {
+        return f
+    }
+    let dom_order = ir.compute_dom_preorder(li.idom)
+    var bb_map = List.filled(nb, -1i32)
+    var di = 0
+    while di < len(dom_order) {
+        let db = dom_order[di].as_int()
+        if db >= 0 && db < nb {
+            bb_map[db] = di.as!(Int32)
+        }
+        di += 1
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(ni, -1i32)
+
+    di = 0
+    while di < len(dom_order) {
+        let old_b = dom_order[di].as_int()
+        if old_b < 0 || old_b >= nb {
+            di += 1
+            continue
+        }
+        let blk = f.blocks[old_b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, old_b, out, remap, true)
+
+        var cur_dedup List[Int32] = []
+        let track_dedup = has_hoist_to[old_b]
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let is_term = (k == ic - 1)
+            if is_term && has_hoist_to[old_b] {
+                var hi = 0
+                while hi < nh {
+                    if keep_hoist[hi] && (hoist_dest[hi].as(Int)) == old_b {
+                        let hv = hoist_vids[hi].as(Int)
+                        if hv >= 0 && hv < ni {
+                            let dup = licm_find_preheader_dup(f, out, hv, remap, cur_dedup, rodata_lens)
+                            if dup >= 0 {
+                                remap[hv] = dup.as!(Int32)
+                            } else {
+                                let nv = opt_clone_inst(f, out, hv, remap, bb_map)
+                                remap[hv] = nv.as!(Int32)
+                                if len(cur_dedup) < 256 && licm_is_dedup_candidate_out(out, nv, rodata_lens) {
+                                    cur_dedup.push(nv.as!(Int32))
+                                }
+                            }
+                        }
+                    }
+                    hi += 1
+                }
+            }
+            if idx >= 0 && idx < ni && !is_hoisted[idx] {
+                if track_dedup && !is_term {
+                    let dup0 = licm_find_preheader_dup(f, out, idx, remap, cur_dedup, rodata_lens)
+                    if dup0 >= 0 {
+                        remap[idx] = dup0.as!(Int32)
+                    } else {
+                        let nv = opt_clone_inst(f, out, idx, remap, bb_map)
+                        remap[idx] = nv.as!(Int32)
+                        if len(cur_dedup) < 256 && licm_is_dedup_candidate_out(out, nv, rodata_lens) {
+                            cur_dedup.push(nv.as!(Int32))
+                        }
+                    }
+                } else {
+                    remap[idx] = opt_clone_inst(f, out, idx, remap, bb_map).as!(Int32)
+                }
+            }
+            k += 1
+        }
+        di += 1
+    }
+    out
+}

@@ -37,6 +37,7 @@ pub pure fn select_func_with_opts(
     }
     let ni = len(f.insts)
     let nb = len(f.blocks)
+    let nap = len(f.arg_pool)
 
     var mf = mir.MirFunc.new(f.name, f.cc, len(f.param_tys), len(f.ret_tys))
     mf.sym_flags = f.sym_flags
@@ -95,7 +96,11 @@ pub pure fn select_func_with_opts(
     if !verify_fusion_plan_sound(fplan) {
         return Err(f"isel: fusion plan references skipped instruction in @{f.name}")
     }
+    if len(fplan.skip_inst) < ni {
+        return Err(f"isel: fusion plan skip_inst length mismatch in @{f.name}")
+    }
 
+    let is_naked_fn = (f.sym_flags & ir.SYM_NAKED) != 0
     var b = 0
     while b < nb {
         let blk = f.blocks[b]
@@ -104,9 +109,6 @@ pub pure fn select_func_with_opts(
         let pc = blk.param_count.as(Int)
         discard mf.add_block()
 
-        // Entry block bb0 binds incoming ABI register args (GPR, FPR, ctx(0..3)) and overflow stack args.
-        // For `SYM_NAKED` functions, skip lowering unused incoming params so dead stack-arg loads never clobber live ABI regs!
-        let is_naked_fn = (f.sym_flags & ir.SYM_NAKED) != 0
         if b == 0 {
             var pi = 0
             while pi < pc {
@@ -132,7 +134,7 @@ pub pure fn select_func_with_opts(
         var k = pc
         while k < ic {
             let idx = st + k
-            if fplan.skip_inst[idx] {
+            if idx < 0 || idx >= ni || fplan.skip_inst[idx] {
                 k += 1
                 continue
             }
@@ -144,1004 +146,125 @@ pub pure fn select_func_with_opts(
             let a0 = inst.arg0.as(Int)
             let a1 = inst.arg1.as(Int)
 
-            match op {
-                ir.OP_CONST_INT => {
-                    let imm_i = mf.add_imm(f.consts[a0])
-                    mf.emit6(target.M_MOV_IMM, idx, -1, -1, imm_i, ir.int_bit_width(ty))
+            if op.match(
+                ir.OP_ADD | ir.OP_SUB | ir.OP_MUL | ir.OP_SDIV | ir.OP_UDIV
+                | ir.OP_SREM | ir.OP_UREM | ir.OP_AND | ir.OP_OR | ir.OP_XOR
+                | ir.OP_SHL | ir.OP_LSHR | ir.OP_ASHR | ir.OP_PTR_ADD
+            ) {
+                discard isel_emit_alu_op(f, p, ni, idx, op, flags, ty, a0, a1, fplan, mf)?
+            } else if op == ir.OP_LOAD || op == ir.OP_STORE {
+                isel_emit_load_store_op(f, ni, idx, op, flags, ty, a0, a1, fplan, mf)
+            } else if op == ir.OP_STACK_SLOT {
+                let pre_off = if idx < len(colored_slots) { colored_slots[idx].as(Int) } else { -1 }
+                let slot_off = if pre_off >= 0 { pre_off } else { mf.alloc_local_slot(a0, a1) }
+                slot_offsets[idx] = guard.checked_i32(slot_off)
+                mf.emit6(target.M_SLOT_ADDR, idx, -1, -1, slot_off, 0)
+            } else if op == ir.OP_CALL {
+                let is_swift = (flags & ir.FLAG_CALL_SWIFTSELF) != 0
+                if is_swift && len(p.abi.ctx_regs) < 1 {
+                    return Err(f"isel @{f.name}: call.swiftself requires >= 1 ABI ctx_reg")
                 }
-                ir.OP_CONST_FLOAT => {
-                    let imm_i = mf.add_imm(f.consts[a0])
-                    mf.emit6(target.M_MOV_IMM, idx, -1, -1, imm_i, ir.float_bit_width(ty))
+                if extra < 0 || extra >= len(m.funcs) {
+                    return Err(f"isel @{f.name}: call callee index {extra} out of bounds")
                 }
-                ir.OP_SYM_ADDR => {
-                    // aux1: 0 = non-TLS data blob, 1 = function pointer, 2 = TLS data blob (non-rematerializable!)
-                    let is_tls_blob = a0 == 0 && extra >= 0 && extra < len(m.data_blobs)
-                        && m.data_blobs[extra].kind == ir.DataKind.Tls
-                    mf.emit6(target.M_SYM_ADDR, idx, -1, -1, extra, if is_tls_blob { 2 } else { a0 })
+                let callee = m.funcs[extra]
+                var cargs List[Int32] = []
+                var ci = 0
+                while ci < a1 && a0 >= 0 && a0 + ci < nap {
+                    cargs.push(f.arg_pool[a0 + ci])
+                    ci += 1
                 }
-                ir.OP_ATOMIC_LOAD => {
-                    let nb = ir.type_byte_size(ty)
-                    mf.emit6(target.M_ATOMIC_LOAD, idx, a0, -1, nb, extra)
+                let p_st = mf.push_args(cargs)
+                if !is_swift && can_sibling_tail
+                    && isel_can_promote_sibling_tail(f, callee, p, has_fp, mf, st, ic, k, p_st, a1)
+                {
+                    mf.emit6(target.M_TAILCALL, -1, a1, -1, extra, p_st)
+                    k = ic
+                    continue
                 }
-                ir.OP_ATOMIC_STORE => {
-                    let nb = ir.type_byte_size(((f.insts[a1].ty_extra.as(Int)) & 65535))
-                    mf.emit6(target.M_ATOMIC_STORE, -1, a0, a1, nb, extra)
+                let dst_reg = if len(callee.ret_tys) > 0 { idx } else { -1 }
+                let call_s1 = len(callee.ret_tys) | (if is_swift { mir.MIR_CALL_SWIFTSELF } else { 0 })
+                mf.emit6(target.M_CALL, dst_reg, a1, call_s1, extra, p_st)
+            } else if op == ir.OP_CALL_INDIRECT {
+                discard isel_emit_call_indirect_op(m, f, p, idx, flags, ty, extra, a0, a1, mf)?
+            } else if op == ir.OP_RET_VAL {
+                discard isel_emit_ret_val_op(m, f, p, has_fp, st, ic, idx, ty, extra, a0, mf)?
+            } else if op == ir.OP_JMP {
+                isel_emit_edge_param_copies(f, nb, extra, a0, a1, mf)
+                mf.emit6(target.M_JMP, -1, -1, -1, extra, 0)
+            } else if op == ir.OP_BR {
+                isel_emit_br_op(f, fplan, b, nb, ni, idx, a0, a1, pending_tramps, mf)
+            } else if op == ir.OP_SWITCH {
+                isel_emit_switch(f, a0, a1, extra, flags, mf)
+            } else if op == ir.OP_TAILCALL {
+                if extra < 0 || extra >= len(m.funcs) {
+                    return Err(f"isel @{f.name}: tailcall callee index {extra} out of bounds")
                 }
-                comptime for (kop_c, mop_c) in [
-                    (ir.OP_ATOMIC_ADD, target.M_ATOMIC_ADD),
-                    (ir.OP_ATOMIC_XCHG, target.M_ATOMIC_XCHG),
-                    (ir.OP_ATOMIC_AND, target.M_ATOMIC_AND),
-                    (ir.OP_ATOMIC_OR, target.M_ATOMIC_OR),
-                ] {
-                    unquote(kop_c) => {
-                        mf.emit6(unquote(mop_c), idx, a0, a1, ir.type_byte_size(ty), extra)
+                let callee = m.funcs[extra]
+                var targs List[Int32] = []
+                var ci = 0
+                while ci < a1 && a0 >= 0 && a0 + ci < nap {
+                    targs.push(f.arg_pool[a0 + ci])
+                    ci += 1
+                }
+                let p_st = mf.push_args(targs)
+                discard isel_emit_tailcall_or_fallback(f, callee, extra, p, has_fp, mf, p_st, a1)?
+            } else if op == ir.OP_TAILCALL_INDIRECT {
+                var targs List[Int32] = []
+                var ci = 0
+                while ci < extra && a1 >= 0 && a1 + ci < nap {
+                    targs.push(f.arg_pool[a1 + ci])
+                    ci += 1
+                }
+                let p_st = mf.push_args(targs)
+                discard isel_emit_tailcall_indirect_or_fallback(f, a0, p, has_fp, mf, p_st, extra)?
+            } else if op == ir.OP_RET {
+                var rvals List[Int32] = []
+                var ri = 0
+                while ri < a1 && a0 >= 0 && a0 + ri < nap {
+                    rvals.push(f.arg_pool[a0 + ri])
+                    ri += 1
+                }
+                let p_st = mf.push_args(rvals)
+                if !mir.abi_ret_vals_fit(p, mf, p_st, a1, mf.ret_attrs) {
+                    return Err(f"isel @{f.name}: multi-value ret ({a1}) exceeds target ABI ret_regs")
+                }
+                mf.emit6(target.M_RET, -1, -1, -1, p_st, a1)
+            } else if op == ir.OP_INVOKE {
+                discard isel_emit_invoke_op(m, f, p, has_fp, nb, idx, flags, ty, extra, a0, a1, mf)?
+            } else if op == ir.OP_INVOKE_INDIRECT {
+                discard isel_emit_invoke_indirect_op(m, f, p, has_fp, nb, idx, flags, ty, extra, a0, a1, mf)?
+            } else if op == ir.OP_LANDINGPAD {
+                if extra == 0 && a1 > 0 && a0 >= 0 && a0 + a1 <= len(f.eh_clause_pool) {
+                    mf.eh_clause_pool.push(guard.checked_i32(b))
+                    mf.eh_clause_pool.push(guard.checked_i32(a1))
+                    var eci = 0
+                    while eci < a1 {
+                        mf.eh_clause_pool.push(f.eh_clause_pool[a0 + eci])
+                        eci += 1
                     }
                 }
-                ir.OP_ATOMIC_CAS => {
-                    let nb = ir.type_byte_size(ty)
-                    let ve = f.arg_pool[a1].as(Int)
-                    let vd = f.arg_pool[a1 + 1].as(Int)
-                    let packed_info = (extra << 8) | nb
-                    mf.emit6(target.M_ATOMIC_CAS, idx, a0, ve, vd, packed_info)
+                mf.emit6(target.M_LANDINGPAD, idx, -1, -1, extra, flags)
+            } else if op == ir.OP_RESUME {
+                var res_cid = -1
+                var rfi = 0
+                while rfi < len(m.funcs) {
+                    if m.funcs[rfi].name == "_Unwind_Resume" {
+                        res_cid = rfi
+                        break
+                    }
+                    rfi += 1
                 }
-                ir.OP_CALL_INDIRECT => {
-                    let dst_v = if ty == ir.TY_VOID { -1 } else { idx }
-                    if (flags & ir.FLAG_CALL_SWIFTSELF) != 0 {
-                        if len(p.abi.ctx_regs) < 2 {
-                            return Err(f"isel @{f.name}: call_indirect.swiftself requires >= 2 ABI ctx_regs")
-                        }
-                        // Synthetic indirect swiftself signature at `len(m.funcs) + 1`:
-                        // param 0 = ctx(0) closure env, param 1 = ctx(1) fn_ptr, params 2.. = regular ABI args.
-                        var cargs List[Int32] = [f.arg_pool[a1], a0.as!(Int32)]
-                        var ci = 1
-                        while ci < extra {
-                            cargs.push(f.arg_pool[a1 + ci])
-                            ci += 1
-                        }
-                        let p_st = mf.push_args(cargs)
-                        mf.emit6(target.M_CALL, dst_v, len(cargs), 8, len(m.funcs) + 1, p_st)
-                    } else if (flags & ir.FLAG_CALL_SRET) != 0 {
-                        if len(p.abi.ctx_regs) < 2 {
-                            return Err(f"isel @{f.name}: call_indirect.sret requires >= 2 ABI ctx_regs")
-                        }
-                        // Synthetic indirect sret signature at `len(m.funcs) + 2`:
-                        // param 0 = sret (AArch64 x8), param 1 = ctx(1) fn_ptr, params 2.. = regular ABI args.
-                        var cargs List[Int32] = [f.arg_pool[a1], a0.as!(Int32)]
-                        var ci = 1
-                        while ci < extra {
-                            cargs.push(f.arg_pool[a1 + ci])
-                            ci += 1
-                        }
-                        let p_st = mf.push_args(cargs)
-                        mf.emit6(target.M_CALL, dst_v, len(cargs), 8, len(m.funcs) + 2, p_st)
-                    } else if (flags & ir.FLAG_CALL_CABI) != 0 {
-                        if len(p.abi.ctx_regs) < 2 {
-                            return Err(f"isel @{f.name}: call_indirect.cabi requires >= 2 ABI ctx_regs")
-                        }
-                        let sig_id = if a1 >= 0 && a1 + extra < len(f.arg_pool) {
-                            f.arg_pool[a1 + extra].as(Int)
-                        } else {
-                            -1
-                        }
-                        if sig_id < 0 || sig_id >= len(m.cabi_sigs) {
-                            return Err(f"isel @{f.name}: call_indirect.cabi invalid sig index {sig_id}")
-                        }
-                        // Synthetic lowered indirect C-ABI signature at `len(m.funcs) + 3 + sig_id`:
-                        // param 0 = ctx(1) fn_ptr, params 1.. = lowered ABI args (preserving byval(N)/sret/varargs!).
-                        var cargs List[Int32] = [a0.as!(Int32)]
-                        var ci = 0
-                        while ci < extra {
-                            cargs.push(f.arg_pool[a1 + ci])
-                            ci += 1
-                        }
-                        let p_st = mf.push_args(cargs)
-                        mf.emit6(target.M_CALL, dst_v, len(cargs), 8, len(m.funcs) + 3 + sig_id, p_st)
-                    } else {
-                        var cargs List[Int32] = []
-                        var ci = 0
-                        while ci < extra {
-                            cargs.push(f.arg_pool[a1 + ci])
-                            ci += 1
-                        }
-                        let p_st = mf.push_args(cargs)
-                        mf.emit6(target.M_CALL_INDIRECT, dst_v, extra, a0, 0, p_st)
-                    }
+                if res_cid < 0 {
+                    return Err(f"isel @{f.name}: `resume` requires extern `@_Unwind_Resume`")
                 }
-                ir.OP_FADD => {
-                    let fp_fast = if (flags & ir.FLAG_FAST_FP) != 0 { mir.MIR_FP_FAST_CONTRACT } else { 0 }
-                    mf.emit6(target.M_FADD, idx, a0, a1, ir.float_bit_width(ty), fp_fast)
-                }
-                comptime for (kop_c, mop_c) in [
-                    (ir.OP_FSUB, target.M_FSUB),
-                    (ir.OP_FMUL, target.M_FMUL),
-                    (ir.OP_FDIV, target.M_FDIV),
-                ] {
-                    unquote(kop_c) => mf.emit6(unquote(mop_c), idx, a0, a1, ir.float_bit_width(ty), 0)
-                }
-                ir.OP_FNEG => {
-                    mf.emit6(target.M_FNEG, idx, a0, -1, ir.float_bit_width(ty), 0)
-                }
-                ir.OP_FCMP => {
-                    let bw = ir.float_bit_width(((f.insts[a0].ty_extra.as(Int)) & 65535))
-                    mf.emit6(target.M_FCMP_SET, idx, a0, a1, extra, bw)
-                }
-                comptime for (kop_c, mop_c, int_to_fp_c) in [
-                    (ir.OP_SITOFP, target.M_SITOFP, true),
-                    (ir.OP_UITOFP, target.M_UITOFP, true),
-                    (ir.OP_FPTOSI, target.M_FPTOSI, false),
-                    (ir.OP_FPTOUI, target.M_FPTOUI, false),
-                ] {
-                    unquote(kop_c) => {
-                        let s_ty = ((f.insts[a0].ty_extra.as(Int)) & 65535)
-                        let src_bw = if unquote(int_to_fp_c) { ir.int_bit_width(s_ty) } else { ir.float_bit_width(s_ty) }
-                        let dst_bw = if unquote(int_to_fp_c) { ir.float_bit_width(ty) } else { ir.int_bit_width(ty) }
-                        mf.emit6(unquote(mop_c), idx, a0, -1, src_bw, dst_bw)
-                    }
-                }
-                ir.OP_FEXT => mf.emit6(target.M_FEXT, idx, a0, -1, 32, 64)
-                ir.OP_FTRUNC => mf.emit6(target.M_FTRUNC, idx, a0, -1, 64, 32)
-                ir.OP_BITCAST => {
-                    let s_ins = f.insts[a0]
-                    let s_op = ((s_ins.op_flags.as(Int)) & 65535)
-                    let s_ty = ((s_ins.ty_extra.as(Int)) & 65535)
-                    let ptr_b = p.caps.ptr_bytes.as(Int)
-                    let bw_b = if ir.is_ptr_type(ty) { ptr_b } else { ir.type_byte_size(ty) }
-                    let src_b = if ir.is_ptr_type(s_ty) { ptr_b } else { ir.type_byte_size(s_ty) }
-                    let dst_is_gpr = ir.is_int_type(ty) || ir.is_ptr_type(ty)
-                    let src_is_gpr = ir.is_int_type(s_ty) || ir.is_ptr_type(s_ty)
-                    let same_bytes = bw_b == src_b
-                    if s_op == ir.OP_CONST_INT && dst_is_gpr && src_is_gpr && same_bytes {
-                        // Rematerializable integer/pointer constant bitcast (e.g. `nil = bitcast.ptr<as0>(0)`!)
-                        let imm_i = mf.add_imm(f.consts[s_ins.arg0.as(Int)])
-                        mf.emit6(target.M_MOV_IMM, idx, -1, -1, imm_i, bw_b * 8)
-                    } else if dst_is_gpr && src_is_gpr && same_bytes {
-                        // Same-width GPR<->GPR bitcast (`i64`/`i32` <-> `ptr<as0>`) has identical bits:
-                        // emit `M_COPY` for zero-cost SSA elimination & RA coalescing.
-                        // FP<->GPR and cross-width bitcasts remain `M_BITCAST` (`fmov`/`movq`).
-                        mf.emit6(target.M_COPY, idx, a0, -1, 0, 0)
-                    } else {
-                        mf.emit6(target.M_BITCAST, idx, a0, -1, bw_b * 8, 0)
-                    }
-                }
-                ir.OP_V128_SPLAT_I32 => {
-                    // Native REG_CLASS_VEC on NEON / SSE targets (zero stack slots!)
-                    let slot_off = if has_vec { 0 } else { mf.alloc_local_slot(16, 16) }
-                    mf.emit6(target.M_V128_SPLAT_I32, idx, a0, -1, slot_off, 0)
-                }
-                comptime for (kop_c, mop_c) in [
-                    (ir.OP_V128_ADD_I32, target.M_V128_ADD_I32),
-                    (ir.OP_V128_MUL_I32, target.M_V128_MUL_I32),
-                    (ir.OP_V128_ADD_F32, target.M_V128_ADD_F32),
-                ] {
-                    unquote(kop_c) => {
-                        let slot_off = if has_vec { 0 } else { mf.alloc_local_slot(16, 16) }
-                        let v_fast = if unquote(kop_c) == ir.OP_V128_ADD_F32 && (flags & ir.FLAG_FAST_FP) != 0 {
-                            mir.MIR_FP_FAST_CONTRACT
-                        } else {
-                            0
-                        }
-                        mf.emit6(unquote(mop_c), idx, a0, a1, slot_off, v_fast)
-                    }
-                }
-                ir.OP_V128_EXTRACT_I32 => {
-                    mf.emit6(target.M_V128_EXTRACT_I32, idx, a0, -1, extra, 0)
-                }
-                ir.OP_POISON => {
-                    let imm_i = mf.add_imm(0)
-                    mf.emit6(target.M_MOV_IMM, idx, -1, -1, imm_i, ir.int_bit_width(ty))
-                }
-                ir.OP_FREEZE => {
-                    mf.emit6(target.M_COPY, idx, a0, -1, 0, 0)
-                }
-                ir.OP_ADD
-                    | ir.OP_SUB
-                    | ir.OP_MUL
-                    | ir.OP_SDIV
-                    | ir.OP_UDIV
-                    | ir.OP_SREM
-                    | ir.OP_UREM
-                    | ir.OP_AND
-                    | ir.OP_OR
-                    | ir.OP_XOR
-                    | ir.OP_SHL
-                    | ir.OP_LSHR
-                    | ir.OP_ASHR
-                    | ir.OP_PTR_ADD => {
-                    let fused_op = fplan.alu_imm_op[idx].as(Int)
-                    let fused_shl = fplan.shl_op[idx].as(Int)
-                    if fused_op > 0 {
-                        let raw_bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { (p.caps.ptr_bytes.as(Int)) * 8 }
-                        let bw = if fused_op == target.M_AND_IMM && raw_bw < 32 { 32 } else { raw_bw }
-                        mf.emit6(fused_op, idx, fplan.alu_imm_v[idx].as(Int), -1, fplan.alu_imm_k[idx].as(Int), bw)
-                    } else if fused_shl > 0 {
-                        let sh_bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
-                        mf.emit6(
-                            fused_shl,
-                            idx,
-                            fplan.shl_base[idx].as(Int),
-                            fplan.shl_idx[idx].as(Int),
-                            fplan.shl_amt[idx].as(Int),
-                            sh_bw
-                        )
-                    } else {
-                        let mop = p.match_isel_rule(op, flags)
-                        if mop < 0 {
-                            return Err(f"isel @{f.name}: no KISLE rule in pack `{p.name}` for op={op} flags={flags}")
-                        }
-                        let bw = if ir.is_int_type(ty) { ir.int_bit_width(ty) } else { 64 }
-                        var eff_a1 = if (fplan.shift_amt[idx].as(Int)) >= 0 { fplan.shift_amt[idx].as(Int) } else { a1 }
-                        if op == ir.OP_PTR_ADD && a1 >= 0 && a1 < ni {
-                            let off_ty = (f.insts[a1].ty_extra.as(Int)) & 65535
-                            let ptr_bw = (p.caps.ptr_bytes.as(Int)) * 8
-                            if ir.is_int_type(off_ty) {
-                                let off_bw = ir.int_bit_width(off_ty)
-                                if off_bw > 0 && off_bw < ptr_bw {
-                                    let ext_v = mf.alloc_vreg()
-                                    mf.emit6(target.M_SEXT, ext_v, a1, -1, off_bw, ptr_bw)
-                                    eff_a1 = ext_v
-                                }
-                            }
-                        }
-                        let ptr_bw = (p.caps.ptr_bytes.as(Int)) * 8
-                        let (eff_a0, norm_a1) = isel_norm_narrow_shift_lhs(mf, op, a0, eff_a1, bw, ptr_bw)
-                        mf.emit6(mop, idx, eff_a0, norm_a1, bw, 0)
-                    }
-                }
-                ir.OP_NEG => {
-                    let mop = p.match_isel_rule(op, flags)
-                    if mop < 0 {
-                        return Err(f"isel @{f.name}: no KISLE rule for OP_NEG flags={flags}")
-                    }
-                    mf.emit6(mop, idx, a0, -1, ir.int_bit_width(ty), 0)
-                }
-                ir.OP_ICMP => {
-                    let mop = p.match_isel_rule(op, flags)
-                    if mop < 0 {
-                        return Err(f"isel @{f.name}: no KISLE rule for OP_ICMP")
-                    }
-                    let op_ty = ((f.insts[a0].ty_extra.as(Int)) & 65535)
-                    let bw = if ir.is_int_type(op_ty) { ir.int_bit_width(op_ty) } else { 64 }
-                    let bw_enc = if fplan.sel_cmp_dead[idx] { bw | 256 } else { bw }
-                    let imm_lhs = fplan.icmp_imm_lhs[idx].as(Int)
-                    if imm_lhs >= 0 {
-                        if !fplan.sel_cmp_dead[idx] && !fplan.skip_inst[imm_lhs]
-                            && (fplan.icmp_imm_val[idx].as(Int)) == 0
-                            && (fplan.icmp_imm_pred[idx].as(Int)) == ir.ICMP_NE
-                            && isel_is_and_const1(f, imm_lhs)
-                        {
-                            mf.emit6(target.M_COPY, idx, imm_lhs, -1, 0, 0)
-                        } else {
-                            let packed = ((fplan.icmp_imm_val[idx].as(Int)) << 8) | ((fplan.icmp_imm_pred[idx].as(Int)) & 255)
-                            mf.emit6(mop, idx, imm_lhs, -1, packed, bw_enc)
-                        }
-                    } else {
-                        mf.emit6(mop, idx, a0, a1, extra, bw_enc)
-                    }
-                }
-                ir.OP_SELECT => {
-                    let vc = f.arg_pool[a0].as(Int)
-                    let sk = fplan.sel_kind[idx].as(Int)
-                    let sbw = ir.type_byte_size(ty) * 8
-                    if sk == 7 {
-                        let logic_bw = if (p.caps.ptr_bytes.as(Int)) == 4 { 32 } else { 64 }
-                        mf.emit6(target.M_AND, idx, vc, fplan.sel_t[idx].as(Int), logic_bw, 0)
-                    } else if sk == 8 {
-                        let logic_bw = if (p.caps.ptr_bytes.as(Int)) == 4 { 32 } else { 64 }
-                        mf.emit6(target.M_OR, idx, vc, fplan.sel_f[idx].as(Int), logic_bw, 0)
-                    } else if sk == 9 {
-                        mf.emit6(target.M_ALU_SHIFT, idx, fplan.sel_f[idx].as(Int), vc, 5 << 10, 64)
-                    } else if sk > 0 {
-                        mf.emit6(
-                            target.M_SELECT,
-                            idx,
-                            fplan.sel_t[idx].as(Int),
-                            fplan.sel_f[idx].as(Int),
-                            vc,
-                            sbw | (sk << 8)
-                        )
-                    } else {
-                        let vt = f.arg_pool[a0 + 1].as(Int)
-                        let vf = f.arg_pool[a0 + 2].as(Int)
-                        mf.emit6(target.M_SELECT, idx, vt, vf, vc, sbw)
-                    }
-                }
-                ir.OP_ZEXT | ir.OP_SEXT | ir.OP_TRUNC => {
-                    let mop = p.match_isel_rule(op, flags)
-                    if mop < 0 {
-                        return Err(f"isel @{f.name}: no KISLE rule for cast op={op}")
-                    }
-                    let src_bw = ir.int_bit_width(((f.insts[a0].ty_extra.as(Int)) & 65535))
-                    let dst_bw = ir.int_bit_width(ty)
-                    let eff_src = if (fplan.cast_src[idx].as(Int)) >= 0 {
-                        fplan.cast_src[idx].as(Int)
-                    } else {
-                        a0
-                    }
-                    let csh = fplan.cast_shift[idx].as(Int)
-                    // AArch64/x86_64/RV32/ARM32 unsigned loads and `icmp/fcmp` (0/1) already zero-extend.
-                    let a0_op = (f.insts[a0].op_flags.as(Int)) & 65535
-                    if op == ir.OP_ZEXT
-                        && (p.arch_id.as(Int)).match(target.ARCH_AARCH64 | target.ARCH_X86_64 | target.ARCH_RISCV32 |
-                        target.ARCH_ARM32)
-                        && (fplan.cast_src[idx].as(Int)) < 0
-                        && (fplan.bcast_copy_src[a0].as(Int)) < 0
-                        && !fplan.mem_sext[a0]
-                        && ((a0_op == ir.OP_LOAD && src_bw.match(8 | 16 | 32))
-                        || (src_bw == 1 && (a0_op == ir.OP_ICMP || a0_op == ir.OP_FCMP)))
-                    {
-                        mf.emit6(target.M_COPY, idx, a0, -1, 0, 0)
-                    } else if op == ir.OP_SEXT && fplan.mem_sext[a0] {
-                        mf.emit6(target.M_COPY, idx, a0, -1, 0, 0)
-                    } else {
-                        let eff_dst_bw = if csh > 0 { dst_bw | (csh << 8) } else { dst_bw }
-                        mf.emit6(mop, idx, eff_src, -1, src_bw, eff_dst_bw)
-                    }
-                }
-                ir.OP_STACK_SLOT => {
-                    let pre_off = if idx < len(colored_slots) { colored_slots[idx].as(Int) } else { -1 }
-                    let slot_off = if pre_off >= 0 { pre_off } else { mf.alloc_local_slot(a0, a1) }
-                    slot_offsets[idx] = slot_off.as!(Int32)
-                    mf.emit6(target.M_SLOT_ADDR, idx, -1, -1, slot_off, 0)
-                }
-                ir.OP_LOAD => {
-                    let is_vol = (flags & ir.FLAG_VOLATILE) != 0
-                    let bsrc = fplan.bcast_copy_src[idx].as(Int)
-                    if !is_vol && bsrc >= 0 {
-                        mf.emit6(target.M_COPY, idx, bsrc, -1, 0, 0)
-                    } else {
-                        let nbytes = ir.type_byte_size(ty)
-                        let sext_bit = if !is_vol && fplan.mem_sext[idx] { mir.MIR_MEM_SEXT } else { 0 }
-                        if !is_vol && (fplan.mem_idx[idx].as(Int)) >= 0 {
-                            let l_aux = mir.mir_load_idx_aux_ext(fplan.mem_scale[idx].as(Int), fplan.mem_ext[idx].as(Int))
-                            mf.emit6(
-                                target.M_LOAD_IDX,
-                                idx,
-                                fplan.mem_base[idx].as(Int),
-                                fplan.mem_idx[idx].as(Int),
-                                nbytes | sext_bit,
-                                l_aux
-                            )
-                        } else {
-                            let base_v = if !is_vol
-                                && (fplan.mem_base[idx].as(Int)) >= 0 { fplan.mem_base[idx].as(Int) } else { a0 }
-                            let disp = if is_vol { 0 } else { fplan.mem_disp[idx].as(Int) }
-                            let mem_a0 = (if is_vol { nbytes | mir.MIR_MEM_VOLATILE } else { nbytes }) | sext_bit
-                            mf.emit6(target.M_LOAD, idx, base_v, -1, mem_a0, disp)
-                        }
-                    }
-                }
-                ir.OP_STORE => {
-                    let is_vol = (flags & ir.FLAG_VOLATILE) != 0
-                    let nbytes = ir.type_byte_size(((f.insts[a1].ty_extra.as(Int)) & 65535))
-                    let eff_val = if !is_vol && (fplan.store_val[idx].as(Int)) >= 0 {
-                        fplan.store_val[idx].as(Int)
-                    } else {
-                        a1
-                    }
-                    if !is_vol && (fplan.mem_idx[idx].as(Int)) >= 0 {
-                        let pack_sz_sc = mir.mir_store_idx_aux_ext(
-                            nbytes,
-                            fplan.mem_scale[idx].as(Int),
-                            fplan.mem_ext[idx].as(Int)
-                        )
-                        mf.emit6(
-                            target.M_STORE_IDX,
-                            -1,
-                            fplan.mem_base[idx].as(Int),
-                            fplan.mem_idx[idx].as(Int),
-                            eff_val,
-                            pack_sz_sc
-                        )
-                    } else {
-                        let base_v = if !is_vol
-                            && (fplan.mem_base[idx].as(Int)) >= 0 { fplan.mem_base[idx].as(Int) } else { a0 }
-                        let disp = if is_vol { 0 } else { fplan.mem_disp[idx].as(Int) }
-                        let mem_a0 = if is_vol { nbytes | mir.MIR_MEM_VOLATILE } else { nbytes }
-                        mf.emit6(target.M_STORE, -1, base_v, eff_val, mem_a0, disp)
-                    }
-                }
-                ir.OP_BARRIER => {
-                    mf.emit6(target.M_BARRIER, -1, -1, -1, extra, 0)
-                }
-                ir.OP_CALL => {
-                    let is_swift = (flags & ir.FLAG_CALL_SWIFTSELF) != 0
-                    if is_swift && len(p.abi.ctx_regs) < 1 {
-                        return Err(f"isel @{f.name}: call.swiftself requires >= 1 ABI ctx_reg")
-                    }
-                    let callee = m.funcs[extra]
-                    var cargs List[Int32] = []
-                    var ci = 0
-                    while ci < a1 {
-                        cargs.push(f.arg_pool[a0 + ci])
-                        ci += 1
-                    }
-                    let p_st = mf.push_args(cargs)
-                    if !is_swift && can_sibling_tail
-                        && isel_can_promote_sibling_tail(f, callee, p, has_fp, mf, st, ic, k, p_st, a1)
-                    {
-                        mf.emit6(target.M_TAILCALL, -1, a1, -1, extra, p_st)
-                        k = ic
-                        continue
-                    }
-                    let dst_reg = if len(callee.ret_tys) > 0 { idx } else { -1 }
-                    let call_s1 = len(callee.ret_tys) | (if is_swift { mir.MIR_CALL_SWIFTSELF } else { 0 })
-                    mf.emit6(target.M_CALL, dst_reg, a1, call_s1, extra, p_st)
-                }
-                ir.OP_RET_VAL => {
-                    let call_inst = f.insts[a0]
-                    let call_op = ((call_inst.op_flags.as(Int)) & 65535)
-                    if call_op == ir.OP_INVOKE || call_op == ir.OP_INVOKE_INDIRECT {
-                        // DEF-76: Already emitted as `M_CALL_RET_IN` right after `M_INVOKE` in predecessor!
-                    } else {
-                        // Determine exact physical return reg & bank index from preceding OP_CALL / OP_CALL_INDIRECT
-                        let rcls = if has_fp
-                            && ir.is_float_type(ty) { target.REG_CLASS_FPR } else { target.REG_CLASS_GPR }
-                        var bank_i = extra
-                        var pr = -1
-                        if call_op == ir.OP_CALL {
-                            let callee = m.funcs[(((call_inst.ty_extra.as(Int)) >> 16) & 65535)]
-                            var rclasses List[Int32] = []
-                            var ri = 0
-                            while ri < len(callee.ret_tys) {
-                                let rc = if has_fp && ir.is_float_type(callee.ret_tys[ri].as(Int)) {
-                                    target.REG_CLASS_FPR
-                                } else {
-                                    target.REG_CLASS_GPR
-                                }
-                                rclasses.push(rc.as(Int32))
-                                ri += 1
-                            }
-                            let (ret_pr, bi) = mir.abi_assign_ret_ext(p, rclasses, callee.ret_attrs, extra)
-                            if ret_pr < 0 {
-                                return Err(f"isel @{f.name}: ret_val #{extra} of @{callee.name} exceeds target ABI ret_regs")
-                            }
-                            pr = ret_pr
-                            bank_i = bi
-                        } else if call_op == ir.OP_CALL_INDIRECT {
-                            let (ret_pr, bi) = isel_indirect_ret_reg(f, p, has_fp, a0, a0 + 1, st + ic, extra)
-                            if ret_pr < 0 {
-                                return Err(f"isel @{f.name}: call_indirect ret_val #{extra} exceeds target ABI ret_regs")
-                            }
-                            pr = ret_pr
-                            bank_i = bi
-                        } else {
-                            return Err(f"isel @{f.name}: ret_val #{extra} unsupported call op {call_op}")
-                        }
-                        mf.emit6(mir.M_CALL_RET_IN, idx, pr, -1, bank_i, rcls)
-                    }
-                }
-                ir.OP_JMP => {
-                    let target_blk = f.blocks[extra]
-                    let t_st = target_blk.inst_start.as(Int)
-                    var dsts List[Int32] = []
-                    var srcs List[Int32] = []
-                    var ai = 0
-                    while ai < a1 {
-                        dsts.push((t_st + ai).as!(Int32))
-                        srcs.push(f.arg_pool[a0 + ai])
-                        ai += 1
-                    }
-                    emit_parallel_copies(mf, dsts, srcs)
-                    mf.emit6(target.M_JMP, -1, -1, -1, extra, 0)
-                }
-                ir.OP_BR => {
-                    let t_bb = f.arg_pool[a1].as(Int)
-                    let t_st = f.arg_pool[a1 + 1].as(Int)
-                    let t_cn = f.arg_pool[a1 + 2].as(Int)
-                    let f_bb = f.arg_pool[a1 + 3].as(Int)
-                    let f_st = f.arg_pool[a1 + 4].as(Int)
-                    let f_cn = f.arg_pool[a1 + 5].as(Int)
-
-                    // Zero-Trampoline Loop Back-Edge Fast Path (self-loops AND unrolled/multi-block back-edges `back_bb <= b`):
-                    // When `OP_BR` jumps back to `back_bb <= b` whose block params are 100% dead outside
-                    // `{back_bb, b}` and unread by `cmp`/`cond`/`other_args`, emit `back_bb_params = back_args`
-                    // BEFORE `M_CMP_BR` and substitute `back_args -> back_bb_params` so RA coalesces all
-                    // loop-latch copies into 0 bytes and the loop executes 1 single conditional branch!
-                    let cmp_idx = fplan.br_cmp_inst[idx].as(Int)
-                    let self_is_then = t_bb <= b && t_cn > 0 && f_bb != t_bb
-                    let self_is_else = !self_is_then && f_bb <= b && f_cn > 0 && t_bb != f_bb
-                    var inline_self_then = false
-                    var inline_self_else = false
-                    var self_dsts List[Int32] = []
-                    var self_srcs List[Int32] = []
-                    if self_is_then || self_is_else {
-                        let back_bb = if self_is_then { t_bb } else { f_bb }
-                        let other_bb = if self_is_then { f_bb } else { t_bb }
-                        let back_blk = f.blocks[back_bb]
-                        let back_st = back_blk.inst_start.as(Int)
-                        let back_pc = back_blk.param_count.as(Int)
-                        if back_pc > 0 {
-                            let bp_lo = back_st
-                            let bp_hi = back_st + back_pc
-                            // P0-01: Sound successor-sensitive liveness! Backedge params `[bp_lo, bp_hi)`
-                            // may ONLY be overwritten before `OP_BR` if ZERO paths starting from `other_bb`
-                            // in `CFG \ {back_bb}` (including paths revisiting `b`, AND all 14 `FusionPlan`
-                            // operand slots!) can observe `[bp_lo, bp_hi)`.
-                            var safe = !isel_backedge_params_live_on_alt_edge(f, fplan, back_bb, other_bb, bp_lo, bp_hi)
-                            if safe {
-                                if isel_fplan_uses_in_range(f, fplan, idx, bp_lo, bp_hi, 0)
-                                    || (cmp_idx < 0 && isel_val_or_fused_in_range(f, fplan, a0, bp_lo, bp_hi, 0))
-                                {
-                                    safe = false
-                                }
-                            }
-                            if safe {
-                                let ost = if self_is_then { f_st } else { t_st }
-                                let ocn = if self_is_then { f_cn } else { t_cn }
-                                var oi = 0
-                                while oi < ocn && safe {
-                                    let ov = f.arg_pool[ost + oi].as(Int)
-                                    if isel_val_or_fused_in_range(f, fplan, ov, bp_lo, bp_hi, 0) {
-                                        safe = false
-                                    }
-                                    oi += 1
-                                }
-                            }
-                            if safe {
-                                let sst = if self_is_then { t_st } else { f_st }
-                                let scn = if self_is_then { t_cn } else { f_cn }
-                                var si = 0
-                                while si < scn {
-                                    self_dsts.push((back_st + si).as!(Int32))
-                                    self_srcs.push(f.arg_pool[sst + si])
-                                    si += 1
-                                }
-                                emit_parallel_copies(mf, self_dsts, self_srcs)
-                                if self_is_then {
-                                    inline_self_then = true
-                                } else {
-                                    inline_self_else = true
-                                }
-                            }
-                        }
-                    }
-
-                    let br_idx = len(mf.insts)
-                    if cmp_idx >= 0 {
-                        let raw_imm = fplan.br_cmp_imm[idx].as(Int)
-                        if raw_imm >= 0 {
-                            let cmp = f.insts[cmp_idx]
-                            let op_ty = ((f.insts[cmp.arg0.as(Int)].ty_extra.as(Int)) & 65535)
-                            let raw_bw = if ir.is_int_type(op_ty) { ir.int_bit_width(op_ty) } else { 64 }
-                            let bw = if raw_bw < 32 { 32 } else { raw_bw }
-                            let c0 = subst_self_arg(fplan.br_cmp_lhs[idx].as(Int), self_srcs, self_dsts)
-                            let (imm_k, pred_enc) = unpack_fplan_br_cmp_imm_pred(raw_imm, fplan.br_cmp_pred[idx].as(Int), bw)
-                            mf.emit6(
-                                target.M_CMP_IMM_BR,
-                                -1,
-                                c0,
-                                -1,
-                                mir.pack_cmp_br_aux(pred_enc, t_bb),
-                                mir.pack_cmp_imm_aux(imm_k, f_bb)
-                            )
-                        } else {
-                            let cmp = f.insts[cmp_idx]
-                            let pred = (((cmp.ty_extra.as(Int)) >> 16) & 65535)
-                            let op_ty = ((f.insts[cmp.arg0.as(Int)].ty_extra.as(Int)) & 65535)
-                            let bw = if ir.is_int_type(op_ty) { ir.int_bit_width(op_ty) } else { 64 }
-                            let c0 = subst_self_arg(cmp.arg0.as(Int), self_srcs, self_dsts)
-                            let c1 = subst_self_arg(cmp.arg1.as(Int), self_srcs, self_dsts)
-                            mf.emit6(
-                                target.M_CMP_BR,
-                                -1,
-                                c0,
-                                c1,
-                                mir.pack_cmp_br_aux(pred, t_bb),
-                                mir.pack_cmp_br_aux(bw, f_bb)
-                            )
-                        }
-                    } else {
-                        let ca0 = subst_self_arg(a0, self_srcs, self_dsts)
-                        mf.emit6(target.M_BR_NZ, -1, ca0, -1, t_bb, f_bb)
-                    }
-
-                    if t_cn > 0 && !inline_self_then {
-                        let tb_meta = f.blocks[t_bb]
-                        let tb_pstart = tb_meta.inst_start.as(Int)
-                        var dsts List[Int32] = []
-                        var srcs List[Int32] = []
-                        var ti = 0
-                        while ti < t_cn {
-                            dsts.push((tb_pstart + ti).as!(Int32))
-                            let sv = subst_self_arg(f.arg_pool[t_st + ti].as(Int), self_srcs, self_dsts)
-                            srcs.push(sv.as!(Int32))
-                            ti += 1
-                        }
-                        pending_tramps.push(PendingEdgeTrampoline {
-                                br_inst_idx = br_idx,
-                                is_then = true,
-                                target_bb = t_bb,
-                                dst_vregs = dsts,
-                                src_vregs = srcs,
-                        })
-                    }
-                    if f_cn > 0 && !inline_self_else {
-                        let fb_meta = f.blocks[f_bb]
-                        let fb_pstart = fb_meta.inst_start.as(Int)
-                        var dsts List[Int32] = []
-                        var srcs List[Int32] = []
-                        var fi = 0
-                        while fi < f_cn {
-                            dsts.push((fb_pstart + fi).as!(Int32))
-                            let sv = subst_self_arg(f.arg_pool[f_st + fi].as(Int), self_srcs, self_dsts)
-                            srcs.push(sv.as!(Int32))
-                            fi += 1
-                        }
-                        pending_tramps.push(PendingEdgeTrampoline {
-                                br_inst_idx = br_idx,
-                                is_then = false,
-                                target_bb = f_bb,
-                                dst_vregs = dsts,
-                                src_vregs = srcs,
-                        })
-                    }
-                }
-                ir.OP_SWITCH => {
-                    isel_emit_switch(f, a0, a1, extra, flags, mf)
-                }
-                ir.OP_TAILCALL => {
-                    let callee = m.funcs[extra]
-                    var targs List[Int32] = []
-                    var ci = 0
-                    while ci < a1 {
-                        targs.push(f.arg_pool[a0 + ci])
-                        ci += 1
-                    }
-                    let p_st = mf.push_args(targs)
-                    discard isel_emit_tailcall_or_fallback(f, callee, extra, p, has_fp, mf, p_st, a1)?
-                }
-                ir.OP_TAILCALL_INDIRECT => {
-                    var targs List[Int32] = []
-                    var ci = 0
-                    while ci < extra {
-                        targs.push(f.arg_pool[a1 + ci])
-                        ci += 1
-                    }
-                    let p_st = mf.push_args(targs)
-                    discard isel_emit_tailcall_indirect_or_fallback(f, a0, p, has_fp, mf, p_st, extra)?
-                }
-                ir.OP_RET => {
-                    var rvals List[Int32] = []
-                    var ri = 0
-                    while ri < a1 {
-                        rvals.push(f.arg_pool[a0 + ri])
-                        ri += 1
-                    }
-                    let p_st = mf.push_args(rvals)
-                    if !mir.abi_ret_vals_fit(p, mf, p_st, a1, mf.ret_attrs) {
-                        return Err(f"isel @{f.name}: multi-value ret ({a1}) exceeds target ABI ret_regs")
-                    }
-                    mf.emit6(target.M_RET, -1, -1, -1, p_st, a1)
-                }
-                ir.OP_TRAP | ir.OP_UNREACHABLE => {
-                    mf.emit6(target.M_TRAP, -1, -1, -1, a0, 0)
-                }
-                ir.OP_INVOKE => {
-                    let dp = a0 + a1
-                    let n_bb = f.arg_pool[dp].as(Int)
-                    let n_st = f.arg_pool[dp + 1].as(Int)
-                    let n_cn = f.arg_pool[dp + 2].as(Int)
-                    let u_bb = f.arg_pool[dp + 3].as(Int)
-                    let u_st = f.arg_pool[dp + 4].as(Int)
-                    let u_cn = f.arg_pool[dp + 5].as(Int)
-                    // Pre-emit any unwind-edge block-parameter copies before invoking
-                    if u_cn > 0 && u_bb >= 0 && u_bb < nb {
-                        let ub_st = f.blocks[u_bb].inst_start.as(Int)
-                        var udsts List[Int32] = []
-                        var usrcs List[Int32] = []
-                        var ui = 0
-                        while ui < u_cn {
-                            udsts.push((ub_st + ui).as!(Int32))
-                            usrcs.push(f.arg_pool[u_st + ui])
-                            ui += 1
-                        }
-                        emit_parallel_copies(mf, udsts, usrcs)
-                    }
-                    // Inspect landingpad block flags (`LPAD_CATCH_ALL` vs `LPAD_CLEANUP`)
-                    var lp_flags = ir.LPAD_CATCH_ALL
-                    if u_bb >= 0 && u_bb < nb {
-                        let ublk = f.blocks[u_bb]
-                        let ust = ublk.inst_start.as(Int)
-                        let uic = ublk.inst_count.as(Int)
-                        var uk = ublk.param_count.as(Int)
-                        while uk < uic {
-                            let uins = f.insts[ust + uk]
-                            if ((uins.op_flags.as(Int)) & 65535) == ir.OP_LANDINGPAD
-                                && (((uins.ty_extra.as(Int)) >> 16) & 65535) == 0 {
-                                lp_flags = (((uins.op_flags.as(Int)) >> 16) & 65535)
-                                break
-                            }
-                            uk += 1
-                        }
-                    }
-                    let is_swift_inv = (flags & ir.FLAG_CALL_SWIFTSELF) != 0
-                    if is_swift_inv && len(p.abi.ctx_regs) < 1 {
-                        return Err(f"isel @{f.name}: invoke.swiftself requires >= 1 ABI ctx_reg")
-                    }
-                    var cargs List[Int32] = []
-                    var ci = 0
-                    while ci < a1 {
-                        cargs.push(f.arg_pool[a0 + ci])
-                        ci += 1
-                    }
-                    let p_st = mf.push_args(cargs)
-                    let dst_v = if ty == ir.TY_VOID { -1 } else { idx }
-                    let swift_bit = if is_swift_inv { mir.MIR_CALL_SWIFTSELF } else { 0 }
-                    let lpad_packed = (u_bb & 1048575) | ((lp_flags & 255) << 20) | swift_bit
-                    mf.emit6(target.M_INVOKE, dst_v, a1, lpad_packed, extra, p_st)
-                    discard emit_invoke_norm_ret_vals(f, m, p, has_fp, mf, idx, extra, n_bb)?
-                    // Normal return path: emit normal-edge block-parameter copies and jump to `n_bb`
-                    if n_cn > 0 && n_bb >= 0 && n_bb < nb {
-                        let nb_st = f.blocks[n_bb].inst_start.as(Int)
-                        var ndsts List[Int32] = []
-                        var nsrcs List[Int32] = []
-                        var ni_c = 0
-                        while ni_c < n_cn {
-                            ndsts.push((nb_st + ni_c).as!(Int32))
-                            nsrcs.push(f.arg_pool[n_st + ni_c])
-                            ni_c += 1
-                        }
-                        emit_parallel_copies(mf, ndsts, nsrcs)
-                    }
-                    mf.emit6(target.M_JMP, -1, -1, -1, n_bb, 0)
-                }
-                ir.OP_INVOKE_INDIRECT => {
-                    if len(p.abi.ctx_regs) < 2 {
-                        return Err(f"isel @{f.name}: invoke_indirect requires >= 2 ABI ctx_regs")
-                    }
-                    let dp = a1 + extra
-                    let n_bb = f.arg_pool[dp].as(Int)
-                    let n_st = f.arg_pool[dp + 1].as(Int)
-                    let n_cn = f.arg_pool[dp + 2].as(Int)
-                    let u_bb = f.arg_pool[dp + 3].as(Int)
-                    let u_st = f.arg_pool[dp + 4].as(Int)
-                    let u_cn = f.arg_pool[dp + 5].as(Int)
-                    if u_cn > 0 && u_bb >= 0 && u_bb < nb {
-                        let ub_st = f.blocks[u_bb].inst_start.as(Int)
-                        var udsts List[Int32] = []
-                        var usrcs List[Int32] = []
-                        var ui = 0
-                        while ui < u_cn {
-                            udsts.push((ub_st + ui).as!(Int32))
-                            usrcs.push(f.arg_pool[u_st + ui])
-                            ui += 1
-                        }
-                        emit_parallel_copies(mf, udsts, usrcs)
-                    }
-                    var lp_flags = ir.LPAD_CATCH_ALL
-                    if u_bb >= 0 && u_bb < nb {
-                        let ublk = f.blocks[u_bb]
-                        let ust = ublk.inst_start.as(Int)
-                        let uic = ublk.inst_count.as(Int)
-                        var uk = ublk.param_count.as(Int)
-                        while uk < uic {
-                            let uins = f.insts[ust + uk]
-                            if ((uins.op_flags.as(Int)) & 65535) == ir.OP_LANDINGPAD
-                                && (((uins.ty_extra.as(Int)) >> 16) & 65535) == 0 {
-                                lp_flags = (((uins.op_flags.as(Int)) >> 16) & 65535)
-                                break
-                            }
-                            uk += 1
-                        }
-                    }
-                    let is_swift = (flags & ir.FLAG_CALL_SWIFTSELF) != 0
-                    var cargs List[Int32] = []
-                    let synth_cid = if is_swift {
-                        cargs.push(f.arg_pool[a1])
-                        cargs.push(a0.as!(Int32))
-                        var ci = 1
-                        while ci < extra {
-                            cargs.push(f.arg_pool[a1 + ci])
-                            ci += 1
-                        }
-                        len(m.funcs) + 1
-                    } else {
-                        cargs.push(a0.as!(Int32))
-                        var ci = 0
-                        while ci < extra {
-                            cargs.push(f.arg_pool[a1 + ci])
-                            ci += 1
-                        }
-                        len(m.funcs)
-                    }
-                    let p_st = mf.push_args(cargs)
-                    let dst_v = if ty == ir.TY_VOID { -1 } else { idx }
-                    let lpad_packed = (u_bb & 1048575) | ((lp_flags & 255) << 20)
-                    mf.emit6(target.M_INVOKE, dst_v, len(cargs), lpad_packed, synth_cid, p_st)
-                    discard emit_invoke_indirect_norm_ret_vals(f, p, has_fp, mf, idx, n_bb)?
-                    if n_cn > 0 && n_bb >= 0 && n_bb < nb {
-                        let nb_st = f.blocks[n_bb].inst_start.as(Int)
-                        var ndsts List[Int32] = []
-                        var nsrcs List[Int32] = []
-                        var ni_c = 0
-                        while ni_c < n_cn {
-                            ndsts.push((nb_st + ni_c).as!(Int32))
-                            nsrcs.push(f.arg_pool[n_st + ni_c])
-                            ni_c += 1
-                        }
-                        emit_parallel_copies(mf, ndsts, nsrcs)
-                    }
-                    mf.emit6(target.M_JMP, -1, -1, -1, n_bb, 0)
-                }
-                ir.OP_LANDINGPAD => {
-                    if extra == 0 && a1 > 0 && a0 >= 0 && a0 + a1 <= len(f.eh_clause_pool) {
-                        mf.eh_clause_pool.push(b.as!(Int32))
-                        mf.eh_clause_pool.push(a1.as(Int32))
-                        var eci = 0
-                        while eci < a1 {
-                            mf.eh_clause_pool.push(f.eh_clause_pool[a0 + eci])
-                            eci += 1
-                        }
-                    }
-                    mf.emit6(target.M_LANDINGPAD, idx, -1, -1, extra, flags)
-                }
-                ir.OP_RESUME => {
-                    var res_cid = -1
-                    var rfi = 0
-                    while rfi < len(m.funcs) {
-                        if m.funcs[rfi].name == "_Unwind_Resume" {
-                            res_cid = rfi
-                            break
-                        }
-                        rfi += 1
-                    }
-                    if res_cid < 0 {
-                        return Err(f"isel @{f.name}: `resume` requires extern `@_Unwind_Resume`")
-                    }
-                    let rp_st = mf.push_args([a0.as(Int32)])
-                    mf.emit6(target.M_CALL, -1, 1, 0, res_cid, rp_st)
-                    mf.emit6(target.M_TRAP, -1, -1, -1, 0, 0)
-                }
-                ir.OP_INTRIN => {
-                    let dst_v = if ty == ir.TY_VOID { -1 } else { idx }
-                    if ir.intrin_is_pinned_get(extra) {
-                        let slot = ir.intrin_pinned_slot(extra)
-                        mf.emit6(target.M_PINNED_GET, dst_v, -1, -1, slot, 64)
-                    } else if ir.intrin_is_pinned_set(extra) {
-                        let slot = ir.intrin_pinned_slot(extra)
-                        let v0 = f.arg_pool[a0].as(Int)
-                        mf.emit6(target.M_PINNED_SET, -1, v0, -1, slot, 64)
-                    } else {
-                        let bw = if ty != ir.TY_VOID {
-                            ir.type_byte_size(ty) * 8
-                        } else if a1 > 0 {
-                            ir.type_byte_size(((f.insts[f.arg_pool[a0].as(Int)].ty_extra.as(Int)) & 65535)) * 8
-                        } else {
-                            64
-                        }
-                        if a1 == 0 {
-                            mf.emit6(target.M_INTRIN, dst_v, -1, -1, extra, bw)
-                        } else if a1 == 1 {
-                            let v0 = f.arg_pool[a0].as(Int)
-                            if extra == ir.INTRIN_ASM_WORD {
-                                let w_inst = f.insts[v0]
-                                let w_val = if ((w_inst.op_flags.as(Int)) & 65535) == ir.OP_CONST_INT
-                                    && (w_inst.arg0.as(Int)) >= 0
-                                    && (w_inst.arg0.as(Int)) < len(f.consts)
-                                {
-                                    f.consts[w_inst.arg0.as(Int)] & 4294967295
-                                } else {
-                                    0
-                                }
-                                mf.emit6(target.M_INTRIN, -1, -1, -1, extra, w_val)
-                            } else if extra == ir.INTRIN_V128_LOAD && (fplan.mem_idx[idx].as(Int)) >= 0 {
-                                let v_aux = mir.mir_load_idx_aux_ext(fplan.mem_scale[idx].as(Int), fplan.mem_ext[idx].as(Int))
-                                mf.emit6(
-                                    target.M_LOAD_IDX,
-                                    dst_v,
-                                    fplan.mem_base[idx].as(Int),
-                                    fplan.mem_idx[idx].as(Int),
-                                    16,
-                                    v_aux
-                                )
-                            } else if extra == ir.INTRIN_V128_LOAD && (fplan.mem_base[idx].as(Int)) >= 0 {
-                                mf.emit6(
-                                    target.M_LOAD, dst_v, fplan.mem_base[idx].as(Int), -1, 16, fplan.mem_disp[idx].as(Int)
-                                )
-                            } else if extra == ir.INTRIN_V128_LOAD && (p.arch_id.as(Int)) == target.ARCH_AARCH64 {
-                                mf.emit6(target.M_LOAD, dst_v, v0, -1, 16, 0)
-                            } else {
-                                mf.emit6(target.M_INTRIN, dst_v, v0, -1, extra, bw)
-                            }
-                        } else if a1 == 2 {
-                            let v0 = f.arg_pool[a0].as(Int)
-                            let v1 = f.arg_pool[a0 + 1].as(Int)
-                            if extra == ir.INTRIN_V128_STORE && (fplan.mem_idx[idx].as(Int)) >= 0 {
-                                let vs_aux = mir.mir_store_idx_aux_ext(
-                                    16,
-                                    fplan.mem_scale[idx].as(Int),
-                                    fplan.mem_ext[idx].as(Int)
-                                )
-                                mf.emit6(
-                                    target.M_STORE_IDX,
-                                    -1,
-                                    fplan.mem_base[idx].as(Int),
-                                    fplan.mem_idx[idx].as(Int),
-                                    v1,
-                                    vs_aux
-                                )
-                            } else if extra == ir.INTRIN_V128_STORE && (fplan.mem_base[idx].as(Int)) >= 0 {
-                                mf.emit6(
-                                    target.M_STORE, -1, fplan.mem_base[idx].as(Int), v1, 16, fplan.mem_disp[idx].as(Int)
-                                )
-                            } else if extra == ir.INTRIN_V128_STORE && (p.arch_id.as(Int)) == target.ARCH_AARCH64 {
-                                mf.emit6(target.M_STORE, -1, v0, v1, 16, 0)
-                            } else if (fplan.intrin_rot_imm[idx].as(Int)) > 0 {
-                                let rot_r = (fplan.intrin_rot_imm[idx].as(Int)) - 1
-                                if rot_r == 0 {
-                                    mf.emit6(target.M_COPY, dst_v, v0, -1, 0, 0)
-                                } else {
-                                    mf.emit6(target.M_INTRIN, dst_v, v0, -1, ir.INTRIN_ROTR, bw | (rot_r << 8))
-                                }
-                            } else {
-                                let eff_bw = if extra == ir.INTRIN_V128_CMPEQ_MASK16
-                                    && (p.arch_id.as(Int)) == target.ARCH_AARCH64
-                                    && is_val_only_zero_tested(f, idx, 0)
-                                {
-                                    bw | 1
-                                } else if extra == ir.INTRIN_V128_ADD_F64 && (flags & ir.FLAG_FAST_FP) != 0 {
-                                    bw | mir.MIR_INTRIN_FAST_FP_BIT
-                                } else {
-                                    bw
-                                }
-                                let eff_v1 = if (fplan.shift_amt[idx].as(Int)) >= 0 { fplan.shift_amt[idx].as(Int) } else { v1 }
-                                mf.emit6(target.M_INTRIN, dst_v, v0, eff_v1, extra, eff_bw)
-                            }
-                        } else if a1 == 3 {
-                            let v0 = f.arg_pool[a0].as(Int)
-                            let v1 = f.arg_pool[a0 + 1].as(Int)
-                            let v2 = f.arg_pool[a0 + 2].as(Int)
-                            if extra == ir.INTRIN_FMA && p.has_feat(target.FEAT_FMA) {
-                                mf.emit6(target.M_FMADD, dst_v, v0, v1, v2, bw)
-                            } else if extra == ir.INTRIN_MEMCPY || extra == ir.INTRIN_MEMSET {
-                                let (has_clen, clen) = isel_peel_const_int(f, v2)
-                                if has_clen && clen == 0 {
-                                    // Zero-length memcpy/memset is an architectural no-op
-                                } else if (p.arch_id.as(Int)) == target.ARCH_AARCH64
-                                    && has_clen && clen >= 1 && clen <= 256
-                                {
-                                    let is_z = if extra == ir.INTRIN_MEMSET {
-                                        let (has_cb, cb) = isel_peel_const_int(f, v1)
-                                        has_cb && (cb & 255) == 0
-                                    } else {
-                                        false
-                                    }
-                                    // K-P0: Elide dead constant-0 byte (`-1`) and dead constant-len (`v0`, already live in `src0`)
-                                    // so regalloc emits zero dead constant-materialization `mov`s before inline NEON `stp`/`ldp`!
-                                    let eff_v1 = if is_z { -1 } else { v1 }
-                                    mf.emit6(
-                                        target.M_INTRIN3,
-                                        dst_v,
-                                        v0,
-                                        eff_v1,
-                                        v0,
-                                        mir.pack_intrin3_mem_aux(extra, clen, is_z)
-                                    )
-                                } else {
-                                    mf.emit6(
-                                        target.M_INTRIN3, dst_v, v0, v1, v2, mir.pack_intrin3_aux(extra, bw)
-                                    )
-                                }
-                            } else {
-                                mf.emit6(
-                                    target.M_INTRIN3, dst_v, v0, v1, v2, mir.pack_intrin3_aux(extra, bw)
-                                )
-                            }
-                        } else {
-                            return Err(f"isel @{f.name}: unsupported intrin arity {a1}")
-                        }
-                    }
-                }
-                ir.OP_TARGET_OP => {
-                    let dst_v = if ty == ir.TY_VOID { -1 } else { idx }
-                    let bw = if ty != ir.TY_VOID { ir.type_byte_size(ty) * 8 } else { 64 }
-                    let v0 = if a1 >= 1 { f.arg_pool[a0].as(Int) } else { -1 }
-                    let v1 = if a1 >= 2 { f.arg_pool[a0 + 1].as(Int) } else { -1 }
-                    mf.emit6(target.M_EXT_OP, dst_v, v0, v1, extra, bw)
-                }
-                _ => {
-                    return Err(f"isel @{f.name}: unhandled KIR opcode {op}")
-                }
+                let rp_st = mf.push_args([guard.checked_i32(a0)])
+                mf.emit6(target.M_CALL, -1, 1, 0, res_cid, rp_st)
+                mf.emit6(target.M_TRAP, -1, -1, -1, 0, 0)
+            } else if op == ir.OP_INTRIN {
+                discard isel_emit_intrin_op(f, p, ni, idx, flags, ty, extra, a0, a1, fplan, mf)?
+            } else {
+                discard isel_emit_misc_op(m, f, p, ni, idx, op, flags, ty, extra, a0, a1, has_vec, fplan, mf)?
             }
 
             k += 1
@@ -1149,101 +272,7 @@ pub pure fn select_func_with_opts(
         b += 1
     }
 
-    // Materialize deduplicated edge trampolines for conditional branches with block parameters
-    // using an O(T) chained hash table keyed by `(target_bb, dst_vregs, src_vregs)`.
-    let nt = len(pending_tramps)
-    var tramp_bbs List[Int32] = []
-    if nt > 0 {
-        var nbuck = 64
-        while nbuck < nt * 2 && nbuck < 1048576 {
-            nbuck = nbuck * 2
-        }
-        let h_mask = nbuck - 1
-        var h_head = List.filled(nbuck, -1i32)
-        var h_next = List.filled(nt, -1i32)
-        var ti = 0
-        while ti < nt {
-            let tr = pending_tramps[ti]
-            let ndv = len(tr.dst_vregs)
-            var h = trap_hash_mix(tr.target_bb, ndv)
-            var hi = 0
-            while hi < ndv {
-                h = trap_hash_mix(h, tr.dst_vregs[hi].as(Int))
-                h = trap_hash_mix(h, tr.src_vregs[hi].as(Int))
-                hi += 1
-            }
-            let bkt = h & h_mask
-            var tramp_bb = -1
-            var pj = h_head[bkt].as(Int)
-            while pj >= 0 {
-                let prev = pending_tramps[pj]
-                if prev.target_bb == tr.target_bb && len(prev.dst_vregs) == ndv {
-                    var same = true
-                    var vi2 = 0
-                    while vi2 < ndv {
-                        if prev.dst_vregs[vi2] != tr.dst_vregs[vi2] || prev.src_vregs[vi2] != tr.src_vregs[vi2] {
-                            same = false
-                            break
-                        }
-                        vi2 += 1
-                    }
-                    if same {
-                        tramp_bb = tramp_bbs[pj].as(Int)
-                        break
-                    }
-                }
-                pj = h_next[pj].as(Int)
-            }
-            if tramp_bb < 0 {
-                tramp_bb = mf.add_block()
-                emit_parallel_copies(mf, tr.dst_vregs, tr.src_vregs)
-                mf.emit6(target.M_JMP, -1, -1, -1, tr.target_bb, 0)
-                h_next[ti] = h_head[bkt]
-                h_head[bkt] = ti.as!(Int32)
-            }
-            tramp_bbs.push(tramp_bb.as!(Int32))
-
-            let old_br = mf.insts[tr.br_inst_idx]
-            if (old_br.op.as(Int)) == target.M_CMP_BR {
-                let new_a0 = if tr.is_then {
-                    mir.pack_cmp_br_aux(mir.cmp_br_meta(old_br.aux0.as(Int)), tramp_bb)
-                } else {
-                    old_br.aux0.as(Int)
-                }
-                let new_a1 = if tr.is_then {
-                    old_br.aux1.as(Int)
-                } else {
-                    mir.pack_cmp_br_aux(mir.cmp_br_meta(old_br.aux1.as(Int)), tramp_bb)
-                }
-                mf.insts[tr.br_inst_idx] = mir.MirInst.new(
-                    target.M_CMP_BR, -1, old_br.src0.as(Int), old_br.src1.as(Int), new_a0, new_a1
-                )
-            } else if (old_br.op.as(Int)) == target.M_CMP_IMM_BR {
-                let new_a0 = if tr.is_then {
-                    mir.pack_cmp_br_aux(mir.cmp_br_meta(old_br.aux0.as(Int)), tramp_bb)
-                } else {
-                    old_br.aux0.as(Int)
-                }
-                let new_a1 = if tr.is_then {
-                    old_br.aux1.as(Int)
-                } else {
-                    mir.pack_cmp_imm_aux(mir.cmp_imm_val(old_br.aux1.as(Int)), tramp_bb)
-                }
-                mf.insts[tr.br_inst_idx] = mir.MirInst.new(
-                    target.M_CMP_IMM_BR, -1, old_br.src0.as(Int), -1, new_a0, new_a1
-                )
-            } else if tr.is_then {
-                mf.insts[tr.br_inst_idx] = mir.MirInst.new(
-                    old_br.op.as(Int), -1, old_br.src0.as(Int), -1, tramp_bb, old_br.aux1.as(Int)
-                )
-            } else {
-                mf.insts[tr.br_inst_idx] = mir.MirInst.new(
-                    old_br.op.as(Int), -1, old_br.src0.as(Int), -1, old_br.aux0.as(Int), tramp_bb
-                )
-            }
-            ti += 1
-        }
-    }
+    isel_materialize_trampolines(pending_tramps, mf)
 
     if len(f.dbg_vars) > 0 {
         var mdvs List[mir.MirDbgVar] = []
