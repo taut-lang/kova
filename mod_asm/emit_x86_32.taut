@@ -1,0 +1,746 @@
+// mod_asm/emit_x86_32.taut — Verified Two-Pass 32-Bit Non-REX x86 (`i686` / `EM_386`) Assembler (`kova#89 §1`)
+// Reuses Kova's L0Fast + Lean-4 verified `target.x86_32` ModRM / SIB / CR / system encoders.
+// Consumes the canonical `AsmIR` (`dst, src`) from GAS AT&T, Intel/NASM, and Plan 9, emitting
+// strictly non-REX 32-bit machine code and failing closed on 64-bit registers (`rax..r15`, `rip`, `cr8`)!
+
+import asm_parse.{
+    AsmByteOff,
+    AsmInst,
+    AsmItemKind,
+    AsmModule,
+    AsmOpKind,
+    AsmOperand,
+    AsmSecIdx,
+    AsmSecKind,
+    REG_BANK_CR,
+    REG_BANK_GPR,
+    REG_BANK_RIP,
+    REG_BANK_VEC,
+    eval_asm_expr,
+}
+import ir
+import target.x86_32
+import backend.mir
+import backend.obj
+
+pure fn x32_require_gpr(op AsmOperand, line Int, mn Text) Result[x86_32.X86Reg, Text] {
+    if op.kind != AsmOpKind.Reg || !op.reg.is_valid() {
+        return Err(f"x86_32 line {line}: `{mn}` expected valid 32-bit register operand")
+    }
+    if op.reg_bank == REG_BANK_RIP || op.width == 8 {
+        return Err(f"x86_32 line {line}: `{mn}` forbids 64-bit register in 32-bit protected mode")
+    }
+    let r = op.reg.as_int()
+    if !x86_32.x86_is_valid_gpr(r) {
+        return Err(f"x86_32 line {line}: `{mn}` register index {r} out of 32-bit range 0..7")
+    }
+    Ok(r)
+}
+
+pure fn x32_require_gpr8(op AsmOperand, line Int, mn Text) Result[x86_32.X86Reg8, Text] {
+    let r = x32_require_gpr(op, line, mn)?
+    if !x86_32.x86_is_valid_reg8(r) {
+        return Err(f"x86_32 line {line}: `{mn}` byte register r{r} requires REX (forbidden in 32-bit mode; use al/cl/dl/bl)")
+    }
+    Ok(r)
+}
+
+pure fn x32_require_gpr_w(op AsmOperand, w Int, line Int, mn Text) Result[x86_32.X86Reg, Text] {
+    if w == 1 {
+        let r8 = x32_require_gpr8(op, line, mn)?
+        return Ok(r8)
+    }
+    x32_require_gpr(op, line, mn)
+}
+
+pure fn x32_require_xmm(op AsmOperand, line Int, mn Text) Result[x86_32.X86Xmm, Text] {
+    if op.kind != AsmOpKind.Reg || op.reg_bank != REG_BANK_VEC || !op.reg.is_valid() {
+        return Err(f"x86_32 line {line}: `{mn}` expected XMM0..XMM7 operand")
+    }
+    let r = op.reg.as_int()
+    if r < 0 || r > 7 {
+        return Err(f"x86_32 line {line}: `{mn}` XMM{r} out of 32-bit range 0..7")
+    }
+    Ok(r)
+}
+
+pure fn x32_infer_width(inst AsmInst) Result[Int, Text] {
+    if inst.op_width == 8 {
+        return Err(f"x86_32 line {inst.line}: `{inst.mnemonic}` forbids 64-bit operand width")
+    }
+    if inst.op_width > 0 { return Ok(inst.op_width) }
+    var i = 0
+    while i < inst.ops.len() {
+        if inst.ops[i].reg_bank == REG_BANK_GPR && inst.ops[i].width > 0 {
+            if inst.ops[i].width == 8 {
+                return Err(f"x86_32 line {inst.line}: `{inst.mnemonic}` forbids 64-bit register operand")
+            }
+            return Ok(inst.ops[i].width)
+        }
+        i += 1
+    }
+    Ok(4)
+}
+
+pure fn x32_emit_mem_modrm(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    sec_id obj.SecIdx,
+    reg3 x86_32.X86Bits3,
+    mem AsmOperand,
+    line Int,
+    mn Text,
+    emit_relocs Bool
+) Result[Bool, Text] {
+    if mem.reg_bank == REG_BANK_RIP {
+        return Err(f"x86_32 line {line}: `{mn}` forbids RIP-relative addressing in 32-bit mode")
+    }
+    if !x64_check_simm32_bounds(mem.imm_val) {
+        return Err(f"x86_32 line {line}: `{mn}` displacement {mem.imm_val} out of signed 32-bit range")
+    }
+    let has_base = mem.reg.is_valid()
+    let has_idx = mem.index_reg.is_valid()
+    if !has_base && !has_idx {
+        // 32-bit absolute `[disp32]` / `[sym + disp32]` -> ModRM(0, reg3, 5) + disp32 (NO SIB needed in 32-bit mode!)
+        buf.push(x86_32.x86_modrm_mem(0, reg3, 5))
+        let disp_off = buf.len()
+        buf.push_u32_le(mem.imm_val)
+        if emit_relocs && mem.sym_name.len() > 0 {
+            relocs.push(AsmPendingReloc {
+                    sec_idx = sec_id,
+                    byte_off = ir.RelocOff.from_int(disp_off),
+                    sym_name = mem.sym_name,
+                    kind = ASM_REL_PC_ADDR,
+                    addend = mem.imm_val,
+            })
+        }
+        return Ok(true)
+    }
+    if has_base {
+        let br = mem.reg.as_int()
+        if !x86_32.x86_is_valid_gpr(br) {
+            return Err(f"x86_32 line {line}: `{mn}` base register r{br} out of 32-bit range 0..7")
+        }
+        if !has_idx {
+            x86_32.x86_emit_mem_disp(buf, reg3, br, mem.imm_val)
+            return Ok(true)
+        }
+        let irg = mem.index_reg.as_int()
+        if !x86_32.x86_is_valid_gpr(irg) {
+            return Err(f"x86_32 line {line}: `{mn}` index register r{irg} out of 32-bit range 0..7")
+        }
+        let sc = if mem.scale == 8 { 3 } else if mem.scale == 4 { 2 } else if mem.scale == 2 { 1 } else if mem.scale == 1 {
+            0
+        } else {
+            return Err(f"x86_32 line {line}: `{mn}` invalid SIB scale {mem.scale}")
+        }
+        return x86_32.x86_emit_mem_sib(buf, reg3, br, irg, sc, mem.imm_val)
+    }
+    let irg = mem.index_reg.as_int()
+    if !x86_32.x86_is_valid_gpr(irg) || irg == 4 {
+        return Err(f"x86_32 line {line}: `{mn}` invalid SIB index r{irg}")
+    }
+    let sc = if mem.scale == 8 { 3 } else if mem.scale == 4 { 2 } else if mem.scale == 2 { 1 } else if mem.scale == 1 {
+        0
+    } else {
+        return Err(f"x86_32 line {line}: `{mn}` invalid SIB scale {mem.scale}")
+    }
+    buf.push(x86_32.x86_modrm_mem(0, reg3, 4))
+    buf.push(x86_32.x86_sib(sc, irg, 5))
+    buf.push_u32_le(mem.imm_val)
+    Ok(true)
+}
+
+pure fn x32_emit_zero_or_sys_op(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    sec_id obj.SecIdx,
+    inst AsmInst,
+    w Int,
+    emit_relocs Bool
+) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let ops = inst.ops
+    let nops = ops.len()
+    match mn {
+        "ret" => {
+            if nops == 0 { x86_32.x86_emit_ret(buf) }
+            else if nops == 1 && ops[0].kind == AsmOpKind.Imm && ops[0].imm_val >= 0 && ops[0].imm_val <= 65535 {
+                x86_32.x86_emit_ret_imm16(buf, ops[0].imm_val)
+            } else { return Err(f"x86_32 line {inst.line}: `ret` invalid operand") }
+        }
+        "nop" => x86_32.x86_emit_nop(buf)
+        "leave" => x86_32.x86_emit_leave(buf)
+        "cdq" => x86_32.x86_emit_cdq(buf)
+        "cld" => buf.push(0xfcu8)
+        "std" => buf.push(0xfdu8)
+        "movsb" => buf.push(0xa4u8)
+        "stosb" => buf.push(0xaau8)
+        "cmpsb" => buf.push(0xa6u8)
+        "iret" | "iretl" => x86_32.x86_emit_iret(buf)
+        "cli" => x86_32.x86_emit_cli(buf)
+        "sti" => x86_32.x86_emit_sti(buf)
+        "hlt" => x86_32.x86_emit_hlt(buf)
+        "pause" => x86_32.x86_emit_pause(buf)
+        "cpuid" => x86_32.x86_emit_cpuid(buf)
+        "rdtsc" => x86_32.x86_emit_rdtsc(buf)
+        "rdmsr" => x86_32.x86_emit_rdmsr(buf)
+        "wrmsr" => x86_32.x86_emit_wrmsr(buf)
+        "mfence" => x86_32.x86_emit_mfence(buf)
+        "lfence" => x86_32.x86_emit_lfence(buf)
+        "sfence" => x86_32.x86_emit_sfence(buf)
+        "wbinvd" => x86_32.x86_emit_wbinvd(buf)
+        "ud2" => x86_32.x86_emit_ud2(buf)
+        "int3" => buf.push(0xccu8)
+        "int" => {
+            if nops != 1 || ops[0].kind != AsmOpKind.Imm || ops[0].imm_val < 0 || ops[0].imm_val > 255 {
+                return Err(f"x86_32 line {inst.line}: `int` expects imm8 0..255")
+            }
+            x86_32.x86_emit_int_imm8(buf, ops[0].imm_val)
+        }
+        "ltr" => {
+            if nops != 1 { return Err(f"x86_32 line {inst.line}: `ltr` expects 1 register operand") }
+            let r = x32_require_gpr(ops[0], inst.line, mn)?
+            x86_32.x86_emit_ltr(buf, r)
+        }
+        "lgdt" | "lidt" | "sgdt" | "sidt" | "invlpg" => {
+            if nops != 1 || ops[0].kind != AsmOpKind.Mem {
+                return Err(f"x86_32 line {inst.line}: `{mn}` expects 1 memory operand")
+            }
+            let ext = match mn { "sgdt" => 0, "sidt" => 1, "lgdt" => 2, "lidt" => 3, _ => 7 }
+            buf.push(0x0fu8); buf.push(0x01u8)
+            return x32_emit_mem_modrm(buf, relocs, sec_id, ext, ops[0], inst.line, mn, emit_relocs)
+        }
+        "in" => {
+            if nops != 2 || ops[0].kind != AsmOpKind.Reg || ops[0].reg.as_int() != 0 {
+                return Err(f"x86_32 line {inst.line}: `in` destination must be al/ax/eax")
+            }
+            let pw = if ops[0].width > 0 { ops[0].width } else { w }
+            if pw != 1 && pw != 2 && pw != 4 { return Err(f"x86_32 line {inst.line}: invalid `in` width {pw}") }
+            if ops[1].kind == AsmOpKind.Reg && ops[1].reg.as_int() == 2 {
+                x86_32.x86_emit_in_dx(buf, pw)
+            } else if ops[1].kind == AsmOpKind.Imm && ops[1].imm_val >= 0 && ops[1].imm_val <= 255 {
+                x86_32.x86_emit_in_imm8(buf, pw, ops[1].imm_val)
+            } else { return Err(f"x86_32 line {inst.line}: `in` port must be dx or imm8") }
+        }
+        "out" => {
+            if nops != 2 || ops[1].kind != AsmOpKind.Reg || ops[1].reg.as_int() != 0 {
+                return Err(f"x86_32 line {inst.line}: `out` source must be al/ax/eax")
+            }
+            let pw = if ops[1].width > 0 { ops[1].width } else { w }
+            if pw != 1 && pw != 2 && pw != 4 { return Err(f"x86_32 line {inst.line}: invalid `out` width {pw}") }
+            if ops[0].kind == AsmOpKind.Reg && ops[0].reg.as_int() == 2 {
+                x86_32.x86_emit_out_dx(buf, pw)
+            } else if ops[0].kind == AsmOpKind.Imm && ops[0].imm_val >= 0 && ops[0].imm_val <= 255 {
+                x86_32.x86_emit_out_imm8(buf, pw, ops[0].imm_val)
+            } else { return Err(f"x86_32 line {inst.line}: `out` port must be dx or imm8") }
+        }
+        _ => return Err(f"x86_32 line {inst.line}: unsupported system instruction `{mn}`")
+    }
+    Ok(true)
+}
+
+pure fn x32_emit_mov_and_lea(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    m AsmModule,
+    sec_id obj.SecIdx,
+    inst AsmInst,
+    w Int,
+    lbl_keys List[Text],
+    lbl_vals List[Int],
+    emit_relocs Bool
+) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let ops = inst.ops
+    if ops.len() != 2 { return Err(f"x86_32 line {inst.line}: `{mn}` expects 2 operands") }
+    let dst = ops[0]; let src = ops[1]
+    if mn == "lea" {
+        if dst.kind != AsmOpKind.Reg || src.kind != AsmOpKind.Mem {
+            return Err(f"x86_32 line {inst.line}: `lea` expects `r32, mem`")
+        }
+        let rd = x32_require_gpr(dst, inst.line, mn)?
+        buf.push(0x8du8)
+        return x32_emit_mem_modrm(buf, relocs, sec_id, rd, src, inst.line, mn, emit_relocs)
+    }
+    if mn == "movzx" || mn == "movsx" {
+        let rd = x32_require_gpr(dst, inst.line, mn)?
+        let sw = if src.width == 2 { 2 } else { 1 }
+        buf.push(0x0fu8)
+        buf.push(if mn == "movsx" { if sw == 2 { 0xbfu8 } else { 0xbeu8 } } else { if sw == 2 { 0xb7u8 } else { 0xb6u8 } })
+        if src.kind == AsmOpKind.Reg {
+            let rs = x32_require_gpr_w(src, sw, inst.line, mn)?
+            buf.push(x86_32.x86_modrm(3, rd, rs))
+            return Ok(true)
+        }
+        if src.kind == AsmOpKind.Mem {
+            return x32_emit_mem_modrm(buf, relocs, sec_id, rd, src, inst.line, mn, emit_relocs)
+        }
+        return Err(f"x86_32 line {inst.line}: `{mn}` expects reg or mem source")
+    }
+    // `mov`
+    if dst.kind == AsmOpKind.Reg && src.kind == AsmOpKind.Reg {
+        if src.reg_bank == REG_BANK_CR {
+            let cr = src.reg.as_int()
+            if !x86_32.x86_is_valid_cr32(cr) {
+                return Err(f"x86_32 line {inst.line}: invalid CR{cr} (valid: CR0,CR2,CR3,CR4)")
+            }
+            let rd_cr = x32_require_gpr(dst, inst.line, mn)?
+            x86_32.x86_emit_mov_from_cr32(buf, rd_cr, cr)
+            return Ok(true)
+        }
+        if dst.reg_bank == REG_BANK_CR {
+            let cr = dst.reg.as_int()
+            if !x86_32.x86_is_valid_cr32(cr) {
+                return Err(f"x86_32 line {inst.line}: invalid CR{cr} (valid: CR0,CR2,CR3,CR4)")
+            }
+            let rs_cr = x32_require_gpr(src, inst.line, mn)?
+            x86_32.x86_emit_mov_to_cr32(buf, cr, rs_cr)
+            return Ok(true)
+        }
+        if w == 2 { buf.push(0x66u8) }
+        if w == 1 {
+            let rd8 = x32_require_gpr8(dst, inst.line, mn)?
+            let rs8 = x32_require_gpr8(src, inst.line, mn)?
+            buf.push(0x88u8); buf.push(x86_32.x86_modrm(3, rs8, rd8))
+        } else {
+            let rd = x32_require_gpr(dst, inst.line, mn)?
+            let rs = x32_require_gpr(src, inst.line, mn)?
+            buf.push(0x89u8); buf.push(x86_32.x86_modrm(3, rs, rd))
+        }
+        return Ok(true)
+    }
+    if dst.kind == AsmOpKind.Reg && src.kind.match(AsmOpKind.Imm | AsmOpKind.Sym | AsmOpKind.SymAddr) {
+        let rd = x32_require_gpr(dst, inst.line, mn)?
+        if src.sym_name.len() > 0 {
+            buf.push((0xb8 + rd).as(UInt8))
+            let disp_off = buf.len()
+            buf.push_u32_le(0)
+            if emit_relocs {
+                relocs.push(AsmPendingReloc {
+                        sec_idx = sec_id,
+                        byte_off = ir.RelocOff.from_int(disp_off),
+                        sym_name = src.sym_name,
+                        kind = ASM_REL_PC_ADDR,
+                        addend = src.imm_val,
+                })
+            }
+            return Ok(true)
+        }
+        let iv = if src.has_expr && emit_relocs {
+            eval_asm_expr(src.expr_text, m.equ_keys, m.equ_vals, lbl_keys, lbl_vals)?
+        } else {
+            src.imm_val
+        }
+        if !x64_check_imm_width_bounds(iv, w) {
+            return Err(f"x86_32 line {inst.line}: `mov` immediate {iv} out of {w * 8}-bit range")
+        }
+        if w == 1 {
+            let rd8 = x32_require_gpr8(dst, inst.line, mn)?
+            buf.push((0xb0 + rd8).as(UInt8)); buf.push((iv & 255).as(UInt8))
+        } else if w == 2 {
+            buf.push(0x66u8); buf.push((0xb8 + rd).as(UInt8))
+            buf.push((iv & 255).as(UInt8)); buf.push(((iv >> 8) & 255).as(UInt8))
+        } else {
+            x86_32.x86_emit_mov_imm32_exact(buf, rd, iv)
+        }
+        return Ok(true)
+    }
+    if dst.kind == AsmOpKind.Reg && src.kind == AsmOpKind.Mem {
+        let rd = x32_require_gpr_w(dst, w, inst.line, mn)?
+        if w == 2 { buf.push(0x66u8) }
+        buf.push(if w == 1 { 0x8au8 } else { 0x8bu8 })
+        return x32_emit_mem_modrm(buf, relocs, sec_id, rd, src, inst.line, mn, emit_relocs)
+    }
+    if dst.kind == AsmOpKind.Mem && src.kind == AsmOpKind.Reg {
+        let rs = x32_require_gpr_w(src, w, inst.line, mn)?
+        if w == 2 { buf.push(0x66u8) }
+        buf.push(if w == 1 { 0x88u8 } else { 0x89u8 })
+        return x32_emit_mem_modrm(buf, relocs, sec_id, rs, dst, inst.line, mn, emit_relocs)
+    }
+    Err(f"x86_32 line {inst.line}: unsupported `mov` operand combination")
+}
+
+pure fn x32_emit_alu(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    sec_id obj.SecIdx,
+    inst AsmInst,
+    ext x86_32.X86Bits3,
+    w Int,
+    emit_relocs Bool
+) Result[Bool, Text] {
+    let mn = inst.mnemonic; let ops = inst.ops
+    if ops.len() != 2 { return Err(f"x86_32 line {inst.line}: `{mn}` expects 2 operands") }
+    let dst = ops[0]; let src = ops[1]
+    if w == 2 { buf.push(0x66u8) }
+    if dst.kind == AsmOpKind.Reg && src.kind == AsmOpKind.Reg {
+        let rd = x32_require_gpr_w(dst, w, inst.line, mn)?
+        let rs = x32_require_gpr_w(src, w, inst.line, mn)?
+        buf.push((ext * 8 + (if w == 1 { 0 } else { 1 })).as(UInt8))
+        buf.push(x86_32.x86_modrm(3, rs, rd))
+        return Ok(true)
+    }
+    if dst.kind == AsmOpKind.Reg && src.kind == AsmOpKind.Imm {
+        let rd = x32_require_gpr_w(dst, w, inst.line, mn)?
+        let iv = src.imm_val
+        if !x64_check_imm_width_bounds(iv, w) {
+            return Err(f"x86_32 line {inst.line}: `{mn}` immediate {iv} out of {w * 8}-bit range")
+        }
+        if w == 1 {
+            buf.push(0x80u8); buf.push(x86_32.x86_modrm(3, ext, rd)); buf.push((iv & 255).as(UInt8))
+        } else if w == 2 {
+            buf.push(0x81u8); buf.push(x86_32.x86_modrm(3, ext, rd))
+            buf.push((iv & 255).as(UInt8)); buf.push(((iv >> 8) & 255).as(UInt8))
+        } else {
+            x86_32.x86_emit_alu_imm(buf, ext, rd, iv)
+        }
+        return Ok(true)
+    }
+    if dst.kind == AsmOpKind.Reg && src.kind == AsmOpKind.Mem {
+        let rd = x32_require_gpr_w(dst, w, inst.line, mn)?
+        buf.push((ext * 8 + (if w == 1 { 2 } else { 3 })).as(UInt8))
+        return x32_emit_mem_modrm(buf, relocs, sec_id, rd, src, inst.line, mn, emit_relocs)
+    }
+    if dst.kind == AsmOpKind.Mem && src.kind == AsmOpKind.Reg {
+        let rs = x32_require_gpr_w(src, w, inst.line, mn)?
+        buf.push((ext * 8 + (if w == 1 { 0 } else { 1 })).as(UInt8))
+        return x32_emit_mem_modrm(buf, relocs, sec_id, rs, dst, inst.line, mn, emit_relocs)
+    }
+    Err(f"x86_32 line {inst.line}: unsupported `{mn}` operands")
+}
+
+pure fn x32_emit_misc_and_branch(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    m AsmModule,
+    cur_sec Int,
+    sec_id obj.SecIdx,
+    inst AsmInst,
+    w Int,
+    emit_relocs Bool
+) Result[Bool, Text] {
+    let mn = inst.mnemonic; let ops = inst.ops; let nops = ops.len()
+    if mn == "push" || mn == "pop" {
+        if nops != 1 { return Err(f"x86_32 line {inst.line}: `{mn}` expects 1 operand") }
+        if ops[0].kind == AsmOpKind.Reg {
+            let r = x32_require_gpr(ops[0], inst.line, mn)?
+            if mn == "push" { x86_32.x86_emit_push_r(buf, r) } else { x86_32.x86_emit_pop_r(buf, r) }
+            return Ok(true)
+        }
+        if mn == "push" && ops[0].kind == AsmOpKind.Imm {
+            if !x64_check_simm32_bounds(ops[0].imm_val) {
+                return Err(f"x86_32 line {inst.line}: `push` imm32 out of range")
+            }
+            buf.push(0x68u8); buf.push_u32_le(ops[0].imm_val)
+            return Ok(true)
+        }
+        return Err(f"x86_32 line {inst.line}: unsupported `{mn}` operand")
+    }
+    if mn == "call" || mn == "jmp" {
+        if nops != 1 { return Err(f"x86_32 line {inst.line}: `{mn}` expects 1 operand") }
+        if ops[0].kind == AsmOpKind.Reg {
+            let r = x32_require_gpr(ops[0], inst.line, mn)?
+            if mn == "call" { x86_32.x86_emit_call_reg(buf, r) } else { x86_32.x86_emit_jmp_reg(buf, r) }
+            return Ok(true)
+        }
+        buf.push(if mn == "call" { 0xe8u8 } else { 0xe9u8 })
+        let disp_off = buf.len()
+        if !emit_relocs {
+            buf.push_u32_le(0)
+            return Ok(true)
+        }
+        let sym = ops[0].sym_name
+        let sid = m.find_sym(sym)
+        if sid.is_valid() {
+            let s = m.symbols[sid.as_int()]
+            if s.defined && s.sec_idx.as_int() == cur_sec {
+                buf.push_u32_le(s.offset.as_int() - (disp_off + 4))
+                return Ok(true)
+            }
+        }
+        buf.push_u32_le(0)
+        relocs.push(AsmPendingReloc {
+                sec_idx = sec_id,
+                byte_off = ir.RelocOff.from_int(disp_off),
+                sym_name = sym,
+                kind = if mn == "call" { ASM_REL_CALL } else { ASM_REL_TAIL },
+                addend = 0,
+        })
+        return Ok(true)
+    }
+    if mn.match("inc" | "dec" | "neg" | "not" | "mul" | "div" | "idiv" | "bswap") {
+        if nops != 1 { return Err(f"x86_32 line {inst.line}: `{mn}` expects 1 register operand") }
+        let r = x32_require_gpr(ops[0], inst.line, mn)?
+        match mn {
+            "inc" => buf.push((0x40 + r).as(UInt8))
+            "dec" => buf.push((0x48 + r).as(UInt8))
+            "neg" => x86_32.x86_emit_neg(buf, r)
+            "not" => x86_32.x86_emit_not(buf, r)
+            "mul" => x86_32.x86_emit_mul(buf, r)
+            "div" => x86_32.x86_emit_div(buf, r)
+            "idiv" => x86_32.x86_emit_idiv(buf, r)
+            _ => x86_32.x86_emit_bswap(buf, r)
+        }
+        return Ok(true)
+    }
+    if mn.match("rol" | "ror" | "shl" | "sal" | "shr" | "sar") {
+        if nops != 2 { return Err(f"x86_32 line {inst.line}: `{mn}` expects 2 operands") }
+        let rd = x32_require_gpr(ops[0], inst.line, mn)?
+        let ext = match mn { "rol" => 0, "ror" => 1, "shr" => 5, "sar" => 7, _ => 4 }
+        if ops[1].kind == AsmOpKind.Imm {
+            if !x64_check_shift_imm8_bounds(ops[1].imm_val) {
+                return Err(f"x86_32 line {inst.line}: shift imm out of range")
+            }
+            x86_32.x86_emit_shift_imm(buf, ext, rd, ops[1].imm_val)
+            return Ok(true)
+        }
+        if ops[1].kind == AsmOpKind.Reg && ops[1].reg.as_int() == 1 {
+            x86_32.x86_emit_shift_cl(buf, ext, rd)
+            return Ok(true)
+        }
+        return Err(f"x86_32 line {inst.line}: `{mn}` shift count must be imm8 or cl")
+    }
+    if mn == "imul" || mn == "test" {
+        if nops != 2 { return Err(f"x86_32 line {inst.line}: `{mn}` expects 2 operands") }
+        let rd = x32_require_gpr(ops[0], inst.line, mn)?
+        let rs = x32_require_gpr(ops[1], inst.line, mn)?
+        if mn == "imul" { x86_32.x86_emit_imul_rr(buf, rd, rs) } else { x86_32.x86_emit_alu_rr(buf, 0x85u8, rd, rs) }
+        return Ok(true)
+    }
+    if mn.match("xchg" | "xadd" | "cmpxchg") {
+        if nops != 2 || ops[0].kind != AsmOpKind.Mem || ops[1].kind != AsmOpKind.Reg {
+            return Err(f"x86_32 line {inst.line}: `{mn}` expects `mem, reg`")
+        }
+        let rs = x32_require_gpr_w(ops[1], w, inst.line, mn)?
+        if w == 2 { buf.push(0x66u8) }
+        if mn == "xchg" { buf.push(if w == 1 { 0x86u8 } else { 0x87u8 }) }
+        else if mn == "xadd" {
+            buf.push(0x0fu8)
+            buf.push(if w == 1 { 0xc0u8 } else { 0xc1u8 })
+        }
+        else {
+            buf.push(0x0fu8)
+            buf.push(if w == 1 { 0xb0u8 } else { 0xb1u8 })
+        }
+        return x32_emit_mem_modrm(buf, relocs, sec_id, rs, ops[0], inst.line, mn, emit_relocs)
+    }
+    if mn.match("movsd" | "addsd" | "subsd" | "mulsd" | "divsd" | "pxor" | "paddd" | "movdqu") {
+        if nops != 2 { return Err(f"x86_32 line {inst.line}: `{mn}` expects 2 operands") }
+        let xd = x32_require_xmm(ops[0], inst.line, mn)?
+        let xs = x32_require_xmm(ops[1], inst.line, mn)?
+        match mn {
+            "movsd" => x86_32.x86_emit_movsd_rr(buf, xd, xs)
+            "addsd" => x86_32.x86_emit_sse2_scalar_rr(buf, true, 0x58u8, xd, xs)
+            "subsd" => x86_32.x86_emit_sse2_scalar_rr(buf, true, 0x5cu8, xd, xs)
+            "mulsd" => x86_32.x86_emit_sse2_scalar_rr(buf, true, 0x59u8, xd, xs)
+            "divsd" => x86_32.x86_emit_sse2_scalar_rr(buf, true, 0x5eu8, xd, xs)
+            "pxor" => x86_32.x86_emit_pxor_rr(buf, xd, xs)
+            "paddd" => {
+                buf.push(0x66u8)
+                buf.push(0x0fu8)
+                buf.push(0xfeu8)
+                buf.push(x86_32.x86_modrm(3, xd, xs))
+            }
+            _ => {
+                buf.push(0xf3u8)
+                buf.push(0x0fu8)
+                buf.push(0x6fu8)
+                buf.push(x86_32.x86_modrm(3, xd, xs))
+            }
+        }
+        return Ok(true)
+    }
+    if mn.starts_with("j") && mn.len() >= 2 {
+        let cc = x64_cc_from_name(mn.to_bytes()[1..mn.len()].to_text())
+        if cc >= 0 && nops == 1 {
+            buf.push(0x0fu8); buf.push((0x80 + cc).as(UInt8))
+            let disp_off = buf.len()
+            if !emit_relocs {
+                buf.push_u32_le(0)
+                return Ok(true)
+            }
+            let sym = ops[0].sym_name
+            let sid = m.find_sym(sym)
+            if sid.is_valid() {
+                let s = m.symbols[sid.as_int()]
+                if s.defined && s.sec_idx.as_int() == cur_sec {
+                    buf.push_u32_le(s.offset.as_int() - (disp_off + 4))
+                    return Ok(true)
+                }
+            }
+            return Err(f"x86_32 line {inst.line}: `{mn}` target `{sym}` not found in same section")
+        }
+    }
+    if mn.starts_with("cmov") && mn.len() >= 5 {
+        let cc = x64_cc_from_name(mn.to_bytes()[4..mn.len()].to_text())
+        if cc >= 0 && nops == 2 {
+            let rd = x32_require_gpr(ops[0], inst.line, mn)?
+            let rs = x32_require_gpr(ops[1], inst.line, mn)?
+            x86_32.x86_emit_cmovcc(buf, (0x40 + cc).as(UInt8), rd, rs)
+            return Ok(true)
+        }
+    }
+    if mn.starts_with("set") && mn.len() >= 4 {
+        let cc = x64_cc_from_name(mn.to_bytes()[3..mn.len()].to_text())
+        if cc >= 0 && nops == 1 {
+            let rd8 = x32_require_gpr8(ops[0], inst.line, mn)?
+            x86_32.x86_emit_setcc(buf, (0x90 + cc).as(UInt8), rd8)
+            return Ok(true)
+        }
+    }
+    Err(f"x86_32 line {inst.line}: unsupported instruction `{mn}`")
+}
+
+pure fn x32_emit_one_inst(
+    inout buf Bytes,
+    inout relocs List[AsmPendingReloc],
+    m AsmModule,
+    cur_sec Int,
+    inst AsmInst,
+    lbl_keys List[Text],
+    lbl_vals List[Int],
+    emit_relocs Bool
+) Result[Bool, Text] {
+    let mn = inst.mnemonic
+    let sec_id = obj.SecIdx.from_int(cur_sec)
+    let w = x32_infer_width(inst)?
+
+    if inst.has_lock {
+        if !x64_is_lockable_inst(mn, inst.ops) {
+            return Err(f"x86_32 line {inst.line}: `lock` prefix is forbidden on `{mn}`")
+        }
+        buf.push(0xf0u8)
+    } else if inst.prefix == "REP" || inst.prefix == "REPE" {
+        buf.push(0xf3u8)
+    } else if inst.prefix == "REPN" || inst.prefix == "REPNE" {
+        buf.push(0xf2u8)
+    }
+
+    match mn {
+        "ret" | "nop" | "leave" | "cdq" | "cld" | "std" | "movsb" | "stosb" | "cmpsb"
+            | "iret" | "iretl" | "cli" | "sti" | "hlt" | "pause" | "cpuid" | "rdtsc"
+            | "rdmsr" | "wrmsr" | "mfence" | "lfence" | "sfence" | "wbinvd" | "ud2" | "int3"
+            | "int" | "lgdt" | "lidt" | "sgdt" | "sidt" | "ltr" | "invlpg" | "in" | "out" => {
+            x32_emit_zero_or_sys_op(buf, relocs, sec_id, inst, w, emit_relocs)
+        }
+        "mov" | "lea" | "movzx" | "movsx" => {
+            x32_emit_mov_and_lea(buf, relocs, m, sec_id, inst, w, lbl_keys, lbl_vals, emit_relocs)
+        }
+        "add" => x32_emit_alu(buf, relocs, sec_id, inst, 0, w, emit_relocs)
+        "or" => x32_emit_alu(buf, relocs, sec_id, inst, 1, w, emit_relocs)
+        "adc" => x32_emit_alu(buf, relocs, sec_id, inst, 2, w, emit_relocs)
+        "sbb" => x32_emit_alu(buf, relocs, sec_id, inst, 3, w, emit_relocs)
+        "and" => x32_emit_alu(buf, relocs, sec_id, inst, 4, w, emit_relocs)
+        "sub" => x32_emit_alu(buf, relocs, sec_id, inst, 5, w, emit_relocs)
+        "xor" => x32_emit_alu(buf, relocs, sec_id, inst, 6, w, emit_relocs)
+        "cmp" => x32_emit_alu(buf, relocs, sec_id, inst, 7, w, emit_relocs)
+        _ => x32_emit_misc_and_branch(buf, relocs, m, cur_sec, sec_id, inst, w, emit_relocs)
+    }
+}
+
+// Two-pass 32-bit non-REX x86 assembler (`AsmModule` -> `mir.EmittedModule`) with Pass-1 == Pass-2 size invariants!
+pub pure fn assemble_x86_32(m_in AsmModule) Result[mir.EmittedModule, Text] {
+    var m = m_in
+    let n_sec = m.sections.len()
+    var sec_bss_sizes = List.filled(n_sec, 0)
+    var sec_pass1_lens = List.filled(n_sec, 0)
+    var sec_item_lens List[List[Int]] = []
+
+    var si = 0
+    while si < n_sec {
+        let sec = m.sections[si]
+        var cur = 0
+        var item_lens List[Int] = []
+        var dummy_relocs List[AsmPendingReloc] = []
+        var ii = 0
+        while ii < sec.items.len() {
+            let it = sec.items[ii]
+            let before = cur
+            match it.kind {
+                AsmItemKind.Label => {
+                    let sid = m.ensure_sym(it.label_name)
+                    var sym = m.symbols[sid.as_int()]
+                    sym.sec_idx = AsmSecIdx.from_int(si)
+                    sym.offset = AsmByteOff.from_int(cur)
+                    sym.defined = true
+                    m.symbols[sid.as_int()] = sym
+                }
+                AsmItemKind.Inst => {
+                    var tmp = Bytes.new(0)
+                    discard x32_emit_one_inst(tmp, dummy_relocs, m, si, it.inst, [], [], false)?
+                    cur += tmp.len()
+                }
+                AsmItemKind.Align | AsmItemKind.DataBytes | AsmItemKind.DataZero
+                    | AsmItemKind.DataSym64 | AsmItemKind.DataExpr | AsmItemKind.TextHeader
+                    | AsmItemKind.GloblDecl | AsmItemKind.FuncData | AsmItemKind.PcData
+                    | AsmItemKind.NoLocalPtrs | AsmItemKind.DataSym32 => { cur = asm_data_item_advance(cur, it) }
+            }
+            item_lens.push(cur - before)
+            ii += 1
+        }
+        sec_pass1_lens[si] = cur
+        sec_item_lens.push(item_lens)
+        if sec.kind == AsmSecKind.Bss { sec_bss_sizes[si] = cur }
+        si += 1
+    }
+
+    var sec_bytes List[Bytes] = []
+    var relocs List[AsmPendingReloc] = []
+    si = 0
+    while si < n_sec {
+        let sec = m.sections[si]
+        let item_lens = sec_item_lens[si]
+        var buf = Bytes.new(0)
+        let is_text = sec.kind == AsmSecKind.Text
+        let is_bss = sec.kind == AsmSecKind.Bss
+        let (lbl_keys, lbl_vals) = asm_collect_section_labels(m, si)
+        var ii = 0
+        while ii < sec.items.len() {
+            let it = sec.items[ii]
+            let pred_len = item_lens[ii]
+            let before = buf.len()
+            match it.kind {
+                AsmItemKind.Label => {
+                    if !is_bss {
+                        let sid = m.find_sym(it.label_name)
+                        if sid.is_valid() {
+                            discard asm_verify_pass2_label_off(
+                                "x86_32", it.label_name, m.symbols[sid.as_int()].offset.as_int(), before
+                            )?
+                        }
+                    }
+                }
+                AsmItemKind.Inst => {
+                    discard x32_emit_one_inst(buf, relocs, m, si, it.inst, lbl_keys, lbl_vals, true)?
+                    discard asm_verify_pass2_item_len(
+                        "x86_32",
+                        it.inst.line,
+                        it.inst.mnemonic,
+                        pred_len,
+                        buf.len() - before
+                    )?
+                }
+                AsmItemKind.Align | AsmItemKind.DataBytes | AsmItemKind.DataZero
+                    | AsmItemKind.DataSym64 | AsmItemKind.DataExpr | AsmItemKind.TextHeader
+                    | AsmItemKind.GloblDecl | AsmItemKind.FuncData | AsmItemKind.PcData
+                    | AsmItemKind.NoLocalPtrs | AsmItemKind.DataSym32 => {
+                    discard asm_emit_data_item(
+                        buf, relocs, obj.SecIdx.from_int(si), is_bss, it,
+                        m.equ_keys, m.equ_vals, lbl_keys, lbl_vals, 0u32, is_text
+                    )?
+                    if !is_bss {
+                        discard asm_verify_pass2_item_len("x86_32", it.line, ".data", pred_len, buf.len() - before)?
+                    }
+                }
+            }
+            ii += 1
+        }
+        if !is_bss {
+            discard asm_verify_pass2_sec_len("x86_32", sec.name, sec_pass1_lens[si], buf.len())?
+        }
+        sec_bytes.push(buf)
+        si += 1
+    }
+    asm_build_emitted_module(m, sec_bytes, sec_bss_sizes, relocs)
+}

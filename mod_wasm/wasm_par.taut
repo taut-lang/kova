@@ -1,0 +1,143 @@
+// mod_wasm/wasm_par.taut — Layer 2: Capability-Gated Deterministic Parallel Wasm32 Body Emitter
+// Runs per-function Ramsey Relooper + Wasm Section 10 body encoding concurrently across bounded
+// `LinearTaskScope` workers with isolated function slices, slot-indexed `0..nd` reassembly, and
+// schedule-independent earliest-failing-index error selection.
+// Guarantees 100% bit-for-bit identical `.wasm` binary output between `jobs=1` and `jobs=2/4/8`!
+
+import std.sync
+import ir
+
+fn wasm_emit_worker_slice(
+    sig_shell ir.KirModule,
+    def_slots List[Int32],
+    func_indices List[Int32],
+    funcs List[ir.KirFunc],
+    wasm_fn_idx List[Int32],
+    opts WasmEmitOptions
+) Result[List[Bytes], ir.IndexedCompileError] {
+    var local_m = sig_shell
+    var out List[Bytes] = []
+    var i = 0
+    while i < def_slots.len() {
+        let fi = func_indices[i].as(Int)
+        let f = funcs[i]
+        local_m.funcs[fi] = f
+        let res = wasm_emit_func_body(local_m, fi, wasm_fn_idx, opts)
+        local_m.funcs[fi] = ir.KirFunc.new_like(f)
+        match res {
+            Ok(body) => out.push(body)
+            Err(msg) => {
+                return Err(ir.IndexedCompileError { func_index = fi, message = msg })
+            }
+        }
+        i += 1
+    }
+    Ok(out)
+}
+
+// Capability-gated deterministic Wasm32 emitter:
+//   - Falls back to zero-overhead sequential emission when `FuncEmit` is disabled or `nw <= 1`.
+//   - When `nw >= 2`, distributes defined functions across LPT-sorted ascending buckets so each
+//     worker's first error is its bucket's minimum failing `fi`, then selects the global earliest
+//     failing `fi` across all workers and merges bodies in canonical `0..nd` order.
+pub fn emit_wasm_module_scheduled(
+    m ir.KirModule,
+    opts WasmEmitOptions,
+    sched ir.CompileSchedule
+) Result[Bytes, Text] {
+    let layout = wasm_prepare_module_layout(m, opts)?
+    let nd = layout.def_funcs.len()
+    var def_weights = List.filled(nd, 1i32)
+    var total_insts = 0
+    var di = 0
+    while di < nd {
+        let fi = layout.def_funcs[di].as(Int)
+        let ni = m.funcs[fi].insts.len()
+        total_insts += ni
+        def_weights[di] = (ni + 1).as!(Int32)
+        di += 1
+    }
+    let nw = sched.resolve_stage_workers(
+        wasm32_parallel_caps(),
+        ir.ParallelStage.FuncEmit,
+        nd,
+        total_insts,
+        sync.hw_concurrency()
+    )
+    if nw <= 1 {
+        var seq_bodies List[Bytes] = []
+        var i = 0
+        while i < nd {
+            let fi = layout.def_funcs[i].as(Int)
+            seq_bodies.push(wasm_emit_func_body(m, fi, layout.wasm_fn_idx, opts)?)
+            i += 1
+        }
+        return Ok(wasm_assemble_module_binary(m, layout, seq_bodies))
+    }
+
+    let sig_shell = m.build_sig_shell()
+    let buckets = ir.build_lpt_sorted_buckets(def_weights, nw)
+    let nb = buckets.len()
+    var chans List[Channel[Result[List[Bytes], ir.IndexedCompileError]]] = []
+    var scope = sync.LinearTaskScope.new()
+    var w = 0
+    while w < nb {
+        let ch = chan_bounded[Result[List[Bytes], ir.IndexedCompileError]](1)
+        chans.push(ch)
+        let slots = buckets[w]
+        var f_idxs List[Int32] = []
+        var slice_fns List[ir.KirFunc] = []
+        var k = 0
+        while k < slots.len() {
+            let fi = layout.def_funcs[slots[k].as(Int)].as(Int)
+            f_idxs.push(fi.as!(Int32))
+            slice_fns.push(m.funcs[fi])
+            k += 1
+        }
+        let sh_ref = sig_shell
+        let widx_ref = layout.wasm_fn_idx
+        let opts_ref = opts
+        scope.spawn(|| {
+                let res = wasm_emit_worker_slice(sh_ref, slots, f_idxs, slice_fns, widx_ref, opts_ref)
+                discard ch.send(res)
+                0
+        })
+        w += 1
+    }
+    discard scope.join_all()
+
+    var ordered List[Bytes] = []
+    var oi = 0
+    while oi < nd {
+        ordered.push(Bytes.new(0))
+        oi += 1
+    }
+    var errs List[ir.IndexedCompileError] = []
+    var ci = 0
+    while ci < chans.len() {
+        let r = chans[ci].recv()
+        chans[ci].close()
+        match r {
+            Some(Ok(bodies)) => {
+                let slots = buckets[ci]
+                var k = 0
+                while k < bodies.len() && k < slots.len() {
+                    ordered[slots[k].as(Int)] = bodies[k]
+                    k += 1
+                }
+            }
+            Some(Err(ie)) => errs.push(ie)
+            None => {
+                errs.push(ir.IndexedCompileError {
+                        func_index = m.funcs.len(),
+                        message = "parallel wasm emit worker terminated without result",
+                })
+            }
+        }
+        ci += 1
+    }
+    if let Some(first_err) = ir.select_earliest_compile_error(errs) {
+        return Err(first_err.message)
+    }
+    Ok(wasm_assemble_module_binary(m, layout, ordered))
+}

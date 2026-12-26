@@ -343,6 +343,183 @@ pure fn verify_pass_transition(
     Ok(true)
 }
 
+record OptTvFuncResult {
+    func              ir.KirFunc
+    ae_stats          opt.OptStats
+    records           List[OptTvPassRecord]
+    triggered_count   Int
+    smt_checked_count Int
+    eval_checked_count Int
+}
+
+// Single-function Opt + Translation Validation kernel shared identically by sequential and
+// parallel `run_opt_pipeline_with_tv_scheduled` (guarantees 100% bit-exact `OptTvReceipt`!).
+pure fn opt_tv_run_single_func(
+    sig_m ir.KirModule,
+    f_in ir.KirFunc,
+    tuning opt.OptTuning,
+    pgo opt.PgoProfile,
+    tv_cfg OptTvConfig,
+    rodata_lens List[Int32]
+) Result[OptTvFuncResult, Text] {
+    var f = f_in
+    var records List[OptTvPassRecord] = []
+    var triggered_count = 0
+    var smt_checked_count = 0
+    var eval_checked_count = 0
+    var ae_stats = opt.OptStats {
+        before_insts = 0,
+        after_insts = 0,
+        folded_consts = 0,
+        gvn_hits = 0,
+        algebraic_rewrites = 0,
+        strength_reduced = 0,
+        dce_removed = 0,
+        inlined_calls = 0,
+    }
+    if f.is_extern {
+        return Ok(OptTvFuncResult {
+                func = f,
+                ae_stats = ae_stats,
+                records = records,
+                triggered_count = 0,
+                smt_checked_count = 0,
+                eval_checked_count = 0,
+        })
+    }
+    // Pass 1a: `sroa` offset-partitioned scalar replacement of aggregates
+    if tuning.enable_mem2reg {
+        let (f0, _) = opt.sroa_func(f)
+        discard verify_pass_transition(
+            sig_m, f, f0, "sroa", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
+        )?
+        f = f0
+    }
+    // Pass 1b: `mem2reg` SSA promotion
+    if tuning.enable_mem2reg {
+        var m2r_st = opt.Mem2RegStats {
+            slots_promoted = 0,
+            loads_removed = 0,
+            stores_removed = 0,
+            params_inserted = 0,
+        }
+        let f1 = opt.promote_func(f, m2r_st)?
+        discard verify_pass_transition(
+            sig_m, f, f1, "mem2reg", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
+        )?
+        f = f1
+    }
+    // Pass 2a: `mem_opt` load-forwarding + intra-block DSE
+    if tuning.enable_mem_opt {
+        let f2 = opt.optimize_mem_func(f)
+        discard verify_pass_transition(
+            sig_m, f, f2, "mem_opt", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
+        )?
+        f = f2
+    }
+    // Pass 2b: `slot_dse` cross-block per-chunk stack-slot DSE
+    if tuning.enable_mem_opt {
+        let f2b = opt.slot_dse_func(f)
+        discard verify_pass_transition(
+            sig_m, f, f2b, "slot_dse", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
+        )?
+        f = f2b
+    }
+    // Pass 3: `cfg_switch_dom` dominator CVP + switch/width narrowing + CFG cleanup
+    if tuning.enable_cfg_opt && f.blocks.len() > 1 {
+        var dp_st = opt.DomPropStats { cmps_folded = 0, brs_folded = 0, nonnull_folds = 0 }
+        let f3a = opt.dom_prop_func(f, dp_st)
+        let (f3b, _) = opt.cfg_opt_func_tuned(f3a, tuning, pgo)
+        let f3 = opt.ir_canonicalize_dom_order_func(f3b)
+        discard verify_pass_transition(
+            sig_m, f, f3, "cfg_switch_dom", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
+        )?
+        f = f3
+    }
+    // Pass 3b: `slot_sink` dominator-LCA cold-branch alloca zero-init sinking
+    if tuning.enable_mem_opt && !tv_cfg.opt_size && f.blocks.len() > 1 {
+        let f3s = opt.slot_sink_cold_init_func(f)
+        discard verify_pass_transition(
+            sig_m, f, f3s, "slot_sink", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
+        )?
+        f = f3s
+    }
+    // Pass 4: `aegraph` E-Graph ConstFold + GVN + Algebraic + Narrow32 + Bitops + Switch fold + DCE
+    var f4 = opt.optimize_func_with_rodata(f, tv_cfg.opt_size, rodata_lens, ae_stats)?
+    if tv_cfg.inject_bad_fold {
+        f4 = opt_tv_inject_bad_fold_mutation(f4)
+    }
+    discard verify_pass_transition(
+        sig_m, f, f4, "aegraph", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
+    )?
+    Ok(OptTvFuncResult {
+            func = f4,
+            ae_stats = ae_stats,
+            records = records,
+            triggered_count = triggered_count,
+            smt_checked_count = smt_checked_count,
+            eval_checked_count = eval_checked_count,
+    })
+}
+
+pure fn opt_tv_merge_func_results(
+    inout cur ir.KirModule,
+    in_mod_hash Text,
+    results List[OptTvFuncResult]
+) Result[(ir.KirModule, opt.OptStats, OptTvReceipt), Text] {
+    var records List[OptTvPassRecord] = []
+    var triggered_count = 0
+    var smt_checked_count = 0
+    var eval_checked_count = 0
+    var ae_stats = opt.OptStats {
+        before_insts = 0,
+        after_insts = 0,
+        folded_consts = 0,
+        gvn_hits = 0,
+        algebraic_rewrites = 0,
+        strength_reduced = 0,
+        dce_removed = 0,
+        inlined_calls = 0,
+    }
+    var fi = 0
+    while fi < results.len() {
+        let r = results[fi]
+        cur.funcs[fi] = r.func
+        ae_stats.before_insts += r.ae_stats.before_insts
+        ae_stats.after_insts += r.ae_stats.after_insts
+        ae_stats.folded_consts += r.ae_stats.folded_consts
+        ae_stats.gvn_hits += r.ae_stats.gvn_hits
+        ae_stats.algebraic_rewrites += r.ae_stats.algebraic_rewrites
+        ae_stats.strength_reduced += r.ae_stats.strength_reduced
+        ae_stats.dce_removed += r.ae_stats.dce_removed
+        ae_stats.inlined_calls += r.ae_stats.inlined_calls
+        triggered_count += r.triggered_count
+        smt_checked_count += r.smt_checked_count
+        eval_checked_count += r.eval_checked_count
+        var ri = 0
+        while ri < r.records.len() {
+            records.push(r.records[ri])
+            ri += 1
+        }
+        fi += 1
+    }
+    match cur.verify() {
+        Ok(_) => {}
+        Err(ve) => return Err(f"auto-tv final IR verify error in @{ve.fn_name}: {ve.message}")
+    }
+    let out_mod_hash = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(cur.encode()))
+    let receipt = OptTvReceipt {
+        input_module_sha256 = in_mod_hash,
+        output_module_sha256 = out_mod_hash,
+        artifact_sha256 = "",
+        records = records,
+        triggered_count = triggered_count,
+        smt_checked_count = smt_checked_count,
+        eval_checked_count = eval_checked_count,
+    }
+    Ok((cur, ae_stats, receipt))
+}
+
 // Run Kova's real core optimization passes (`mem2reg`, `mem_opt`, `cfg_switch_dom`, `aegraph`)
 // with automatic per-pass translation validation via `verify/equiv.taut` + concrete refinement
 // oracle on EVERY triggered transformation, producing a cryptographically bound `OptTvReceipt`.
@@ -360,119 +537,18 @@ pub pure fn run_opt_pipeline_with_tv(
     var cur = m
     var rodata_lens List[Int32] = []
     var di = 0
-    while di < len(cur.data_blobs) {
+    while di < cur.data_blobs.len() {
         let db = cur.data_blobs[di]
         rodata_lens.push((if db.kind == ir.DataKind.Rodata { db.bytes.len() } else { -1 }).as!(Int32))
         di += 1
     }
-
-    var records List[OptTvPassRecord] = []
-    var triggered_count = 0
-    var smt_checked_count = 0
-    var eval_checked_count = 0
-    var ae_stats = opt.OptStats {
-        before_insts = 0,
-        after_insts = 0,
-        folded_consts = 0,
-        gvn_hits = 0,
-        algebraic_rewrites = 0,
-        strength_reduced = 0,
-        dce_removed = 0,
-        inlined_calls = 0,
-    }
-
+    var results List[OptTvFuncResult] = []
     var fi = 0
-    while fi < len(cur.funcs) {
-        var f = cur.funcs[fi]
-        if f.is_extern {
-            fi += 1
-            continue
-        }
-        // Pass 1a: `sroa` offset-partitioned scalar replacement of aggregates
-        if tuning.enable_mem2reg {
-            let (f0, _) = opt.sroa_func(f)
-            discard verify_pass_transition(
-                cur, f, f0, "sroa", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
-            )?
-            f = f0
-        }
-        // Pass 1b: `mem2reg` SSA promotion
-        if tuning.enable_mem2reg {
-            var m2r_st = opt.Mem2RegStats {
-                slots_promoted = 0,
-                loads_removed = 0,
-                stores_removed = 0,
-                params_inserted = 0,
-            }
-            let f1 = opt.promote_func(f, m2r_st)?
-            discard verify_pass_transition(
-                cur, f, f1, "mem2reg", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
-            )?
-            f = f1
-        }
-        // Pass 2a: `mem_opt` load-forwarding + intra-block DSE
-        if tuning.enable_mem_opt {
-            let f2 = opt.optimize_mem_func(f)
-            discard verify_pass_transition(
-                cur, f, f2, "mem_opt", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
-            )?
-            f = f2
-        }
-        // Pass 2b: `slot_dse` cross-block per-chunk stack-slot DSE
-        if tuning.enable_mem_opt {
-            let f2b = opt.slot_dse_func(f)
-            discard verify_pass_transition(
-                cur, f, f2b, "slot_dse", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
-            )?
-            f = f2b
-        }
-        // Pass 3: `cfg_switch_dom` dominator CVP + switch/width narrowing + CFG cleanup
-        if tuning.enable_cfg_opt && len(f.blocks) > 1 {
-            var dp_st = opt.DomPropStats { cmps_folded = 0, brs_folded = 0, nonnull_folds = 0 }
-            let f3a = opt.dom_prop_func(f, dp_st)
-            let (f3b, _) = opt.cfg_opt_func_tuned(f3a, tuning, pgo)
-            let f3 = opt.ir_canonicalize_dom_order_func(f3b)
-            discard verify_pass_transition(
-                cur, f, f3, "cfg_switch_dom", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
-            )?
-            f = f3
-        }
-        // Pass 3b: `slot_sink` dominator-LCA cold-branch alloca zero-init sinking
-        if tuning.enable_mem_opt && !tv_cfg.opt_size && len(f.blocks) > 1 {
-            let f3s = opt.slot_sink_cold_init_func(f)
-            discard verify_pass_transition(
-                cur, f, f3s, "slot_sink", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
-            )?
-            f = f3s
-        }
-        // Pass 4: `aegraph` E-Graph ConstFold + GVN + Algebraic + Narrow32 + Bitops + Switch fold + DCE
-        var f4 = opt.optimize_func_with_rodata(f, tv_cfg.opt_size, rodata_lens, ae_stats)?
-        if tv_cfg.inject_bad_fold {
-            f4 = opt_tv_inject_bad_fold_mutation(f4)
-        }
-        discard verify_pass_transition(
-            cur, f, f4, "aegraph", tv_cfg, records, triggered_count, smt_checked_count, eval_checked_count
-        )?
-        f = f4
-        cur.funcs[fi] = f
+    while fi < cur.funcs.len() {
+        results.push(opt_tv_run_single_func(cur, cur.funcs[fi], tuning, pgo, tv_cfg, rodata_lens)?)
         fi += 1
     }
-
-    match cur.verify() {
-        Ok(_) => {}
-        Err(ve) => return Err(f"auto-tv final IR verify error in @{ve.fn_name}: {ve.message}")
-    }
-    let out_mod_hash = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(cur.encode()))
-    let receipt = OptTvReceipt {
-        input_module_sha256 = in_mod_hash,
-        output_module_sha256 = out_mod_hash,
-        artifact_sha256 = "",
-        records = records,
-        triggered_count = triggered_count,
-        smt_checked_count = smt_checked_count,
-        eval_checked_count = eval_checked_count,
-    }
-    Ok((cur, ae_stats, receipt))
+    opt_tv_merge_func_results(cur, in_mod_hash, results)
 }
 
 impl OptTvReceipt {

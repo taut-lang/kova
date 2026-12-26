@@ -1,0 +1,558 @@
+// backend/codegen/emit_clobber_x86_32.taut — Track-C 32-Bit Non-REX x86 (`i686`) Clobber & Stack Verifier
+//
+// Closes the `x86_32` formal verification gap (`kova#89 §1`, `A-08`): decodes EVERY emitted non-REX
+// 32-bit x86 + SSE2 machine instruction in each post-RA MIR instruction slice `[start_off, end_off)`,
+// where `0x40..0x4F` are 32-bit `INC`/`DEC r32` (NEVER REX!) and stack ops are 4-byte, enforcing:
+//   1. Fail-closed decoding: any unknown or truncated byte sequence returns `Err`.
+//   2. Physical-write containment: every written GPR (`0..7`) belongs to
+//      `mir_def | implicit_clobber | arch_scratch (ecx=1, edi=7) | esp(4) | saved_on_stack`.
+//   3. Zero RAW input clobber: every MIR input GPR is read uncorrupted before overwrite or from stack.
+//   4. Balanced stack saves & net `sp_delta == 0` across every intra-instruction slice.
+
+import ir
+import target
+import backend.mir
+
+// Formally pinned & Lean 4 verified (`KovaMetatheory.x86_32_fptoui_reg_plan_disjoint`):
+// Picks `(thr_xmm, tmp_xmm, save_xmm0)` for 32-bit `M_FPTOUI` so `rn_x`, `thr_xmm`, and `tmp_xmm`
+// are strictly pairwise distinct across ALL 8 XMM registers (`0..7`), eliminating the `xmm7` alias bug!
+pub pure fn x86_32_fptoui_reg_plan(rn_x Int) (Int, Int, Bool)
+    requires rn_x >= 0 && rn_x <= 7
+    ensures result.0 >= 0 && result.0 <= 7
+    ensures result.1 >= 0 && result.1 <= 7
+    ensures result.0 != rn_x && result.1 != rn_x && result.0 != result.1
+{
+    if rn_x == 7 {
+        (0, 6, true)
+    } else if rn_x == 6 {
+        (0, 7, true)
+    } else {
+        (6, 7, false)
+    }
+}
+
+pure fn reg_bit_x86(r Int) Int
+    ensures result >= 0 && result <= 255
+{
+    if r >= 0 && r <= 7 { 1 << r } else { 0 }
+}
+
+pure fn x86_sext8(b Int) Int {
+    let u = b & 255
+    if u >= 128 { u - 256 } else { u }
+}
+
+pure fn x86_sext32(w Int) Int {
+    let u = w & 4294967295
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+record DecodedX86ModRM {
+    next_pos  Int
+    mod_bits  Int
+    reg       Int
+    rm        Int
+    mem_mask  Int
+    truncated Bool
+}
+
+// Decode 32-bit non-REX ModRM + optional SIB + disp8/disp32 (`0..7` GPRs only!).
+pure fn decode_x86_32_modrm(code Bytes, pos Int, end_off Int) DecodedX86ModRM {
+    if pos >= end_off {
+        return DecodedX86ModRM { next_pos = end_off, mod_bits = 0, reg = 0, rm = 0, mem_mask = 0, truncated = true }
+    }
+    let b = code[pos].as(Int)
+    let mod2 = (b >> 6) & 3
+    let reg3 = (b >> 3) & 7
+    let rm3 = b & 7
+    var p = pos + 1
+    if mod2 == 3 {
+        return DecodedX86ModRM { next_pos = p, mod_bits = 3, reg = reg3, rm = rm3, mem_mask = 0, truncated = false }
+    }
+    var mem_m = 0
+    var disp_n = 0
+    if rm3 == 4 {
+        if p >= end_off {
+            return DecodedX86ModRM {
+                next_pos = end_off, mod_bits = mod2, reg = reg3, rm = rm3, mem_mask = 0, truncated = true,
+            }
+        }
+        let sib = code[p].as(Int)
+        p += 1
+        let idx3 = (sib >> 3) & 7
+        let base3 = sib & 7
+        if idx3 != 4 { mem_m = mem_m | reg_bit_x86(idx3) }
+        if mod2 == 0 && base3 == 5 {
+            disp_n = 4
+        } else {
+            mem_m = mem_m | reg_bit_x86(base3)
+            if mod2 == 1 { disp_n = 1 } else if mod2 == 2 { disp_n = 4 }
+        }
+    } else if mod2 == 0 && rm3 == 5 {
+        disp_n = 4
+    } else {
+        mem_m = reg_bit_x86(rm3)
+        if mod2 == 1 { disp_n = 1 } else if mod2 == 2 { disp_n = 4 }
+    }
+    if p + disp_n > end_off {
+        return DecodedX86ModRM {
+            next_pos = end_off, mod_bits = mod2, reg = reg3, rm = rm3, mem_mask = mem_m, truncated = true,
+        }
+    }
+    DecodedX86ModRM {
+        next_pos = p + disp_n, mod_bits = mod2, reg = reg3, rm = rm3, mem_mask = mem_m, truncated = false,
+    }
+}
+
+pure fn decode_x86_32_0f(
+    code Bytes,
+    p_in Int,
+    end_off Int,
+    pfx_66 Bool
+) DecodedGprInst {
+    if p_in >= end_off { return mk_dec_unknown(end_off) }
+    let op2 = code[p_in].as(Int)
+    let p = p_in + 1
+    if op2 == 0x0b || op2 == 0x09 { return mk_dec(p, 0, 0) }
+    if op2 == 0x31 { return mk_dec(p, 0, reg_bit_x86(0) | reg_bit_x86(2)) }
+    if op2 == 0x32 { return mk_dec(p, reg_bit_x86(1), reg_bit_x86(0) | reg_bit_x86(2)) }
+    if op2 == 0x30 { return mk_dec(p, reg_bit_x86(0) | reg_bit_x86(1) | reg_bit_x86(2), 0) }
+    if op2 == 0xa2 { return mk_dec(p, reg_bit_x86(0) | reg_bit_x86(1), 15) }
+    if op2 >= 0x80 && op2 <= 0x8f {
+        if p + 4 > end_off { return mk_dec_unknown(end_off) }
+        return mk_dec(p + 4, 0, 0)
+    }
+    if op2 >= 0xc8 && op2 <= 0xcf {
+        let r = op2 - 0xc8
+        return mk_dec(p, reg_bit_x86(r), reg_bit_x86(r))
+    }
+    let md = decode_x86_32_modrm(code, p, end_off)
+    if md.truncated { return mk_dec_unknown(end_off) }
+    if op2 >= 0x90 && op2 <= 0x9f {
+        return mk_dec(md.next_pos, md.mem_mask, if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { 0 })
+    }
+    if (op2 >= 0x40 && op2 <= 0x4f) || op2 == 0xaf {
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        return mk_dec(md.next_pos, reg_bit_x86(md.reg) | rm_m, reg_bit_x86(md.reg))
+    }
+    if op2.match(0xb6 | 0xb7 | 0xbe | 0xbf | 0xb8 | 0xbc | 0xbd) {
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        return mk_dec(md.next_pos, rm_m, reg_bit_x86(md.reg))
+    }
+    if op2 == 0xb0 || op2 == 0xb1 {
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        let wm = reg_bit_x86(0) | (if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { 0 })
+        return mk_dec(md.next_pos, reg_bit_x86(0) | reg_bit_x86(md.reg) | rm_m, wm)
+    }
+    if op2 == 0xc0 || op2 == 0xc1 {
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        let wm = reg_bit_x86(md.reg) | (if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { 0 })
+        return mk_dec(md.next_pos, reg_bit_x86(md.reg) | rm_m, wm)
+    }
+    if op2 == 0x6e || op2 == 0x2a {
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        return mk_dec(md.next_pos, rm_m, 0)
+    }
+    if op2 == 0x7e && pfx_66 {
+        return mk_dec(md.next_pos, md.mem_mask, if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { 0 })
+    }
+    if op2.match(0x2c | 0x2d | 0x50 | 0xd7) {
+        return mk_dec(md.next_pos, md.mem_mask, reg_bit_x86(md.reg))
+    }
+    if op2 == 0x20 { return mk_dec(md.next_pos, 0, reg_bit_x86(md.rm)) }
+    if op2 == 0x22 { return mk_dec(md.next_pos, reg_bit_x86(md.rm), 0) }
+    if op2 == 0x00 || op2 == 0x01 {
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        return mk_dec(md.next_pos, rm_m, 0)
+    }
+    let is_known_sse = (op2 >= 0x10 && op2 <= 0x1f)
+        || op2.match(0x28 | 0x29 | 0x2e | 0x2f | 0x7e | 0x7f | 0xae | 0xc2 | 0xc6)
+        || (op2 >= 0x51 && op2 <= 0x5f)
+        || (op2 >= 0x60 && op2 <= 0x76)
+        || (op2 >= 0xd0 && op2 <= 0xff)
+    if !is_known_sse { return mk_dec_unknown(end_off) }
+    let has_imm8 = op2.match(0x70 | 0x71 | 0x72 | 0x73 | 0xc2 | 0xc6)
+    if has_imm8 && md.next_pos + 1 > end_off { return mk_dec_unknown(end_off) }
+    mk_dec(if has_imm8 { md.next_pos + 1 } else { md.next_pos }, md.mem_mask, 0)
+}
+
+pure fn decode_x86_32_alu_modrm(
+    code Bytes,
+    opc Int,
+    p Int,
+    end_off Int,
+    pfx_66 Bool
+) DecodedGprInst {
+    let md = decode_x86_32_modrm(code, p, end_off)
+    if md.truncated { return mk_dec_unknown(end_off) }
+    if opc == 0x89 || opc == 0x88 {
+        if md.mod_bits == 3 { return mk_dec(md.next_pos, reg_bit_x86(md.reg), reg_bit_x86(md.rm)) }
+        return mk_dec(md.next_pos, reg_bit_x86(md.reg) | md.mem_mask, 0)
+    }
+    if opc == 0x8b || opc == 0x8a {
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        return mk_dec(md.next_pos, rm_m, reg_bit_x86(md.reg))
+    }
+    if opc == 0x8d {
+        // Track `lea esp, [esp + disp]` stack delta cleanly!
+        var d = mk_dec(md.next_pos, md.mem_mask, reg_bit_x86(md.reg))
+        if md.reg == 4 && md.rm == 4 && (md.mod_bits == 1 || md.mod_bits == 2) && p + 2 <= end_off {
+            let sib = code[p + 1].as(Int)
+            if sib == 0x24 {
+                if md.mod_bits == 1 && p + 3 <= end_off {
+                    d.sp_delta = x86_sext8(code[p + 2].as(Int))
+                } else if md.mod_bits == 2 && p + 6 <= end_off {
+                    d.sp_delta = x86_sext32(code.read_u32_le(p + 2).as(Int))
+                }
+            }
+        }
+        return d
+    }
+    if opc == 0x86 || opc == 0x87 {
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        let wm = reg_bit_x86(md.reg) | (if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { 0 })
+        return mk_dec(md.next_pos, reg_bit_x86(md.reg) | rm_m, wm)
+    }
+    if opc.match(0x01 | 0x09 | 0x19 | 0x21 | 0x29 | 0x31 | 0x00 | 0x08 | 0x18 | 0x20 | 0x28 | 0x30) {
+        if md.mod_bits == 3 {
+            let is_zero = opc.match(0x31 | 0x30 | 0x29 | 0x28) && md.reg == md.rm
+            let rmask = if is_zero { 0 } else { reg_bit_x86(md.reg) | reg_bit_x86(md.rm) }
+            return mk_dec(md.next_pos, rmask, reg_bit_x86(md.rm))
+        }
+        return mk_dec(md.next_pos, reg_bit_x86(md.reg) | md.mem_mask, 0)
+    }
+    if opc.match(0x03 | 0x0b | 0x1b | 0x23 | 0x2b | 0x33 | 0x02 | 0x0a | 0x1a | 0x22 | 0x2a | 0x32) {
+        let is_zero = opc.match(0x33 | 0x32 | 0x2b | 0x2a) && md.mod_bits == 3 && md.reg == md.rm
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        return mk_dec(md.next_pos, if is_zero { 0 } else { reg_bit_x86(md.reg) | rm_m }, reg_bit_x86(md.reg))
+    }
+    if opc.match(0x39 | 0x3b | 0x38 | 0x3a | 0x85 | 0x84) {
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        return mk_dec(md.next_pos, reg_bit_x86(md.reg) | rm_m, 0)
+    }
+    if opc.match(0x81 | 0x83 | 0x80) {
+        let imm_n = if opc == 0x81 { if pfx_66 { 2 } else { 4 } } else { 1 }
+        if md.next_pos + imm_n > end_off { return mk_dec_unknown(end_off) }
+        let npos = md.next_pos + imm_n
+        let ext = md.reg & 7
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        var d = mk_dec(npos, rm_m, if ext != 7 && md.mod_bits == 3 { reg_bit_x86(md.rm) } else { 0 })
+        if md.mod_bits == 3 && md.rm == 4 && (ext == 0 || ext == 5) {
+            let imm_v = if imm_n == 1 {
+                x86_sext8(code[md.next_pos].as(Int))
+            } else if imm_n == 4 {
+                x86_sext32(code.read_u32_le(md.next_pos).as(Int))
+            } else {
+                0
+            }
+            d.sp_delta = if ext == 0 { imm_v } else { 0 - imm_v }
+        }
+        return d
+    }
+    if opc.match(0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3) {
+        let has_sh = opc == 0xc0 || opc == 0xc1
+        if has_sh && md.next_pos + 1 > end_off { return mk_dec_unknown(end_off) }
+        let cl_m = if opc == 0xd2 || opc == 0xd3 { reg_bit_x86(1) } else { 0 }
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        return mk_dec(
+            if has_sh { md.next_pos + 1 } else { md.next_pos },
+            rm_m | cl_m,
+            if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { 0 }
+        )
+    }
+    if opc == 0x69 || opc == 0x6b {
+        let imm_n = if opc == 0x6b { 1 } else if pfx_66 { 2 } else { 4 }
+        if md.next_pos + imm_n > end_off { return mk_dec_unknown(end_off) }
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        return mk_dec(md.next_pos + imm_n, rm_m, reg_bit_x86(md.reg))
+    }
+    if opc == 0xf7 || opc == 0xf6 {
+        let ext = md.reg & 7
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        if ext == 0 || ext == 1 {
+            let imm_n = if opc == 0xf6 { 1 } else if pfx_66 { 2 } else { 4 }
+            if md.next_pos + imm_n > end_off { return mk_dec_unknown(end_off) }
+            return mk_dec(md.next_pos + imm_n, rm_m, 0)
+        }
+        if ext == 2 || ext == 3 {
+            return mk_dec(md.next_pos, rm_m, if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { 0 })
+        }
+        if ext == 4 || ext == 5 {
+            return mk_dec(md.next_pos, reg_bit_x86(0) | rm_m, reg_bit_x86(0) | reg_bit_x86(2))
+        }
+        return mk_dec(md.next_pos, reg_bit_x86(0) | reg_bit_x86(2) | rm_m, reg_bit_x86(0) | reg_bit_x86(2))
+    }
+    if opc == 0xff {
+        let ext = md.reg & 7
+        let rm_m = if md.mod_bits == 3 { reg_bit_x86(md.rm) } else { md.mem_mask }
+        return mk_dec(md.next_pos, rm_m, if ext <= 1 && md.mod_bits == 3 { reg_bit_x86(md.rm) } else { 0 })
+    }
+    mk_dec_unknown(end_off)
+}
+
+// Decode a single 32-bit non-REX x86 instruction (`0x40..0x4F` are INC/DEC r32, NEVER REX!).
+pub pure fn decode_x86_32_inst_gpr(code Bytes, off Int, end_off Int) DecodedGprInst {
+    var p = off
+    var pfx_66 = false
+    var pfx_f3 = false
+    while p < end_off {
+        let b = code[p].as(Int)
+        if b == 0x66 {
+            pfx_66 = true
+            p += 1
+        }
+        else if b == 0xf3 {
+            pfx_f3 = true
+            p += 1
+        }
+        else if b.match(0xf2 | 0xf0 | 0x64 | 0x65 | 0x67) { p += 1 }
+        else { break }
+    }
+    if p >= end_off { return mk_dec_unknown(end_off) }
+    let opc = code[p].as(Int)
+    p += 1
+
+    if opc.match(0x90 | 0xc3 | 0xc9 | 0xcf | 0xf4 | 0xfa | 0xfb | 0xfc | 0xfd) {
+        return mk_dec(p, 0, 0)
+    }
+    if opc == 0x99 { return mk_dec(p, reg_bit_x86(0), reg_bit_x86(2)) }
+    if opc == 0x98 { return mk_dec(p, reg_bit_x86(0), reg_bit_x86(0)) }
+    if opc >= 0x40 && opc <= 0x4f {
+        let r = opc & 7
+        return mk_dec(p, reg_bit_x86(r), reg_bit_x86(r))
+    }
+    if opc >= 0x50 && opc <= 0x57 { return mk_dec_push(p, opc - 0x50, -1, -1, -4) }
+    if opc >= 0x58 && opc <= 0x5f { return mk_dec_pop(p, opc - 0x58, -1, -1, 0, 4) }
+    if opc == 0x68 {
+        if p + 4 > end_off { return mk_dec_unknown(end_off) }
+        var d = mk_dec(p + 4, 0, 0)
+        d.sp_delta = -4
+        return d
+    }
+    if opc == 0x6a {
+        if p + 1 > end_off { return mk_dec_unknown(end_off) }
+        var d = mk_dec(p + 1, 0, 0)
+        d.sp_delta = -4
+        return d
+    }
+    if opc >= 0xb8 && opc <= 0xbf {
+        let imm_n = if pfx_66 { 2 } else { 4 }
+        if p + imm_n > end_off { return mk_dec_unknown(end_off) }
+        return mk_dec(p + imm_n, 0, reg_bit_x86(opc - 0xb8))
+    }
+    if opc == 0xeb || (opc >= 0x70 && opc <= 0x7f) || opc.match(0xcd | 0xe4 | 0xe5 | 0xe6 | 0xe7) {
+        if p + 1 > end_off { return mk_dec_unknown(end_off) }
+        let wm = if opc == 0xe4 || opc == 0xe5 { reg_bit_x86(0) } else { 0 }
+        let rm = if opc == 0xe6 || opc == 0xe7 { reg_bit_x86(0) } else { 0 }
+        return mk_dec(p + 1, rm, wm)
+    }
+    if opc == 0xe8 || opc == 0xe9 {
+        if p + 4 > end_off { return mk_dec_unknown(end_off) }
+        return mk_dec(p + 4, 0, 0)
+    }
+    if opc.match(0xa4 | 0xa5 | 0xa6) {
+        let rep_m = if pfx_f3 { reg_bit_x86(1) } else { 0 }
+        let rw = reg_bit_x86(6) | reg_bit_x86(7) | rep_m
+        return mk_dec(p, rw, rw)
+    }
+    if opc == 0xaa || opc == 0xab {
+        let rep_m = if pfx_f3 { reg_bit_x86(1) } else { 0 }
+        return mk_dec(p, reg_bit_x86(0) | reg_bit_x86(7) | rep_m, reg_bit_x86(7) | rep_m)
+    }
+    if opc == 0x0f {
+        return decode_x86_32_0f(code, p, end_off, pfx_66)
+    }
+    decode_x86_32_alu_modrm(code, opc, p, end_off, pfx_66)
+}
+
+pure fn mir_compute_x86_32_gpr_contract(
+    op Int,
+    raw_rd Int,
+    raw_rn Int,
+    raw_rm Int,
+    a0 Int,
+    a1 Int,
+    p target.TargetPack
+) (Int, Int) {
+    let rd_fp = raw_rd >= target.FPR_REG_BASE
+    let rn_fp = raw_rn >= target.FPR_REG_BASE
+    let rm_fp = raw_rm >= target.FPR_REG_BASE
+    // Allowed writes: ecx(1) scratch0, edi(7) scratch1, esp(4), def GPR, pinned target, and x86 implicit clobbers!
+    var allowed = reg_bit_x86(1) | reg_bit_x86(7) | reg_bit_x86(4)
+    let writes_rd = op != target.M_STORE && op != target.M_SPILL && op != target.M_ATOMIC_STORE
+        && op != target.M_EXT_OP && op != target.M_PINNED_SET && op != mir.M_BYVAL_COPY_OUT
+    if writes_rd && !rd_fp && raw_rd >= 0 && raw_rd <= 7 {
+        allowed = allowed | reg_bit_x86(raw_rd)
+    }
+    if (op == target.M_INTRIN && ir.intrin_is_pinned_set(a0)) || op == target.M_PINNED_SET {
+        let slot = if op == target.M_PINNED_SET { a0 } else { ir.intrin_pinned_slot(a0) }
+        if slot >= 0 && slot < p.abi.pinned_regs.len() {
+            allowed = allowed | reg_bit_x86(p.abi.pinned_regs[slot].as(Int))
+        }
+    }
+    allowed = allowed | (mir.mir_x64_implicit_clobber_mask(op, a0) & 255)
+
+    var inputs = 0
+    if op == target.M_ATOMIC_CAS {
+        inputs = reg_bit_x86(raw_rn) | reg_bit_x86(raw_rm) | reg_bit_x86(a0)
+    } else if op.match(
+        target.M_ATOMIC_ADD | target.M_ATOMIC_XCHG | target.M_ATOMIC_AND | target.M_ATOMIC_OR | target.M_ATOMIC_STORE
+    ) {
+        inputs = reg_bit_x86(raw_rn) | reg_bit_x86(raw_rm)
+    } else if op == target.M_ATOMIC_LOAD {
+        inputs = reg_bit_x86(raw_rn)
+    } else if op == target.M_INTRIN {
+        inputs = mir_intrin_gpr_in_mask(a0, raw_rn, raw_rm, false) & 255
+    } else if op == target.M_INTRIN3 {
+        let iid = mir.intrin3_id(a1)
+        if iid.match(ir.INTRIN_MEMCPY | ir.INTRIN_MEMMOVE | ir.INTRIN_MEMSET | ir.INTRIN_MEMCMP) {
+            inputs = reg_bit_x86(raw_rn) | reg_bit_x86(raw_rm) | reg_bit_x86(a0)
+        }
+    } else if op.match(
+        target.M_SDIV | target.M_UDIV | target.M_SHL | target.M_LSHR | target.M_ASHR
+        | target.M_ADD | target.M_ADD_OVF | target.M_SUB | target.M_SUB_OVF
+        | target.M_MUL | target.M_MUL_OVF | target.M_AND | target.M_OR | target.M_XOR | target.M_ICMP_SET
+    ) {
+        if !rn_fp { inputs = inputs | reg_bit_x86(raw_rn) }
+        if !rm_fp && raw_rm >= 0 { inputs = inputs | reg_bit_x86(raw_rm) }
+    } else if op == target.M_SELECT {
+        inputs = reg_bit_x86(a0)
+        if !rd_fp {
+            if !rn_fp { inputs = inputs | reg_bit_x86(raw_rn) }
+            if !rm_fp { inputs = inputs | reg_bit_x86(raw_rm) }
+        }
+    } else if op.match(
+        target.M_NEG | target.M_NEG_OVF | target.M_SEXT | target.M_ZEXT | target.M_TRUNC
+        | target.M_SHL_IMM | target.M_LSHR_IMM | target.M_ASHR_IMM
+        | target.M_ADD_IMM | target.M_SUB_IMM | target.M_ADD_OVF_IMM | target.M_SUB_OVF_IMM
+        | target.M_LOAD | target.M_SPILL | target.M_SITOFP | target.M_UITOFP
+        | target.M_V128_SPLAT_I32 | mir.M_BYVAL_COPY_OUT
+    ) {
+        if !rn_fp { inputs = reg_bit_x86(raw_rn) }
+    } else if op == target.M_STORE {
+        inputs = reg_bit_x86(raw_rn)
+        if !rm_fp { inputs = inputs | reg_bit_x86(raw_rm) }
+    } else if op == target.M_COPY || op == target.M_BITCAST {
+        if !rn_fp && (rd_fp || raw_rn != raw_rd) { inputs = reg_bit_x86(raw_rn) }
+    } else if op == target.M_PINNED_SET {
+        if !rn_fp { inputs = reg_bit_x86(raw_rn) }
+    }
+    (allowed, inputs)
+}
+
+// Always-on Track-C 32-bit non-REX post-emit clobber & stack-balance verifier.
+pub pure fn verify_x86_32_inst_clobbers(
+    code Bytes,
+    start_off Int,
+    end_off Int,
+    op Int,
+    raw_rd Int,
+    raw_rn Int,
+    raw_rm Int,
+    a0 Int,
+    a1 Int,
+    p target.TargetPack
+) Result[Bool, Text] {
+    if mir_inst_skips_clobber_verify(op, a0) || start_off >= end_off {
+        return Ok(true)
+    }
+    let (allowed, inputs) = mir_compute_x86_32_gpr_contract(op, raw_rd, raw_rn, raw_rm, a0, a1, p)
+    let all_gprs = 255 & (~reg_bit_x86(4)) // GPRs 0..7 excluding ESP(4)
+    var vstack = 0
+    var vdepth = 0
+    var saved_mask = 0
+    var dirty_saved = 0
+    var live_uncorrupted = all_gprs
+    var unread_inputs = inputs & all_gprs
+    var net_sp = 0
+    var pos = start_off
+
+    while pos < end_off {
+        let d = decode_x86_32_inst_gpr(code, pos, end_off)
+        if d.unknown || d.next_off <= pos || d.next_off > end_off {
+            return Err(f"track-c x86_32 (op={op}): unknown or truncated instruction at +{pos - start_off}")
+        }
+        net_sp += d.sp_delta
+        if d.push_reg0 >= 0 && d.push_slot < 0 {
+            let pr = d.push_reg0
+            let bp = reg_bit_x86(pr)
+            if (live_uncorrupted & bp) != 0 {
+                saved_mask = saved_mask | bp
+                unread_inputs = unread_inputs & (~bp)
+            }
+            if vdepth < 10 {
+                vstack = vstack_set(vstack, vdepth, pr)
+            }
+            vdepth += 1
+            pos = d.next_off
+            continue
+        }
+        if d.pop_reg0 >= 0 && d.pop_slot < 0 {
+            let dr = d.pop_reg0
+            let bd = reg_bit_x86(dr)
+            var popped = -1
+            if vdepth > 0 {
+                vdepth -= 1
+                popped = vstack_get(vstack, vdepth)
+            }
+            if popped == dr && (saved_mask & bd) != 0 {
+                dirty_saved = dirty_saved & (~bd)
+                if !vstack_has_reg(vstack, vdepth, dr) {
+                    saved_mask = saved_mask & (~bd)
+                }
+                live_uncorrupted = live_uncorrupted | bd
+            } else if (bd & all_gprs) != 0 {
+                if (bd & (~allowed)) != 0 {
+                    if (bd & (~saved_mask)) != 0 {
+                        return Err(f"track-c x86_32 (op={op}): unallowed POP into r{dr} at +{pos - start_off}")
+                    }
+                    dirty_saved = dirty_saved | bd
+                }
+                if (bd & unread_inputs & (~saved_mask)) != 0 {
+                    return Err(f"track-c x86_32 (op={op}): RAW POP clobber of unread input r{dr} at +{pos - start_off}")
+                }
+                live_uncorrupted = live_uncorrupted & (~bd)
+            }
+            pos = d.next_off
+            continue
+        }
+
+        let valid_reads = d.read_mask & live_uncorrupted
+        unread_inputs = unread_inputs & (~valid_reads)
+        if vdepth > 0 && (d.read_mask & reg_bit_x86(4)) != 0 {
+            let top_saved = vstack_get(vstack, vdepth - 1)
+            if top_saved >= 0 { unread_inputs = unread_inputs & (~reg_bit_x86(top_saved)) }
+        }
+        let wm = d.write_mask & all_gprs
+        if wm != 0 {
+            let non_allowed = wm & (~allowed)
+            if non_allowed != 0 {
+                let unsaved = non_allowed & (~saved_mask)
+                if unsaved != 0 {
+                    return Err(
+                        f"track-c x86_32 (op={op}): unallowed GPR write mask={unsaved} (allowed={allowed}) at +{pos - start_off}"
+                    )
+                }
+                dirty_saved = dirty_saved | non_allowed
+            }
+            if (wm & unread_inputs & (~saved_mask)) != 0 {
+                return Err(
+                    f"track-c x86_32 (op={op}): RAW clobber of unread input mask={wm & unread_inputs} at +{pos - start_off}"
+                )
+            }
+            live_uncorrupted = live_uncorrupted & (~wm)
+        }
+        pos = d.next_off
+    }
+
+    if net_sp != 0 {
+        return Err(f"track-c x86_32 (op={op}): unbalanced temporary ESP delta={net_sp}")
+    }
+    if dirty_saved != 0 {
+        return Err(f"track-c x86_32 (op={op}): saved non-allowed GPRs mask={dirty_saved} not restored")
+    }
+    if unread_inputs != 0 {
+        return Err(f"track-c x86_32 (op={op}): unread input GPRs mask={unread_inputs} clobbered before read")
+    }
+    Ok(true)
+}

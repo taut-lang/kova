@@ -1,10 +1,13 @@
-// backend/pipeline/par_opt.taut — Deterministic LPT-Balanced Parallel Opt + Codegen Pipeline
-// For large modules (`should_use_parallel_codegen`), runs:
-//   1. Sequential interprocedural Stage 0 + Stage 1 (`mem2reg` -> `infer_attrs` -> `mem_opt` -> `inline`)
-//   2. Parallel LPT-balanced Stage 1.5 (`tre` -> `vrp` -> `cfg_opt` -> `dom_order`)
-//   3. Sequential module-level CRC LUT idiom recognition
-//   4. Fused Parallel LPT-balanced Stage 2+3 + `verify_func_with_mod` + Legalize + ISel + RegAlloc + PostRA
-// Guaranteed 100% bit-identical to sequential compilation via deterministic `0..nf` reassembly!
+// backend/pipeline/par_opt.taut — Layer 6: Capability-Gated Parallel Opt + Codegen Pipeline
+// Executes Kova's compilation pipeline strictly honoring `TargetParallelCaps` + `CompileSchedule`:
+//   1. [ModuleIpoBarrier]  Stage 0 + Stage 1 (`mem2reg` -> `infer_attrs` -> `mem_opt` -> `inline`) + `OptPipelineGate`
+//   2. [OptStage15]        Capability-gated LPT-balanced Stage 1.5 (`tre` -> `dom_prop` -> `vrp` -> `cfg_opt` -> `slot_dse/sink`)
+//   3. [ModuleIpoBarrier]  Module-level CRC LUT idiom recognition + Phase 4.1g Closed-World Internal CC
+//   4. [OptStage23]        Capability-gated LPT-balanced Stage 2+3 (with full `ModuleAttrs` pure-call hoisting) + `verify_func_with`
+//   5. [ModuleIpoBarrier]  32-bit Soft-64 legalization + `_Unwind_Resume` + `@memset` extern normalization
+//   6. [Codegen]           Capability-gated LPT-balanced Legalize + ISel + Sched + RegAlloc + Kildall Post-RA Verify
+// Uses isolated per-worker `List[KirFunc]` slices + lightweight signature shell (`0` shared mutable aliasing),
+// deterministic `0..nf` slot-indexed merging, and schedule-independent earliest-failing-index error selection!
 
 import std.sync
 import ir
@@ -13,74 +16,366 @@ import target
 import backend.mir
 import backend.codegen
 
-fn opt_stage15_worker(
-    m ir.KirModule,
-    has_rt List[Bool],
+fn opt_stage15_worker_isolated(
+    sig_shell ir.KirModule,
+    idxs List[Int32],
+    slice_fns List[ir.KirFunc],
+    slice_skip List[Bool],
+    slice_pmasks List[Int32],
     t opt.OptTuning,
     pgo opt.PgoProfile,
-    ret_np_masks List[Int32],
-    param_np_masks List[Int32],
-    idxs List[Int32]
+    ret_np_masks List[Int32]
 ) List[ir.KirFunc] {
     var out List[ir.KirFunc] = []
     var i = 0
-    while i < len(idxs) {
+    while i < idxs.len() && i < slice_fns.len() {
         let fi = idxs[i].as(Int)
-        let f = m.funcs[fi]
-        if has_rt[fi] || f.is_extern {
+        let f = slice_fns[i]
+        if slice_skip[i] || f.is_extern {
             out.push(f)
         } else {
-            let pmask = if fi < len(param_np_masks) { param_np_masks[fi].as(Int) } else { 0 }
-            out.push(opt.optimize_func_stage15_with_all_masks(f, fi, m, t, pgo, ret_np_masks, pmask))
+            let pmask = slice_pmasks[i].as(Int)
+            out.push(opt.optimize_func_stage15_with_all_masks(f, fi, sig_shell, t, pgo, ret_np_masks, pmask))
         }
         i += 1
     }
     out
 }
 
-fn opt_stage23_worker(
-    m ir.KirModule,
-    has_rt List[Bool],
+record Stage23FuncOut {
+    func  ir.KirFunc
+    stats opt.OptPipelineStats
+}
+
+fn opt_stage23_worker_isolated(
+    sig_shell ir.KirModule,
+    idxs List[Int32],
+    slice_fns List[ir.KirFunc],
+    slice_skip List[Bool],
+    slice_rej List[Bool],
     rodata_lens List[Int32],
+    attrs opt.ModuleAttrs,
     t opt.OptTuning,
-    pgo opt.PgoProfile,
-    idxs List[Int32]
-) Result[List[ir.KirFunc], Text] {
-    var out List[ir.KirFunc] = []
+    pgo opt.PgoProfile
+) Result[List[Stage23FuncOut], ir.IndexedCompileError] {
+    var out List[Stage23FuncOut] = []
     var i = 0
-    while i < len(idxs) {
+    while i < idxs.len() && i < slice_fns.len() {
         let fi = idxs[i].as(Int)
-        var f = m.funcs[fi]
-        if !f.is_extern && !has_rt[fi] {
-            f = opt.optimize_func_stage23_rodata(f, t, pgo, rodata_lens)?
-            match m.verify_func_with(f) {
-                Ok(_) => {}
-                Err(ve) => {
-                    return Err(f"opt pipeline [Stage3:aegraph] verify error in @{ve.fn_name}: {ve.message}")
+        var f = slice_fns[i]
+        var pstats = opt.OptPipelineStats.empty()
+        if !f.is_extern && !slice_skip[i] {
+            match opt.optimize_func_stage23_par_worker(f, t, pgo, rodata_lens, attrs) {
+                Ok((opt_f, pst)) => {
+                    f = opt_f
+                    pstats = pst
+                }
+                Err(msg) => {
+                    return Err(ir.IndexedCompileError { func_index = fi, message = msg })
+                }
+            }
+            if !slice_rej[i] {
+                match sig_shell.verify_func_with(f) {
+                    Ok(_) => {}
+                    Err(ve) => {
+                        return Err(ir.IndexedCompileError {
+                                func_index = fi,
+                                message = f"opt pipeline [Stage3:aegraph] verify error in @{ve.fn_name}: {ve.message}",
+                        })
+                    }
                 }
             }
         }
-        out.push(f)
+        out.push(Stage23FuncOut { func = f, stats = pstats })
         i += 1
     }
     Ok(out)
 }
 
-fn resolve_par_workers(nf Int, jobs Int) Int {
-    let hw = sync.hw_concurrency()
-    let req = if jobs <= 0 {
-        // Default auto concurrency to 2 threads: saturates 2 cores with ~2.2x speedup and low RSS
-        // while avoiding global RC drop-table mutex contention cliffs at >= 3 threads in shared builds!
-        if hw > 2 { 2 } else if hw < 1 { 1 } else { hw }
+fn run_stage15_wave_inplace(
+    inout work_m ir.KirModule,
+    skip_fn List[Bool],
+    eff_t opt.OptTuning,
+    pgo opt.PgoProfile,
+    target_caps ir.TargetParallelCaps,
+    sched ir.CompileSchedule
+) Result[Bool, Text] {
+    let nf = work_m.funcs.len()
+    let ret_np_masks = if eff_t.enable_cfg_opt { opt.compute_module_ret_non_poison_masks(work_m) } else { [] }
+    let param_np_masks = if eff_t.enable_cfg_opt {
+        opt.compute_module_param_non_poison_masks(work_m, ret_np_masks)
     } else {
-        jobs
+        []
     }
-    let eff = if req > nf { nf } else { req }
-    if eff < 1 { 1 } else { eff }
+    let nw = sched.resolve_stage_workers(
+        target_caps,
+        ir.ParallelStage.OptStage15,
+        nf,
+        work_m.total_insts(),
+        sync.hw_concurrency()
+    )
+    if nw <= 1 {
+        var fi = 0
+        while fi < nf {
+            if !skip_fn[fi] && !work_m.funcs[fi].is_extern {
+                let pmask = if fi < param_np_masks.len() { param_np_masks[fi].as(Int) } else { 0 }
+                work_m.funcs[fi] = opt.optimize_func_stage15_with_all_masks(
+                    work_m.funcs[fi], fi, work_m, eff_t, pgo, ret_np_masks, pmask
+                )
+            }
+            fi += 1
+        }
+        return Ok(true)
+    }
+
+    let sig_shell = work_m.build_sig_shell()
+    let buckets = ir.build_lpt_sorted_buckets(work_m.func_weights(), nw)
+    let nb = buckets.len()
+    var chans List[Channel[List[ir.KirFunc]]] = []
+    var scope = sync.LinearTaskScope.new()
+    var w = 0
+    while w < nb {
+        let ch = chan_bounded[List[ir.KirFunc]](1)
+        chans.push(ch)
+        let idxs = buckets[w]
+        var slice_fns List[ir.KirFunc] = []
+        var slice_skip List[Bool] = []
+        var slice_pmasks List[Int32] = []
+        var k = 0
+        while k < idxs.len() {
+            let fi = idxs[k].as(Int)
+            slice_fns.push(work_m.funcs[fi])
+            slice_skip.push(skip_fn[fi])
+            let pm = if fi < param_np_masks.len() { param_np_masks[fi] } else { 0i32 }
+            slice_pmasks.push(pm)
+            k += 1
+        }
+        let sh_ref = sig_shell
+        let t_ref = eff_t
+        let pgo_ref = pgo
+        let np_ref = ret_np_masks
+        scope.spawn(|| {
+                let res = opt_stage15_worker_isolated(
+                    sh_ref,
+                    idxs,
+                    slice_fns,
+                    slice_skip,
+                    slice_pmasks,
+                    t_ref,
+                    pgo_ref,
+                    np_ref
+                )
+                discard ch.send(res)
+                0
+        })
+        w += 1
+    }
+    discard scope.join_all()
+
+    var missing_worker = false
+    var ci = 0
+    while ci < chans.len() {
+        let res_opt = chans[ci].recv()
+        chans[ci].close()
+        match res_opt {
+            Some(fns) => {
+                let idxs = buckets[ci]
+                var k = 0
+                while k < fns.len() && k < idxs.len() {
+                    work_m.funcs[idxs[k].as(Int)] = fns[k]
+                    k += 1
+                }
+            }
+            None => { missing_worker = true }
+        }
+        ci += 1
+    }
+    if missing_worker {
+        return Err("parallel opt stage1.5 worker terminated without result")
+    }
+    Ok(true)
 }
 
-// Parallel LPT-balanced Opt (Stage 0..3) + Legalize + ISel + RegAlloc + PostRA into `MirModule`.
-// Releases KIR function bodies immediately after the fused wave when `clear_bodies == true`.
+fn run_stage23_wave_inplace(
+    inout work_m ir.KirModule,
+    skip_fn List[Bool],
+    rejected_mask List[Bool],
+    eff_t opt.OptTuning,
+    pgo opt.PgoProfile,
+    target_caps ir.TargetParallelCaps,
+    sched ir.CompileSchedule,
+    inout gate opt.OptPipelineGate
+) Result[Bool, Text] {
+    let nf = work_m.funcs.len()
+    let rodata_lens = opt.build_static_data_lens(work_m)
+    let attrs = opt.analyze_module_attrs(work_m)
+    let nw = sched.resolve_stage_workers(
+        target_caps,
+        ir.ParallelStage.OptStage23,
+        nf,
+        work_m.total_insts(),
+        sync.hw_concurrency()
+    )
+    if nw <= 1 {
+        var fi = 0
+        while fi < nf {
+            if !work_m.funcs[fi].is_extern && !skip_fn[fi] {
+                let (opt_f, pst) = opt.optimize_func_stage23_par_worker(
+                    work_m.funcs[fi], eff_t, pgo, rodata_lens, attrs
+                )?
+                work_m.funcs[fi] = opt_f
+                gate.stats.merge(pst)
+                if !rejected_mask[fi] {
+                    match work_m.verify_func_with(work_m.funcs[fi]) {
+                        Ok(_) => {}
+                        Err(ve) => {
+                            return Err(f"opt pipeline [Stage3:aegraph] verify error in @{ve.fn_name}: {ve.message}")
+                        }
+                    }
+                }
+            }
+            fi += 1
+        }
+        return Ok(true)
+    }
+
+    let sig_shell = work_m.build_sig_shell()
+    let buckets = ir.build_lpt_sorted_buckets(work_m.func_weights(), nw)
+    let nb = buckets.len()
+    var chans List[Channel[Result[List[Stage23FuncOut], ir.IndexedCompileError]]] = []
+    var scope = sync.LinearTaskScope.new()
+    var w = 0
+    while w < nb {
+        let ch = chan_bounded[Result[List[Stage23FuncOut], ir.IndexedCompileError]](1)
+        chans.push(ch)
+        let idxs = buckets[w]
+        var slice_fns List[ir.KirFunc] = []
+        var slice_skip List[Bool] = []
+        var slice_rej List[Bool] = []
+        var k = 0
+        while k < idxs.len() {
+            let fi = idxs[k].as(Int)
+            slice_fns.push(work_m.funcs[fi])
+            slice_skip.push(skip_fn[fi])
+            slice_rej.push(rejected_mask[fi])
+            k += 1
+        }
+        let sh_ref = sig_shell
+        let rl_ref = rodata_lens
+        let at_ref = attrs
+        let t_ref = eff_t
+        let pgo_ref = pgo
+        scope.spawn(|| {
+                let res = opt_stage23_worker_isolated(
+                    sh_ref, idxs, slice_fns, slice_skip, slice_rej, rl_ref, at_ref, t_ref, pgo_ref
+                )
+                discard ch.send(res)
+                0
+        })
+        w += 1
+    }
+    discard scope.join_all()
+
+    var per_fn_stats List[opt.OptPipelineStats] = []
+    var si = 0
+    while si < nf {
+        per_fn_stats.push(opt.OptPipelineStats.empty())
+        si += 1
+    }
+    var errs List[ir.IndexedCompileError] = []
+    var ci = 0
+    while ci < chans.len() {
+        let res_opt = chans[ci].recv()
+        chans[ci].close()
+        match res_opt {
+            Some(Ok(part)) => {
+                let idxs = buckets[ci]
+                var k = 0
+                while k < part.len() && k < idxs.len() {
+                    let fi = idxs[k].as(Int)
+                    work_m.funcs[fi] = part[k].func
+                    per_fn_stats[fi] = part[k].stats
+                    k += 1
+                }
+            }
+            Some(Err(ie)) => errs.push(ie)
+            None => {
+                errs.push(ir.IndexedCompileError {
+                        func_index = nf,
+                        message = "parallel opt Stage23 worker terminated without result",
+                })
+            }
+        }
+        ci += 1
+    }
+    if let Some(first_err) = ir.select_earliest_compile_error(errs) {
+        return Err(first_err.message)
+    }
+    // Canonical `0..nf` telemetry merge (exact sequential order!)
+    var fi_m = 0
+    while fi_m < nf {
+        gate.stats.merge(per_fn_stats[fi_m])
+        fi_m += 1
+    }
+    Ok(true)
+}
+
+// Capability-gated multi-arch parallel optimization pipeline (`Stage 0..3`, shared by native & Wasm32!).
+pub fn optimize_module_parallel_scheduled(
+    inout work_m ir.KirModule,
+    target_caps ir.TargetParallelCaps,
+    eff_t opt.OptTuning,
+    pgo opt.PgoProfile,
+    sched ir.CompileSchedule
+) Result[opt.OptPipelineStats, Text] {
+    if eff_t.verify_each {
+        let (_, cstats) = opt.run_opt_pipeline_tuned_with_contracts_inplace(work_m, eff_t, pgo)?
+        return Ok(cstats)
+    }
+    var gate = opt.OptPipelineGate.new(eff_t.strict_opt_contracts)
+    // Barrier 1 [ModuleIpoBarrier]: Stage 0 + Stage 1 (`mem2reg` -> `infer_attrs` -> `mem_opt` -> `inline`)
+    let (skip_fn, rejected_mask, _) = opt.run_opt_stage0_1_with_gate_inplace(work_m, eff_t, pgo, gate)?
+    // Wave A [OptStage15]: Capability-gated parallel Stage 1.5
+    discard run_stage15_wave_inplace(work_m, skip_fn, eff_t, pgo, target_caps, sched)?
+    // Barrier 2 [ModuleIpoBarrier]: CRC LUT idiom recognition + Closed-World Internal CC
+    if !gate.stats.has_rejections() {
+        opt.run_crc_idioms_stage_inplace(work_m, skip_fn, eff_t, pgo)
+        discard opt.run_internal_cc_stage_inplace(work_m, skip_fn, eff_t)
+    }
+    // Wave B1 [OptStage23]: Capability-gated parallel Stage 2+3 + `verify_func_with`
+    discard run_stage23_wave_inplace(work_m, skip_fn, rejected_mask, eff_t, pgo, target_caps, sched, gate)?
+    Ok(gate.stats)
+}
+
+// Capability-gated LPT-balanced Opt (Stage 0..3) + Soft-64 Barrier + Codegen into `MirModule`.
+// Releases KIR function bodies immediately after the codegen wave when `clear_bodies == true`.
+pub fn compile_module_parallel_opt_codegen_scheduled(
+    inout work_m ir.KirModule,
+    p target.TargetPack,
+    eff_t opt.OptTuning,
+    pgo opt.PgoProfile,
+    sched ir.CompileSchedule,
+    clear_bodies Bool
+) Result[(mir.MirModule, opt.OptPipelineStats), Text] {
+    let pstats = optimize_module_parallel_scheduled(work_m, p.parallel_caps(), eff_t, pgo, sched)?
+    // Barrier 3 [ModuleIpoBarrier]: 32-bit Soft-64 legalization + `_Unwind_Resume` + `@memset` decls
+    discard apply_soft64_module_inplace(work_m, p, true, eff_t, pgo)?
+    work_m.ensure_unwind_resume_decl()
+    codegen.ensure_libc_memset_extern_inplace(work_m, p)
+    // Wave B2 [Codegen]: Capability-gated parallel Legalize + ISel + RegAlloc + Kildall Post-RA Verify
+    let mm = codegen.compile_module_parallel_scheduled(
+        work_m, p, sched, eff_t.emit_assert_traps, eff_t.enable_sched
+    )?
+    if clear_bodies {
+        var fi = 0
+        while fi < work_m.funcs.len() {
+            work_m.funcs[fi] = ir.KirFunc.new_like(work_m.funcs[fi])
+            fi += 1
+        }
+    }
+    Ok((mm, pstats))
+}
+
 fn compile_module_parallel_opt_codegen_inplace(
     inout work_m ir.KirModule,
     p target.TargetPack,
@@ -89,144 +384,9 @@ fn compile_module_parallel_opt_codegen_inplace(
     jobs Int,
     clear_bodies Bool
 ) Result[mir.MirModule, Text] {
-    let (has_rt, _) = opt.run_opt_stage0_1_inplace(work_m, eff_t, pgo)?
-    let nf = len(work_m.funcs)
-    let nw = resolve_par_workers(nf, jobs)
-
-    // Wave A: Parallel LPT-balanced Stage 1.5 (`tre` + `vrp` + `cfg_opt` + `dom_order`)
-    let ret_np_masks = if eff_t.enable_cfg_opt { opt.compute_module_ret_non_poison_masks(work_m) } else { [] }
-    let param_np_masks = if eff_t.enable_cfg_opt {
-        opt.compute_module_param_non_poison_masks(work_m, ret_np_masks)
-    } else {
-        []
-    }
-    let buckets15 = codegen.build_lpt_work_buckets(work_m, nw)
-    let nb15 = len(buckets15)
-    var ch15 List[Channel[List[ir.KirFunc]]] = []
-    var scope15 = sync.LinearTaskScope.new()
-    var w = 0
-    while w < nb15 {
-        let ch = chan_bounded[List[ir.KirFunc]](1)
-        ch15.push(ch)
-        let m_ref = work_m
-        let rt_ref = has_rt
-        let t_ref = eff_t
-        let pgo_ref = pgo
-        let np_ref = ret_np_masks
-        let pnp_ref = param_np_masks
-        let idxs = buckets15[w]
-        scope15.spawn(|| {
-                let res = opt_stage15_worker(m_ref, rt_ref, t_ref, pgo_ref, np_ref, pnp_ref, idxs)
-                discard ch.send(res)
-                0
-        })
-        w += 1
-    }
-    discard scope15.join_all()
-    var ci = 0
-    while ci < len(ch15) {
-        let res_opt = ch15[ci].recv()
-        ch15[ci].close()
-        match res_opt {
-            Some(fns) => {
-                let idxs = buckets15[ci]
-                var k = 0
-                while k < len(fns) && k < len(idxs) {
-                    work_m.funcs[idxs[k].as(Int)] = fns[k]
-                    k += 1
-                }
-            }
-            None => {
-                var rem = ci + 1
-                while rem < len(ch15) {
-                    ch15[rem].close()
-                    rem += 1
-                }
-                return Err("parallel opt stage1.5 worker terminated without result")
-            }
-        }
-        ci += 1
-    }
-
-    // Sequential module-level CRC LUT idiom recognition (mutates data_blobs if matched)
-    opt.run_crc_idioms_stage_inplace(work_m, has_rt, eff_t, pgo)
-    // Phase 4.1g: Closed-World Internal CC (must run BEFORE Wave B builds `mod_sigs` for 100% seq/par parity!)
-    discard opt.run_internal_cc_stage_inplace(work_m, has_rt, eff_t)
-    work_m.ensure_unwind_resume_decl()
-    var has_rt_w = has_rt
-    while len(has_rt_w) < len(work_m.funcs) {
-        has_rt_w.push(false)
-    }
-
-    // Wave B1: Parallel LPT-balanced Stage 2+3 + verify_func
-    let rodata_lens = opt.build_static_data_lens(work_m)
-    let buckets23 = codegen.build_lpt_work_buckets(work_m, nw)
-    let nb23 = len(buckets23)
-    var ch23 List[Channel[Result[List[ir.KirFunc], Text]]] = []
-    var scope23 = sync.LinearTaskScope.new()
-    w = 0
-    while w < nb23 {
-        let ch = chan_bounded[Result[List[ir.KirFunc], Text]](1)
-        ch23.push(ch)
-        let m_ref = work_m
-        let rt_ref = has_rt_w
-        let rl_ref = rodata_lens
-        let t_ref = eff_t
-        let pgo_ref = pgo
-        let idxs = buckets23[w]
-        scope23.spawn(|| {
-                let res = opt_stage23_worker(m_ref, rt_ref, rl_ref, t_ref, pgo_ref, idxs)
-                discard ch.send(res)
-                0
-        })
-        w += 1
-    }
-    discard scope23.join_all()
-    ci = 0
-    while ci < len(ch23) {
-        let res_opt = ch23[ci].recv()
-        ch23[ci].close()
-        match res_opt {
-            Some(Ok(fns)) => {
-                let idxs = buckets23[ci]
-                var k = 0
-                while k < len(fns) && k < len(idxs) {
-                    work_m.funcs[idxs[k].as(Int)] = fns[k]
-                    k += 1
-                }
-            }
-            Some(Err(e)) => {
-                var rem = ci + 1
-                while rem < len(ch23) {
-                    ch23[rem].close()
-                    rem += 1
-                }
-                return Err(e)
-            }
-            None => {
-                var rem = ci + 1
-                while rem < len(ch23) {
-                    ch23[rem].close()
-                    rem += 1
-                }
-                return Err("parallel opt Stage23 worker terminated without result")
-            }
-        }
-        ci += 1
-    }
-
-    // Wave B2: Soft-64 legalization (32-bit targets), `@memset` extern & parallel codegen (exact seq/par parity!).
-    discard apply_soft64_module_inplace(work_m, p, true, eff_t, pgo)?
-    codegen.ensure_libc_memset_extern_inplace(work_m, p)
-    let mm = codegen.compile_module_parallel_full(
-        work_m, p, nw, eff_t.emit_assert_traps, eff_t.enable_sched
+    let sched = ir.CompileSchedule.with_jobs(jobs)
+    let (mm, _) = compile_module_parallel_opt_codegen_scheduled(
+        work_m, p, eff_t, pgo, sched, clear_bodies
     )?
-    if clear_bodies {
-        var fi = 0
-        while fi < len(work_m.funcs) {
-            work_m.funcs[fi] = ir.KirFunc.new_like(work_m.funcs[fi])
-            fi += 1
-        }
-    }
     Ok(mm)
 }
