@@ -1840,13 +1840,17 @@ def build_negative_controls() -> List[Tuple[str, str, bool]]:
 # classification!) and proves in 32-bit QF_BV over ALL registers `0..=30` and ALL `cur_mask`
 # that `decode_a64_inst_gpr` + `a64_step_zero_gpr_mask` NEVER misses a GPR write or stack pop.
 A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
-    "call_or_ind_br": ("enc_bl", "enc_blr", "enc_br", "enc_ret"),
+    "call_or_ind_br": ("enc_bl", "enc_blr", "enc_br", "enc_eret", "enc_hvc", "enc_ret", "enc_smc", "enc_svc"),
     "rel_branch": (
         "enc_b", "enc_b_cond", "enc_cbnz_w", "enc_cbnz_x", "enc_cbz_w", "enc_cbz_x",
         "enc_tbnz_x", "enc_tbz_x",
     ),
-    "hint_barrier_trap": ("enc_brk", "enc_clrex", "enc_dmb_ish", "enc_nop", "enc_yield"),
-    "sys_mrs": ("enc_mrs_cntvct", "enc_mrs_tpidr_el0"),
+    "hint_barrier_trap": (
+        "enc_brk", "enc_clrex", "enc_dmb", "enc_dmb_ish", "enc_dsb", "enc_isb",
+        "enc_msr_reg", "enc_nop", "enc_sev", "enc_sevl", "enc_sys_op", "enc_wfe",
+        "enc_wfi", "enc_yield",
+    ),
+    "sys_mrs": ("enc_mrs", "enc_mrs_cntvct", "enc_mrs_tpidr_el0"),
     "pc_rel": ("enc_adr", "enc_adrp"),
     "alu_imm_or_reg": (
         "enc_add_imm_lsl12_w", "enc_add_imm_lsl12_x", "enc_add_imm_w", "enc_add_imm_x",
@@ -1981,6 +1985,7 @@ def build_a64_decoder_totality_obligations() -> List[Tuple[str, str, bool]]:
 (define-fun is_reset_br ((w (_ BitVec 32))) Bool
   (or (= (top6 w) #x00000025)
       (= (bvand (bvlshr w (_ bv25 32)) (_ bv127 32)) #x0000006b)
+      (= (bvlshr w (_ bv21 32)) #x000006a0)
       (and (= (top6 w) #x00000005) (distinct (bvand (bvlshr w (_ bv25 32)) (_ bv1 32)) (_ bv0 32)))
       (and (or (= (top8 w) #x00000054) (= (bvand (top8 w) #x0000007e) #x00000034))
            (distinct (bvand (bvlshr w (_ bv23 32)) (_ bv1 32)) (_ bv0 32)))
@@ -1998,7 +2003,7 @@ def build_a64_decoder_totality_obligations() -> List[Tuple[str, str, bool]]:
       (ite (= (top6 w) #x00000025) (rbit (_ bv30 32))
       (ite (= (bvlshr w (_ bv25 32)) #x0000006b)
         (ite (= (bvand (bvlshr w (_ bv21 32)) (_ bv15 32)) (_ bv1 32)) (rbit (_ bv30 32)) (_ bv0 32))
-      (ite (= (bvlshr w (_ bv20 32)) #x00000d53) (rbit rd) (_ bv0 32))))
+      (ite (= (bvlshr w (_ bv21 32)) #x000006a9) (rbit rd) (_ bv0 32))))
     (ite (= (bvand g (_ bv14 32)) (_ bv8 32)) (rbit rd)
     (ite (= (bvand g (_ bv7 32)) (_ bv5 32))
       (ite (= (bvand w #x3fe00410) #x3a400000) (_ bv0 32) (rbit rd))
@@ -2051,12 +2056,13 @@ def build_a64_decoder_totality_obligations() -> List[Tuple[str, str, bool]]:
     def add_tot(name: str, extra: str) -> None:
         tot.append((name, dec_prelude + extra + "\n(check-sat)\n", False))
 
-    # 1. BL / BLR / BR / RET / backward B/B.cond/CBZ/TBZ always reset zero_gpr_mask == 0
+    # 1. BL / BLR / BR / RET / ERET / SVC / HVC / SMC / backward B/B.cond/CBZ/TBZ always reset zero_gpr_mask == 0
     add_tot("a64_tot_calls_and_back_br_reset_zero", """
 (declare-const w (_ BitVec 32))
 (declare-const cur (_ BitVec 32))
 (assert (or (= (top6 w) #x00000025)
             (= (bvand (bvlshr w (_ bv25 32)) (_ bv127 32)) #x0000006b)
+            (= (bvlshr w (_ bv21 32)) #x000006a0)
             (and (= (top6 w) #x00000005) (distinct (bvand (bvlshr w (_ bv25 32)) (_ bv1 32)) (_ bv0 32)))
             (and (= (top8 w) #x00000054) (distinct (bvand (bvlshr w (_ bv23 32)) (_ bv1 32)) (_ bv0 32)))
             (and (= (bvand (top8 w) #x0000007e) #x00000034) (distinct (bvand (bvlshr w (_ bv23 32)) (_ bv1 32)) (_ bv0 32)))
@@ -2064,13 +2070,13 @@ def build_a64_decoder_totality_obligations() -> List[Tuple[str, str, bool]]:
 (assert (or (dec_unknown w) (distinct (step_zero w cur) (_ bv0 32))))
 """)
 
-    # 2. MRS (`0xd53xxxxx`), ADR/ADRP, ALU imm/reg, bitfield/EXTR, DP 1/2/3-src, CSEL/CSET:
+    # 2. MRS/SYSL (`0xd52xxxxx`/`0xd53xxxxx`), ADR/ADRP, ALU imm/reg, bitfield/EXTR, DP 1/2/3-src, CSEL/CSET:
     #    all non-zero-mov, non-CCMP/CCMN encodings recognize & clear rd in zero_gpr_mask across ALL rd in 0..=30!
     add_tot("a64_tot_dp_imm_reg_mrs_clears_rd", """
 (declare-const w (_ BitVec 32))
 (declare-const cur (_ BitVec 32))
 (assert (bvult (w_rd w) (_ bv31 32)))
-(assert (or (= (bvlshr w (_ bv20 32)) #x00000d53)
+(assert (or (= (bvlshr w (_ bv21 32)) #x000006a9)
             (= (bvand (g_op w) (_ bv14 32)) (_ bv8 32))
             (and (= (bvand (g_op w) (_ bv7 32)) (_ bv5 32))
                  (distinct (bvand w #x3fe00410) #x3a400000))))
@@ -2386,21 +2392,26 @@ RV_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "riscv32.rv_sll", "riscv32.rv_slli", "riscv32.rv_slt", "riscv32.rv_sltiu",
         "riscv32.rv_sltu", "riscv32.rv_srai", "riscv32.rv_srl", "riscv32.rv_srli",
         "riscv32.rv_sub", "riscv32.rv_xor", "riscv32.rv_xori",
-        "riscv64.rv64_addw", "riscv64.rv64_aes64im", "riscv64.rv64_mulw",
+        "riscv64.rv64_addw", "riscv64.rv64_aes64im", "riscv64.rv64_divuw",
+        "riscv64.rv64_divw", "riscv64.rv64_mulw",
         "riscv64.rv64_sh1add", "riscv64.rv64_sh2add", "riscv64.rv64_sh3add",
-        "riscv64.rv64_slli", "riscv64.rv64_sllw", "riscv64.rv64_srai",
-        "riscv64.rv64_sraw", "riscv64.rv64_srli", "riscv64.rv64_srlw",
+        "riscv64.rv64_slli", "riscv64.rv64_slliw", "riscv64.rv64_sllw", "riscv64.rv64_srai",
+        "riscv64.rv64_sraiw", "riscv64.rv64_sraw", "riscv64.rv64_srli", "riscv64.rv64_srliw",
+        "riscv64.rv64_srlw",
         "riscv64.rv64_subw",
     ),
     "branch_jump_sys": (
         "riscv32.rv_beq", "riscv32.rv_bge", "riscv32.rv_bgeu", "riscv32.rv_blt",
         "riscv32.rv_bltu", "riscv32.rv_bne", "riscv32.rv_ebreak", "riscv32.rv_fence",
         "riscv32.rv_jal", "riscv32.rv_jalr",
+        "riscv64.rv64_csrrs", "riscv64.rv64_csrrw", "riscv64.rv64_ebreak",
+        "riscv64.rv64_ecall", "riscv64.rv64_fence_i", "riscv64.rv64_mret",
+        "riscv64.rv64_sfence_vma", "riscv64.rv64_sret", "riscv64.rv64_wfi",
     ),
     "load_store_gpr": (
         "riscv32.rv_lb", "riscv32.rv_lbu", "riscv32.rv_lh", "riscv32.rv_lhu",
         "riscv32.rv_lw", "riscv32.rv_sb", "riscv32.rv_sh", "riscv32.rv_sw",
-        "riscv64.rv64_ld", "riscv64.rv64_sd",
+        "riscv64.rv64_lb", "riscv64.rv64_ld", "riscv64.rv64_lh", "riscv64.rv64_sd",
     ),
     "atomic_lr_sc_amo": (
         "riscv32.rv_amoadd_w", "riscv32.rv_amoand_w", "riscv32.rv_amoor_w",
@@ -5040,7 +5051,12 @@ def build_rev1a_rv32_fp_track_d_obligations() -> List[Tuple[str, str, bool]]:
     u2f_f7, u2f_rs2, u2f_rm, u2f_opc = (int(x, 0) for x in m_u2f.groups())
     f2u_f7, f2u_rs2, f2u_rm, f2u_opc = (int(x, 0) for x in m_f2u.groups())
 
-    if "target.M_UITOFP => {\n            rv_emit(code, riscv32.rv_fcvt_s_wu(" not in fp_src:
+    m_uitofp_arm = re.search(r"\n\s+target\.M_UITOFP\s*=>\s*\{(.*?)target\.M_FPTOSI\s*=>", fp_src, re.DOTALL)
+    if (
+        not m_uitofp_arm
+        or "rv_emit(code, riscv32.rv_fcvt_s_wu(" not in m_uitofp_arm.group(1)
+        or "rv_fcvt_s_w(" in m_uitofp_arm.group(1)
+    ):
         raise RuntimeError("REV1A-RV32-FP FAIL-CLOSED: emit_rv_fp.taut RV32 M_UITOFP does not emit rv_fcvt_s_wu!")
     if "target.M_FPTOUI => {\n            rv_emit(code, riscv32.rv_fmv_w_x(0, rn))\n            rv_emit(code, riscv32.rv_fcvt_wu_s(" not in fp_src:
         raise RuntimeError("REV1A-RV32-FP FAIL-CLOSED: emit_rv_fp.taut RV32 M_FPTOUI does not emit rv_fcvt_wu_s!")
