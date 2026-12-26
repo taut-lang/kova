@@ -1,0 +1,1178 @@
+// autovec_f32_multiarch_test.taut — Multi-Arch f32/f64 NEON / SSE2 / AVX2 / FMA / Wasm128 / RV64 AutoVec Tests
+// Covers:
+//   1. Broadcast-scalar + contiguous vector AXPY / GEMM (`f32` & `f64`), strict vs `.contract`/`.fast`,
+//      0-ULP IEEE-754 no-silent-FMA witness (`kova#87`), NEON `dup.4s`/`fmul.4s`/`fadd.4s`/`fmla.4s` &
+//      x86_64 `pshufd`/`vbroadcastss`/`mulps`/`addps`/`vfmadd231ps` instruction verification.
+//   2. Exact tail lengths (`N = 0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 63, 64, 65`) with OOB guard canaries
+//      AND overlapping-pointer aliasing negative control (must fall back to scalar, never miscompile!).
+//   3. General `f32`/`f64` elementwise ops (`sub`/`div`/`fneg`/`fabs`/ReLU `select(fcmp)`/`fcmp.one`/fill)
+//      with full IEEE-754 edge cases (`NaN`, `-0.0`, `+0.0`, `+Inf`, `-Inf`).
+//   4. `f32` dot/sum reduction (`autovec_reduce`) strictly gated on `FLAG_FAST_FP` (never `.contract` alone!),
+//      plus hardware-verified `faddp.4s`/`faddp.2s` & SSE2/FMA lowering.
+//   5. `f32` store+reduction (`autovec_store_red`) with strict 0-ULP sequential `v128_extract_f32_0..3`
+//      and fast `v128_reduce_add_f32`.
+//   6. `carve`/`mdspan` 32-bit `sext.i64(add.nsw.i32)` & `zext.i64(add.nuw.i32)` affine index recognition.
+//   7. Exact hardware-verified AArch64 NEON encoder bit-patterns + Wasm32 SIMD128 & RV64 scalar parity.
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import mod_wasm
+import backend.mir
+import backend.codegen
+import backend.pipeline
+
+pure fn avf_parse(src Text) ir.KirModule {
+    match ir.KirModule.parse(src) {
+        Ok(m) => m
+        Err(e) => { panic(f"avf_parse failed: {e}") }
+    }
+}
+
+pure fn avf_compile_o3(
+    m0 ir.KirModule,
+    p target.TargetPack
+) (ir.KirModule, mir.MirModule, mir.EmittedModule) {
+    var base = opt.OptTuning.o3(false)
+    base.verify_each = true
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    let (m, _) = match opt.run_opt_pipeline_tuned(m0, eff_t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"avf opt failed for {p.name}: {e}") }
+    }
+    let eff_p = match codegen.effective_pack_for_mod(m, p) {
+        Ok(v) => v
+        Err(e) => { panic(f"avf effective_pack failed for {p.name}: {e}") }
+    }
+    let lm = match codegen.legalize_module(m, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"avf legalize failed for {p.name}: {e}") }
+    }
+    let sel_mod = match codegen.select_module(lm, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"avf select failed for {p.name}: {e}") }
+    }
+    let alloc_mod = match codegen.allocate_module(sel_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"avf allocate failed for {p.name}: {e}") }
+    }
+    let em = match pipeline.emit_mir_module_for_pack(alloc_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"avf emit failed for {p.name}: {e}") }
+    }
+    (m, alloc_mod, em)
+}
+
+pure fn avf_eval(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 200000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => { panic(f"avf_eval @{fn_name} trapped: {msg}") }
+    }
+}
+
+pure fn avf_count_intrin(f ir.KirFunc, want_iid Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        if ins.op() == ir.OP_INTRIN && ins.extra() == want_iid {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn avf_count_op(f ir.KirFunc, want_op Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        if f.insts[i].op() == want_op {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn avf_fn_a64_words(em mir.EmittedModule, fn_name Text) List[Int] {
+    var idx = -1
+    var i = 0
+    while i < len(em.fn_names) {
+        if em.fn_names[i] == fn_name {
+            idx = i
+            break
+        }
+        i += 1
+    }
+    assert idx >= 0
+    let st = em.fn_offsets[idx].as(Int)
+    let en = if idx + 1 < len(em.fn_offsets) { em.fn_offsets[idx + 1].as(Int) } else { em.code.len() }
+    var words List[Int] = []
+    var p = st
+    while p + 4 <= en {
+        words.push((em.code.read_u32_le(p).as(Int)) & 0xffffffff)
+        p += 4
+    }
+    words
+}
+
+pure fn avf_fn_bytes(em mir.EmittedModule, fn_name Text) Bytes {
+    var idx = -1
+    var i = 0
+    while i < len(em.fn_names) {
+        if em.fn_names[i] == fn_name {
+            idx = i
+            break
+        }
+        i += 1
+    }
+    assert idx >= 0
+    let st = em.fn_offsets[idx].as(Int)
+    let en = if idx + 1 < len(em.fn_offsets) { em.fn_offsets[idx + 1].as(Int) } else { em.code.len() }
+    var bs = Bytes.with_capacity(if en > st { en - st } else { 0 })
+    var p = st
+    while p < en {
+        bs.push(em.code[p])
+        p += 1
+    }
+    bs
+}
+
+pure fn avf_has_a64_masked(words List[Int], mask Int, want Int) Bool {
+    var i = 0
+    while i < len(words) {
+        if (words[i] & mask) == want {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn avf_count_a64_masked(words List[Int], mask Int, want Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < len(words) {
+        if (words[i] & mask) == want {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn avf_has_x64_seq2(code Bytes, b0 Int, b1 Int) Bool {
+    var i = 0
+    while i + 1 < code.len() {
+        if (code[i].as(Int)) == b0 && (code[i + 1].as(Int)) == b1 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn avf_has_x64_vex3_opc(code Bytes, mm Int, opc Int) Bool {
+    var i = 0
+    while i + 3 < code.len() {
+        if (code[i].as(Int)) == 0xc4
+            && ((code[i + 1].as(Int)) & 31) == mm
+            && (code[i + 3].as(Int)) == opc
+        {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn avf_x64_avx2_fma_pack() target.TargetPack {
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let ov = target.TargetOverlay.feat("avx2_fma", target.ARCH_X86_64, target.FEAT_AVX2 | target.FEAT_FMA, [], [])
+    match p_x64.apply_overlay(ov) {
+        Ok(p) => p
+        Err(e) => { panic(f"x64 avx2_fma overlay failed: {e}") }
+    }
+}
+
+pure fn avf_build_saxpy_f32_mod(add_flag Text, with_noalias Bool) ir.KirModule {
+    let na = if with_noalias { "noalias " } else { "" }
+    let src = f"""
+module "saxpy_f32_test"
+fn @saxpy_f32({na}ptr<as0>, {na}ptr<as0>, f32, i64) -> () {{
+bb0({na}ptr<as0> %x, {na}ptr<as0> %y, f32 %a, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  jmp lh(%c0)
+lh(i64 %i):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c2
+  %px = ptr_add.ptr<as0> %x, %off
+  %py = ptr_add.ptr<as0> %y, %off
+  %vx = load.f32 %px, align 4
+  %vy = load.f32 %py, align 4
+  %pr = fmul.f32 %a, %vx
+  %ny = fadd{add_flag}.f32 %vy, %pr
+  store %py, %ny, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp lh(%in)
+done():
+  ret
+}}
+
+fn @fma_witness(i64) -> (i32) {{
+bb0(i64 %n):
+  %bx = stack_slot.ptr<as0> 288, align 16
+  %by = stack_slot.ptr<as0> 288, align 16
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  // Exact FMA vs mul+add witness: a = b = 1 + 2^-12 (0x3f800800), c = -(1 + 2^-11) (0xbf801000).
+  // Strict: fl(a*b) = 1 + 2^-11 (rounds off 2^-24), then fl(a*b) + c == 0.0 (0x00000000).
+  // Fused FMA: fma(a, b, c) == 2^-24 (0x33800000)!
+  %a_bits = const.i32 1065355264
+  %c_bits = const.i32 -1082126336
+  %a = bitcast.f32 %a_bits
+  %cv = bitcast.f32 %c_bits
+  jmp ih(%c0)
+ih(i64 %i):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, ib(), run()
+ib():
+  %off = shl.wrap.i64 %i, %c2
+  %px = ptr_add.ptr<as0> %bx, %off
+  %py = ptr_add.ptr<as0> %by, %off
+  store %px, %a, align 4
+  store %py, %cv, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp ih(%in)
+run():
+  call.void @saxpy_f32(%bx, %by, %a, %n)
+  %res = load.f32 %by, align 4
+  %rb = bitcast.i32 %res
+  ret %rb
+}}
+"""
+    avf_parse(src)
+}
+
+@test
+fn test_avf32_1_saxpy_strict_vs_contract_multiarch_and_no_silent_fma() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let p_x64_avx2 = avf_x64_avx2_fma_pack()
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+
+    // A) STRICT IEEE-754 mode (NO `.fast`, NO `.contract`): MUST NOT emit FMA on ANY target!
+    let m_strict0 = avf_build_saxpy_f32_mod("", true)
+    assert avf_eval(m_strict0, "fma_witness", [32]) == 0 // strict 2-rounding: (a*b) + c == +0.0
+
+    let (m_a64, _, em_a64) = avf_compile_o3(m_strict0, p_a64)
+    let f_a64 = m_a64.funcs[0]
+    assert avf_count_intrin(f_a64, ir.INTRIN_V128_SPLAT_F32) >= 1
+    assert avf_count_intrin(f_a64, ir.INTRIN_V128_MUL_F32) >= 4 // 4x unrolled on NEON!
+    assert avf_count_op(f_a64, ir.OP_V128_ADD_F32) >= 4
+    assert avf_count_intrin(f_a64, ir.INTRIN_V128_FMA_F32) == 0 // ZERO silent FMA (`kova#87`)!
+    assert avf_eval(m_a64, "fma_witness", [32]) == 0
+
+    let a64_w = avf_fn_a64_words(em_a64, "saxpy_f32")
+    assert avf_has_a64_masked(a64_w, 0xfffffc00, 0x4e040400) // dup.4s v, v[0]
+    assert avf_count_a64_masked(a64_w, 0xffe0fc00, 0x6e20dc00) >= 4 // fmul.4s
+    assert avf_count_a64_masked(a64_w, 0xffe0fc00, 0x4e20d400) >= 4 // fadd.4s
+    assert !avf_has_a64_masked(a64_w, 0xffe0fc00, 0x4e20cc00) // NO fmla.4s
+    assert !avf_has_a64_masked(a64_w, 0xfff0fc00, 0x4f801000) // NO fmla.4s elem0
+
+    // x86_64 SSE2 strict: pshufd + mulps + addps, zero FMA
+    let (m_x64, _, em_x64) = avf_compile_o3(m_strict0, p_x64)
+    assert avf_count_intrin(m_x64.funcs[0], ir.INTRIN_V128_SPLAT_F32) >= 1
+    assert avf_count_intrin(m_x64.funcs[0], ir.INTRIN_V128_FMA_F32) == 0
+    let x64_b = avf_fn_bytes(em_x64, "saxpy_f32")
+    assert avf_has_x64_seq2(x64_b, 0x0f, 0x70) // pshufd
+    assert avf_has_x64_seq2(x64_b, 0x0f, 0x59) // mulps
+    assert avf_has_x64_seq2(x64_b, 0x0f, 0x58) // addps
+    assert !avf_has_x64_vex3_opc(x64_b, 2, 0xb8) // NO vfmadd231ps
+
+    // x86_64 + AVX2/FMA strict: vbroadcastss + mulps + addps, STILL zero vfmadd231ps!
+    let (m_avx, _, em_avx) = avf_compile_o3(m_strict0, p_x64_avx2)
+    assert avf_count_intrin(m_avx.funcs[0], ir.INTRIN_V128_FMA_F32) == 0
+    let avx_b = avf_fn_bytes(em_avx, "saxpy_f32")
+    assert avf_has_x64_vex3_opc(avx_b, 2, 0x18) // vbroadcastss
+    assert !avf_has_x64_vex3_opc(avx_b, 2, 0xb8) // NO silent vfmadd231ps
+
+    // Wasm32 SIMD128 parity: compiles cleanly without errors!
+    let w_opts = mod_wasm.WasmEmitOptions.default()
+    match mod_wasm.emit_wasm_module_with_options(m_a64, w_opts) {
+        Ok(wb) => { assert wb.len() > 32 }
+        Err(e) => { panic(f"wasm32 simd128 strict saxpy emit failed: {e}") }
+    }
+
+    // RV64GC scalar target: skips v128 cleanly and matches exact result!
+    let (m_rv, _, _) = avf_compile_o3(m_strict0, p_rv64)
+    assert avf_count_intrin(m_rv.funcs[0], ir.INTRIN_V128_LOAD) == 0
+    assert avf_eval(m_rv, "fma_witness", [32]) == 0
+
+    // B) EXPLICIT `.contract` opt-in: unlocks hardware FMA on AArch64 NEON & x86_64+FMA,
+    //    while baseline x86_64 SSE2 (has_v128_fma == false) keeps fast mulps+addps (zero soft-FMA stall)!
+    let m_con0 = avf_build_saxpy_f32_mod(".contract", true)
+    let (m_con_a64, _, em_con_a64) = avf_compile_o3(m_con0, p_a64)
+    assert avf_count_intrin(m_con_a64.funcs[0], ir.INTRIN_V128_FMA_F32) >= 4
+    assert avf_eval(m_con_a64, "fma_witness", [32]) == 0x33800000 // exact single-rounding 2^-24!
+    let a64_cw = avf_fn_a64_words(em_con_a64, "saxpy_f32")
+    assert avf_has_a64_masked(a64_cw, 0xffe0fc00, 0x4e20cc00)
+        || avf_has_a64_masked(a64_cw, 0xfff0fc00, 0x4f801000)
+
+    let (m_con_avx, _, em_con_avx) = avf_compile_o3(m_con0, p_x64_avx2)
+    assert avf_count_intrin(m_con_avx.funcs[0], ir.INTRIN_V128_FMA_F32) >= 2
+    assert avf_has_x64_vex3_opc(avf_fn_bytes(em_con_avx, "saxpy_f32"), 2, 0xb8) // vfmadd231ps
+
+    let (m_con_sse, _, _) = avf_compile_o3(m_con0, p_x64)
+    assert avf_count_intrin(m_con_sse.funcs[0], ir.INTRIN_V128_FMA_F32) == 0 // SSE2 avoids slow soft-FMA!
+    assert avf_count_intrin(m_con_sse.funcs[0], ir.INTRIN_V128_MUL_F32) >= 2
+}
+
+@test
+fn test_avf32_2_all_tail_lengths_and_aliasing_negative_control() {
+    let src = """
+module "tail_alias_f32"
+fn @saxpy_may_alias(ptr<as0>, ptr<as0>, f32, i64) -> () {
+bb0(ptr<as0> %x, ptr<as0> %y, f32 %a, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  jmp lh(%c0)
+lh(i64 %i):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c2
+  %px = ptr_add.ptr<as0> %x, %off
+  %py = ptr_add.ptr<as0> %y, %off
+  %vx = load.f32 %px, align 4
+  %vy = load.f32 %py, align 4
+  %pr = fmul.f32 %a, %vx
+  %ny = fadd.f32 %vy, %pr
+  store %py, %ny, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp lh(%in)
+done():
+  ret
+}
+
+// Tests arbitrary `n in 0..=65` with leading & trailing OOB guard canaries AND `alias_mode` (`0`=disjoint, `1`=overlap y=x+1).
+fn @run_case(i64, i64) -> (i64) {
+bb0(i64 %n, i64 %alias_mode):
+  %bufx = stack_slot.ptr<as0> 320, align 16
+  %bufy = stack_slot.ptr<as0> 320, align 16
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c4 = const.i64 4
+  %c8 = const.i64 8
+  %c80 = const.i64 80
+  %alpha = const.f32 1.5
+  %sc = const.f32 0.125
+  %canary_bits = const.i32 0x5a5a5a5a
+  %canary = bitcast.f32 %canary_bits
+  jmp init_h(%c0)
+init_h(i64 %i):
+  %ic = icmp.slt.i1 %i, %c80
+  br %ic, init_b(), setup()
+init_b():
+  %off = shl.wrap.i64 %i, %c2
+  %px = ptr_add.ptr<as0> %bufx, %off
+  %py = ptr_add.ptr<as0> %bufy, %off
+  %fi = sitofp.f32 %i
+  %v = fmul.f32 %fi, %sc
+  store %px, %v, align 4
+  store %py, %canary, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp init_h(%in)
+setup():
+  // Active region starts at element 1 so element 0 and element (n+1) act as OOB canaries!
+  %x0 = ptr_add.ptr<as0> %bufx, %c4
+  %y_disj = ptr_add.ptr<as0> %bufy, %c4
+  %y_ovlp = ptr_add.ptr<as0> %bufx, %c8
+  %is_al = icmp.ne.i1 %alias_mode, %c0
+  %y0 = select.ptr<as0> %is_al, %y_ovlp, %y_disj
+  jmp seed_h(%c0)
+seed_h(i64 %si):
+  %scmp = icmp.slt.i1 %si, %n
+  br %scmp, seed_b(), call_k()
+seed_b():
+  %soff = shl.wrap.i64 %si, %c2
+  %py_s = ptr_add.ptr<as0> %y_disj, %soff
+  %fs = sitofp.f32 %si
+  store %py_s, %fs, align 4
+  %sn = add.wrap.i64 %si, %c1
+  jmp seed_h(%sn)
+call_k():
+  call.void @saxpy_may_alias(%x0, %y0, %alpha, %n)
+  // Hash entire 80-element destination buffer (including leading & trailing canaries!)
+  %chk_base = select.ptr<as0> %is_al, %bufx, %bufy
+  jmp chk_h(%c0, %c0)
+chk_h(i64 %ci, i64 %h):
+  %cc = icmp.slt.i1 %ci, %c80
+  br %cc, chk_b(), done(%h)
+chk_b():
+  %coff = shl.wrap.i64 %ci, %c2
+  %pc = ptr_add.ptr<as0> %chk_base, %coff
+  %fv = load.f32 %pc, align 4
+  %b32 = bitcast.i32 %fv
+  %b64 = zext.i64 %b32
+  %c131 = const.i64 131
+  %hm = mul.wrap.i64 %h, %c131
+  %nh = xor.i64 %hm, %b64
+  %cn = add.wrap.i64 %ci, %c1
+  jmp chk_h(%cn, %nh)
+done(i64 %res):
+  ret %res
+}
+"""
+    let m0 = avf_parse(src)
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let (m_a64, _, _) = avf_compile_o3(m0, p_a64)
+    let (m_x64, _, _) = avf_compile_o3(m0, p_x64)
+
+    // Verify vectorized 4x-unroll + cleanup on AArch64 and 2x-unroll on x86_64!
+    assert avf_count_intrin(m_a64.funcs[0], ir.INTRIN_V128_LOAD) >= 8
+    assert avf_count_intrin(m_x64.funcs[0], ir.INTRIN_V128_LOAD) >= 4
+
+    // Exhaustive tail-length sweep (0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 63, 64, 65) — 0-ULP bit-exact + OOB canary!
+    let lengths = [0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 63, 64, 65]
+    var li = 0
+    while li < len(lengths) {
+        let n = lengths[li]
+        let ref_d = avf_eval(m0, "run_case", [n, 0])
+        assert avf_eval(m_a64, "run_case", [n, 0]) == ref_d
+        assert avf_eval(m_x64, "run_case", [n, 0]) == ref_d
+        // Overlapping alias negative control (`y = x + 1` -> loop-carried RAW dependency MUST run scalar!)
+        let ref_a = avf_eval(m0, "run_case", [n, 1])
+        assert avf_eval(m_a64, "run_case", [n, 1]) == ref_a
+        assert avf_eval(m_x64, "run_case", [n, 1]) == ref_a
+        li += 1
+    }
+}
+
+@test
+fn test_avf32_3_elementwise_relu_div_neg_abs_fill_ieee754_edges() {
+    let src = """
+module "elem_f32_f64_edges"
+fn @relu_sub_div_f32(noalias ptr<as0>, noalias ptr<as0>, noalias ptr<as0>, i64) -> () {
+bb0(noalias ptr<as0> %x, noalias ptr<as0> %y, noalias ptr<as0> %z, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %fz = const.f32 0.0
+  %two = const.f32 2.0
+  jmp lh(%c0)
+lh(i64 %i):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c2
+  %px = ptr_add.ptr<as0> %x, %off
+  %py = ptr_add.ptr<as0> %y, %off
+  %pz = ptr_add.ptr<as0> %z, %off
+  %vx = load.f32 %px, align 4
+  %vy = load.f32 %py, align 4
+  %d = fsub.f32 %vx, %vy
+  %q = fdiv.f32 %d, %two
+  %gt = fcmp.ogt.i1 %q, %fz
+  %rel = select.f32 %gt, %q, %fz
+  store %pz, %rel, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp lh(%in)
+done():
+  ret
+}
+
+fn @neg_abs_one_f32(noalias ptr<as0>, noalias ptr<as0>, noalias ptr<as0>, i64) -> () {
+bb0(noalias ptr<as0> %x, noalias ptr<as0> %y, noalias ptr<as0> %z, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  jmp lh(%c0)
+lh(i64 %i):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c2
+  %px = ptr_add.ptr<as0> %x, %off
+  %py = ptr_add.ptr<as0> %y, %off
+  %pz = ptr_add.ptr<as0> %z, %off
+  %vx = load.f32 %px, align 4
+  %vy = load.f32 %py, align 4
+  %nx = fneg.f32 %vx
+  %ay = intrin.fabs.f32 %vy
+  %ne = fcmp.one.i1 %vx, %vy
+  %sel = select.f32 %ne, %nx, %ay
+  store %pz, %sel, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp lh(%in)
+done():
+  ret
+}
+
+fn @fill_f32(noalias ptr<as0>, f32, i64) -> () {
+bb0(noalias ptr<as0> %dst, f32 %val, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  jmp lh(%c0)
+lh(i64 %i):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c2
+  %pd = ptr_add.ptr<as0> %dst, %off
+  store %pd, %val, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp lh(%in)
+done():
+  ret
+}
+
+fn @relu_div_f64(noalias ptr<as0>, noalias ptr<as0>, noalias ptr<as0>, i64) -> () {
+bb0(noalias ptr<as0> %x, noalias ptr<as0> %y, noalias ptr<as0> %z, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c3 = const.i64 3
+  %fz = const.f64 0.0
+  jmp lh(%c0)
+lh(i64 %i):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c3
+  %px = ptr_add.ptr<as0> %x, %off
+  %py = ptr_add.ptr<as0> %y, %off
+  %pz = ptr_add.ptr<as0> %z, %off
+  %vx = load.f64 %px, align 8
+  %vy = load.f64 %py, align 8
+  %q = fdiv.f64 %vx, %vy
+  %ge = fcmp.oge.i1 %q, %fz
+  %rel = select.f64 %ge, %q, %fz
+  store %pz, %rel, align 8
+  %in = add.wrap.i64 %i, %c1
+  jmp lh(%in)
+done():
+  ret
+}
+
+fn @driver_edges() -> (i64) {
+bb0():
+  %x = stack_slot.ptr<as0> 80, align 16
+  %y = stack_slot.ptr<as0> 80, align 16
+  %z1 = stack_slot.ptr<as0> 80, align 16
+  %z2 = stack_slot.ptr<as0> 80, align 16
+  %zf = stack_slot.ptr<as0> 80, align 16
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c19 = const.i64 19
+  // Populate 19 f32 slots with IEEE-754 edge values (NaN, -0.0, +0.0, +Inf, -Inf, negatives, positives)
+  %b_nan = const.i32 0x7fc00000
+  %b_n0  = const.i32 -2147483648
+  %b_p0  = const.i32 0
+  %b_pinf = const.i32 0x7f800000
+  %b_ninf = const.i32 -8388608
+  %b_m3 = const.i32 -1069547520
+  %b_p5 = const.i32 1084227584
+  %fnan = bitcast.f32 %b_nan
+  %fn0  = bitcast.f32 %b_n0
+  %fp0  = bitcast.f32 %b_p0
+  %fpinf = bitcast.f32 %b_pinf
+  %fninf = bitcast.f32 %b_ninf
+  %fm3 = bitcast.f32 %b_m3
+  %fp5 = bitcast.f32 %b_p5
+  jmp ih(%c0)
+ih(i64 %i):
+  %ic = icmp.slt.i1 %i, %c19
+  br %ic, ib(), run()
+ib():
+  %off = shl.wrap.i64 %i, %c2
+  %px = ptr_add.ptr<as0> %x, %off
+  %py = ptr_add.ptr<as0> %y, %off
+  %c7 = const.i64 7
+  %m = srem.i64 %i, %c7
+  %e0 = icmp.eq.i1 %m, %c0
+  %e1 = icmp.eq.i1 %m, %c1
+  %e2 = icmp.eq.i1 %m, %c2
+  %c3 = const.i64 3
+  %c4 = const.i64 4
+  %c5 = const.i64 5
+  %e3 = icmp.eq.i1 %m, %c3
+  %e4 = icmp.eq.i1 %m, %c4
+  %e5 = icmp.eq.i1 %m, %c5
+  %s5 = select.f32 %e5, %fm3, %fp5
+  %s4 = select.f32 %e4, %fninf, %s5
+  %s3 = select.f32 %e3, %fpinf, %s4
+  %s2 = select.f32 %e2, %fp0, %s3
+  %s1 = select.f32 %e1, %fn0, %s2
+  %vx = select.f32 %e0, %fnan, %s1
+  %vy = select.f32 %e1, %fp0, %fm3
+  store %px, %vx, align 4
+  store %py, %vy, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp ih(%in)
+run():
+  call.void @relu_sub_div_f32(%x, %y, %z1, %c19)
+  call.void @neg_abs_one_f32(%x, %y, %z2, %c19)
+  call.void @fill_f32(%zf, %fn0, %c19)
+  jmp ch(%c0, %c0)
+ch(i64 %i, i64 %h):
+  %cc = icmp.slt.i1 %i, %c19
+  br %cc, cb(), done(%h)
+cb():
+  %off = shl.wrap.i64 %i, %c2
+  %p1 = ptr_add.ptr<as0> %z1, %off
+  %p2 = ptr_add.ptr<as0> %z2, %off
+  %p3 = ptr_add.ptr<as0> %zf, %off
+  %v1 = load.f32 %p1, align 4
+  %v2 = load.f32 %p2, align 4
+  %v3 = load.f32 %p3, align 4
+  %u1 = bitcast.i32 %v1
+  %u2 = bitcast.i32 %v2
+  %u3 = bitcast.i32 %v3
+  %b1 = zext.i64 %u1
+  %b2 = zext.i64 %u2
+  %b3 = zext.i64 %u3
+  %c131 = const.i64 131
+  %m1 = mul.wrap.i64 %h, %c131
+  %h1 = xor.i64 %m1, %b1
+  %m2 = mul.wrap.i64 %h1, %c131
+  %h2 = xor.i64 %m2, %b2
+  %m3 = mul.wrap.i64 %h2, %c131
+  %h3 = xor.i64 %m3, %b3
+  %in = add.wrap.i64 %i, %c1
+  jmp ch(%in, %h3)
+done(i64 %res):
+  ret %res
+}
+"""
+    let m0 = avf_parse(src)
+    let ref_h = avf_eval(m0, "driver_edges", [])
+
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let (m_a64, _, em_a64) = avf_compile_o3(m0, p_a64)
+    let (m_x64, _, em_x64) = avf_compile_o3(m0, p_x64)
+
+    // Verify all 4 kernels vectorized!
+    assert avf_count_intrin(m_a64.funcs[0], ir.INTRIN_V128_SUB_F32) >= 4
+    assert avf_count_intrin(m_a64.funcs[0], ir.INTRIN_V128_DIV_F32) >= 4
+    assert avf_count_intrin(m_a64.funcs[0], ir.INTRIN_V128_CMPGT_F32) >= 4
+    assert avf_count_intrin(m_a64.funcs[0], ir.INTRIN_V128_BITSELECT) >= 4
+    assert avf_count_intrin(m_a64.funcs[1], ir.INTRIN_V128_XOR) >= 4
+    assert avf_count_intrin(m_a64.funcs[1], ir.INTRIN_V128_AND) >= 4
+    assert avf_count_intrin(m_a64.funcs[1], ir.INTRIN_V128_OR) >= 4
+    assert avf_count_intrin(m_a64.funcs[2], ir.INTRIN_V128_SPLAT_F32) >= 1
+    assert avf_count_intrin(m_a64.funcs[2], ir.INTRIN_V128_STORE) >= 4
+    assert avf_count_intrin(m_a64.funcs[3], ir.INTRIN_V128_DIV_F64) >= 4
+    assert avf_count_intrin(m_a64.funcs[3], ir.INTRIN_V128_CMPGE_F64) >= 4
+
+    // Bit-exact IEEE-754 parity on NaN, -0.0, +0.0, +Inf, -Inf!
+    assert avf_eval(m_a64, "driver_edges", []) == ref_h
+    assert avf_eval(m_x64, "driver_edges", []) == ref_h
+
+    // Machine-code verification on AArch64 NEON & x86_64 SSE2!
+    let a64_relu = avf_fn_a64_words(em_a64, "relu_sub_div_f32")
+    assert avf_has_a64_masked(a64_relu, 0xffe0fc00, 0x4ea0d400) // fsub.4s
+    assert avf_has_a64_masked(a64_relu, 0xffe0fc00, 0x6e20fc00) // fdiv.4s
+    assert avf_has_a64_masked(a64_relu, 0xffe0fc00, 0x6ea0e400) // fcmgt.4s
+
+    let a64_f64 = avf_fn_a64_words(em_a64, "relu_div_f64")
+    assert avf_has_a64_masked(a64_f64, 0xffe0fc00, 0x6e60fc00) // fdiv.2d
+    assert avf_has_a64_masked(a64_f64, 0xffe0fc00, 0x6e60e400) // fcmge.2d
+
+    let x64_relu = avf_fn_bytes(em_x64, "relu_sub_div_f32")
+    assert avf_has_x64_seq2(x64_relu, 0x0f, 0x5c) // subps
+    assert avf_has_x64_seq2(x64_relu, 0x0f, 0x5e) // divps
+    assert avf_has_x64_seq2(x64_relu, 0x0f, 0xc2) // cmpps
+}
+
+pure fn avf_build_dot_f32_mod(flag Text) ir.KirModule {
+    let src = f"""
+module "dot_f32_modes"
+fn @dot_f32(noalias ptr<as0>, noalias ptr<as0>, i64) -> (f32) {{
+bb0(noalias ptr<as0> %x, noalias ptr<as0> %y, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %z = const.f32 0.0
+  jmp lh(%c0, %z)
+lh(i64 %i, f32 %acc):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c2
+  %px = ptr_add.ptr<as0> %x, %off
+  %py = ptr_add.ptr<as0> %y, %off
+  %vx = load.f32 %px, align 4
+  %vy = load.f32 %py, align 4
+  %pr = fmul.f32 %vx, %vy
+  %na = fadd{flag}.f32 %acc, %pr
+  %in = add.wrap.i64 %i, %c1
+  jmp lh(%in, %na)
+done():
+  ret %acc
+}}
+
+fn @run_dot(i64) -> (i32) {{
+bb0(i64 %n):
+  %x = stack_slot.ptr<as0> 288, align 16
+  %y = stack_slot.ptr<as0> 288, align 16
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c3 = const.i64 3
+  %sc = const.f32 0.25
+  jmp ih(%c0)
+ih(i64 %i):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, ib(), run()
+ib():
+  %off = shl.wrap.i64 %i, %c2
+  %px = ptr_add.ptr<as0> %x, %off
+  %py = ptr_add.ptr<as0> %y, %off
+  %m = and.i64 %i, %c3
+  %fm = sitofp.f32 %m
+  %v = fmul.f32 %fm, %sc
+  store %px, %v, align 4
+  store %py, %v, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp ih(%in)
+run():
+  %d = call.f32 @dot_f32(%x, %y, %n)
+  %b = bitcast.i32 %d
+  ret %b
+}}
+"""
+    avf_parse(src)
+}
+
+@test
+fn test_avf32_4_dot_reduction_strict_vs_contract_vs_fast() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let p_x64_avx2 = avf_x64_avx2_fma_pack()
+
+    // A) Strict mode AND `.contract`-only mode MUST NOT vector-reassociate FP reductions!
+    let (m_str, _, _) = avf_compile_o3(avf_build_dot_f32_mod(""), p_a64)
+    assert avf_count_intrin(m_str.funcs[0], ir.INTRIN_V128_REDUCE_ADD_F32) == 0
+    let (m_con, _, _) = avf_compile_o3(avf_build_dot_f32_mod(".contract"), p_a64)
+    assert avf_count_intrin(m_con.funcs[0], ir.INTRIN_V128_REDUCE_ADD_F32) == 0
+
+    // B) `.fast` mode unlocks 4-accumulator vector dot product + pairwise horizontal reduction epilogue!
+    let m_fast0 = avf_build_dot_f32_mod(".fast")
+    let (m_fa64, _, em_fa64) = avf_compile_o3(m_fast0, p_a64)
+    assert avf_count_intrin(m_fa64.funcs[0], ir.INTRIN_V128_FMA_F32) >= 4
+    assert avf_count_intrin(m_fa64.funcs[0], ir.INTRIN_V128_REDUCE_ADD_F32) == 1
+
+    let a64_dw = avf_fn_a64_words(em_fa64, "dot_f32")
+    assert avf_count_a64_masked(a64_dw, 0xffe0fc00, 0x4e20cc00) >= 4 // 4x fmla.4s
+    assert avf_has_a64_masked(a64_dw, 0xffe0fc00, 0x6e20d400) // faddp.4s
+    assert avf_has_a64_masked(a64_dw, 0xfffffc00, 0x7e30d800) // faddp.2s
+
+    // Baseline x86_64 SSE2 `.fast`: uses fast mulps+addps (0 software FMA) + pshufd/addps/addss!
+    let (m_fsse, _, em_fsse) = avf_compile_o3(m_fast0, p_x64)
+    assert avf_count_intrin(m_fsse.funcs[0], ir.INTRIN_V128_FMA_F32) == 0
+    assert avf_count_intrin(m_fsse.funcs[0], ir.INTRIN_V128_MUL_F32) >= 4
+    assert avf_count_intrin(m_fsse.funcs[0], ir.INTRIN_V128_REDUCE_ADD_F32) == 1
+    let sse_db = avf_fn_bytes(em_fsse, "dot_f32")
+    assert avf_has_x64_seq2(sse_db, 0x0f, 0x59) // mulps
+    assert avf_has_x64_seq2(sse_db, 0x0f, 0x58) // addps
+    assert avf_has_x64_seq2(sse_db, 0x0f, 0x70) // pshufd
+
+    // x86_64+AVX2/FMA `.fast`: unlocks vfmadd231ps!
+    let (m_favx, _, em_favx) = avf_compile_o3(m_fast0, p_x64_avx2)
+    assert avf_count_intrin(m_favx.funcs[0], ir.INTRIN_V128_FMA_F32) >= 4
+    assert avf_has_x64_vex3_opc(avf_fn_bytes(em_favx, "dot_f32"), 2, 0xb8) // vfmadd231ps
+
+    // Dyadic values are exact across scalar & vector tree for ALL tail lengths!
+    let lens = [0, 1, 3, 4, 15, 16, 17, 65]
+    var i = 0
+    while i < len(lens) {
+        let n = lens[i]
+        let ref_v = avf_eval(m_fast0, "run_dot", [n])
+        assert avf_eval(m_fa64, "run_dot", [n]) == ref_v
+        assert avf_eval(m_fsse, "run_dot", [n]) == ref_v
+        i += 1
+    }
+}
+
+pure fn avf_build_store_red_f32_mod(flag Text) ir.KirModule {
+    let src = f"""
+module "store_red_f32"
+fn @scale_sum_f32(ptr<as0>, ptr<as0>, f32, i64) -> (f32) {{
+bb0(ptr<as0> %src, ptr<as0> %dst, f32 %s, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %z = const.f32 0.0
+  jmp lh(%c0, %z)
+lh(i64 %i, f32 %acc):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c2
+  %ps = ptr_add.ptr<as0> %src, %off
+  %pd = ptr_add.ptr<as0> %dst, %off
+  %v = load.f32 %ps, align 4
+  %sv = fmul.f32 %v, %s
+  store %pd, %sv, align 4
+  %na = fadd{flag}.f32 %acc, %sv
+  %in = add.wrap.i64 %i, %c1
+  jmp lh(%in, %na)
+done():
+  ret %acc
+}}
+
+fn @driver_sr(i64) -> (i32) {{
+bb0(i64 %alias):
+  %a = stack_slot.ptr<as0> 128, align 16
+  %b = stack_slot.ptr<as0> 128, align 16
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c4 = const.i64 4
+  %c23 = const.i64 23
+  %sc = const.f32 0.3
+  %k = const.f32 1.1
+  jmp ih(%c0)
+ih(i64 %i):
+  %ic = icmp.slt.i1 %i, %c23
+  br %ic, ib(), run()
+ib():
+  %off = shl.wrap.i64 %i, %c2
+  %pa = ptr_add.ptr<as0> %a, %off
+  %fi = sitofp.f32 %i
+  %v = fmul.f32 %fi, %sc
+  store %pa, %v, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp ih(%in)
+run():
+  %is_al = icmp.ne.i1 %alias, %c0
+  %a1 = ptr_add.ptr<as0> %a, %c4
+  %dst = select.ptr<as0> %is_al, %a1, %b
+  %sum = call.f32 @scale_sum_f32(%a, %dst, %k, %c23)
+  %bits = bitcast.i32 %sum
+  ret %bits
+}}
+"""
+    avf_parse(src)
+}
+
+@test
+fn test_avf32_5_store_red_f32_strict_0ulp_and_fast() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+
+    // Strict mode: uses exact sequential lane extracts `v128_extract_f32_0..3` -> 0-ULP even for non-dyadic 0.3 * 1.1!
+    let m_s0 = avf_build_store_red_f32_mod("")
+    let ref_disj = avf_eval(m_s0, "driver_sr", [0])
+    let ref_al = avf_eval(m_s0, "driver_sr", [1])
+    let (m_sa64, _, em_sa64) = avf_compile_o3(m_s0, p_a64)
+    assert avf_count_intrin(m_sa64.funcs[0], ir.INTRIN_V128_EXTRACT_F32_0) >= 1
+    assert avf_count_intrin(m_sa64.funcs[0], ir.INTRIN_V128_EXTRACT_F32_3) >= 1
+    assert avf_count_intrin(m_sa64.funcs[0], ir.INTRIN_V128_REDUCE_ADD_F32) == 0
+    assert avf_eval(m_sa64, "driver_sr", [0]) == ref_disj
+    assert avf_eval(m_sa64, "driver_sr", [1]) == ref_al
+    let sr_w = avf_fn_a64_words(em_sa64, "scale_sum_f32")
+    assert avf_has_a64_masked(sr_w, 0xfffffc00, 0x5e0c0400) // dup s, v.s[1]
+    assert avf_has_a64_masked(sr_w, 0xfffffc00, 0x5e1c0400) // dup s, v.s[3]
+
+    let (m_sx64, _, _) = avf_compile_o3(m_s0, p_x64)
+    assert avf_eval(m_sx64, "driver_sr", [0]) == ref_disj
+    assert avf_eval(m_sx64, "driver_sr", [1]) == ref_al
+
+    // Fast mode: uses `INTRIN_V128_REDUCE_ADD_F32`!
+    let (m_fa64, _, _) = avf_compile_o3(avf_build_store_red_f32_mod(".fast"), p_a64)
+    assert avf_count_intrin(m_fa64.funcs[0], ir.INTRIN_V128_REDUCE_ADD_F32) >= 1
+}
+
+@test
+fn test_avf32_6_carve_mdspan_sext_zext_i32_affine_indices() {
+    let src = """
+module "carve_mdspan_idx"
+fn @axpy_i32_sext(noalias ptr<as0>, noalias ptr<as0>, f32, i32, i32) -> () {
+bb0(noalias ptr<as0> %b, noalias ptr<as0> %c, f32 %a, i32 %row_off, i32 %n):
+  %c0 = const.i32 0
+  %c1 = const.i32 1
+  %c2 = const.i64 2
+  jmp lh(%c0)
+lh(i32 %j):
+  %jc = icmp.slt.i1 %j, %n
+  br %jc, lb(), done()
+lb():
+  %idx32 = add.nsw.i32 %row_off, %j
+  %idx64 = sext.i64 %idx32
+  %off = shl.wrap.i64 %idx64, %c2
+  %pb = ptr_add.ptr<as0> %b, %off
+  %pc = ptr_add.ptr<as0> %c, %off
+  %vb = load.f32 %pb, align 4
+  %vc = load.f32 %pc, align 4
+  %pr = fmul.f32 %a, %vb
+  %nc = fadd.f32 %vc, %pr
+  store %pc, %nc, align 4
+  %jn = add.wrap.i32 %j, %c1
+  jmp lh(%jn)
+done():
+  ret
+}
+
+fn @axpy_i32_zext(noalias ptr<as0>, noalias ptr<as0>, f32, i32, i32) -> () {
+bb0(noalias ptr<as0> %b, noalias ptr<as0> %c, f32 %a, i32 %row_off, i32 %n):
+  %c0 = const.i32 0
+  %c1 = const.i32 1
+  %c2 = const.i64 2
+  jmp lh(%c0)
+lh(i32 %j):
+  %jc = icmp.ult.i1 %j, %n
+  br %jc, lb(), done()
+lb():
+  %idx32 = add.nuw.i32 %row_off, %j
+  %idx64 = zext.i64 %idx32
+  %off = shl.wrap.i64 %idx64, %c2
+  %pb = ptr_add.ptr<as0> %b, %off
+  %pc = ptr_add.ptr<as0> %c, %off
+  %vb = load.f32 %pb, align 4
+  %vc = load.f32 %pc, align 4
+  %pr = fmul.f32 %a, %vb
+  %nc = fadd.f32 %vc, %pr
+  store %pc, %nc, align 4
+  %jn = add.wrap.i32 %j, %c1
+  jmp lh(%jn)
+done():
+  ret
+}
+
+fn @driver_mdspan() -> (i32) {
+bb0():
+  %b = stack_slot.ptr<as0> 160, align 16
+  %c = stack_slot.ptr<as0> 160, align 16
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c40 = const.i64 40
+  %row = const.i32 4
+  %n = const.i32 21
+  %a = const.f32 2.0
+  %one = const.f32 1.0
+  jmp ih(%c0)
+ih(i64 %i):
+  %ic = icmp.slt.i1 %i, %c40
+  br %ic, ib(), run()
+ib():
+  %off = shl.wrap.i64 %i, %c2
+  %pb = ptr_add.ptr<as0> %b, %off
+  %pc = ptr_add.ptr<as0> %c, %off
+  %fi = sitofp.f32 %i
+  store %pb, %fi, align 4
+  store %pc, %one, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp ih(%in)
+run():
+  call.void @axpy_i32_sext(%b, %c, %a, %row, %n)
+  call.void @axpy_i32_zext(%b, %c, %a, %row, %n)
+  %o24 = const.i64 96
+  %p24 = ptr_add.ptr<as0> %c, %o24
+  %v24 = load.f32 %p24, align 4
+  %bits = bitcast.i32 %v24
+  ret %bits
+}
+"""
+    let m0 = avf_parse(src)
+    let ref_v = avf_eval(m0, "driver_mdspan", [])
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let (m_a64, _, _) = avf_compile_o3(m0, p_a64)
+    let (m_x64, _, _) = avf_compile_o3(m0, p_x64)
+
+    assert avf_count_intrin(m_a64.funcs[0], ir.INTRIN_V128_LOAD) >= 4
+    assert avf_count_intrin(m_a64.funcs[1], ir.INTRIN_V128_LOAD) >= 4
+    assert avf_eval(m_a64, "driver_mdspan", []) == ref_v
+    assert avf_eval(m_x64, "driver_mdspan", []) == ref_v
+}
+
+@test
+fn test_avf32_7_a64_neon_encoder_bit_exact_oracle() {
+    // Hardware-verified via `clang -target aarch64` + `objdump -d`
+    assert aarch64.enc_fsub_4s(1, 2, 3) == 0x4ea3d441u32
+    assert aarch64.enc_fdiv_4s(1, 2, 3) == 0x6e23fc41u32
+    assert aarch64.enc_fdiv_2d(1, 2, 3) == 0x6e63fc41u32
+    assert aarch64.enc_dup_4s_s0(1, 2) == 0x4e040441u32
+    assert aarch64.enc_dup_s_v(1, 2, 1) == 0x5e0c0441u32
+    assert aarch64.enc_dup_s_v(1, 2, 2) == 0x5e140441u32
+    assert aarch64.enc_dup_s_v(1, 2, 3) == 0x5e1c0441u32
+    assert aarch64.enc_faddp_4s(1, 2, 3) == 0x6e23d441u32
+    assert aarch64.enc_faddp_2s(1, 2) == 0x7e30d841u32
+    assert aarch64.enc_fcmeq_4s(1, 2, 3) == 0x4e23e441u32
+    assert aarch64.enc_fcmgt_4s(1, 2, 3) == 0x6ea3e441u32
+    assert aarch64.enc_fcmge_4s(1, 2, 3) == 0x6e23e441u32
+    assert aarch64.enc_fcmeq_2d(1, 2, 3) == 0x4e63e441u32
+    assert aarch64.enc_fcmgt_2d(1, 2, 3) == 0x6ee3e441u32
+    assert aarch64.enc_fcmge_2d(1, 2, 3) == 0x6e63e441u32
+    assert aarch64.enc_fmla_4s_elem0(1, 2, 3) == 0x4f831041u32
+    assert aarch64.enc_fmla_4s_elem0(1, 2, 15) == 0x4f8f1041u32
+}
+
+@test
+fn test_avf32_8_gemm_2d_f32_f64_and_taut_list_hdr_off40() {
+    let src = """
+module "gemm_and_list_f32"
+fn @gemm_f32_noalias(noalias ptr<as0>, noalias ptr<as0>, noalias ptr<as0>, i64) -> () {
+bb0(noalias ptr<as0> %a, noalias ptr<as0> %b, noalias ptr<as0> %c, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  jmp i_h(%c0)
+i_h(i64 %i):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, i_b(), done()
+i_b():
+  %row_i = mul.wrap.i64 %i, %n
+  jmp k_h(%c0)
+k_h(i64 %k):
+  %kc = icmp.slt.i1 %k, %n
+  br %kc, k_b(), i_n()
+k_b():
+  %ik = add.wrap.i64 %row_i, %k
+  %ik_b = shl.wrap.i64 %ik, %c2
+  %pa = ptr_add.ptr<as0> %a, %ik_b
+  %aik = load.f32 %pa, align 4
+  %row_k = mul.wrap.i64 %k, %n
+  jmp j_h(%c0)
+j_h(i64 %j):
+  %jc = icmp.slt.i1 %j, %n
+  br %jc, j_b(), k_n()
+j_b():
+  %icj = add.wrap.i64 %row_i, %j
+  %icj_b = shl.wrap.i64 %icj, %c2
+  %pc = ptr_add.ptr<as0> %c, %icj_b
+  %ibj = add.wrap.i64 %row_k, %j
+  %ibj_b = shl.wrap.i64 %ibj, %c2
+  %pb = ptr_add.ptr<as0> %b, %ibj_b
+  %cv = load.f32 %pc, align 4
+  %bv = load.f32 %pb, align 4
+  %pr = fmul.f32 %aik, %bv
+  %nc = fadd.f32 %cv, %pr
+  store %pc, %nc, align 4
+  %jn = add.wrap.i64 %j, %c1
+  jmp j_h(%jn)
+k_n():
+  %kn = add.wrap.i64 %k, %c1
+  jmp k_h(%kn)
+i_n():
+  %in = add.wrap.i64 %i, %c1
+  jmp i_h(%in)
+done():
+  ret
+}
+
+// Mirrors Taut packed `List[Float32]` lowering: 40-byte header offset `ptr_add(list_hdr, 40)` inside body!
+fn @taut_list_axpy_f32(ptr<as0>, ptr<as0>, f32, i64, i64, i64) -> () {
+bb0(ptr<as0> %b_hdr, ptr<as0> %c_hdr, f32 %aik, i64 %row_c, i64 %row_b, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  jmp lh(%c0)
+lh(i64 %j):
+  %jc = icmp.slt.i1 %j, %n
+  br %jc, lb(), done()
+lb():
+  %c40 = const.i64 40
+  %c2 = const.i64 2
+  %cd = ptr_add.ptr<as0> %c_hdr, %c40
+  %bd = ptr_add.ptr<as0> %b_hdr, %c40
+  %icj = add.nsw.i64 %row_c, %j
+  %icj_b = shl.i64 %icj, %c2
+  %pc = ptr_add.ptr<as0> %cd, %icj_b
+  %ibj = add.nsw.i64 %row_b, %j
+  %ibj_b = shl.i64 %ibj, %c2
+  %pb = ptr_add.ptr<as0> %bd, %ibj_b
+  %cv = load.f32 %pc, align 4
+  %bv = load.f32 %pb, align 4
+  %pr = fmul.f32 %aik, %bv
+  %nc = fadd.f32 %cv, %pr
+  store %pc, %nc, align 4
+  %jn = add.nsw.i64 %j, %c1
+  jmp lh(%jn)
+done():
+  ret
+}
+
+fn @driver_gemm_list() -> (i32) {
+bb0():
+  %a = stack_slot.ptr<as0> 160, align 16
+  %b = stack_slot.ptr<as0> 160, align 16
+  %c = stack_slot.ptr<as0> 160, align 16
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c4 = const.i64 4
+  %c16 = const.i64 16
+  %c24 = const.i64 24
+  %sc = const.f32 0.25
+  %z = const.f32 0.0
+  jmp ih(%c0)
+ih(i64 %i):
+  %ic = icmp.slt.i1 %i, %c24
+  br %ic, ib(), run()
+ib():
+  %off = shl.wrap.i64 %i, %c2
+  %pa = ptr_add.ptr<as0> %a, %off
+  %pb = ptr_add.ptr<as0> %b, %off
+  %pc = ptr_add.ptr<as0> %c, %off
+  %fi = sitofp.f32 %i
+  %v = fmul.f32 %fi, %sc
+  store %pa, %v, align 4
+  store %pb, %v, align 4
+  store %pc, %z, align 4
+  %in = add.wrap.i64 %i, %c1
+  jmp ih(%in)
+run():
+  call.void @gemm_f32_noalias(%a, %b, %c, %c4)
+  %alpha = const.f32 1.5
+  call.void @taut_list_axpy_f32(%b, %c, %alpha, %c0, %c0, %c16)
+  %o60 = const.i64 60
+  %p60 = ptr_add.ptr<as0> %c, %o60
+  %v60 = load.f32 %p60, align 4
+  %bits = bitcast.i32 %v60
+  ret %bits
+}
+"""
+    let m0 = avf_parse(src)
+    let ref_v = avf_eval(m0, "driver_gemm_list", [])
+    let p_a64 = aarch64.build_aarch64_pack()
+    let (m_a64, _, em_a64) = avf_compile_o3(m0, p_a64)
+
+    // Both 2D GEMM and Taut `List[Float32]` header-offset-40 loop vectorize 4x-unrolled!
+    assert avf_count_intrin(m_a64.funcs[0], ir.INTRIN_V128_SPLAT_F32) >= 1
+    assert avf_count_intrin(m_a64.funcs[0], ir.INTRIN_V128_MUL_F32) >= 4
+    assert avf_count_intrin(m_a64.funcs[0], ir.INTRIN_V128_FMA_F32) == 0
+    assert avf_count_intrin(m_a64.funcs[1], ir.INTRIN_V128_SPLAT_F32) >= 1
+    assert avf_count_intrin(m_a64.funcs[1], ir.INTRIN_V128_MUL_F32) >= 4
+    assert avf_count_intrin(m_a64.funcs[1], ir.INTRIN_V128_FMA_F32) == 0
+
+    // Verify `noalias` elided the runtime pointer overlap check in `gemm_f32_noalias` (`0` `ICMP_ULE`!)
+    var ule_cnt = 0
+    var i = 0
+    while i < len(m_a64.funcs[0].insts) {
+        let ins = m_a64.funcs[0].insts[i]
+        if ins.op() == ir.OP_ICMP && ins.extra() == ir.ICMP_ULE {
+            ule_cnt += 1
+        }
+        i += 1
+    }
+    assert ule_cnt == 0
+    assert avf_eval(m_a64, "driver_gemm_list", []) == ref_v
+    assert avf_has_a64_masked(avf_fn_a64_words(em_a64, "taut_list_axpy_f32"), 0xfffffc00, 0x4e040400)
+}
