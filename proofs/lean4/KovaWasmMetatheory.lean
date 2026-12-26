@@ -397,4 +397,41 @@ theorem wasm_tailcall_opcodes_distinct :
     (0x12 : Nat) ≠ 0x10 ∧ (0x13 : Nat) ≠ 0x11 ∧ (0x12 : Nat) ≠ 0x13 ∧ (0x12 : Nat) ≠ 0x0f := by
   decide
 
+-- =========================================================================
+-- 5. Kova #89 §1 — IEEE-754 Ordered `FCMP_ONE` & Overflow-Checked `OP_NEG` Soundness
+-- =========================================================================
+
+inductive FpCmpOrd where
+  | lt | eq | gt | unordered
+  deriving DecidableEq
+
+/-- Exact model of `mod_wasm/wasm_ops.taut` `IR.FCMP_ONE`: `(a < b) || (a > b)` returns `false`
+    on NaN (`unordered`) and `eq`, strictly distinct from `FCMP_UNE` (`a != b`). -/
+def wasmFcmpOne (o : FpCmpOrd) : Bool :=
+  (o == FpCmpOrd.lt) || (o == FpCmpOrd.gt)
+
+def wasmFcmpUne (o : FpCmpOrd) : Bool :=
+  o != FpCmpOrd.eq
+
+theorem wasm_fcmp_one_ordered_nan_false :
+    wasmFcmpOne FpCmpOrd.unordered = false ∧
+    wasmFcmpUne FpCmpOrd.unordered = true ∧
+    wasmFcmpOne FpCmpOrd.eq = false ∧
+    wasmFcmpOne FpCmpOrd.lt = true ∧
+    wasmFcmpOne FpCmpOrd.gt = true ∧
+    (∀ o : FpCmpOrd, wasmFcmpOne o = true ↔ (o = FpCmpOrd.lt ∨ o = FpCmpOrd.gt)) := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_⟩
+  intro o; cases o <;> decide
+
+/-- Exact model of `mod_wasm/wasm_ops.taut` overflow-checked `OP_NEG`: traps iff `x == INT_MIN`
+    (`-2^31` for `i32`, `-2^63` for `i64`). -/
+def wasmNegOverflows (minVal x : Int) : Bool :=
+  x == minVal
+
+theorem wasm_neg_ovf_exact (x : Int) :
+    (wasmNegOverflows (-2147483648) x = true ↔ x = -2147483648) ∧
+    (wasmNegOverflows (-9223372036854775808) x = true ↔ x = -9223372036854775808) := by
+  unfold wasmNegOverflows
+  simp
+
 end KovaWasmMetatheory
