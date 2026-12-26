@@ -194,103 +194,48 @@ pub pure fn compile_single_func_opts(
 }
 
 // Decide whether multi-threaded codegen pays off over zero-contention O(1)-MIR streaming.
-// Explicit `n_threads >= 2` preserves deterministic parallel execution for >= 16 functions;
-// Auto (`n_threads <= 0`) avoids spawning 8 threads & atomic RC overhead on small/medium units.
+// Explicit `n_threads >= 2` activates parallel execution for `>= 4` functions;
+// Auto (`n_threads <= 0`) avoids spawning worker threads & RC overhead on small/medium units.
 pub pure fn should_use_parallel_codegen(m ir.KirModule, n_threads Int) Bool {
-    let nf = len(m.funcs)
-    if n_threads == 1 || nf < 16 {
-        return false
-    }
-    if n_threads >= 2 {
-        return true
-    }
-    var total_insts = 0
-    var i = 0
-    while i < nf {
-        total_insts += len(m.funcs[i].insts)
-        i += 1
-    }
-    total_insts >= 48000
+    let sched = ir.CompileSchedule.with_jobs(n_threads)
+    let nf = m.funcs.len()
+    let total_insts = m.total_insts()
+    let nw = sched.resolve_stage_workers(
+        ir.TargetParallelCaps.for_native_64("generic"),
+        ir.ParallelStage.Codegen,
+        nf,
+        total_insts,
+        2
+    )
+    nw > 1
 }
 
-// Deterministic Largest-Processing-Time (LPT) bucket assignment for `n_workers` threads.
-// Assigns heaviest functions (by instruction count) first to the least-loaded worker bucket
-// so straggler giant functions never serialize tail latency, while preserving deterministic order!
+// Deterministic LPT bucket assignment with strictly ascending function indices per worker bucket:
+// balances heaviest functions first across least-loaded workers while guaranteeing worker-local
+// first-error == worker-local minimum failing function index!
 pub pure fn build_lpt_work_buckets(m ir.KirModule, n_workers Int) List[List[Int32]] {
-    let nf = len(m.funcs)
-    let nw = if n_workers < 1 { 1 } else if n_workers > nf && nf > 0 { nf } else { n_workers }
-    var buckets List[List[Int32]] = []
-    var loads List[Int] = []
-    var w = 0
-    while w < nw {
-        buckets.push([])
-        loads.push(0)
-        w += 1
-    }
-    if nf == 0 {
-        return buckets
-    }
-    // Sort function indices by descending `len(m.funcs[fi].insts)` via O(nf log nf) heapsort
-    var order = List.filled(nf, 0i32)
-    var weights = List.filled(nf, 0i32)
-    var i = 0
-    while i < nf {
-        order[i] = i.as!(Int32)
-        weights[i] = (len(m.funcs[i].insts) + 1).as!(Int32)
-        i += 1
-    }
-    sort_by_weight_desc(order, weights)
-    // Assign functions to workers via LPT without List[List] indexed `.push` COW clones!
-    var assign_w = List.filled(nf, 0i32)
-    i = 0
-    while i < nf {
-        let fi = order[i].as(Int)
-        var best_w = 0
-        var best_load = loads[0]
-        var wi = 1
-        while wi < nw {
-            if loads[wi] < best_load {
-                best_load = loads[wi]
-                best_w = wi
-            }
-            wi += 1
-        }
-        assign_w[i] = best_w.as!(Int32)
-        loads[best_w] = best_load + (weights[fi].as(Int))
-        i += 1
-    }
-    var out_buckets List[List[Int32]] = []
-    var bw = 0
-    while bw < nw {
-        var bl List[Int32] = []
-        var oi = 0
-        while oi < nf {
-            if (assign_w[oi].as(Int)) == bw {
-                bl.push(order[oi])
-            }
-            oi += 1
-        }
-        out_buckets.push(bl)
-        bw += 1
-    }
-    out_buckets
+    ir.build_lpt_sorted_buckets(m.func_weights(), n_workers)
 }
 
-pure fn compile_func_indices_opts(
-    m ir.KirModule,
-    p target.TargetPack,
+pure fn compile_func_slice_isolated(
+    sig_shell ir.KirModule,
+    mod_sigs List[mir.MirFunc],
+    eff_p target.TargetPack,
     indices List[Int32],
+    slice_fns List[ir.KirFunc],
     emit_assert_traps Bool,
     enable_sched Bool
-) Result[List[mir.MirFunc], Text] {
-    let eff_p = effective_pack_for_mod(m, p)?
-    let mod_sigs = build_mod_sigs(m)
+) Result[List[mir.MirFunc], ir.IndexedCompileError] {
     var out List[mir.MirFunc] = []
     var ii = 0
-    while ii < len(indices) {
+    while ii < indices.len() && ii < slice_fns.len() {
         let fi = indices[ii].as(Int)
-        let alloc = compile_single_func_opts(m, mod_sigs, m.funcs[fi], eff_p, emit_assert_traps, enable_sched)?
-        out.push(alloc)
+        match compile_single_func_opts(sig_shell, mod_sigs, slice_fns[ii], eff_p, emit_assert_traps, enable_sched) {
+            Ok(alloc) => out.push(alloc)
+            Err(msg) => {
+                return Err(ir.IndexedCompileError { func_index = fi, message = msg })
+            }
+        }
         ii += 1
     }
     Ok(out)
@@ -372,14 +317,17 @@ impl FuncCompileCache {
     }
 }
 
-// Production Multi-Threaded Deterministic Module Compiler:
-// Splits `m.funcs` into `n_threads` contiguous slices, runs Legalize + ISel + RegAlloc + Kildall
-// Post-RA Verification concurrently inside a linear `LinearTaskScope` (compile-time proved zero
-// leaked threads), and reassembles `MirModule` in exact canonical function order `0..nf`!
-pub fn compile_module_parallel_full(
+// Production Capability-Gated Deterministic Module Compiler:
+// Queries `TargetPack.parallel_caps()` + `CompileSchedule` for `ParallelStage.Codegen`.
+//   - When gated to 1 worker: runs zero-thread-spawn sequential `0..nf` loop.
+//   - When >= 2 workers: partitions functions into LPT-balanced ascending-index buckets, passes
+//     isolated per-worker `List[KirFunc]` slices + lightweight signature shell into `LinearTaskScope`,
+//     selects the globally earliest failing function index fail-closed, and merges `MirFunc`s in exact
+//     canonical `0..nf` order (100% bit-exact identical to `jobs=1`)!
+pub fn compile_module_parallel_scheduled(
     m_in ir.KirModule,
     p target.TargetPack,
-    n_threads Int,
+    sched ir.CompileSchedule,
     emit_assert_traps Bool,
     enable_sched Bool
 ) Result[mir.MirModule, Text] {
@@ -391,39 +339,48 @@ pub fn compile_module_parallel_full(
     if nf == 0 {
         return Ok(mm)
     }
-    let hw = sync.hw_concurrency()
-    let req = if n_threads <= 0 {
-        if hw > 2 { 2 } else if hw < 1 { 1 } else { hw }
-    } else {
-        n_threads
-    }
-    // Keep small/medium modules on zero-overhead single-thread fast path (avoids thread-pool RSS & atomic RC contention)
-    if !should_use_parallel_codegen(m, n_threads) {
+    let eff_p = effective_pack_for_mod(m, p)?
+    let mod_sigs = build_mod_sigs(m)
+    let nw = sched.resolve_stage_workers(
+        p.parallel_caps(),
+        ir.ParallelStage.Codegen,
+        nf,
+        m.total_insts(),
+        sync.hw_concurrency()
+    )
+    if nw <= 1 {
         let all_fns = compile_func_range_opts(m, p, 0, nf, emit_assert_traps, enable_sched)?
         var i = 0
-        while i < len(all_fns) {
+        while i < all_fns.len() {
             discard mm.add_func(all_fns[i])
             i += 1
         }
         return Ok(mm)
     }
 
-    let eff_t = if req > nf { nf } else { req }
-    let buckets = build_lpt_work_buckets(m, eff_t)
-    let n_b = len(buckets)
-    var chans List[Channel[Result[List[mir.MirFunc], Text]]] = []
+    let sig_shell = m.build_sig_shell()
+    let buckets = build_lpt_work_buckets(m, nw)
+    let n_b = buckets.len()
+    var chans List[Channel[Result[List[mir.MirFunc], ir.IndexedCompileError]]] = []
     var scope = sync.LinearTaskScope.new()
     var w = 0
     while w < n_b {
-        let ch = chan_bounded[Result[List[mir.MirFunc], Text]](1)
+        let ch = chan_bounded[Result[List[mir.MirFunc], ir.IndexedCompileError]](1)
         chans.push(ch)
-        let m_ref = m
-        let p_ref = p
         let idxs = buckets[w]
+        var slice_fns List[ir.KirFunc] = []
+        var k = 0
+        while k < idxs.len() {
+            slice_fns.push(m.funcs[idxs[k].as(Int)])
+            k += 1
+        }
+        let sh_ref = sig_shell
+        let sigs_ref = mod_sigs
+        let ep_ref = eff_p
         let eat_ref = emit_assert_traps
         let es_ref = enable_sched
         scope.spawn(|| {
-                let res = compile_func_indices_opts(m_ref, p_ref, idxs, eat_ref, es_ref)
+                let res = compile_func_slice_isolated(sh_ref, sigs_ref, ep_ref, idxs, slice_fns, eat_ref, es_ref)
                 discard ch.send(res)
                 0
         })
@@ -437,32 +394,32 @@ pub fn compile_module_parallel_full(
         ordered.push(make_mir_sig(m.funcs[fi0]))
         fi0 += 1
     }
+    var errs List[ir.IndexedCompileError] = []
     var ci = 0
-    while ci < len(chans) {
+    while ci < chans.len() {
         let res_opt = chans[ci].recv()
         chans[ci].close()
         match res_opt {
             Some(Ok(slice_fns)) => {
                 let idxs = buckets[ci]
                 var k = 0
-                while k < len(slice_fns) && k < len(idxs) {
+                while k < slice_fns.len() && k < idxs.len() {
                     ordered[idxs[k].as(Int)] = slice_fns[k]
                     k += 1
                 }
             }
-            Some(Err(e)) => {
-                var rem = ci + 1
-                while rem < len(chans) {
-                    chans[rem].close()
-                    rem += 1
-                }
-                return Err(e)
-            }
+            Some(Err(ie)) => errs.push(ie)
             None => {
-                return Err("parallel compile worker terminated without result")
+                errs.push(ir.IndexedCompileError {
+                        func_index = nf,
+                        message = "parallel compile worker terminated without result",
+                })
             }
         }
         ci += 1
+    }
+    if let Some(first_err) = ir.select_earliest_compile_error(errs) {
+        return Err(first_err.message)
     }
     var fi1 = 0
     while fi1 < nf {
@@ -470,6 +427,17 @@ pub fn compile_module_parallel_full(
         fi1 += 1
     }
     Ok(mm)
+}
+
+pub fn compile_module_parallel_full(
+    m_in ir.KirModule,
+    p target.TargetPack,
+    n_threads Int,
+    emit_assert_traps Bool,
+    enable_sched Bool
+) Result[mir.MirModule, Text] {
+    let sched = ir.CompileSchedule.with_jobs(n_threads)
+    compile_module_parallel_scheduled(m_in, p, sched, emit_assert_traps, enable_sched)
 }
 
 pub fn compile_module_parallel_opts(
