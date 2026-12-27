@@ -1,0 +1,303 @@
+// cli_adoption_audit.taut — Closed-Loop Cross-Repo A-11 Adoption Auditor (`kova audit-adoption`)
+// Parses any `.kir` or `.kbc` module produced by any frontend (`tautc`, `carve`, `gantry`, `pivot`,
+// `wasmvm`) and audits A-11 native-intrinsic & optimization-contract adoption:
+//   - Flags calls to deprecated C math/bit fallback symbols (`taut_math_sqrt`, `_taut_math_sqrt`,
+//     `taut_math_abs`, `taut_math_floor`, `taut_math_ceil`, `taut_math_trunc`, `taut_bits_popcount`,
+//     `taut_bits_clz`, `taut_bits_ctz`, etc.) where native Kova intrinsics exist.
+//   - Reports concrete adoption counts: HW FP intrinsics, bitmanip intrinsics, crypto intrinsics,
+//     `v128` SIMD ops, `noalias` params, and stale C fallback calls.
+//   - Exits non-zero under `--strict` whenever stale fallbacks > 0 (zero external dependencies).
+
+import ir
+import std.os.io
+import std.text
+
+pub record StaleFallbackHit {
+    pub fn_name      Text
+    pub callee_name  Text
+    pub suggested_op Text
+}
+
+pub record AdoptionAuditReport {
+    pub module_name      Text
+    pub func_count       Int
+    pub hw_fp_intrins    Int
+    pub bitmanip_intrins Int
+    pub crypto_intrins   Int
+    pub v128_ops         Int
+    pub noalias_params   Int
+    pub stale_fallbacks  List[StaleFallbackHit]
+}
+
+// Strip optional leading Mach-O/COFF underscore (`_taut_math_sqrt` -> `taut_math_sqrt`).
+pure fn strip_leading_underscore(sym Text) Text {
+    if sym.starts_with("_") && sym.len() > 1 {
+        sym[1..]
+    } else {
+        sym
+    }
+}
+
+// Map a deprecated C math/bit fallback symbol to its canonical native Kova intrinsic name,
+// or return `""` when the symbol is not a deprecated fallback.
+pub pure fn stale_fallback_intrinsic_for_sym(sym Text) Text {
+    let base = strip_leading_underscore(sym)
+    match base {
+        "taut_math_sqrt" => "INTRIN_FSQRT"
+        "taut_math_abs" | "taut_math_fabs" => "INTRIN_FABS"
+        "taut_math_floor" => "INTRIN_FFLOOR"
+        "taut_math_ceil" => "INTRIN_FCEIL"
+        "taut_math_trunc" => "INTRIN_FTRUNC"
+        "taut_math_rint" => "INTRIN_FRINT"
+        "taut_math_fma" => "INTRIN_FMA"
+        "taut_math_copysign" => "INTRIN_FCOPYSIGN"
+        "taut_bits_popcount" => "INTRIN_POPCNT"
+        "taut_bits_clz" => "INTRIN_CLZ"
+        "taut_bits_ctz" => "INTRIN_CTZ"
+        "taut_bits_bswap" => "INTRIN_BSWAP"
+        "taut_bits_bitrev" => "INTRIN_BITREV"
+        "taut_bits_rotl" => "INTRIN_ROTL"
+        "taut_bits_rotr" => "INTRIN_ROTR"
+        _ => ""
+    }
+}
+
+pure fn is_hw_fp_intrin(iid Int) Bool {
+    iid.match(
+        ir.INTRIN_FSQRT | ir.INTRIN_FABS | ir.INTRIN_FCOPYSIGN
+        | ir.INTRIN_FFLOOR | ir.INTRIN_FCEIL | ir.INTRIN_FTRUNC | ir.INTRIN_FRINT
+        | ir.INTRIN_FMIN | ir.INTRIN_FMAX | ir.INTRIN_FMINIMUM | ir.INTRIN_FMAXIMUM
+        | ir.INTRIN_FMA
+    )
+}
+
+pure fn is_bitmanip_intrin(iid Int) Bool {
+    iid.match(
+        ir.INTRIN_CLZ | ir.INTRIN_CTZ | ir.INTRIN_POPCNT | ir.INTRIN_BITREV
+        | ir.INTRIN_BSWAP | ir.INTRIN_ROTL | ir.INTRIN_ROTR
+        | ir.INTRIN_UMULH | ir.INTRIN_SMULH
+        | ir.INTRIN_SMIN | ir.INTRIN_SMAX | ir.INTRIN_UMIN | ir.INTRIN_UMAX | ir.INTRIN_ABS
+        | ir.INTRIN_SAT_ADD_U | ir.INTRIN_SAT_SUB_U | ir.INTRIN_SAT_ADD_S | ir.INTRIN_SAT_SUB_S
+        | ir.INTRIN_ADD128_CARRY | ir.INTRIN_SUB128_BORROW
+    )
+}
+
+pure fn is_crypto_intrin(iid Int) Bool {
+    iid.match(
+        ir.INTRIN_CRC32_U8 | ir.INTRIN_CRC32_U32 | ir.INTRIN_CRC32_U64
+        | ir.INTRIN_CLMUL_LO | ir.INTRIN_CLMUL_HI
+        | ir.INTRIN_AES_ENC | ir.INTRIN_AES_ENC_LAST | ir.INTRIN_AES_DEC | ir.INTRIN_AES_DEC_LAST | ir.INTRIN_AES_IMC
+        | ir.INTRIN_SHA256_RND | ir.INTRIN_SHA256_MSG1 | ir.INTRIN_SHA256_MSG2
+    )
+}
+
+pure fn is_v128_intrin(iid Int) Bool {
+    (iid >= ir.INTRIN_V128_LOAD && iid <= ir.INTRIN_V128_SUB_F64)
+        || (iid >= ir.INTRIN_V128_REDUCE_ADD_I32 && iid <= ir.INTRIN_V128_BITSELECT)
+        || (iid >= ir.INTRIN_V128_REDUCE_ADD_I64 && iid <= ir.INTRIN_V128_FMA_F64)
+        || (iid >= ir.INTRIN_V128_USUM_U8_I64 && iid <= ir.INTRIN_V128_EXTRACT_F32_3)
+}
+
+pure fn count_func_noalias_params(f ir.KirFunc) Int {
+    let np = f.param_tys.len()
+    let has_bb0 = f.blocks.len() > 0
+    let bb0_st = if has_bb0 { f.blocks[0].inst_start.as(Int) } else { 0 }
+    let bb0_pc = if has_bb0 { f.blocks[0].param_count.as(Int) } else { 0 }
+    var cnt = 0
+    var pi = 0
+    while pi < np {
+        let attr_noalias = (f.param_attr(pi) & ir.PATTR_NOALIAS) != 0
+        let flag_noalias = has_bb0 && pi < bb0_pc && bb0_st + pi < f.insts.len()
+            && (f.insts[bb0_st + pi].flags() & ir.FLAG_NOALIAS) != 0
+        if attr_noalias || flag_noalias {
+            cnt += 1
+        }
+        pi += 1
+    }
+    cnt
+}
+
+// Audit a parsed/decoded `KirModule` for A-11 native intrinsic, SIMD, `noalias`, and stale C fallback usage.
+pub pure fn audit_module_adoption(m ir.KirModule) AdoptionAuditReport {
+    var hw_fp = 0
+    var bitmanip = 0
+    var crypto = 0
+    var v128 = 0
+    var noalias = 0
+    var def_funcs = 0
+    var stale List[StaleFallbackHit] = []
+    let nf = m.funcs.len()
+    var fi = 0
+    while fi < nf {
+        let f = m.funcs[fi]
+        if !f.is_extern {
+            def_funcs += 1
+            noalias += count_func_noalias_params(f)
+            let ni = f.insts.len()
+            var ii = 0
+            while ii < ni {
+                let ins = f.insts[ii]
+                let op = ins.op()
+                if ir.is_v128_op(op) {
+                    v128 += 1
+                } else if op == ir.OP_INTRIN {
+                    let iid = ins.extra()
+                    if is_hw_fp_intrin(iid) {
+                        hw_fp += 1
+                    } else if is_bitmanip_intrin(iid) {
+                        bitmanip += 1
+                    } else if is_crypto_intrin(iid) {
+                        crypto += 1
+                    } else if is_v128_intrin(iid) {
+                        v128 += 1
+                    }
+                } else if op.match(ir.OP_CALL | ir.OP_TAILCALL | ir.OP_INVOKE) {
+                    let cid = ins.extra()
+                    if cid >= 0 && cid < nf {
+                        let callee = m.funcs[cid].name
+                        let sugg = stale_fallback_intrinsic_for_sym(callee)
+                        if !sugg.is_empty() {
+                            stale.push(StaleFallbackHit {
+                                    fn_name = f.name,
+                                    callee_name = callee,
+                                    suggested_op = sugg,
+                            })
+                        }
+                    }
+                }
+                ii += 1
+            }
+        }
+        fi += 1
+    }
+    AdoptionAuditReport {
+        module_name = m.name,
+        func_count = def_funcs,
+        hw_fp_intrins = hw_fp,
+        bitmanip_intrins = bitmanip,
+        crypto_intrins = crypto,
+        v128_ops = v128,
+        noalias_params = noalias,
+        stale_fallbacks = stale,
+    }
+}
+
+pure fn audit_json_escape(s Text) Text {
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b == 34 {
+            tb.push("\\\"")
+        } else if b == 92 {
+            tb.push("\\\\")
+        } else {
+            tb.push_byte(b)
+        }
+        i += 1
+    }
+    tb.finish()
+}
+
+impl AdoptionAuditReport {
+    pub pure fn stale_count(self) Int {
+        self.stale_fallbacks.len()
+    }
+
+    pub pure fn passed_strict(self) Bool {
+        self.stale_fallbacks.len() == 0
+    }
+
+    pub pure fn to_json(self) Text {
+        let tb = text.TextBuilder.new()
+        let m_esc = audit_json_escape(self.module_name)
+        let ok_str = if self.passed_strict() { "true" } else { "false" }
+        tb.push("{\"module\":\"")
+        tb.push(m_esc)
+        tb.push("\",\"funcs\":")
+        tb.push(f"{self.func_count}")
+        tb.push(",\"hw_fp_intrins\":")
+        tb.push(f"{self.hw_fp_intrins}")
+        tb.push(",\"bitmanip_intrins\":")
+        tb.push(f"{self.bitmanip_intrins}")
+        tb.push(",\"crypto_intrins\":")
+        tb.push(f"{self.crypto_intrins}")
+        tb.push(",\"v128_ops\":")
+        tb.push(f"{self.v128_ops}")
+        tb.push(",\"noalias_params\":")
+        tb.push(f"{self.noalias_params}")
+        tb.push(",\"stale_fallback_count\":")
+        tb.push(f"{self.stale_count()}")
+        tb.push(",\"strict_pass\":")
+        tb.push(ok_str)
+        tb.push(",\"stale_fallbacks\":[")
+        var i = 0
+        while i < self.stale_fallbacks.len() {
+            if i > 0 { tb.push(",") }
+            let h = self.stale_fallbacks[i]
+            tb.push("{\"fn\":\"")
+            tb.push(audit_json_escape(h.fn_name))
+            tb.push("\",\"callee\":\"")
+            tb.push(audit_json_escape(h.callee_name))
+            tb.push("\",\"suggested\":\"")
+            tb.push(audit_json_escape(h.suggested_op))
+            tb.push("\"}")
+            i += 1
+        }
+        tb.push("]}")
+        tb.finish()
+    }
+
+    pub pure fn format_human(self, path Text) Text {
+        let tb = text.TextBuilder.new()
+        let tag = if self.passed_strict() { "PASS" } else { "WARN" }
+        tb.push_line(
+            f"ADOPTION-AUDIT {tag} {path} (module=\"{self.module_name}\", funcs={self.func_count}, hw_fp={self.hw_fp_intrins}, bitmanip={self.bitmanip_intrins}, crypto={self.crypto_intrins}, v128={self.v128_ops}, noalias={self.noalias_params}, stale_fallbacks={self.stale_count()})"
+        )
+        var i = 0
+        while i < self.stale_fallbacks.len() {
+            let h = self.stale_fallbacks[i]
+            tb.push_line(
+                f"  STALE @{h.fn_name}: calls `@{h.callee_name}` -> migrate to native `{h.suggested_op}`"
+            )
+            i += 1
+        }
+        tb.finish()
+    }
+}
+
+fn cmd_audit_adoption(path Text, extra List[Text]) Int {
+    var strict = false
+    var as_json = false
+    var i = 0
+    while i < extra.len() {
+        let arg = extra[i]
+        if arg == "--strict" {
+            strict = true
+        } else if arg == "--json" {
+            as_json = true
+        } else {
+            io.eprintln(f"ERR audit-adoption: unknown option `{arg}` (supported: --strict, --json)")
+            return 1
+        }
+        i += 1
+    }
+    let m = match load_and_verify(path) {
+        Ok(v) => v
+        Err(msg) => {
+            io.eprintln(f"ERR audit-adoption {path}: {msg}")
+            return 1
+        }
+    }
+    let rep = audit_module_adoption(m)
+    if as_json {
+        io.println(rep.to_json())
+    } else {
+        io.print(rep.format_human(path))
+    }
+    if strict && !rep.passed_strict() {
+        1
+    } else {
+        0
+    }
+}

@@ -6370,4 +6370,267 @@ theorem v2_obj_icf_reloc_preserving_and_addr_identity_sound
   · intro x y z w u v; simp [icfFnPairFoldable]
   · intro x y z w u v; simp [icfFnPairFoldable]
 
+/-- Canonical `FLAG_FAST_FP` (`2048`) and `FLAG_CONTRACT` (`4096`) bits from `ir/types.taut`. -/
+def a11FlagFastFp : Nat := 2048
+def a11FlagContract : Nat := 4096
+
+/-- Exact model of `target/caps.taut::target_caps_fma_contract_allowed` &
+    `ir/opt_caps.taut::opt_caps_fma_contract_allowed`. -/
+def a11FmaContractAllowed (hasHwFma : Bool) (instFlags : Nat) : Bool :=
+  hasHwFma && ((instFlags &&& (a11FlagFastFp ||| a11FlagContract)) != 0)
+
+/-- Closed lowering disposition enum matching `target/caps.taut::IntrinLowerPlan`. -/
+inductive A11IntrinLowerPlan where
+  | native
+  | legalizeKir
+  | rejectUnsupported
+  deriving DecidableEq
+
+/-- Exact model of `target/caps.taut::target_caps_select_intrin_plan` (DEF-296 3-axis separation:
+    required ISA feature `hasIsaFeat`, implemented backend path `hasBackendPath`, and KIR fallback `kirLegalizable`). -/
+def a11SelectIntrinPlan (hasIsaFeat hasBackendPath kirLegalizable : Bool) : A11IntrinLowerPlan :=
+  if hasIsaFeat && hasBackendPath then .native
+  else if kirLegalizable then .legalizeKir
+  else .rejectUnsupported
+
+/-- Theorem (`A-11` Unified `TargetCaps` Strict IEEE-754 FMA Dual-Gate & 3-Axis Capability-Implies-Lowering):
+    1. FMA contraction is allowed iff BOTH `hasHwFma = true` AND `(instFlags & (FAST_FP | CONTRACT)) ≠ 0`.
+    2. Negative controls: missing hardware FMA (`false`) OR strict IEEE-754 (`instFlags = 0`) NEVER contracts.
+    3. 3-axis capability-implies-lowering totality (`DEF-296`): `a11SelectIntrinPlan` returns `.native`
+       iff BOTH `hasIsaFeat = true` AND `hasBackendPath = true`; missing EITHER falls back to `.legalizeKir`
+       iff `kirLegalizable = true`, and fails closed (`.rejectUnsupported`) otherwise! -/
+theorem a11_target_caps_fma_dual_gate_and_lowering_sound
+    (hasHwFma hasIsaFeat hasBackendPath kirLegalizable : Bool) (instFlags : Nat) :
+    (a11FmaContractAllowed hasHwFma instFlags = true ↔
+      hasHwFma = true ∧ (instFlags &&& (a11FlagFastFp ||| a11FlagContract)) ≠ 0) ∧
+    (a11FmaContractAllowed false instFlags = false) ∧
+    (a11FmaContractAllowed hasHwFma 0 = false) ∧
+    (a11SelectIntrinPlan hasIsaFeat hasBackendPath kirLegalizable = .native ↔
+      hasIsaFeat = true ∧ hasBackendPath = true) ∧
+    (a11SelectIntrinPlan hasIsaFeat hasBackendPath kirLegalizable = .legalizeKir ↔
+      (hasIsaFeat = false ∨ hasBackendPath = false) ∧ kirLegalizable = true) ∧
+    (a11SelectIntrinPlan hasIsaFeat hasBackendPath kirLegalizable = .rejectUnsupported ↔
+      (hasIsaFeat = false ∨ hasBackendPath = false) ∧ kirLegalizable = false) ∧
+    (a11SelectIntrinPlan false true kirLegalizable ≠ .native) ∧
+    (a11SelectIntrinPlan true false kirLegalizable ≠ .native) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · cases hasHwFma <;> simp [a11FmaContractAllowed]
+  · simp [a11FmaContractAllowed]
+  · cases hasHwFma <;> simp [a11FmaContractAllowed, a11FlagFastFp, a11FlagContract]
+  · cases hasIsaFeat <;> cases hasBackendPath <;> cases kirLegalizable <;> simp [a11SelectIntrinPlan]
+  · cases hasIsaFeat <;> cases hasBackendPath <;> cases kirLegalizable <;> simp [a11SelectIntrinPlan]
+  · cases hasIsaFeat <;> cases hasBackendPath <;> cases kirLegalizable <;> simp [a11SelectIntrinPlan]
+  · cases kirLegalizable <;> simp [a11SelectIntrinPlan]
+  · cases kirLegalizable <;> simp [a11SelectIntrinPlan]
+
+/-- Exact model of `opt/cfg_ifcvt.taut::cfg_store_diamond_ifcvt_eligible`. -/
+def a11StoreDiamondEligible
+    (arm1Work arm2Work arm1Stores arm2Stores : Int)
+    (sameAddr sameValTy volatileStore hasOtherSideEffects isBiased condNonPoison : Bool) : Bool :=
+  decide (arm1Stores = 1) && decide (arm2Stores = 1) &&
+  sameAddr && sameValTy && !volatileStore && !hasOtherSideEffects &&
+  !isBiased && condNonPoison &&
+  decide (arm1Work ≥ 0) && decide (arm2Work ≥ 0) &&
+  decide (arm1Work ≤ 6) && decide (arm2Work ≤ 6) &&
+  decide (arm1Work + arm2Work ≤ 10)
+
+/-- Three-valued KIR branch condition (`true`, `false`, or `poison` which traps on `OP_BR`). -/
+inductive A11KirCond where
+  | kTrue
+  | kFalse
+  | kPoison
+  deriving DecidableEq
+
+/-- Operational semantics of a store-in-both-arms diamond (`br c, store(p1, v1), store(p2, v2)`).
+    Returns `none` when `br` traps on `kPoison` or when `store` faults on an invalid pointer. -/
+def a11ExecBrStoreDiamond {Addr Val Mem : Type}
+    (store : Mem → Addr → Val → Option Mem)
+    (c : A11KirCond) (p1 p2 : Addr) (v1 v2 : Val) (m : Mem) : Option Mem :=
+  match c with
+  | .kPoison => none
+  | .kTrue => store m p1 v1
+  | .kFalse => store m p2 v2
+
+/-- Operational semantics of common-store-sinking if-conversion (`store(p, select(c, v1, v2))`). -/
+def a11ExecSunkSelectStore {Addr Val Mem : Type}
+    (store : Mem → Addr → Val → Option Mem)
+    (selectPoison : Val)
+    (c : A11KirCond) (p : Addr) (v1 v2 : Val) (m : Mem) : Option Mem :=
+  let v := match c with
+    | .kTrue => v1
+    | .kFalse => v2
+    | .kPoison => selectPoison
+  store m p v
+
+/-- Theorem (`A-11` Common-Store-Sinking Diamond If-Conversion Exact Memory & Trap Soundness):
+    1. Whenever `a11StoreDiamondEligible` accepts a diamond with identical store address `p1 = p2`
+       and non-poison branch condition `c ≠ .kPoison`, executing the branchy store diamond is
+       100% observationally equivalent (exact memory state, exact IEEE-754/poison value bits, and
+       exact pointer-fault behavior) to executing the sunk `store(p1, select(c, v1, v2))`!
+    2. Negative controls: single-arm stores (`arm1Stores = 0` or `arm2Stores = 0`), mismatched
+       addresses (`sameAddr = false`), volatile stores (`volatileStore = true`), side-effecting/
+       trapping arm insts (`hasOtherSideEffects = true`), and potentially poison conditions
+       (`condNonPoison = false`) are ALWAYS rejected (`= false`)! -/
+theorem a11_store_diamond_ifcvt_sound
+    {Addr Val Mem : Type}
+    (store : Mem → Addr → Val → Option Mem)
+    (selectPoison : Val)
+    (arm1Work arm2Work arm1Stores arm2Stores : Int)
+    (sameAddr sameValTy volatileStore hasOtherSideEffects isBiased condNonPoison : Bool)
+    (c : A11KirCond) (p1 p2 : Addr) (v1 v2 : Val) (m : Mem) :
+    (a11StoreDiamondEligible arm1Work arm2Work arm1Stores arm2Stores
+        sameAddr sameValTy volatileStore hasOtherSideEffects isBiased condNonPoison = true →
+      p1 = p2 →
+      c ≠ .kPoison →
+      a11ExecBrStoreDiamond store c p1 p2 v1 v2 m =
+        a11ExecSunkSelectStore store selectPoison c p1 v1 v2 m) ∧
+    (a11StoreDiamondEligible arm1Work arm2Work 1 0
+        sameAddr sameValTy volatileStore hasOtherSideEffects isBiased condNonPoison = false) ∧
+    (a11StoreDiamondEligible arm1Work arm2Work 0 1
+        sameAddr sameValTy volatileStore hasOtherSideEffects isBiased condNonPoison = false) ∧
+    (a11StoreDiamondEligible arm1Work arm2Work arm1Stores arm2Stores
+        false sameValTy volatileStore hasOtherSideEffects isBiased condNonPoison = false) ∧
+    (a11StoreDiamondEligible arm1Work arm2Work arm1Stores arm2Stores
+        sameAddr sameValTy true hasOtherSideEffects isBiased condNonPoison = false) ∧
+    (a11StoreDiamondEligible arm1Work arm2Work arm1Stores arm2Stores
+        sameAddr sameValTy volatileStore true isBiased condNonPoison = false) ∧
+    (a11StoreDiamondEligible arm1Work arm2Work arm1Stores arm2Stores
+        sameAddr sameValTy volatileStore hasOtherSideEffects isBiased false = false) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro _ hp hc
+    cases c with
+    | kPoison => exact False.elim (hc rfl)
+    | kTrue => simp [a11ExecBrStoreDiamond, a11ExecSunkSelectStore]
+    | kFalse => simp [a11ExecBrStoreDiamond, a11ExecSunkSelectStore, hp]
+  · simp [a11StoreDiamondEligible]
+  · simp [a11StoreDiamondEligible]
+  · simp [a11StoreDiamondEligible]
+  · simp [a11StoreDiamondEligible]
+  · simp [a11StoreDiamondEligible]
+  · simp [a11StoreDiamondEligible]
+
+/-- Exact model of `opt/loop_idiom_popcnt.taut::loop_idiom_popcnt_step_valid`. -/
+def a11PopcntStepValid
+    (xTy cntTy decDelta incDelta : Int) (hasOvfFlag hasSideEffects : Bool) : Bool :=
+  (decide (xTy = 4) || decide (xTy = 5)) && decide (xTy = cntTy) &&
+  decide (decDelta = -1) && decide (incDelta = 1) && !hasOvfFlag && !hasSideEffects
+
+/-- Natural-number binary popcount (number of 1-bits in binary representation). -/
+def a11NatPopcnt : Nat → Nat
+  | 0 => 0
+  | n + 1 => (n + 1) % 2 + a11NatPopcnt ((n + 1) / 2)
+
+private theorem a11_nat_popcnt_2mul (k : Nat) : a11NatPopcnt (2 * k) = a11NatPopcnt k := by
+  cases k with
+  | zero => rfl
+  | succ m =>
+    have h1 : 2 * (m + 1) = (2 * m + 1) + 1 := by omega
+    rw [h1, a11NatPopcnt]
+    have hmod : (2 * m + 1 + 1) % 2 = 0 := by omega
+    have hdiv : (2 * m + 1 + 1) / 2 = m + 1 := by omega
+    rw [hmod, hdiv, Nat.zero_add]
+
+private theorem a11_nat_popcnt_2mul_add1 (k : Nat) : a11NatPopcnt (2 * k + 1) = 1 + a11NatPopcnt k := by
+  rw [a11NatPopcnt]
+  have hmod : (2 * k + 1) % 2 = 1 := by omega
+  have hdiv : (2 * k + 1) / 2 = k := by omega
+  rw [hmod, hdiv]
+
+private theorem a11_nat_land_2mul_odd (a b : Nat) :
+    (2 * a) &&& (2 * b + 1) = 2 * (a &&& b) := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  cases i with
+  | zero => simp [Nat.testBit_zero]
+  | succ j =>
+    have h1 : (2 * a).testBit (j + 1) = a.testBit j := by
+      rw [Nat.testBit_succ]; congr 1; omega
+    have h2 : (2 * b + 1).testBit (j + 1) = b.testBit j := by
+      rw [Nat.testBit_succ]; congr 1; omega
+    have h3 : (2 * (a &&& b)).testBit (j + 1) = (a &&& b).testBit j := by
+      rw [Nat.testBit_succ]; congr 1; omega
+    simp [Nat.testBit_and, h1, h2, h3]
+
+private theorem a11_nat_land_2mul_add1_2mul (a : Nat) :
+    (2 * a + 1) &&& (2 * a) = 2 * a := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  cases i with
+  | zero => simp [Nat.testBit_zero]
+  | succ j =>
+    have h1 : (2 * a + 1).testBit (j + 1) = a.testBit j := by
+      rw [Nat.testBit_succ]; congr 1; omega
+    have h2 : (2 * a).testBit (j + 1) = a.testBit j := by
+      rw [Nat.testBit_succ]; congr 1; omega
+    simp [Nat.testBit_and, h1, h2]
+
+private theorem a11_nat_kernighan_step (n : Nat) (hpos : n > 0) :
+    a11NatPopcnt (n &&& (n - 1)) + 1 = a11NatPopcnt n := by
+  by_cases hodd : n % 2 = 1
+  · generalize hk : n / 2 = k
+    have hn : n = 2 * k + 1 := by omega
+    have hnm1 : n - 1 = 2 * k := by omega
+    rw [hnm1, hn, a11_nat_land_2mul_add1_2mul, a11_nat_popcnt_2mul, a11_nat_popcnt_2mul_add1]
+    omega
+  · have hkpos : n / 2 > 0 := by omega
+    have ih := a11_nat_kernighan_step (n / 2) hkpos
+    generalize hk : n / 2 = k at hkpos ih
+    have hn : n = 2 * k := by omega
+    have hnm1 : n - 1 = 2 * (k - 1) + 1 := by omega
+    rw [hnm1, hn, a11_nat_land_2mul_odd, a11_nat_popcnt_2mul, a11_nat_popcnt_2mul]
+    exact ih
+termination_by n
+decreasing_by omega
+
+/-- Theorem (`A-11 v2` Step 1 Kernighan Popcount Loop-Idiom Exact Soundness for all bitwidths `w`):
+    1. For ANY non-zero `w`-bit vector `x : BitVec w`, clearing the lowest set bit `x &&& (x - 1)`
+       strictly decreases `popcnt` by exactly `1` (and strictly decreases `x.toNat`, proving termination!).
+    2. Negative controls: wrong step (`decDelta ≠ -1`), wrong increment (`incDelta ≠ 1`), trapping
+       overflow flags (`hasOvfFlag = true`), or side effects (`hasSideEffects = true`) are rejected! -/
+theorem a11_kernighan_popcnt_step_bv64
+    (w : Nat) (x : BitVec w)
+    (xTy cntTy decDelta incDelta : Int) (hasOvfFlag hasSideEffects : Bool) :
+    (x ≠ 0 →
+      a11NatPopcnt (x &&& (x - 1)).toNat + 1 = a11NatPopcnt x.toNat ∧
+      (x &&& (x - 1)).toNat < x.toNat) ∧
+    (a11PopcntStepValid xTy cntTy (-2) incDelta hasOvfFlag hasSideEffects = false) ∧
+    (a11PopcntStepValid xTy cntTy decDelta 2 hasOvfFlag hasSideEffects = false) ∧
+    (a11PopcntStepValid xTy cntTy decDelta incDelta true hasSideEffects = false) ∧
+    (a11PopcntStepValid xTy cntTy decDelta incDelta hasOvfFlag true = false) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro hne
+    have hpos : x.toNat > 0 := by
+      cases h : x.toNat with
+      | zero => exact False.elim (hne (BitVec.eq_of_toNat_eq h))
+      | succ _ => omega
+    have hsub : (x - 1).toNat = x.toNat - 1 := by
+      rw [BitVec.toNat_sub]
+      have hlt : x.toNat < 2 ^ w := x.isLt
+      have h1 : (1 : BitVec w).toNat = 1 % 2 ^ w := rfl
+      cases w with
+      | zero => omega
+      | succ m =>
+        have hpow : 1 < 2 ^ (m + 1) := by
+          have : 1 ≤ 2 ^ m := Nat.one_le_two_pow
+          omega
+        have h1eq : (1 : BitVec (m + 1)).toNat = 1 := by
+          rw [h1]; exact Nat.mod_eq_of_lt hpow
+        rw [h1eq]
+        have hmod : (2 ^ (m + 1) - 1 + x.toNat) % 2 ^ (m + 1) = x.toNat - 1 := by
+          have : 2 ^ (m + 1) - 1 + x.toNat = (x.toNat - 1) + 2 ^ (m + 1) := by omega
+          rw [this, Nat.add_mod_right]
+          exact Nat.mod_eq_of_lt (by omega)
+        exact hmod
+    have hand : (x &&& (x - 1)).toNat = x.toNat &&& (x.toNat - 1) := by
+      rw [BitVec.toNat_and, hsub]
+    constructor
+    · rw [hand]; exact a11_nat_kernighan_step x.toNat hpos
+    · rw [hand]
+      have hle : x.toNat &&& (x.toNat - 1) ≤ x.toNat - 1 := Nat.and_le_right
+      omega
+  · simp [a11PopcntStepValid]
+  · simp [a11PopcntStepValid]
+  · simp [a11PopcntStepValid]
+  · simp [a11PopcntStepValid]
+
 end KovaMetatheory
