@@ -1,0 +1,222 @@
+// libkova_direct_exe.taut — Reentrant C-ABI Multi-TU Direct-Executable & Lazy `.klib` Exports (`kova#99`)
+// Cohesive sibling of `libkova.taut` (keeps `libkova.taut` strictly within the 1,450 LOC ceiling).
+
+import std.ffi
+import ir
+import target
+import target.xtensa
+import backend.mir
+import backend.pipeline
+import backend.obj
+import backend.link
+
+// Shared pure & lock-free reentrant target-only stack-frame limit gate + object emitter (`DEF-301`).
+// Touches ZERO mutable globals so `kova_compile_kbc_mem_reentrant` preserves 100% reentrancy.
+pure fn libkova_check_and_emit_object(
+    em mir.EmittedModule,
+    p target.TargetPack,
+    in_p Text,
+    m ir.KirModule,
+    want_debug Bool
+) Result[Bytes, Text] {
+    discard mir.check_target_stack_frame_limits(em.fn_stack, p)?
+    let (b, _) = pipeline.emit_object_for_pack(em, p, in_p, m, want_debug, false, false, "", "")?
+    Ok(b)
+}
+
+pure fn libkova_check_xtensa_and_emit(em mir.EmittedModule) Result[Bytes, Text] {
+    let xp = xtensa.compose_xtensa_esp32s3_pack()?
+    discard mir.check_target_stack_frame_limits(em.fn_stack, xp)?
+    Ok(obj.write_elf32_object(em, obj.EM_XTENSA, 0))
+}
+
+// Lock-free reentrant single-process multi-TU direct executable compiler (additive on ABI 710).
+// Accepts `mod_count` `.kbc`/`.kir` buffers (`1..256`) + `klib_count` `.klib` buffers (`0..64`),
+// performs demand-driven `.klib` pull + whole-program DCE + generic dedup + Fast-O0/O2/O3 + Safe ICF,
+// and writes ready-to-run native executable bytes into a C-heap buffer freed via `kova_free_buf(ptr, len)`.
+// `flags`: bit 0 = `print_ret`, bit 1 = `no_fast_o0`, bit 2 = `no_icf`, bit 3 = `no_kir_dedup`, bit 4 = `opt_size`.
+@ffi.export("kova_build_direct_exe_mem")
+pub fn kova_build_direct_exe_mem(
+    mod_ptrs Ptr[Int],
+    mod_lens Ptr[Int],
+    mod_count Int,
+    klib_ptrs Ptr[Int],
+    klib_lens Ptr[Int],
+    klib_count Int,
+    target_cstr Ptr[UInt8],
+    entry_cstr Ptr[UInt8],
+    opt_level Int,
+    flags Int,
+    out_ptr_slot MutPtr[Int],
+    out_len_slot MutPtr[Int],
+    out_err_ptr_slot MutPtr[Int],
+    out_err_len_slot MutPtr[Int]
+) Int {
+    let p_out = out_ptr_slot.as(Int)
+    let p_len = out_len_slot.as(Int)
+    let p_ep = out_err_ptr_slot.as(Int)
+    let p_el = out_err_len_slot.as(Int)
+    if (p_out != 0 && p_out == p_len)
+        || (p_ep != 0 && (p_ep == p_out || p_ep == p_len || p_ep == p_el))
+        || (p_el != 0 && (p_el == p_out || p_el == p_len))
+    {
+        return -1
+    }
+    if !out_ptr_slot.is_null() { unsafe { out_ptr_slot.write(0) } }
+    if !out_len_slot.is_null() { unsafe { out_len_slot.write(0) } }
+    if !out_err_ptr_slot.is_null() { unsafe { out_err_ptr_slot.write(0) } }
+    if !out_err_len_slot.is_null() { unsafe { out_err_len_slot.write(0) } }
+    if out_ptr_slot.is_null() || out_len_slot.is_null() {
+        write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, "kova_build_direct_exe_mem: null output slot")
+        return -1
+    }
+    if mod_count <= 0 || mod_count > 256 || mod_ptrs.is_null() || mod_lens.is_null() {
+        write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, "kova_build_direct_exe_mem: invalid module array")
+        return -1
+    }
+    if klib_count < 0 || klib_count > 64 || (klib_count > 0 && (klib_ptrs.is_null() || klib_lens.is_null())) {
+        write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, "kova_build_direct_exe_mem: invalid klib array")
+        return -1
+    }
+
+    var app_mods List[ir.KirModule] = []
+    var mi = 0
+    while mi < mod_count {
+        let mp = unsafe { mod_ptrs.add(mi).read() }
+        let ml = unsafe { mod_lens.add(mi).read() }
+        match decode_and_verify_kbc_reentrant(mp.as(Ptr[UInt8]), ml, "kova_build_direct_exe_mem") {
+            Ok(m) => app_mods.push(m)
+            Err((code, msg)) => {
+                write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, msg)
+                return code
+            }
+        }
+        mi += 1
+    }
+
+    var klibs List[ir.KlibArchive] = []
+    var ki = 0
+    while ki < klib_count {
+        let kp = unsafe { klib_ptrs.add(ki).read() }
+        let kl = unsafe { klib_lens.add(ki).read() }
+        if kp == 0 || kl <= 0 || kl > 268435456 {
+            write_reentrant_err_buf(
+                out_err_ptr_slot,
+                out_err_len_slot,
+                "kova_build_direct_exe_mem: invalid klib buffer"
+            )
+            return -1
+        }
+        let kraw = copy_ptr_to_bytes(kp.as(Ptr[UInt8]), kl)
+        match ir.KlibArchive.decode(kraw) {
+            Ok(a) => klibs.push(a)
+            Err(e) => {
+                write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, "kova_build_direct_exe_mem: " ++ e)
+                return -2
+            }
+        }
+        ki += 1
+    }
+
+    let tname = cstr_to_safe_text(target_cstr)
+    var cfg = link.DirectExeConfig.defaults(tname)
+    cfg.entry_fn = cstr_to_safe_text(entry_cstr)
+    cfg.opt_level = opt_level
+    cfg.print_ret = (flags & 1) != 0
+    cfg.no_fast_o0 = (flags & 2) != 0
+    cfg.no_icf = (flags & 4) != 0
+    cfg.enable_kir_dedup = (flags & 8) == 0
+    cfg.opt_size = (flags & 16) != 0
+    cfg.allow_large_stack = (flags & 32) != 0
+    cfg.jobs = 1
+
+    let res = match link.build_direct_executable(app_mods, klibs, cfg) {
+        Ok(r) => r
+        Err(msg) => {
+            write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, "kova_build_direct_exe_mem: " ++ msg)
+            return -11
+        }
+    }
+    let n = res.exe_bytes.len()
+    let buf = unsafe { malloc(if n > 0 { n } else { 1 }) }
+    if buf.is_null() {
+        write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, "kova_build_direct_exe_mem: out of memory")
+        return -24
+    }
+    if n > 0 {
+        copy_bytes_to_mut_ptr(buf, res.exe_bytes)
+    }
+    unsafe {
+        out_ptr_slot.write(buf.as(Int))
+        out_len_slot.write(n)
+    }
+    0
+}
+
+// Lock-free reentrant IR-only `.klib` archive packer (additive on ABI 710).
+@ffi.export("kova_pack_klib_mem")
+pub fn kova_pack_klib_mem(
+    lib_name_cstr Ptr[UInt8],
+    mod_ptrs Ptr[Int],
+    mod_lens Ptr[Int],
+    mod_count Int,
+    early_opt Int,
+    out_ptr_slot MutPtr[Int],
+    out_len_slot MutPtr[Int],
+    out_err_ptr_slot MutPtr[Int],
+    out_err_len_slot MutPtr[Int]
+) Int {
+    if !out_ptr_slot.is_null() { unsafe { out_ptr_slot.write(0) } }
+    if !out_len_slot.is_null() { unsafe { out_len_slot.write(0) } }
+    if !out_err_ptr_slot.is_null() { unsafe { out_err_ptr_slot.write(0) } }
+    if !out_err_len_slot.is_null() { unsafe { out_err_len_slot.write(0) } }
+    if out_ptr_slot.is_null() || out_len_slot.is_null() {
+        write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, "kova_pack_klib_mem: null output slot")
+        return -1
+    }
+    if mod_count <= 0 || mod_count > 256 || mod_ptrs.is_null() || mod_lens.is_null() {
+        write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, "kova_pack_klib_mem: invalid module array")
+        return -1
+    }
+    var mods List[ir.KirModule] = []
+    var mi = 0
+    while mi < mod_count {
+        let mp = unsafe { mod_ptrs.add(mi).read() }
+        let ml = unsafe { mod_lens.add(mi).read() }
+        match decode_and_verify_kbc_reentrant(mp.as(Ptr[UInt8]), ml, "kova_pack_klib_mem") {
+            Ok(m) => mods.push(m)
+            Err((code, msg)) => {
+                write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, msg)
+                return code
+            }
+        }
+        mi += 1
+    }
+    let lib_name = cstr_to_safe_text(lib_name_cstr)
+    let kl = match link.pack_klib_from_modules(
+        if lib_name.len() > 0 { lib_name } else { "lib" },
+        mods,
+        early_opt != 0
+    ) {
+        Ok(v) => v
+        Err(msg) => {
+            write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, "kova_pack_klib_mem: " ++ msg)
+            return -2
+        }
+    }
+    let encoded = kl.encode()
+    let n = encoded.len()
+    let buf = unsafe { malloc(if n > 0 { n } else { 1 }) }
+    if buf.is_null() {
+        write_reentrant_err_buf(out_err_ptr_slot, out_err_len_slot, "kova_pack_klib_mem: out of memory")
+        return -24
+    }
+    if n > 0 {
+        copy_bytes_to_mut_ptr(buf, encoded)
+    }
+    unsafe {
+        out_ptr_slot.write(buf.as(Int))
+        out_len_slot.write(n)
+    }
+    0
+}

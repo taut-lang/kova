@@ -1,0 +1,1347 @@
+// a11_targetcaps_ifcvt_legalize_audit_test.taut — A-11 FTDD Verification Suite
+// Covers:
+//   1. Unified `TargetCapProfile` + `TargetOptCaps` across all 8 targets & overlays + strict IEEE-754 FMA dual-gate.
+//   2. Loop `if-conversion` (phi diamond + store-sinking diamond + guarded params) unlocking 4-wide NEON / SSE2 /
+//      Wasm128 AutoVec for `relu2_gate` & `clamp` (`f32`/`i32`) with 100% bit-exact IEEE-754 parity on
+//      `NaN`, `-0.0`, `+0.0`, `-Inf`, `+Inf`, and subnormals across KIR Oracle == `-O0` == `-O2` MAP_JIT.
+//   3. Strict if-conversion negative controls (`sdiv`, single-arm store, mismatched-addr store, volatile store,
+//      `FLAG_OVF`).
+//   4. 7-Arch (+ Xtensa & no-SSE42/no-BMI1 overlays) `legalize_intrin` completeness matrix + fail-closed negative
+//      controls + bit-exact pure-KIR IEEE-754 rounding parity + live AArch64 `MAP_JIT` parity vs KIR Oracle.
+//   5. Closed-loop `kova audit-adoption` positive (intrinsic-clean `.kir`/`.kbc`) & negative (`@taut_math_sqrt` /
+//      `@_taut_math_floor` / `@taut_bits_popcount` / `@_taut_bits_ctz`) controls.
+//   6. Live Apple Silicon `MAP_JIT` speedup measurement (`-O0` scalar vs `-O2` 4-wide NEON) for `relu2_gate` & `clamp`.
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.x86_32
+import target.riscv64
+import target.riscv32
+import target.arm32
+import target.xtensa
+import mod_wasm
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import std.os.io
+import std.time
+
+pure fn a11_parse(src Text) ir.KirModule {
+    match ir.KirModule.parse(src) {
+        Ok(m) => m
+        Err(e) => { panic(f"a11_parse failed: {e}") }
+    }
+}
+
+pure fn a11_eval(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 200000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => { panic(f"a11_eval @{fn_name} trapped: {msg}") }
+    }
+}
+
+pure fn a11_count_op(f ir.KirFunc, want_op Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < f.insts.len() {
+        if f.insts[i].op() == want_op { cnt += 1 }
+        i += 1
+    }
+    cnt
+}
+
+pure fn a11_count_intrin(f ir.KirFunc, want_iid Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < f.insts.len() {
+        if f.insts[i].op() == ir.OP_INTRIN && f.insts[i].extra() == want_iid { cnt += 1 }
+        i += 1
+    }
+    cnt
+}
+
+pure fn a11_opt_for_pack(m0 ir.KirModule, p target.TargetPack) ir.KirModule {
+    var base = opt.OptTuning.default()
+    base.verify_each = true
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    match opt.run_opt_pipeline_tuned(m0, eff_t, opt.PgoProfile.empty()) {
+        Ok((m, _)) => m
+        Err(e) => { panic(f"a11_opt_for_pack failed for {p.name}: {e}") }
+    }
+}
+
+fn a11_compile_pack(m0 ir.KirModule, p target.TargetPack, do_opt Bool) mir.EmittedModule {
+    var base = opt.OptTuning.default()
+    base.verify_each = do_opt
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    match pipeline.compile_module_with_pack_tuned(m0, p, do_opt, eff_t, opt.PgoProfile.empty(), 1) {
+        Ok(em) => em
+        Err(e) => { panic(f"a11_compile_pack failed for {p.name} (opt={do_opt}): {e}") }
+    }
+}
+
+pure fn a11_fn_a64_words(em mir.EmittedModule, fn_name Text) List[Int] {
+    var idx = -1
+    var i = 0
+    while i < em.fn_names.len() {
+        if em.fn_names[i] == fn_name {
+            idx = i
+            break
+        }
+        i += 1
+    }
+    assert idx >= 0
+    let st = em.fn_offsets[idx].as(Int)
+    let en = if idx + 1 < em.fn_offsets.len() { em.fn_offsets[idx + 1].as(Int) } else { em.code.len() }
+    var words List[Int] = []
+    var pos = st
+    while pos + 4 <= en {
+        words.push((em.code.read_u32_le(pos).as(Int)) & 0xffffffff)
+        pos += 4
+    }
+    words
+}
+
+pure fn a11_has_a64_masked(words List[Int], mask Int, want Int) Bool {
+    var i = 0
+    while i < words.len() {
+        if (words[i] & mask) == want { return true }
+        i += 1
+    }
+    false
+}
+
+fn a11_jit_if_a64(em mir.EmittedModule, fn_name Text, args List[Int], oracle_val Int) {
+    match pipeline.jit_exec_emitted_aarch64(em, fn_name, args, 1) {
+        Ok(rets) => {
+            assert rets.len() == 1
+            assert rets[0] == oracle_val
+        }
+        Err(e) => {
+            if e != "jit_exec_aarch64 requires an aarch64 host CPU" {
+                panic(f"a11_jit_if_a64 @{fn_name} failed: {e}")
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 1. Deliverable 1: Unified `TargetCapProfile` + `TargetOptCaps` & Dual-Gate
+// =========================================================================
+@test
+fn test_a11_target_caps_profile_all_8_targets_and_dual_gate() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let p_x32 = x86_32.build_x86_32_linux_pack()
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+    let p_rv32 = riscv32.build_riscv32i_pack()
+    let p_arm32 = arm32.build_arm32_thumbv7m_pack()
+    let p_xt = xtensa.build_xtensa_core_pack()
+
+    let c_a64 = p_a64.cap_profile()
+    assert c_a64.tier == ir.TargetCapTier.Simd128
+    assert c_a64.has_v128 && c_a64.vec_width_bytes == 16 && c_a64.has_v128_bitselect && c_a64.has_v128_fma
+    assert c_a64.has_v128_sdot && c_a64.has_v128_cmpeq_mask16
+    assert c_a64.has_hw_fsqrt && c_a64.has_hw_fabs && c_a64.has_hw_fround && c_a64.has_hw_fminmax && c_a64.has_hw_fma
+    assert c_a64.has_hw_popcnt && c_a64.has_hw_clz_ctz && c_a64.has_hw_bswap
+    assert c_a64.has_hw_crc32c && c_a64.has_hw_aes && c_a64.has_hw_sha256 && c_a64.has_hw_clmul
+    assert p_a64.opt_caps.can_autovec_select(ir.TY_F32)
+    assert p_a64.opt_caps.can_autovec_select(ir.TY_F64)
+    assert p_a64.opt_caps.can_autovec_select(ir.TY_I32)
+    assert p_a64.opt_caps.has_feature(ir.CapFeatureKind.Vec128Bitselect)
+
+    let c_x64 = p_x64.cap_profile()
+    assert c_x64.tier == ir.TargetCapTier.Simd128
+    assert c_x64.has_v128 && c_x64.vec_width_bytes == 16 && c_x64.has_v128_bitselect && !c_x64.has_v128_fma
+    assert c_x64.has_hw_fsqrt && c_x64.has_hw_fround && c_x64.has_hw_popcnt && c_x64.has_hw_clz_ctz
+    assert c_x64.has_hw_crc32c && c_x64.has_hw_aes && c_x64.has_hw_clmul && !c_x64.has_hw_fma
+
+    // x86_64 + AVX2/FMA overlay lifts to Simd256 + hardware FMA
+    let Ok(p_x64_avx) = p_x64.apply_overlay(x86_64.build_x64_avx2_overlay()) else {
+        panic("x64 avx2 overlay")
+    }
+    let c_x64_avx = p_x64_avx.cap_profile()
+    assert c_x64_avx.tier == ir.TargetCapTier.Simd256 && c_x64_avx.vec_width_bytes == 32
+    assert c_x64_avx.has_v128_fma && c_x64_avx.has_hw_fma && p_x64_avx.opt_caps.has_v128_fma
+
+    // x86_32 has SSE2 hardware V128 + scalar FP, while autovec stays disabled for 4-GPR budget
+    let c_x32 = p_x32.cap_profile()
+    assert c_x32.has_v128 && c_x32.has_v128_bitselect && !c_x32.autovec_enabled
+    assert !p_x32.opt_caps.supports_any_v128() && !p_x32.opt_caps.can_autovec_select(ir.TY_F32)
+
+    // Scalar architectures: RV64GC, RV32I, ARM32, Xtensa
+    let c_rv64 = p_rv64.cap_profile()
+    assert c_rv64.tier == ir.TargetCapTier.Scalar && !c_rv64.has_v128 && c_rv64.has_hw_fsqrt && c_rv64.has_hw_fma
+    assert !c_rv64.has_hw_popcnt && !c_rv64.has_hw_clz_ctz
+    let Ok(p_rv64_zbb) = p_rv64.apply_overlay(riscv64.build_rv64_zbb_overlay()) else {
+        panic("rv64 zbb overlay")
+    }
+    assert p_rv64_zbb.cap_profile().has_hw_popcnt && p_rv64_zbb.cap_profile().has_hw_clz_ctz
+    assert p_rv64_zbb.cap_profile().has_hw_bswap
+
+    let c_rv32 = p_rv32.cap_profile()
+    assert !c_rv32.has_v128 && c_rv32.has_hw_f32 && !c_rv32.has_hw_f64 && c_rv32.has_hw_fsqrt && !c_rv32.has_hw_fround
+
+    let c_arm32 = p_arm32.cap_profile()
+    assert !c_arm32.has_v128 && !c_arm32.has_hw_f32 && !c_arm32.has_hw_fsqrt
+    assert c_arm32.has_hw_clz_ctz && c_arm32.has_hw_bitrev && c_arm32.has_hw_bswap && !c_arm32.has_hw_popcnt
+
+    let c_xt = p_xt.cap_profile()
+    assert !c_xt.has_v128 && c_xt.has_hw_f32 && !c_xt.has_hw_fcmp && !c_xt.has_hw_fsqrt
+
+    // Wasm32 SIMD128 vs MVP
+    let c_w_simd = target.TargetCapProfile.for_wasm32(true)
+    let c_w_mvp = target.TargetCapProfile.for_wasm32(false)
+    assert c_w_simd.has_v128 && c_w_simd.has_v128_bitselect && !c_w_simd.has_v128_fma && !c_w_simd.has_hw_fma
+    assert !c_w_mvp.has_v128 && !c_w_mvp.has_v128_bitselect && c_w_mvp.has_hw_fsqrt && c_w_mvp.has_hw_popcnt
+    assert mod_wasm.wasm32_opt_caps(true).can_autovec_select(ir.TY_F32)
+    assert !mod_wasm.wasm32_opt_caps(false).can_autovec_select(ir.TY_F32)
+
+    // Strict IEEE-754 FMA dual-gate (BOTH hardware FMA AND explicit opt-in required!)
+    assert !c_a64.can_contract_fma(false, 0)
+    assert !c_a64.can_contract_fma(true, 0)
+    assert c_a64.can_contract_fma(false, ir.FLAG_CONTRACT)
+    assert c_a64.can_contract_fma(true, ir.FLAG_FAST_FP)
+    assert !c_x64.can_contract_fma(false, ir.FLAG_FAST_FP | ir.FLAG_CONTRACT)
+    assert !c_x64.can_contract_fma(true, ir.FLAG_FAST_FP | ir.FLAG_CONTRACT)
+    assert c_x64_avx.can_contract_fma(true, ir.FLAG_CONTRACT)
+    assert !p_a64.opt_caps.with_v128_disabled().can_autovec_select(ir.TY_F32)
+
+    // 3-axis capability-implies-lowering plan totality (required ISA feature, backend path, KIR fallback)
+    assert target.target_caps_select_intrin_plan(true, true, false) == target.IntrinLowerPlan.Native
+    assert target.target_caps_select_intrin_plan(false, true, true) == target.IntrinLowerPlan.LegalizeKir
+    assert target.target_caps_select_intrin_plan(true, false, true) == target.IntrinLowerPlan.LegalizeKir
+    assert target.target_caps_select_intrin_plan(false, false, false) == target.IntrinLowerPlan.RejectUnsupported
+    assert c_arm32.intrin_lower_plan(ir.INTRIN_FSQRT, 32) == target.IntrinLowerPlan.RejectUnsupported
+    assert c_arm32.intrin_lower_plan(ir.INTRIN_FABS, 32) == target.IntrinLowerPlan.LegalizeKir
+    assert c_arm32.intrin_lower_plan(ir.INTRIN_CLZ, 32) == target.IntrinLowerPlan.Native
+    assert c_rv64.intrin_lower_plan(ir.INTRIN_V128_BITSELECT, 128) == target.IntrinLowerPlan.RejectUnsupported
+    let q_clz_x64 = c_x64.query_intrin_cap(ir.INTRIN_CLZ, 64)
+    assert q_clz_x64.req_feat_lo == target.FEAT_LZCNT && q_clz_x64.has_isa_feat && q_clz_x64.has_backend_path
+    assert q_clz_x64.plan == target.IntrinLowerPlan.Native && q_clz_x64.microarch_cost == 3
+    let q_fma_x64 = c_x64.query_intrin_cap(ir.INTRIN_FMA, 64)
+    assert q_fma_x64.req_feat_lo == target.FEAT_FMA && !q_fma_x64.has_backend_path && q_fma_x64.kir_legalizable
+    assert q_fma_x64.plan == target.IntrinLowerPlan.LegalizeKir && q_fma_x64.microarch_cost == 64
+}
+
+// =========================================================================
+// 2. Deliverable 2: Loop `if-conversion` -> 4-Wide NEON/SSE2/Wasm128 AutoVec
+//    (`relu2_gate` & `clamp`, bit-exact IEEE-754 parity on NaN/-0.0/Inf/subnormals)
+// =========================================================================
+pure fn a11_relu2_clamp_kernels_kir() Text {
+    "module \"a11_ifcvt_autovec\"\n"
+        ++ "fn @relu2_store(noalias ptr<as0>, noalias ptr<as0>, i64) -> () {\n"
+        ++ "  bb0(noalias ptr<as0> %src, noalias ptr<as0> %dst, i64 %n):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %f0 = const.f32 0.0\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    jmp bb1(%z)\n"
+        ++ "  bb1(i64 %i):\n"
+        ++ "    %lt = icmp.slt.i1 %i, %n\n"
+        ++ "    br %lt, bb2(), bb6()\n"
+        ++ "  bb2():\n"
+        ++ "    %off = shl.wrap.i64 %i, %c2\n"
+        ++ "    %ps = ptr_add.ptr<as0> %src, %off\n"
+        ++ "    %pd = ptr_add.ptr<as0> %dst, %off\n"
+        ++ "    %x = load.f32 %ps, align 4\n"
+        ++ "    %gt = fcmp.ogt.i1 %x, %f0\n"
+        ++ "    br %gt, bb3(), bb4()\n"
+        ++ "  bb3():\n"
+        ++ "    %sq = fmul.f32 %x, %x\n"
+        ++ "    store %pd, %sq, align 4\n"
+        ++ "    jmp bb5()\n"
+        ++ "  bb4():\n"
+        ++ "    store %pd, %f0, align 4\n"
+        ++ "    jmp bb5()\n"
+        ++ "  bb5():\n"
+        ++ "    %ni = add.wrap.i64 %i, %c1\n"
+        ++ "    jmp bb1(%ni)\n"
+        ++ "  bb6():\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @relu2_phi(noalias ptr<as0>, noalias ptr<as0>, i64) -> () {\n"
+        ++ "  bb0(noalias ptr<as0> %src, noalias ptr<as0> %dst, i64 %n):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %f0 = const.f32 0.0\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    jmp bb1(%z)\n"
+        ++ "  bb1(i64 %i):\n"
+        ++ "    %lt = icmp.slt.i1 %i, %n\n"
+        ++ "    br %lt, bb2(), bb6()\n"
+        ++ "  bb2():\n"
+        ++ "    %off = shl.wrap.i64 %i, %c2\n"
+        ++ "    %ps = ptr_add.ptr<as0> %src, %off\n"
+        ++ "    %pd = ptr_add.ptr<as0> %dst, %off\n"
+        ++ "    %x = load.f32 %ps, align 4\n"
+        ++ "    %gt = fcmp.ogt.i1 %x, %f0\n"
+        ++ "    br %gt, bb3(), bb4()\n"
+        ++ "  bb3():\n"
+        ++ "    %sq = fmul.f32 %x, %x\n"
+        ++ "    jmp bb5(%sq)\n"
+        ++ "  bb4():\n"
+        ++ "    jmp bb5(%f0)\n"
+        ++ "  bb5(f32 %v):\n"
+        ++ "    store %pd, %v, align 4\n"
+        ++ "    %ni = add.wrap.i64 %i, %c1\n"
+        ++ "    jmp bb1(%ni)\n"
+        ++ "  bb6():\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @clamp_f32_store(noalias ptr<as0>, noalias ptr<as0>, f32, f32, i64) -> () {\n"
+        ++ "  bb0(noalias ptr<as0> %src, noalias ptr<as0> %dst, f32 %lo, f32 %hi, i64 %n):\n"
+        ++ "    %ok_rng = fcmp.ole.i1 %lo, %hi\n"
+        ++ "    br %ok_rng, bb1(), bb8()\n"
+        ++ "  bb1():\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    jmp bb2(%z)\n"
+        ++ "  bb2(i64 %i):\n"
+        ++ "    %lt = icmp.slt.i1 %i, %n\n"
+        ++ "    br %lt, bb3(), bb8()\n"
+        ++ "  bb3():\n"
+        ++ "    %off = shl.wrap.i64 %i, %c2\n"
+        ++ "    %ps = ptr_add.ptr<as0> %src, %off\n"
+        ++ "    %pd = ptr_add.ptr<as0> %dst, %off\n"
+        ++ "    %x = load.f32 %ps, align 4\n"
+        ++ "    %lt_lo = fcmp.olt.i1 %x, %lo\n"
+        ++ "    br %lt_lo, bb4(), bb5()\n"
+        ++ "  bb4():\n"
+        ++ "    store %pd, %lo, align 4\n"
+        ++ "    jmp bb7()\n"
+        ++ "  bb5():\n"
+        ++ "    %gt_hi = fcmp.ogt.i1 %x, %hi\n"
+        ++ "    br %gt_hi, bb6(), bb9()\n"
+        ++ "  bb6():\n"
+        ++ "    store %pd, %hi, align 4\n"
+        ++ "    jmp bb7()\n"
+        ++ "  bb9():\n"
+        ++ "    store %pd, %x, align 4\n"
+        ++ "    jmp bb7()\n"
+        ++ "  bb7():\n"
+        ++ "    %ni = add.wrap.i64 %i, %c1\n"
+        ++ "    jmp bb2(%ni)\n"
+        ++ "  bb8():\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @clamp_i32_store(noalias ptr<as0>, noalias ptr<as0>, i64) -> () {\n"
+        ++ "  bb0(noalias ptr<as0> %src, noalias ptr<as0> %dst, i64 %n):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %lo = const.i32 -100\n"
+        ++ "    %hi = const.i32 100\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    jmp bb1(%z)\n"
+        ++ "  bb1(i64 %i):\n"
+        ++ "    %lt = icmp.slt.i1 %i, %n\n"
+        ++ "    br %lt, bb2(), bb8()\n"
+        ++ "  bb2():\n"
+        ++ "    %off = shl.wrap.i64 %i, %c2\n"
+        ++ "    %ps = ptr_add.ptr<as0> %src, %off\n"
+        ++ "    %pd = ptr_add.ptr<as0> %dst, %off\n"
+        ++ "    %x = load.i32 %ps, align 4\n"
+        ++ "    %lt_lo = icmp.slt.i1 %x, %lo\n"
+        ++ "    br %lt_lo, bb3(), bb4()\n"
+        ++ "  bb3():\n"
+        ++ "    store %pd, %lo, align 4\n"
+        ++ "    jmp bb7()\n"
+        ++ "  bb4():\n"
+        ++ "    %gt_hi = icmp.sgt.i1 %x, %hi\n"
+        ++ "    br %gt_hi, bb5(), bb6()\n"
+        ++ "  bb5():\n"
+        ++ "    store %pd, %hi, align 4\n"
+        ++ "    jmp bb7()\n"
+        ++ "  bb6():\n"
+        ++ "    store %pd, %x, align 4\n"
+        ++ "    jmp bb7()\n"
+        ++ "  bb7():\n"
+        ++ "    %ni = add.wrap.i64 %i, %c1\n"
+        ++ "    jmp bb1(%ni)\n"
+        ++ "  bb8():\n"
+        ++ "    ret\n"
+        ++ "}\n"
+}
+
+pure fn a11_ieee754_parity_driver_kir() Text {
+    "fn @run_ieee754_parity(i64) -> (i64) {\n"
+        ++ "  bb0(i64 %mode):\n"
+        ++ "    %src = stack_slot.ptr<as0> 80, align 16\n"
+        ++ "    %dst = stack_slot.ptr<as0> 80, align 16\n"
+        ++ "    %b0  = const.i32 0\n"
+        ++ "    %b1  = const.i32 -2147483648\n"
+        ++ "    %b2  = const.i32 2143289344\n"
+        ++ "    %b3  = const.i32 -4190000\n"
+        ++ "    %b4  = const.i32 2139095040\n"
+        ++ "    %b5  = const.i32 -8388608\n"
+        ++ "    %b6  = const.i32 1\n"
+        ++ "    %b7  = const.i32 -2147483647\n"
+        ++ "    %b8  = const.i32 8388607\n"
+        ++ "    %b9  = const.i32 -1069547520\n"
+        ++ "    %b10 = const.i32 -1090519040\n"
+        ++ "    %b11 = const.i32 1048576000\n"
+        ++ "    %b12 = const.i32 1056964608\n"
+        ++ "    %b13 = const.i32 1065353216\n"
+        ++ "    %b14 = const.i32 1069547520\n"
+        ++ "    %b15 = const.i32 1080033280\n"
+        ++ "    %b16 = const.i32 1622592768\n"
+        ++ "    %o4 = const.i64 4\n"
+        ++ "    %o8 = const.i64 8\n"
+        ++ "    %o12 = const.i64 12\n"
+        ++ "    %o16 = const.i64 16\n"
+        ++ "    %o20 = const.i64 20\n"
+        ++ "    %o24 = const.i64 24\n"
+        ++ "    %o28 = const.i64 28\n"
+        ++ "    %o32 = const.i64 32\n"
+        ++ "    %o36 = const.i64 36\n"
+        ++ "    %o40 = const.i64 40\n"
+        ++ "    %o44 = const.i64 44\n"
+        ++ "    %o48 = const.i64 48\n"
+        ++ "    %o52 = const.i64 52\n"
+        ++ "    %o56 = const.i64 56\n"
+        ++ "    %o60 = const.i64 60\n"
+        ++ "    %o64 = const.i64 64\n"
+        ++ "    store %src, %b0, align 4\n"
+        ++ "    %s1 = ptr_add.ptr<as0> %src, %o4\n"
+        ++ "    store %s1, %b1, align 4\n"
+        ++ "    %s2 = ptr_add.ptr<as0> %src, %o8\n"
+        ++ "    store %s2, %b2, align 4\n"
+        ++ "    %s3 = ptr_add.ptr<as0> %src, %o12\n"
+        ++ "    store %s3, %b3, align 4\n"
+        ++ "    %s4 = ptr_add.ptr<as0> %src, %o16\n"
+        ++ "    store %s4, %b4, align 4\n"
+        ++ "    %s5 = ptr_add.ptr<as0> %src, %o20\n"
+        ++ "    store %s5, %b5, align 4\n"
+        ++ "    %s6 = ptr_add.ptr<as0> %src, %o24\n"
+        ++ "    store %s6, %b6, align 4\n"
+        ++ "    %s7 = ptr_add.ptr<as0> %src, %o28\n"
+        ++ "    store %s7, %b7, align 4\n"
+        ++ "    %s8 = ptr_add.ptr<as0> %src, %o32\n"
+        ++ "    store %s8, %b8, align 4\n"
+        ++ "    %s9 = ptr_add.ptr<as0> %src, %o36\n"
+        ++ "    store %s9, %b9, align 4\n"
+        ++ "    %s10 = ptr_add.ptr<as0> %src, %o40\n"
+        ++ "    store %s10, %b10, align 4\n"
+        ++ "    %s11 = ptr_add.ptr<as0> %src, %o44\n"
+        ++ "    store %s11, %b11, align 4\n"
+        ++ "    %s12 = ptr_add.ptr<as0> %src, %o48\n"
+        ++ "    store %s12, %b12, align 4\n"
+        ++ "    %s13 = ptr_add.ptr<as0> %src, %o52\n"
+        ++ "    store %s13, %b13, align 4\n"
+        ++ "    %s14 = ptr_add.ptr<as0> %src, %o56\n"
+        ++ "    store %s14, %b14, align 4\n"
+        ++ "    %s15 = ptr_add.ptr<as0> %src, %o60\n"
+        ++ "    store %s15, %b15, align 4\n"
+        ++ "    %s16 = ptr_add.ptr<as0> %src, %o64\n"
+        ++ "    store %s16, %b16, align 4\n"
+        ++ "    %n17 = const.i64 17\n"
+        ++ "    %m0 = const.i64 0\n"
+        ++ "    %m1 = const.i64 1\n"
+        ++ "    %m2 = const.i64 2\n"
+        ++ "    %eq0 = icmp.eq.i1 %mode, %m0\n"
+        ++ "    br %eq0, bb1(), bb2()\n"
+        ++ "  bb1():\n"
+        ++ "    call.void @relu2_store(%src, %dst, %n17)\n"
+        ++ "    jmp bb6()\n"
+        ++ "  bb2():\n"
+        ++ "    %eq1 = icmp.eq.i1 %mode, %m1\n"
+        ++ "    br %eq1, bb3(), bb4()\n"
+        ++ "  bb3():\n"
+        ++ "    call.void @relu2_phi(%src, %dst, %n17)\n"
+        ++ "    jmp bb6()\n"
+        ++ "  bb4():\n"
+        ++ "    %eq2 = icmp.eq.i1 %mode, %m2\n"
+        ++ "    br %eq2, bb5(), bb7()\n"
+        ++ "  bb5():\n"
+        ++ "    %flo = const.f32 0.0\n"
+        ++ "    %fhi = const.f32 1.0\n"
+        ++ "    call.void @clamp_f32_store(%src, %dst, %flo, %fhi, %n17)\n"
+        ++ "    jmp bb6()\n"
+        ++ "  bb7():\n"
+        ++ "    call.void @clamp_i32_store(%src, %dst, %n17)\n"
+        ++ "    jmp bb6()\n"
+        ++ "  bb6():\n"
+        ++ "    %h0 = const.i64 1469598103934665603\n"
+        ++ "    %fnv = const.i64 1099511628211\n"
+        ++ "    %c2s = const.i64 2\n"
+        ++ "    %c1s = const.i64 1\n"
+        ++ "    jmp bb8(%m0, %h0)\n"
+        ++ "  bb8(i64 %k, i64 %acc):\n"
+        ++ "    %klt = icmp.slt.i1 %k, %n17\n"
+        ++ "    br %klt, bb9(), bb10()\n"
+        ++ "  bb9():\n"
+        ++ "    %ko = shl.wrap.i64 %k, %c2s\n"
+        ++ "    %kp = ptr_add.ptr<as0> %dst, %ko\n"
+        ++ "    %w = load.i32 %kp, align 4\n"
+        ++ "    %wz = zext.i64 %w\n"
+        ++ "    %hx = xor.i64 %acc, %wz\n"
+        ++ "    %hm = mul.wrap.i64 %hx, %fnv\n"
+        ++ "    %nk = add.wrap.i64 %k, %c1s\n"
+        ++ "    jmp bb8(%nk, %hm)\n"
+        ++ "  bb10():\n"
+        ++ "    ret %acc\n"
+        ++ "}\n"
+}
+
+pure fn a11_bench_kernel_driver_kir() Text {
+    "fn @bench_kernel(i64, i64) -> (i64) {\n"
+        ++ "  bb0(i64 %mode, i64 %iters):\n"
+        ++ "    %src = stack_slot.ptr<as0> 4096, align 16\n"
+        ++ "    %dst = stack_slot.ptr<as0> 4096, align 16\n"
+        ++ "    %n = const.i64 1024\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %c7 = const.i32 7\n"
+        ++ "    %c13 = const.i32 13\n"
+        ++ "    %c255 = const.i32 255\n"
+        ++ "    %c128 = const.i32 128\n"
+        ++ "    %fscale_b = const.i32 1017370378\n"
+        ++ "    %fscale = bitcast.f32 %fscale_b\n"
+        ++ "    jmp bb1(%z)\n"
+        ++ "  bb1(i64 %i):\n"
+        ++ "    %lt = icmp.slt.i1 %i, %n\n"
+        ++ "    br %lt, bb2(), bb3()\n"
+        ++ "  bb2():\n"
+        ++ "    %off = shl.wrap.i64 %i, %c2\n"
+        ++ "    %ps = ptr_add.ptr<as0> %src, %off\n"
+        ++ "    %i32v = trunc.i32 %i\n"
+        ++ "    %m0 = mul.wrap.i32 %i32v, %c7\n"
+        ++ "    %m1 = add.wrap.i32 %m0, %c13\n"
+        ++ "    %m2 = and.i32 %m1, %c255\n"
+        ++ "    %m3 = sub.wrap.i32 %m2, %c128\n"
+        ++ "    %eq2_init = icmp.eq.i1 %mode, %c2\n"
+        ++ "    br %eq2_init, bb2a(), bb2b()\n"
+        ++ "  bb2a():\n"
+        ++ "    store %ps, %m3, align 4\n"
+        ++ "    jmp bb2c()\n"
+        ++ "  bb2b():\n"
+        ++ "    %fv = sitofp.f32 %m3\n"
+        ++ "    %fs = fmul.f32 %fv, %fscale\n"
+        ++ "    store %ps, %fs, align 4\n"
+        ++ "    jmp bb2c()\n"
+        ++ "  bb2c():\n"
+        ++ "    %ni = add.wrap.i64 %i, %c1\n"
+        ++ "    jmp bb1(%ni)\n"
+        ++ "  bb3():\n"
+        ++ "    %flo_b = const.i32 -1082130432\n"
+        ++ "    %flo = bitcast.f32 %flo_b\n"
+        ++ "    %fhi = const.f32 1.0\n"
+        ++ "    jmp bb4(%z)\n"
+        ++ "  bb4(i64 %rep):\n"
+        ++ "    %rlt = icmp.slt.i1 %rep, %iters\n"
+        ++ "    br %rlt, bb5(), bb9()\n"
+        ++ "  bb5():\n"
+        ++ "    %is0 = icmp.eq.i1 %mode, %z\n"
+        ++ "    br %is0, bb6(), bb7()\n"
+        ++ "  bb6():\n"
+        ++ "    call.void @relu2_store(%src, %dst, %n)\n"
+        ++ "    jmp bb8()\n"
+        ++ "  bb7():\n"
+        ++ "    %is1 = icmp.eq.i1 %mode, %c1\n"
+        ++ "    br %is1, bb7a(), bb7b()\n"
+        ++ "  bb7a():\n"
+        ++ "    call.void @clamp_f32_store(%src, %dst, %flo, %fhi, %n)\n"
+        ++ "    jmp bb8()\n"
+        ++ "  bb7b():\n"
+        ++ "    call.void @clamp_i32_store(%src, %dst, %n)\n"
+        ++ "    jmp bb8()\n"
+        ++ "  bb8():\n"
+        ++ "    %nrep = add.wrap.i64 %rep, %c1\n"
+        ++ "    jmp bb4(%nrep)\n"
+        ++ "  bb9():\n"
+        ++ "    jmp bb10(%z, %z)\n"
+        ++ "  bb10(i64 %k, i64 %acc):\n"
+        ++ "    %klt = icmp.slt.i1 %k, %n\n"
+        ++ "    br %klt, bb11(), bb12()\n"
+        ++ "  bb11():\n"
+        ++ "    %ko = shl.wrap.i64 %k, %c2\n"
+        ++ "    %kp = ptr_add.ptr<as0> %dst, %ko\n"
+        ++ "    %w = load.i32 %kp, align 4\n"
+        ++ "    %wz = zext.i64 %w\n"
+        ++ "    %na = add.wrap.i64 %acc, %wz\n"
+        ++ "    %nk = add.wrap.i64 %k, %c1\n"
+        ++ "    jmp bb10(%nk, %na)\n"
+        ++ "  bb12():\n"
+        ++ "    ret %acc\n"
+        ++ "}\n"
+}
+
+pure fn a11_relu2_and_clamp_kir() Text {
+    a11_relu2_clamp_kernels_kir() ++ a11_ieee754_parity_driver_kir() ++ a11_bench_kernel_driver_kir()
+}
+
+@test
+fn test_a11_loop_ifcvt_relu2_gate_and_clamp_autovec_bit_exact_ieee754() {
+    let m0 = a11_parse(a11_relu2_and_clamp_kir())
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+
+    // Optimize for AArch64 and verify if-conversion -> V128_CMPGT + V128_BITSELECT on all 4 kernels!
+    let m_a64 = a11_opt_for_pack(m0, p_a64)
+    let f_rs = m_a64.funcs[m_a64.find_func("relu2_store")]
+    let f_rp = m_a64.funcs[m_a64.find_func("relu2_phi")]
+    let f_cf = m_a64.funcs[m_a64.find_func("clamp_f32_store")]
+    let f_ci = m_a64.funcs[m_a64.find_func("clamp_i32_store")]
+    assert a11_count_intrin(f_rs, ir.INTRIN_V128_CMPGT_F32) >= 1
+    assert a11_count_intrin(f_rs, ir.INTRIN_V128_BITSELECT) >= 1
+    assert a11_count_intrin(f_rp, ir.INTRIN_V128_CMPGT_F32) >= 1
+    assert a11_count_intrin(f_rp, ir.INTRIN_V128_BITSELECT) >= 1
+    assert a11_count_intrin(f_cf, ir.INTRIN_V128_CMPGT_F32) >= 2
+    assert a11_count_intrin(f_cf, ir.INTRIN_V128_BITSELECT) >= 2
+    assert a11_count_intrin(f_ci, ir.INTRIN_V128_CMPGT_I32) >= 2
+    assert a11_count_intrin(f_ci, ir.INTRIN_V128_BITSELECT) >= 2
+
+    // Compile AArch64 (-O0 & -O2), x86_64 (-O2), and Wasm32 SIMD128 (-O2)
+    let em_o0 = a11_compile_pack(m0, p_a64, false)
+    let em_o2 = a11_compile_pack(m0, p_a64, true)
+    let _em_x64 = a11_compile_pack(m0, p_x64, true)
+    let Ok(w_bytes) = pipeline.compile_module_wasm(m0, true, false) else {
+        panic("wasm32 simd128 relu2/clamp compile failed")
+    }
+    assert w_bytes.len() > 64
+
+    // Verify native NEON `fcmgt.4s` (0x6ea0e400) + `bsl.16b` (0x6e601c00) emitted on AArch64!
+    let w_rs = a11_fn_a64_words(em_o2, "relu2_store")
+    let w_cf = a11_fn_a64_words(em_o2, "clamp_f32_store")
+    assert a11_has_a64_masked(w_rs, 0xffe0fc00, 0x6ea0e400)
+    assert a11_has_a64_masked(w_rs, 0xffe0fc00, 0x6e601c00)
+    assert a11_has_a64_masked(w_cf, 0xffe0fc00, 0x6ea0e400)
+    assert a11_has_a64_masked(w_cf, 0xffe0fc00, 0x6e601c00)
+
+    // 100% bit-exact IEEE-754 parity across KIR Oracle == -O2 KIR Oracle == -O0 MAP_JIT == -O2 NEON MAP_JIT!
+    var mode = 0
+    while mode < 4 {
+        let h_oracle = a11_eval(m0, "run_ieee754_parity", [mode])
+        let h_opt = a11_eval(m_a64, "run_ieee754_parity", [mode])
+        assert h_opt == h_oracle
+        a11_jit_if_a64(em_o0, "run_ieee754_parity", [mode], h_oracle)
+        a11_jit_if_a64(em_o2, "run_ieee754_parity", [mode], h_oracle)
+        mode += 1
+    }
+    assert a11_eval(m0, "run_ieee754_parity", [0]) == a11_eval(m0, "run_ieee754_parity", [1])
+
+    // Live Apple Silicon MAP_JIT benchmark: -O0 scalar vs -O2 4-wide NEON (1024 elems x 20000 iters = 20.48M elems)
+    if pipeline.host_is_aarch64() {
+        let iters = 20000
+        let labels = ["relu2_gate_f32", "clamp_f32", "clamp_i32"]
+        var bm = 0
+        while bm < 3 {
+            let t0 = time.monotonic_ns()
+            let Ok(r0) = pipeline.jit_exec_emitted_aarch64(em_o0, "bench_kernel", [bm, iters], 1) else {
+                panic("jit bench O0")
+            }
+            let dt0_ns = time.monotonic_ns() - t0
+            let t1 = time.monotonic_ns()
+            let Ok(r2) = pipeline.jit_exec_emitted_aarch64(em_o2, "bench_kernel", [bm, iters], 1) else {
+                panic("jit bench O2")
+            }
+            let dt2_ns = time.monotonic_ns() - t1
+            assert r0[0] == r2[0]
+            let ms0 = (dt0_ns.as(Float)) / 1000000.0
+            let ms2 = (dt2_ns.as(Float)) / 1000000.0
+            let sp = if dt2_ns > 0 { (dt0_ns.as(Float)) / (dt2_ns.as(Float)) } else { 0.0 }
+            io.println(f"A11_BENCH {labels[bm]}: O0={ms0:.3f}ms O2_NEON={ms2:.3f}ms speedup={sp:.2f}x checksum={r2[0]}")
+            bm += 1
+        }
+    }
+}
+
+// =========================================================================
+// 3. Deliverable 2 Negative Controls: Side-Effecting / Trapping Arms NEVER Speculated
+// =========================================================================
+@test
+fn test_a11_ifcvt_negative_controls_no_unsound_speculation() {
+    let neg_src =
+    "module \"a11_ifcvt_neg\"\n"
+        ++ "fn @neg_sdiv_arm(ptr<as0>, ptr<as0>) -> (i64) {\n"
+        ++ "  bb0(ptr<as0> %src, ptr<as0> %dst):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %c100 = const.i64 100\n"
+        ++ "    %x = load.i64 %src, align 8\n"
+        ++ "    %nz = icmp.ne.i1 %x, %z\n"
+        ++ "    br %nz, bb1(), bb2()\n"
+        ++ "  bb1():\n"
+        ++ "    %q = sdiv.i64 %c100, %x\n"
+        ++ "    store %dst, %q, align 8\n"
+        ++ "    jmp bb3()\n"
+        ++ "  bb2():\n"
+        ++ "    store %dst, %z, align 8\n"
+        ++ "    jmp bb3()\n"
+        ++ "  bb3():\n"
+        ++ "    %out = load.i64 %dst, align 8\n"
+        ++ "    ret %out\n"
+        ++ "}\n"
+        ++ "fn @neg_single_arm_store(ptr<as0>, ptr<as0>) -> () {\n"
+        ++ "  bb0(ptr<as0> %src, ptr<as0> %dst):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %x = load.i64 %src, align 8\n"
+        ++ "    %gt = icmp.sgt.i1 %x, %z\n"
+        ++ "    br %gt, bb1(), bb2()\n"
+        ++ "  bb1():\n"
+        ++ "    store %dst, %x, align 8\n"
+        ++ "    jmp bb2()\n"
+        ++ "  bb2():\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @neg_diff_addr_store(ptr<as0>, ptr<as0>, ptr<as0>) -> () {\n"
+        ++ "  bb0(ptr<as0> %src, ptr<as0> %dst1, ptr<as0> %dst2):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %x = load.i64 %src, align 8\n"
+        ++ "    %gt = icmp.sgt.i1 %x, %z\n"
+        ++ "    br %gt, bb1(), bb2()\n"
+        ++ "  bb1():\n"
+        ++ "    store %dst1, %x, align 8\n"
+        ++ "    jmp bb3()\n"
+        ++ "  bb2():\n"
+        ++ "    store %dst2, %z, align 8\n"
+        ++ "    jmp bb3()\n"
+        ++ "  bb3():\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @neg_volatile_store(ptr<as0>, ptr<as0>) -> () {\n"
+        ++ "  bb0(ptr<as0> %src, ptr<as0> %dst):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %x = load.i64 %src, align 8\n"
+        ++ "    %gt = icmp.sgt.i1 %x, %z\n"
+        ++ "    br %gt, bb1(), bb2()\n"
+        ++ "  bb1():\n"
+        ++ "    store.volatile %dst, %x, align 8\n"
+        ++ "    jmp bb3()\n"
+        ++ "  bb2():\n"
+        ++ "    store.volatile %dst, %z, align 8\n"
+        ++ "    jmp bb3()\n"
+        ++ "  bb3():\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @neg_ovf_arm(ptr<as0>, ptr<as0>) -> () {\n"
+        ++ "  bb0(ptr<as0> %src, ptr<as0> %dst):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    %x = load.i64 %src, align 8\n"
+        ++ "    %gt = icmp.sgt.i1 %x, %z\n"
+        ++ "    br %gt, bb1(), bb2()\n"
+        ++ "  bb1():\n"
+        ++ "    %ov = add.ovf.i64 %x, %c1\n"
+        ++ "    store %dst, %ov, align 8\n"
+        ++ "    jmp bb3()\n"
+        ++ "  bb2():\n"
+        ++ "    store %dst, %z, align 8\n"
+        ++ "    jmp bb3()\n"
+        ++ "  bb3():\n"
+        ++ "    ret\n"
+        ++ "}\n"
+        ++ "fn @run_sdiv_zero_safe() -> (i64) {\n"
+        ++ "  bb0():\n"
+        ++ "    %s = stack_slot.ptr<as0> 8, align 8\n"
+        ++ "    %d = stack_slot.ptr<as0> 8, align 8\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    store %s, %z, align 8\n"
+        ++ "    %r = call.i64 @neg_sdiv_arm(%s, %d)\n"
+        ++ "    ret %r\n"
+        ++ "}\n"
+
+    let m0 = a11_parse(neg_src)
+    let p_a64 = aarch64.build_aarch64_pack()
+    let m_opt = a11_opt_for_pack(m0, p_a64)
+    for nm in ["neg_sdiv_arm", "neg_single_arm_store", "neg_diff_addr_store", "neg_volatile_store", "neg_ovf_arm"] {
+        let f = m_opt.funcs[m_opt.find_func(nm)]
+        let nbr = a11_count_op(f, ir.OP_BR)
+        let nsel = a11_count_op(f, ir.OP_SELECT)
+        if nbr < 1 || nsel != 0 {
+            panic(f"ifcvt neg control @{nm} violated: br={nbr}, select={nsel}")
+        }
+    }
+    assert a11_eval(m0, "run_sdiv_zero_safe", []) == 0
+    assert a11_eval(m_opt, "run_sdiv_zero_safe", []) == 0
+    let em_o2 = a11_compile_pack(m0, p_a64, true)
+    a11_jit_if_a64(em_o2, "run_sdiv_zero_safe", [], 0)
+}
+
+// =========================================================================
+// 4. Deliverable 3: 7-Arch `legalize_intrin` Completeness Matrix & Parity
+// =========================================================================
+pure fn a11_bitmanip_32_kir() Text {
+    "module \"a11_bits32\"\n"
+        ++ "fn @bits32_all(i32, i32) -> (i32) {\n"
+        ++ "  bb0(i32 %a, i32 %s):\n"
+        ++ "    %p = intrin.popcnt.i32 %a\n"
+        ++ "    %lz = intrin.clz.i32 %a\n"
+        ++ "    %tz = intrin.ctz.i32 %a\n"
+        ++ "    %bs = intrin.bswap.i32 %a\n"
+        ++ "    %rl = intrin.rotl.i32 %a, %s\n"
+        ++ "    %rr = intrin.rotr.i32 %a, %s\n"
+        ++ "    %br = intrin.bitrev.i32 %a\n"
+        ++ "    %t0 = xor.i32 %p, %lz\n"
+        ++ "    %t1 = xor.i32 %t0, %tz\n"
+        ++ "    %t2 = xor.i32 %t1, %bs\n"
+        ++ "    %t3 = xor.i32 %t2, %rl\n"
+        ++ "    %t4 = xor.i32 %t3, %rr\n"
+        ++ "    %t5 = xor.i32 %t4, %br\n"
+        ++ "    ret %t5\n"
+        ++ "}\n"
+}
+
+pure fn a11_fp32_all_kir() Text {
+    "module \"a11_fp32\"\n"
+        ++ "fn @fp32_all_bits(i32, i32) -> (i32) {\n"
+        ++ "  bb0(i32 %a_i, i32 %b_i):\n"
+        ++ "    %a = bitcast.f32 %a_i\n"
+        ++ "    %b = bitcast.f32 %b_i\n"
+        ++ "    %ab = intrin.fabs.f32 %a\n"
+        ++ "    %sq = intrin.fsqrt.f32 %ab\n"
+        ++ "    %fl = intrin.ffloor.f32 %a\n"
+        ++ "    %cl = intrin.fceil.f32 %a\n"
+        ++ "    %tr = intrin.ftrunc.f32 %a\n"
+        ++ "    %rn = intrin.frint.f32 %a\n"
+        ++ "    %mn = intrin.fminimum.f32 %a, %b\n"
+        ++ "    %mx = intrin.fmaximum.f32 %a, %b\n"
+        ++ "    %cs = intrin.fcopysign.f32 %a, %b\n"
+        ++ "    %s0 = fadd.f32 %sq, %fl\n"
+        ++ "    %s1 = fadd.f32 %s0, %cl\n"
+        ++ "    %s2 = fadd.f32 %s1, %tr\n"
+        ++ "    %s3 = fadd.f32 %s2, %rn\n"
+        ++ "    %s4 = fadd.f32 %s3, %mn\n"
+        ++ "    %s5 = fadd.f32 %s4, %mx\n"
+        ++ "    %s6 = fadd.f32 %s5, %cs\n"
+        ++ "    %r = bitcast.i32 %s6\n"
+        ++ "    ret %r\n"
+        ++ "}\n"
+}
+
+pure fn a11_v128_bitselect_kir() Text {
+    "module \"a11_v128_bsl\"\n"
+        ++ "fn @v128_sel_f32(ptr<as0>, ptr<as0>, ptr<as0>) -> () {\n"
+        ++ "  bb0(ptr<as0> %pa, ptr<as0> %pb, ptr<as0> %po):\n"
+        ++ "    %va = intrin.v128_load.v128 %pa\n"
+        ++ "    %vb = intrin.v128_load.v128 %pb\n"
+        ++ "    %m = intrin.v128_cmpgt_f32.v128 %va, %vb\n"
+        ++ "    %r = intrin.v128_bitselect.v128 %m, %va, %vb\n"
+        ++ "    intrin.v128_store.void %po, %r\n"
+        ++ "    ret\n"
+        ++ "}\n"
+}
+
+@test
+fn test_a11_7arch_legalize_intrin_completeness_and_parity() {
+    let m_bits = a11_parse(a11_bitmanip_32_kir())
+    let m_fp32 = a11_parse(a11_fp32_all_kir())
+    let m_v128 = a11_parse(a11_v128_bitselect_kir())
+
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let p_x32 = x86_32.build_x86_32_linux_pack()
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+    let Ok(p_rv32m) = riscv32.build_riscv32i_pack().apply_overlay(riscv32.build_rv32m_overlay()) else {
+        panic("rv32m overlay")
+    }
+    let p_arm32 = arm32.build_arm32_thumbv7m_pack()
+    let p_xt = xtensa.build_xtensa_core_pack()
+
+    let ov_no_sse42_bmi1 = target.TargetOverlay {
+        name = "no-sse42-bmi1",
+        base_arch_id = target.ARCH_X86_64.as(Int32),
+        set_min_inst_b = -1i32,
+        set_litpool_mode = -1i32,
+        set_litpool_rng = -1i32,
+        set_window_strd = -1i32,
+        set_feat_lo = 0,
+        clear_feat_lo = target.FEAT_SSE42 | target.FEAT_BMI1 | target.FEAT_POPCNT | target.FEAT_LZCNT,
+        set_feat_hi = 0,
+        clear_feat_hi = 0,
+        extra_reserved_regs = [],
+        extra_rules = [],
+        extra_encodings = [],
+        extra_cisc_encs = [],
+    }
+    let Ok(p_x64_sse2) = p_x64.apply_overlay(ov_no_sse42_bmi1) else {
+        panic("x64 no-sse42-bmi1 overlay")
+    }
+    assert !p_x64_sse2.cap_profile().has_hw_fround && !p_x64_sse2.cap_profile().has_hw_popcnt
+
+    // 1. Bitmanip suite compiles & passes Track-C across ALL 7+1 targets + Wasm32 + x64-SSE2!
+    for p in [p_a64, p_x64, p_x64_sse2, p_x32, p_rv64, p_rv32m, p_arm32, p_xt] {
+        let em = a11_compile_pack(m_bits, p, false)
+        assert em.code.len() > 0
+    }
+    let Ok(w_bits) = pipeline.compile_module_wasm(m_bits, false, false) else { panic("wasm bits32") }
+    assert w_bits.len() > 32
+
+    // 2. Full FP32 suite compiles & passes Track-C across ALL FP-capable targets (A64, x64, x64-SSE2, x86_32, RV64, RV32F, Wasm32)!
+    for p in [p_a64, p_x64, p_x64_sse2, p_x32, p_rv64, p_rv32m] {
+        let em = a11_compile_pack(m_fp32, p, false)
+        assert em.code.len() > 0
+    }
+    let Ok(w_fp) = pipeline.compile_module_wasm(m_fp32, false, false) else { panic("wasm fp32") }
+    assert w_fp.len() > 32
+
+    // 3. V128 FP compare + BITSELECT compiles & passes Track-C across ALL SIMD targets (A64, x64, x86_32, Wasm32)!
+    for p in [p_a64, p_x64, p_x32] {
+        let em = a11_compile_pack(m_v128, p, false)
+        assert em.code.len() > 0
+    }
+    let Ok(w_v128) = pipeline.compile_module_wasm(m_v128, false, false) else { panic("wasm v128") }
+    assert w_v128.len() > 32
+
+    // 4. Pure-KIR `emit_kir_fround` exact IEEE-754 parity on ALL edge cases!
+    let fround_src =
+    "module \"a11_fround_check\"\n"
+        ++ "fn @check_round(i32, i32) -> (i32) {\n"
+        ++ "  bb0(i32 %xb, i32 %kind):\n"
+        ++ "    %x = bitcast.f32 %xb\n"
+        ++ "    %k0 = const.i32 0\n"
+        ++ "    %k1 = const.i32 1\n"
+        ++ "    %k2 = const.i32 2\n"
+        ++ "    %c0 = icmp.eq.i1 %kind, %k0\n"
+        ++ "    br %c0, bb1(), bb2()\n"
+        ++ "  bb1():\n"
+        ++ "    %r0 = intrin.ffloor.f32 %x\n"
+        ++ "    %b0 = bitcast.i32 %r0\n"
+        ++ "    ret %b0\n"
+        ++ "  bb2():\n"
+        ++ "    %c1 = icmp.eq.i1 %kind, %k1\n"
+        ++ "    br %c1, bb3(), bb4()\n"
+        ++ "  bb3():\n"
+        ++ "    %r1 = intrin.fceil.f32 %x\n"
+        ++ "    %b1 = bitcast.i32 %r1\n"
+        ++ "    ret %b1\n"
+        ++ "  bb4():\n"
+        ++ "    %c2 = icmp.eq.i1 %kind, %k2\n"
+        ++ "    br %c2, bb5(), bb6()\n"
+        ++ "  bb5():\n"
+        ++ "    %r2 = intrin.ftrunc.f32 %x\n"
+        ++ "    %b2 = bitcast.i32 %r2\n"
+        ++ "    ret %b2\n"
+        ++ "  bb6():\n"
+        ++ "    %r3 = intrin.frint.f32 %x\n"
+        ++ "    %b3 = bitcast.i32 %r3\n"
+        ++ "    ret %b3\n"
+        ++ "}\n"
+    let m_rnd = a11_parse(fround_src)
+    let Ok(m_rnd_leg) = codegen.legalize_module(m_rnd, p_x64_sse2) else { panic("legalize fround sse2") }
+    assert a11_count_intrin(m_rnd_leg.funcs[0], ir.INTRIN_FFLOOR) == 0
+    assert a11_count_intrin(m_rnd_leg.funcs[0], ir.INTRIN_FCEIL) == 0
+    assert a11_count_intrin(m_rnd_leg.funcs[0], ir.INTRIN_FTRUNC) == 0
+    assert a11_count_intrin(m_rnd_leg.funcs[0], ir.INTRIN_FRINT) == 0
+    let test_f32_bits = [
+        0, -2147483648, 2143289344, 2139095040, -8388608,
+        1048576000, -1098907648,
+        1056964608, -1090519040,
+        1061158912, -1086324736,
+        1069547520, -1077936128,
+        1258291200, -889192448,
+    ]
+    for fb in test_f32_bits {
+        var k = 0
+        while k < 4 {
+            let ref_b = a11_eval(m_rnd, "check_round", [fb, k]) & 0xffffffff
+            let leg_b = a11_eval(m_rnd_leg, "check_round", [fb, k]) & 0xffffffff
+            if leg_b != ref_b {
+                panic(f"fround mismatch fb={fb} k={k}: leg={leg_b} ref={ref_b}")
+            }
+            k += 1
+        }
+    }
+
+    // 5. Fail-closed negative controls: unsupported intrinsics MUST return Err (zero silent NOP / panic!)
+    for p_nosimd in [p_rv64, p_rv32m, p_arm32, p_xt] {
+        if !codegen.legalize_module(m_v128, p_nosimd).is_err() {
+            panic(f"expected v128 reject on {p_nosimd.name}")
+        }
+    }
+    if !codegen.legalize_module(m_fp32, p_arm32).is_err() {
+        panic("expected fp32 reject on arm32")
+    }
+    let m_f64_sqrt = a11_parse(
+        "module \"a11_f64_neg\"\nfn @sq64(f64) -> (f64) {\n  bb0(f64 %x):\n    %r = intrin.fsqrt.f64 %x\n    ret %r\n}\n"
+    )
+    if !codegen.legalize_module(m_f64_sqrt, p_rv32m).is_err() { panic("expected f64 sqrt reject on rv32") }
+    if !codegen.legalize_module(m_f64_sqrt, p_arm32).is_err() { panic("expected f64 sqrt reject on arm32") }
+    if !codegen.legalize_module(m_f64_sqrt, p_xt).is_err() { panic("expected f64 sqrt reject on xtensa") }
+
+    // 6. Live AArch64 MAP_JIT parity vs KIR Oracle for bitmanip + FP32 intrinsics!
+    let em_bits_a64 = a11_compile_pack(m_bits, p_a64, true)
+    let em_fp_a64 = a11_compile_pack(m_fp32, p_a64, true)
+    let b_ref = a11_eval(m_bits, "bits32_all", [0x12345678, 7]) & 0xffffffff
+    match pipeline.jit_exec_emitted_aarch64(em_bits_a64, "bits32_all", [0x12345678, 7], 1) {
+        Ok(rs) => {
+            if (rs[0] & 0xffffffff) != b_ref {
+                panic(f"bits32 jit mismatch: got={rs[0] & 0xffffffff} ref={b_ref}")
+            }
+        }
+        Err(e) => { if e != "jit_exec_aarch64 requires an aarch64 host CPU" { panic(e) } }
+    }
+    let fp_ref = a11_eval(m_fp32, "fp32_all_bits", [-1075838976, 1075838976]) & 0xffffffff
+    match pipeline.jit_exec_emitted_aarch64(em_fp_a64, "fp32_all_bits", [-1075838976, 1075838976], 1) {
+        Ok(rs) => {
+            if (rs[0] & 0xffffffff) != fp_ref {
+                panic(f"fp32 jit mismatch: got={rs[0] & 0xffffffff} ref={fp_ref}")
+            }
+        }
+        Err(e) => { if e != "jit_exec_aarch64 requires an aarch64 host CPU" { panic(e) } }
+    }
+}
+
+// =========================================================================
+// 5. Deliverable 4: Closed-Loop `kova audit-adoption` Positive & Negative Controls
+// =========================================================================
+@test
+fn test_a11_adoption_audit_positive_and_negative_controls() {
+    let clean_src =
+    "module \"a11_clean_adopt\"\n"
+        ++ "fn @fast_kernel(noalias ptr<as0>, noalias ptr<as0>, f64, i64) -> (f64) {\n"
+        ++ "  bb0(noalias ptr<as0> %a, noalias ptr<as0> %b, f64 %x, i64 %n):\n"
+        ++ "    %ax = intrin.fabs.f64 %x\n"
+        ++ "    %sq = intrin.fsqrt.f64 %ax\n"
+        ++ "    %pc = intrin.popcnt.i64 %n\n"
+        ++ "    %lz = intrin.clz.i64 %pc\n"
+        ++ "    %va = intrin.v128_load.v128 %a\n"
+        ++ "    %vb = intrin.v128_load.v128 %b\n"
+        ++ "    %vs = intrin.v128_bitselect.v128 %va, %vb, %va\n"
+        ++ "    intrin.v128_store.void %b, %vs\n"
+        ++ "    %z = sitofp.f64 %lz\n"
+        ++ "    %r = fadd.f64 %sq, %z\n"
+        ++ "    ret %r\n"
+        ++ "}\n"
+    let m_clean = a11_parse(clean_src)
+    let r_clean = audit_module_adoption(m_clean)
+    assert r_clean.passed_strict()
+    assert r_clean.stale_count() == 0
+    assert r_clean.hw_fp_intrins == 2
+    assert r_clean.bitmanip_intrins == 2
+    assert r_clean.v128_ops == 4
+    assert r_clean.noalias_params == 2
+    assert r_clean.to_json().contains("\"strict_pass\":true")
+    assert r_clean.to_json().contains("\"stale_fallback_count\":0")
+
+    let kbc_clean = m_clean.encode()
+    let Ok(m_clean_kbc) = ir.KirModule.decode(kbc_clean) else { panic("kbc decode clean") }
+    let r_clean_kbc = audit_module_adoption(m_clean_kbc)
+    assert r_clean_kbc.passed_strict()
+    assert r_clean_kbc.hw_fp_intrins == 2 && r_clean_kbc.noalias_params == 2 && r_clean_kbc.v128_ops == 4
+
+    let stale_src =
+    "module \"a11_stale_adopt\"\n"
+        ++ "extern fn @taut_math_sqrt(f64) -> (f64) cc(c)\n"
+        ++ "extern fn @_taut_math_floor(f64) -> (f64) cc(c)\n"
+        ++ "extern fn @taut_bits_popcount(i64) -> (i64) cc(c)\n"
+        ++ "extern fn @_taut_bits_ctz(i64) -> (i64) cc(c)\n"
+        ++ "fn @legacy_math(f64, i64) -> (f64) {\n"
+        ++ "  bb0(f64 %x, i64 %n):\n"
+        ++ "    %s = call.f64 @taut_math_sqrt(%x)\n"
+        ++ "    %fl = call.f64 @_taut_math_floor(%s)\n"
+        ++ "    %p = call.i64 @taut_bits_popcount(%n)\n"
+        ++ "    %c = call.i64 @_taut_bits_ctz(%p)\n"
+        ++ "    %cf = sitofp.f64 %c\n"
+        ++ "    %out = fadd.f64 %fl, %cf\n"
+        ++ "    ret %out\n"
+        ++ "}\n"
+    let m_stale = a11_parse(stale_src)
+    let r_stale = audit_module_adoption(m_stale)
+    assert !r_stale.passed_strict()
+    assert r_stale.stale_count() == 4
+    assert r_stale.stale_fallbacks[0].callee_name == "taut_math_sqrt"
+    assert r_stale.stale_fallbacks[0].suggested_op == "INTRIN_FSQRT"
+    assert r_stale.stale_fallbacks[1].callee_name == "_taut_math_floor"
+    assert r_stale.stale_fallbacks[1].suggested_op == "INTRIN_FFLOOR"
+    assert r_stale.stale_fallbacks[2].callee_name == "taut_bits_popcount"
+    assert r_stale.stale_fallbacks[2].suggested_op == "INTRIN_POPCNT"
+    assert r_stale.stale_fallbacks[3].callee_name == "_taut_bits_ctz"
+    assert r_stale.stale_fallbacks[3].suggested_op == "INTRIN_CTZ"
+    assert r_stale.to_json().contains("\"strict_pass\":false")
+    assert r_stale.to_json().contains("\"stale_fallback_count\":4")
+
+    let Ok(m_stale_kbc) = ir.KirModule.decode(m_stale.encode()) else { panic("kbc decode stale") }
+    let r_stale_kbc = audit_module_adoption(m_stale_kbc)
+    assert !r_stale_kbc.passed_strict() && r_stale_kbc.stale_count() == 4
+}
+
+// =========================================================================
+// 6. A-11 v2 DEF-296: Independent x86-64 FEAT_POPCNT / FEAT_BMI1 / FEAT_LZCNT Matrix
+// =========================================================================
+pure fn a11_has_x64_f3_0f_op(code Bytes, opcode Int) Bool {
+    var i = 0
+    while i + 3 < code.len() {
+        if (code[i].as(Int)) == 0xf3 {
+            let b1 = code[i + 1].as(Int)
+            if b1 >= 0x40 && b1 <= 0x4f {
+                if i + 4 < code.len() && (code[i + 2].as(Int)) == 0x0f && (code[i + 3].as(Int)) == opcode {
+                    return true
+                }
+            } else if b1 == 0x0f && (code[i + 2].as(Int)) == opcode {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+@test
+fn test_a11_def296_x64_independent_lzcnt_bmi1_popcnt_matrix() {
+    let src =
+    "module \"a11_def296\"\n"
+        ++ "fn @bits64_split(i64) -> (i64) {\n"
+        ++ "  bb0(i64 %x):\n"
+        ++ "    %p = intrin.popcnt.i64 %x\n"
+        ++ "    %t = intrin.ctz.i64 %x\n"
+        ++ "    %l = intrin.clz.i64 %x\n"
+        ++ "    %s0 = add.wrap.i64 %p, %t\n"
+        ++ "    %s1 = add.wrap.i64 %s0, %l\n"
+        ++ "    ret %s1\n"
+        ++ "}\n"
+    let m0 = a11_parse(src)
+    let base_v1 = x86_64.build_x86_64_v1_pack()
+    let p_v2 = x86_64.build_x86_64_v2_pack()
+    let p_v3 = x86_64.build_x86_64_v3_pack()
+
+    // x86-64-v2 has POPCNT ONLY (NO BMI1/TZCNT, NO LZCNT); x86-64-v3 has all three + FMA + AVX2!
+    assert p_v2.cap_profile().has_hw_popcnt && !p_v2.cap_profile().has_hw_ctz && !p_v2.cap_profile().has_hw_clz
+    assert p_v3.cap_profile().has_hw_popcnt && p_v3.cap_profile().has_hw_ctz && p_v3.cap_profile().has_hw_clz
+    assert p_v3.cap_profile().has_hw_fma && p_v3.cap_profile().tier == ir.TargetCapTier.Simd256
+
+    // Exhaustive 2^3 = 8 combinations of (POPCNT, BMI1/TZCNT, LZCNT): exact machine-byte gating!
+    var mask = 0
+    while mask < 8 {
+        let want_pop = (mask & 1) != 0
+        let want_ctz = (mask & 2) != 0
+        let want_clz = (mask & 4) != 0
+        var add_f = 0
+        if want_pop { add_f = add_f | target.FEAT_POPCNT }
+        if want_ctz { add_f = add_f | target.FEAT_BMI1 }
+        if want_clz { add_f = add_f | target.FEAT_LZCNT }
+        let ov = target.TargetOverlay.feat(f"x64_m{mask}", target.ARCH_X86_64, add_f, [], [])
+        let Ok(pk) = base_v1.apply_overlay(ov) else { panic("def296 overlay") }
+        let prof = pk.cap_profile()
+        assert prof.has_hw_popcnt == want_pop
+        assert prof.has_hw_ctz == want_ctz
+        assert prof.has_hw_clz == want_clz
+        assert prof.query_intrin_cap(ir.INTRIN_POPCNT, 64).req_feat_lo == target.FEAT_POPCNT
+        assert prof.query_intrin_cap(ir.INTRIN_CTZ, 64).req_feat_lo == target.FEAT_BMI1
+        assert prof.query_intrin_cap(ir.INTRIN_CLZ, 64).req_feat_lo == target.FEAT_LZCNT
+        let em = a11_compile_pack(m0, pk, false)
+        assert a11_has_x64_f3_0f_op(em.code, 0xb8) == want_pop // POPCNT: F3 0F B8
+        assert a11_has_x64_f3_0f_op(em.code, 0xbc) == want_ctz // TZCNT:  F3 0F BC
+        assert a11_has_x64_f3_0f_op(em.code, 0xbd) == want_clz // LZCNT:  F3 0F BD (NEVER rep bsr!)
+        mask += 1
+    }
+
+    // Feature-spec parser & target-info decoder wire `popcnt` and `lzcnt` independently!
+    let Ok(fp_m) = codegen.parse_feat_spec("+popcnt+lzcnt") else { panic("parse_feat_spec") }
+    assert fp_m == (target.FEAT_POPCNT | target.FEAT_LZCNT)
+    assert (fp_m & target.FEAT_BMI1) == 0
+}
+
+// =========================================================================
+// 7. A-11 v2 DEF-295: Explicit `INTRIN_FMA` Strict Single-Rounding Parity (`f32` & `f64`)
+// =========================================================================
+@test
+fn test_a11_def295_fma_single_rounding_exact_f32_and_f64() {
+    let fma32_src =
+    "module \"a11_fma32\"\n"
+        ++ "fn @fma32_bits(i32, i32, i32) -> (i32) {\n"
+        ++ "  bb0(i32 %ai, i32 %bi, i32 %ci):\n"
+        ++ "    %a = bitcast.f32 %ai\n"
+        ++ "    %b = bitcast.f32 %bi\n"
+        ++ "    %c = bitcast.f32 %ci\n"
+        ++ "    %r = intrin.fma.f32 %a, %b, %c\n"
+        ++ "    %ri = bitcast.i32 %r\n"
+        ++ "    ret %ri\n"
+        ++ "}\n"
+    let fma64_src =
+    "module \"a11_fma64\"\n"
+        ++ "fn @fma64_bits(i64, i64, i64) -> (i64) {\n"
+        ++ "  bb0(i64 %ai, i64 %bi, i64 %ci):\n"
+        ++ "    %a = bitcast.f64 %ai\n"
+        ++ "    %b = bitcast.f64 %bi\n"
+        ++ "    %c = bitcast.f64 %ci\n"
+        ++ "    %r = intrin.fma.f64 %a, %b, %c\n"
+        ++ "    %ri = bitcast.i64 %r\n"
+        ++ "    ret %ri\n"
+        ++ "}\n"
+    let m32 = a11_parse(fma32_src)
+    let m64 = a11_parse(fma64_src)
+
+    let p_x64_v1 = x86_64.build_x86_64_v1_pack()
+    let p_x64_v2 = x86_64.build_x86_64_v2_pack()
+    let p_x32 = x86_32.build_x86_32_linux_pack()
+    let Ok(p_rv32m) = riscv32.build_riscv32i_pack().apply_overlay(riscv32.build_rv32m_overlay()) else {
+        panic("rv32m")
+    }
+    let p_a64 = aarch64.build_aarch64_pack()
+
+    // Legalize & compile across ALL no-HW-FMA targets (zero remaining INTRIN_FMA, zero illegal i64!)
+    let Ok(m32_x64) = codegen.legalize_module(m32, p_x64_v1) else { panic("leg fma32 x64") }
+    let Ok(m32_rv32) = codegen.legalize_module(m32, p_rv32m) else { panic("leg fma32 rv32") }
+    let Ok(m64_x64) = codegen.legalize_module(m64, p_x64_v1) else { panic("leg fma64 x64") }
+    assert a11_count_intrin(m32_x64.funcs[0], ir.INTRIN_FMA) == 0
+    assert a11_count_intrin(m32_rv32.funcs[0], ir.INTRIN_FMA) == 0
+    assert a11_count_intrin(m64_x64.funcs[0], ir.INTRIN_FMA) == 0
+    for p32 in [p_x64_v1, p_x64_v2, p_x32, p_rv32m, p_a64] {
+        assert a11_compile_pack(m32, p32, false).code.len() > 0
+    }
+    for p64 in [p_x64_v1, p_x64_v2, p_x32, p_a64] {
+        assert a11_compile_pack(m64, p64, false).code.len() > 0
+    }
+
+    // 1. Exact single-rounding f32 witnesses (Boldo-Melquiond f64 AND pure-f32 Dekker on RV32F!):
+    //    (a) (1 + 2^-12)^2 - (1 + 2^-11) == 2^-24 (0x33800000), NOT 0.0 (FMUL+FADD)!
+    //    (b) 1.5 * (1 + 2^-23) - 2^-60 == 0x3fc00001 (NOT double-rounded 0x3fc00002)!
+    let f32_cases = [
+        (0x3f800800, 0x3f800800, -1082126336, 0x33800000),
+        (0x3fc00000, 0x3f800001, -1585446912, 0x3fc00001),
+        (-2147483648, 0x3f800000, -2147483648, -2147483648), // (-0.0)*1 + (-0.0) == -0.0
+    ]
+    let em32_a64 = a11_compile_pack(m32, p_a64, true)
+    let em32_leg_a64 = a11_compile_pack(m32_x64, p_a64, true)
+    for (a, b, c, want) in f32_cases {
+        let w32 = want & 0xffffffff
+        assert (a11_eval(m32, "fma32_bits", [a, b, c]) & 0xffffffff) == w32
+        assert (a11_eval(m32_x64, "fma32_bits", [a, b, c]) & 0xffffffff) == w32
+        assert (a11_eval(m32_rv32, "fma32_bits", [a, b, c]) & 0xffffffff) == w32
+        match pipeline.jit_exec_emitted_aarch64(em32_a64, "fma32_bits", [a, b, c], 1) {
+            Ok(rs) => { assert (rs[0] & 0xffffffff) == w32 }
+            Err(e) => { if e != "jit_exec_aarch64 requires an aarch64 host CPU" { panic(e) } }
+        }
+        match pipeline.jit_exec_emitted_aarch64(em32_leg_a64, "fma32_bits", [a, b, c], 1) {
+            Ok(rs) => { assert (rs[0] & 0xffffffff) == w32 }
+            Err(e) => { if e != "jit_exec_aarch64 requires an aarch64 host CPU" { panic(e) } }
+        }
+    }
+
+    // 2. Exact single-rounding f64 witnesses (Interpreter Oracle == Legalized Dekker+RTO == HW AArch64 FMADD!):
+    //    (a) (1 + 2^-27)^2 - (1 + 2^-26) == 2^-54 (0x3c90000000000000), NOT 0.0 (FMUL+FADD)!
+    //    (b) (1 + 2^-26)*(1 + 2^-27) - (1 + 2^-26 + 2^-27) == 2^-53 (0x3ca0000000000000), NOT 0.0!
+    //    (c) (1 + 2^-26)^2 - (1 + 2^-25) == 2^-52 (0x3cb0000000000000)!
+    //    (d) 1.5 * (1 + 2^-52) - 2^-120 == 0x3ff8000000000001 (NOT double-rounded 0x3ff8000000000002)!
+    //    (e) 2^1023 * 2.0 - 2^1023 == 2^1023 (overflow cancellation!)
+    let neg_zero64 = -9223372036854775807 - 1
+    let c_neg_1p26 = neg_zero64 | 0x3ff0000004000000
+    let c_neg_1p26_27 = neg_zero64 | 0x3ff0000006000000
+    let c_neg_1p25 = neg_zero64 | 0x3ff0000008000000
+    let c_neg_2m120 = neg_zero64 | 0x3870000000000000
+    let c_neg_2p1023 = neg_zero64 | 0x7fe0000000000000
+    let f64_cases = [
+        (0x3ff0000002000000, 0x3ff0000002000000, c_neg_1p26, 0x3c90000000000000),
+        (0x3ff0000004000000, 0x3ff0000002000000, c_neg_1p26_27, 0x3ca0000000000000),
+        (0x3ff0000004000000, 0x3ff0000004000000, c_neg_1p25, 0x3cb0000000000000),
+        (0x3ff8000000000000, 0x3ff0000000000001, c_neg_2m120, 0x3ff8000000000001),
+        (0x7fe0000000000000, 0x4000000000000000, c_neg_2p1023, 0x7fe0000000000000),
+        (neg_zero64, 0x3ff0000000000000, neg_zero64, neg_zero64),
+    ]
+    let em64_a64 = a11_compile_pack(m64, p_a64, true)
+    let em64_leg_a64 = a11_compile_pack(m64_x64, p_a64, true)
+    for (a, b, c, want) in f64_cases {
+        assert a11_eval(m64, "fma64_bits", [a, b, c]) == want
+        assert a11_eval(m64_x64, "fma64_bits", [a, b, c]) == want
+        a11_jit_if_a64(em64_a64, "fma64_bits", [a, b, c], want)
+        a11_jit_if_a64(em64_leg_a64, "fma64_bits", [a, b, c], want)
+    }
+}
+
+// =========================================================================
+// 8. A-11 v2 Step 1 Vertical Slice: RV64 Zbb `cpop` Dual-Track Acceptance (`+zbb` vs `-zbb`)
+// =========================================================================
+pure fn a11_has_rv_word_masked(em mir.EmittedModule, fn_name Text, mask Int, want Int) Bool {
+    let words = a11_fn_a64_words(em, fn_name)
+    a11_has_a64_masked(words, mask, want)
+}
+
+@test
+fn test_a11_rv64_zbb_cpop_dual_track_acceptance() {
+    let src =
+    "module \"a11_rv64_cpop\"\n"
+        ++ "fn @pop64_direct(i64) -> (i64) {\n"
+        ++ "  bb0(i64 %x):\n"
+        ++ "    %r = intrin.popcnt.i64 %x\n"
+        ++ "    ret %r\n"
+        ++ "}\n"
+        ++ "fn @pop32_direct(i32) -> (i32) {\n"
+        ++ "  bb0(i32 %x):\n"
+        ++ "    %r = intrin.popcnt.i32 %x\n"
+        ++ "    ret %r\n"
+        ++ "}\n"
+        ++ "fn @pop64_kernighan(i64) -> (i64) {\n"
+        ++ "  bb0(i64 %x0):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    jmp bb1(%x0, %z)\n"
+        ++ "  bb1(i64 %x, i64 %cnt):\n"
+        ++ "    %nz = icmp.ne.i1 %x, %z\n"
+        ++ "    br %nz, bb2(), bb3()\n"
+        ++ "  bb2():\n"
+        ++ "    %xm1 = sub.wrap.i64 %x, %c1\n"
+        ++ "    %nx = and.i64 %x, %xm1\n"
+        ++ "    %nc = add.wrap.i64 %cnt, %c1\n"
+        ++ "    jmp bb1(%nx, %nc)\n"
+        ++ "  bb3():\n"
+        ++ "    ret %cnt\n"
+        ++ "}\n"
+        ++ "fn @pop64_neg_bad_step(i64) -> (i64) {\n"
+        ++ "  bb0(i64 %x0):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    %c2 = const.i64 2\n"
+        ++ "    %c1 = const.i64 1\n"
+        ++ "    jmp bb1(%x0, %z)\n"
+        ++ "  bb1(i64 %x, i64 %cnt):\n"
+        ++ "    %nz = icmp.ne.i1 %x, %z\n"
+        ++ "    br %nz, bb2(), bb3()\n"
+        ++ "  bb2():\n"
+        ++ "    %xm2 = sub.wrap.i64 %x, %c2\n"
+        ++ "    %nx = and.i64 %x, %xm2\n"
+        ++ "    %nc = add.wrap.i64 %cnt, %c1\n"
+        ++ "    jmp bb1(%nx, %nc)\n"
+        ++ "  bb3():\n"
+        ++ "    ret %cnt\n"
+        ++ "}\n"
+    let m0 = a11_parse(src)
+    let p_rv_base = riscv64.build_riscv64gc_pack()
+    let Ok(p_rv_zbb) = p_rv_base.apply_overlay(riscv64.build_rv64_zbb_overlay()) else {
+        panic("rv64 zbb overlay")
+    }
+    let p_a64 = aarch64.build_aarch64_pack()
+
+    // Track A & B under -O2: Kernighan loop recognized into INTRIN_POPCNT, bad-step negative control NOT rewritten!
+    let m_opt_zbb = a11_opt_for_pack(m0, p_rv_zbb)
+    let f_kern_opt = m_opt_zbb.funcs[m_opt_zbb.find_func("pop64_kernighan")]
+    let f_neg_opt = m_opt_zbb.funcs[m_opt_zbb.find_func("pop64_neg_bad_step")]
+    assert a11_count_intrin(f_kern_opt, ir.INTRIN_POPCNT) == 1
+    assert a11_count_op(f_kern_opt, ir.OP_BR) == 0
+    assert a11_count_intrin(f_neg_opt, ir.INTRIN_POPCNT) == 0
+
+    // Compile BOTH RV64+Zbb and RV64-Zbb and inspect exact RV64 Zbb `cpop` (0x60201013) & `cpopw` (0x6020101b)!
+    let em_zbb = a11_compile_pack(m0, p_rv_zbb, true)
+    let em_base = a11_compile_pack(m0, p_rv_base, true)
+    assert a11_has_rv_word_masked(em_zbb, "pop64_direct", 0xfff0707f, 0x60201013)    // cpop
+    assert a11_has_rv_word_masked(em_zbb, "pop32_direct", 0xfff0707f, 0x6020101b)    // cpopw
+    assert a11_has_rv_word_masked(em_zbb, "pop64_kernighan", 0xfff0707f, 0x60201013) // plain loop -> cpop!
+    assert !a11_has_rv_word_masked(em_base, "pop64_direct", 0xfff0707f, 0x60201013)  // -zbb -> SWAR!
+    assert !a11_has_rv_word_masked(em_base, "pop32_direct", 0xfff0707f, 0x6020101b)  // -zbb -> SWAR!
+    assert !a11_has_rv_word_masked(em_base, "pop64_kernighan", 0xfff0707f, 0x60201013)
+
+    // Bit-exact execution parity on edge inputs across Direct, Kernighan, SWAR legalized, and AArch64 MAP_JIT!
+    let Ok(m_swar) = codegen.legalize_module(m_opt_zbb, p_rv_base) else { panic("rv64 -zbb legalize") }
+    let em_a64 = a11_compile_pack(m0, p_a64, true)
+    let min64 = -9223372036854775807 - 1
+    let cases = [
+        (0, 0),
+        (1, 1),
+        (-1, 64),
+        (0x5555555555555555, 32),
+        (min64, 1),
+        (0x123456789abcdef0, 32),
+    ]
+    for (x, want) in cases {
+        assert a11_eval(m0, "pop64_direct", [x]) == want
+        assert a11_eval(m0, "pop64_kernighan", [x]) == want
+        assert a11_eval(m_opt_zbb, "pop64_kernighan", [x]) == want
+        assert a11_eval(m_swar, "pop64_direct", [x]) == want
+        assert a11_eval(m_swar, "pop64_kernighan", [x]) == want
+        a11_jit_if_a64(em_a64, "pop64_direct", [x], want)
+        a11_jit_if_a64(em_a64, "pop64_kernighan", [x], want)
+    }
+}

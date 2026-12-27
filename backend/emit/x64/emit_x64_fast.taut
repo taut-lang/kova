@@ -1,0 +1,699 @@
+// backend/emit/x64/emit_x64_fast.taut — Kova v2 Fast `-O0` Linear x86_64 Emitter & Isolated Byte-Unit Stitching
+// 1. `emit_x64_one_func_fast_o0`: streamlined single-pass linear x86_64 emitter for `-O0` that
+//    skips loop-header alignment, GPR live-out analysis, CISC load/store/slot/icmp+select folding,
+//    and per-inst clobber decoding while preserving 100% exact SysV/Win64 ABI, stack alignment,
+//    Win64 XMM callee-save verification, relocations, and unwind metadata.
+// 2. `x64_emit_isolated_func` + `x64_stream_append_unit`: base-0 isolated function emission &
+//    0-byte-diff stitching powering `KOVA_FN_CACHE_DIR` / `KOVA_FN_CACHE_MODE=verify`.
+
+import ir
+import target
+import target.x86_64
+import backend.mir
+
+pub pure fn x64_stream_preregister_extern(
+    inout st X64StreamEmitter,
+    fi Int,
+    name Text
+) {
+    if fi >= 0 && fi < st.mm_ext_idx.len() && (st.mm_ext_idx[fi].as(Int)) < 0 {
+        st.mm_ext_idx[fi] = st.extern_syms.len().as!(Int32)
+        st.extern_syms.push(name)
+    }
+}
+
+pure fn emit_x64_one_func_fast_o0(
+    fi Int,
+    f mir.MirFunc,
+    p target.TargetPack,
+    cold_traps Bool,
+    is_win64 Bool,
+    target_op_names List[Text],
+    ds mir.DataSections,
+    inout code Bytes,
+    inout fn_names List[Text],
+    inout fn_offsets List[Int32],
+    inout fn_sym_flags List[Int32],
+    inout extern_syms List[Text],
+    inout relocs List[mir.CodeReloc],
+    inout data_relocs List[mir.CodeReloc],
+    inout mm_fn_offsets List[Int32],
+    inout mm_def_idx List[Int32],
+    inout mm_ext_idx List[Int32],
+    inout inter_fixups List[X64PatchSite],
+    inout call_sites List[mir.CallSiteInfo],
+    inout fn_unwind List[mir.FuncUnwindInfo]
+) Result[Bool, Text] {
+    discard relocs
+    if f.is_extern {
+        if fi >= 0 && fi < mm_ext_idx.len() && (mm_ext_idx[fi].as(Int)) < 0 {
+            mm_ext_idx[fi] = extern_syms.len().as!(Int32)
+            extern_syms.push(f.name)
+        }
+        return Ok(true)
+    }
+    if !f.is_allocated {
+        return Err(f"emit_x64_fast: function @{f.name} was not register-allocated")
+    }
+    x64_align_code_16(code)
+    let f_off = code.len()
+    let cur_def_idx = fn_names.len()
+    if fi >= 0 && fi < mm_fn_offsets.len() {
+        mm_fn_offsets[fi] = f_off.as!(Int32)
+    }
+    if fi >= 0 && fi < mm_def_idx.len() {
+        mm_def_idx[fi] = cur_def_idx.as!(Int32)
+    }
+    fn_names.push(f.name)
+    fn_offsets.push(f_off.as!(Int32))
+    fn_sym_flags.push(f.sym_flags.as!(Int32))
+
+    let callee_bytes = x64_callee_save_bytes(f.used_callee_regs, is_win64)
+    let realign = x64_realign_bytes(f, is_win64)
+    let win_fp_bias = if is_win64 && realign > 16 { x64_win64_realign_fp_bias(callee_bytes) } else { 0 }
+    let spill_base = if realign > 16 { f.out_arg_bytes } else { f.out_arg_bytes + 16 + callee_bytes }
+    let local_base = if realign > 16 {
+        x64_align_pow2(spill_base + x64_align16(f.total_spill_bytes(8)), realign)
+    } else {
+        spill_base + x64_align16(f.total_spill_bytes(8))
+    }
+
+    let is_naked = (f.sym_flags & ir.SYM_NAKED) != 0
+    let leaf = is_naked || x64_is_true_leaf(f, is_win64, ds)
+    let prologue_len = if !leaf { x64_emit_prologue(code, f, is_win64) } else { 0 }
+
+    var blk_offsets = List.filled(f.blocks.len(), 0i32)
+    var intra_fixups List[X64PatchSite] = []
+    var jt_ranges List[Int32] = []
+    var epi_ranges List[Int32] = []
+    var fn_call_sites List[mir.CallSiteInfo] = []
+    var fn_invoke_lpad_bbs List[Int32] = []
+    let ovf_trap_bb = f.blocks.len()
+    var has_ovf_trap = false
+
+    var b = 0
+    while b < f.blocks.len() {
+        blk_offsets[b] = code.len().as!(Int32)
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let inst = f.insts[st + k]
+            let op = inst.op.as(Int)
+            let raw_rd = inst.dst.as(Int)
+            let raw_rn = inst.src0.as(Int)
+            let raw_rm = inst.src1.as(Int)
+            let rd_fp = raw_rd >= target.FPR_REG_BASE
+            let rn_fp = raw_rn >= target.FPR_REG_BASE
+            let rm_fp = raw_rm >= target.FPR_REG_BASE
+            let rd = x64_clamp(if rd_fp { raw_rd - target.FPR_REG_BASE } else { raw_rd })
+            let rn = x64_clamp(if rn_fp { raw_rn - target.FPR_REG_BASE } else { raw_rn })
+            let rm = x64_clamp(if rm_fp { raw_rm - target.FPR_REG_BASE } else { raw_rm })
+            let a0 = inst.aux0.as(Int)
+            let a1 = inst.aux1.as(Int)
+
+            match op {
+                target.M_NOP => code.push(0x90u8)
+                target.M_MOV_IMM => {
+                    if rd_fp {
+                        let fv = f.imms[a0]
+                        if fv == 0 {
+                            code.push(0x66u8)
+                            x64_emit_rex_rr(code, false, rd, rd)
+                            code.push(0x0fu8); code.push(0xefu8)
+                            code.push(x86_64.x64_modrm(3, x64_lo(rd), x64_lo(rd)))
+                        } else {
+                            x64_mov_imm(code, 10, fv, a1)
+                            x64_mov_xmm_gp_any(code, rd, 10, a1 != 32)
+                        }
+                    } else {
+                        x64_mov_imm(code, rd, f.imms[a0], a1)
+                    }
+                }
+                target.M_COPY => {
+                    if rd_fp && rn_fp {
+                        x64_mov_xmm_xmm(code, rd, rn)
+                    } else if rd_fp && !rn_fp {
+                        x64_mov_xmm_gp_any(code, rd, rn, true)
+                    } else if !rd_fp && rn_fp {
+                        x64_mov_gp_xmm_any(code, rd, rn, true)
+                    } else {
+                        x64_mov_rr64(code, rd, rn)
+                    }
+                }
+                target.M_SPILL => {
+                    let byte_off = spill_base + f.spill_offset(a0, 8)
+                    if rn_fp {
+                        if f.spill_size(a0, 8) >= 16 {
+                            x64_store_xmm128(code, 4, byte_off, rn)
+                        } else {
+                            x64_store_xmm(code, 4, byte_off, rn, true)
+                        }
+                    } else {
+                        x64_store_m64(code, 4, byte_off, rn)
+                    }
+                }
+                target.M_RELOAD => {
+                    let byte_off = spill_base + f.spill_offset(a0, 8)
+                    if rd_fp {
+                        if f.spill_size(a0, 8) >= 16 {
+                            x64_load_xmm128(code, rd, 4, byte_off)
+                        } else {
+                            x64_load_xmm(code, rd, 4, byte_off, true)
+                        }
+                    } else {
+                        x64_load_m64(code, rd, 4, byte_off)
+                    }
+                }
+                target.M_SLOT_ADDR => {
+                    code.push(x86_64.x64_rex(1, x64_hi(rd), 0, 0))
+                    code.push(0x8du8)
+                    x64_emit_mem_disp(code, x64_lo(rd), 4, local_base + a0)
+                }
+                target.M_ADD
+                    | target.M_ADD_IMM
+                    | target.M_SUB_IMM
+                    | target.M_ADD_OVF_IMM
+                    | target.M_SUB_OVF_IMM
+                    | target.M_ADD_SHL
+                    | target.M_ADD_OVF
+                    | target.M_SUB
+                    | target.M_SUB_OVF
+                    | target.M_AND
+                    | target.M_OR
+                    | target.M_XOR
+                    | target.M_MUL
+                    | target.M_MUL_OVF
+                    | target.M_SDIV
+                    | target.M_UDIV
+                    | target.M_NEG
+                    | target.M_NEG_OVF => {
+                    x64_step_alu_op(
+                        code, intra_fixups, has_ovf_trap, ovf_trap_bb, cold_traps,
+                        op, rd, rn, rm, a0, a1
+                    )
+                }
+                target.M_SHL
+                    | target.M_LSHR
+                    | target.M_ASHR
+                    | target.M_SHL_IMM
+                    | target.M_LSHR_IMM
+                    | target.M_ASHR_IMM
+                    | target.M_AND_IMM
+                    | target.M_FMADD
+                    | target.M_MADD
+                    | target.M_CLZ
+                    | target.M_CTZ
+                    | target.M_POPCNT
+                    | target.M_SELECT
+                    | target.M_ZEXT
+                    | target.M_TRUNC
+                    | target.M_SEXT => {
+                    x64_step_shift_cast_op(code, p, op, rd, rn, rm, rd_fp, a0, a1)
+                }
+                target.M_ICMP_SET => {
+                    let pred = if raw_rm < 0 { a0 & 255 } else { a0 }
+                    let cmp_bw = a1 & 255
+                    let is64 = cmp_bw != 32
+                    if raw_rm < 0 {
+                        let imm = a0 >> 8
+                        x64_emit_rex_rr(code, is64, 0, rn)
+                        if imm >= -128 && imm <= 127 {
+                            code.push(0x83u8)
+                            code.push(x86_64.x64_modrm(3, 7, x64_lo(rn)))
+                            code.push((imm & 255).as(UInt8))
+                        } else {
+                            code.push(0x81u8)
+                            code.push(x86_64.x64_modrm(3, 7, x64_lo(rn)))
+                            code.push_u32_le(imm)
+                        }
+                    } else {
+                        x64_emit_cmp_rr_bw(code, rn, rm, cmp_bw)
+                    }
+                    code.push(x86_64.x64_rex(0, 0, 0, 1))
+                    code.push(0x0fu8)
+                    code.push(x86_64.x64_icmp_setcc_op(pred))
+                    code.push(0xc2u8)
+                    x64_emit_rex_rr(code, false, rd, 10)
+                    code.push(0x0fu8); code.push(0xb6u8)
+                    code.push(x86_64.x64_modrm(3, x64_lo(rd), 2))
+                }
+                target.M_LOAD_IDX | target.M_STORE_IDX | target.M_STORE => {
+                    x64_step_mem_idx_op(code, op, rd, rn, rm, rd_fp, rm_fp, a0, a1)
+                }
+                target.M_LOAD => {
+                    let nb = mir.mir_mem_bytes(a0)
+                    if rd_fp {
+                        if nb == 16 {
+                            x64_load_xmm128(code, rd, rn, a1)
+                        } else {
+                            x64_load_xmm(code, rd, rn, a1, nb != 4)
+                        }
+                    } else {
+                        let is_sext = mir.mir_mem_is_sext(a0)
+                        match nb {
+                            1 => {
+                                x64_emit_rex_rr(code, is_sext, rd, rn); code.push(0x0fu8)
+                                code.push(if is_sext { 0xbeu8 } else { 0xb6u8 })
+                                x64_emit_mem_disp(code, x64_lo(rd), rn, a1)
+                            }
+                            2 => {
+                                x64_emit_rex_rr(code, is_sext, rd, rn); code.push(0x0fu8)
+                                code.push(if is_sext { 0xbfu8 } else { 0xb7u8 })
+                                x64_emit_mem_disp(code, x64_lo(rd), rn, a1)
+                            }
+                            4 => {
+                                x64_emit_rex_rr(code, is_sext, rd, rn)
+                                code.push(if is_sext { 0x63u8 } else { 0x8bu8 })
+                                x64_emit_mem_disp(code, x64_lo(rd), rn, a1)
+                            }
+                            _ => x64_load_m64(code, rd, rn, a1)
+                        }
+                    }
+                }
+                target.M_BARRIER => {
+                    code.push(0x0fu8); code.push(0xaeu8); code.push(0xf0u8)
+                }
+                target.M_SYM_ADDR
+                    | target.M_ATOMIC_LOAD
+                    | target.M_ATOMIC_STORE
+                    | target.M_ATOMIC_ADD
+                    | target.M_ATOMIC_XCHG
+                    | target.M_ATOMIC_AND
+                    | target.M_ATOMIC_OR
+                    | target.M_ATOMIC_CAS => {
+                    discard x64_step_sym_and_atomic_op(
+                        code, inter_fixups, data_relocs, f.name, p, ds, op, rd, rn, rm, a0, a1
+                    )?
+                }
+                mir.M_STACK_ARG_IN => {
+                    let shadow = if is_win64 { 32 } else { 0 }
+                    let arg_off = 16 + shadow + win_fp_bias + a0
+                    if rd_fp {
+                        if a1 == 16 {
+                            x64_load_xmm128(code, rd, 5, arg_off)
+                        } else {
+                            x64_load_xmm(code, rd, 5, arg_off, a1 != 4)
+                        }
+                    } else {
+                        x64_load_m64(code, rd, 5, arg_off)
+                    }
+                }
+                mir.M_STACK_ARG_OUT => {
+                    let shadow = if is_win64 { 32 } else { 0 }
+                    if rn_fp {
+                        if a1 == 16 {
+                            x64_store_xmm128(code, 4, shadow + a0, rn)
+                        } else {
+                            x64_store_xmm(code, 4, shadow + a0, rn, a1 != 4)
+                        }
+                    } else {
+                        x64_store_m64(code, 4, shadow + a0, rn)
+                    }
+                }
+                mir.M_BYVAL_ARG_ADDR => {
+                    let shadow = if is_win64 { 32 } else { 0 }
+                    code.push(x86_64.x64_rex(1, x64_hi(rd), 0, 0))
+                    code.push(0x8du8)
+                    x64_emit_mem_disp(code, x64_lo(rd), 5, 16 + shadow + win_fp_bias + a0)
+                }
+                mir.M_BYVAL_COPY_OUT => {
+                    let shadow = if is_win64 { 32 } else { 0 }
+                    x64_emit_byval_copy_out(code, rn, shadow + a0, a1)
+                }
+                target.M_FADD..=target.M_FTRUNC | target.M_UITOFP | target.M_FPTOUI => {
+                    x64_emit_fp_op(code, op, rd, rn, rm, a0, a1)
+                }
+                target.M_BITCAST => {
+                    if rd_fp && !rn_fp {
+                        x64_mov_xmm_gp_any(code, rd, rn, a0 != 32)
+                    } else if !rd_fp && rn_fp {
+                        x64_mov_gp_xmm_any(code, rd, rn, a0 != 32)
+                    } else if rd_fp && rn_fp {
+                        x64_mov_xmm_xmm(code, rd, rn)
+                    } else {
+                        x64_mov_rr64(code, rd, rn)
+                    }
+                }
+                target.M_V128_SPLAT_I32..=target.M_V128_EXTRACT_I32 => {
+                    x64_emit_v128_op(code, op, rd, rn, rm, a0)
+                }
+                target.M_PINNED_GET => { discard x64_emit_pinned_get(code, rd, a0, p)? }
+                target.M_PINNED_SET => { discard x64_emit_pinned_set(code, rn, a0, p)? }
+                target.M_INTRIN => { discard x64_emit_intrin(code, p, a0, a1, rd, rn, rm, raw_rm < 0)? }
+                target.M_INTRIN3 => {
+                    let iid = mir.intrin3_id(a1)
+                    let ibw = mir.intrin3_bw(a1)
+                    let r2 = x64_clamp(if a0 >= target.FPR_REG_BASE { a0 - target.FPR_REG_BASE } else { a0 })
+                    discard x64_emit_intrin3(code, p, iid, ibw, rd, rn, rm, r2)?
+                }
+                target.M_EXT_OP => { discard x64_emit_ext_op(code, target_op_names, a0, rd, rn, rm, p)? }
+                target.M_CALL | target.M_INVOKE | target.M_CALL_INDIRECT
+                    | target.M_TAILCALL | target.M_TAILCALL_INDIRECT => {
+                    x64_step_call_op(
+                        code, inter_fixups, fn_call_sites, fn_invoke_lpad_bbs, epi_ranges,
+                        f, p, mm_fn_offsets.len(), cur_def_idx, is_win64, is_naked, op, rm, raw_rm, a0, a1
+                    )
+                }
+                target.M_SWITCH => emit_x64_switch(code, intra_fixups, jt_ranges, f, rn, a0, a1, b + 1)
+                target.M_JMP | target.M_BR_NZ | target.M_CMP_IMM_BR | target.M_CMP_BR => {
+                    x64_step_branch_op(code, intra_fixups, b, op, rn, rm, a0, a1)
+                }
+                target.M_RET => {
+                    if !leaf {
+                        let epi_s = code.len()
+                        x64_emit_epilogue(code, f, is_win64)
+                        epi_ranges.push(epi_s.as!(Int32))
+                        epi_ranges.push(code.len().as!(Int32))
+                    }
+                    code.push(0xc3u8)
+                }
+                target.M_TRAP => {
+                    code.push(0x0fu8); code.push(0x0bu8)
+                }
+                // @allow(wildcard_match: open Int MIR opcode domain; fail-closed Err on unsupported ops)
+                _ => return Err(f"emit_x64_fast @{f.name}: unsupported MIR op {op}")
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    x64_finalize_func_fixups(
+        code, f, is_win64, leaf, f_off, prologue_len, realign, has_ovf_trap,
+        blk_offsets, intra_fixups, fn_call_sites, fn_invoke_lpad_bbs, jt_ranges, epi_ranges,
+        call_sites, fn_unwind
+    )
+}
+
+pub pure fn x64_stream_emit_func_fast_o0(
+    inout st X64StreamEmitter,
+    fi Int,
+    f mir.MirFunc
+) Result[Bool, Text] {
+    var code = st.code
+    st.code = Bytes.new(0)
+    var fn_names = st.fn_names
+    st.fn_names = []
+    var fn_offsets = st.fn_offsets
+    st.fn_offsets = []
+    var fn_sym_flags = st.fn_sym_flags
+    st.fn_sym_flags = []
+    var extern_syms = st.extern_syms
+    st.extern_syms = []
+    var relocs = st.relocs
+    st.relocs = []
+    var data_relocs = st.data_relocs
+    st.data_relocs = []
+    var mm_fn_offsets = st.mm_fn_offsets
+    st.mm_fn_offsets = []
+    var mm_def_idx = st.mm_def_idx
+    st.mm_def_idx = []
+    var mm_ext_idx = st.mm_ext_idx
+    st.mm_ext_idx = []
+    var inter_fixups = st.inter_fixups
+    st.inter_fixups = []
+    var call_sites = st.call_sites
+    st.call_sites = []
+    var fn_unwind = st.fn_unwind
+    st.fn_unwind = []
+
+    let res = emit_x64_one_func_fast_o0(
+        fi, f, st.p, st.cold_traps, st.is_win64, st.target_op_names, st.ds,
+        code, fn_names, fn_offsets, fn_sym_flags, extern_syms, relocs, data_relocs,
+        mm_fn_offsets, mm_def_idx, mm_ext_idx, inter_fixups, call_sites, fn_unwind
+    )
+
+    st.code = code
+    st.fn_names = fn_names
+    st.fn_offsets = fn_offsets
+    st.fn_sym_flags = fn_sym_flags
+    st.extern_syms = extern_syms
+    st.relocs = relocs
+    st.data_relocs = data_relocs
+    st.mm_fn_offsets = mm_fn_offsets
+    st.mm_def_idx = mm_def_idx
+    st.mm_ext_idx = mm_ext_idx
+    st.inter_fixups = inter_fixups
+    st.call_sites = call_sites
+    st.fn_unwind = fn_unwind
+    if !f.is_extern {
+        st.fn_sections.push(f.section_name)
+        let callee_bytes = x64_callee_save_bytes(f.used_callee_regs, st.is_win64)
+        let realign = x64_realign_bytes(f, st.is_win64)
+        let spill_base = if realign > 16 { f.out_arg_bytes } else { f.out_arg_bytes + 16 + callee_bytes }
+        let local_base = if realign > 16 {
+            x64_align_pow2(spill_base + x64_align16(f.total_spill_bytes(8)), realign)
+        } else {
+            spill_base + x64_align16(f.total_spill_bytes(8))
+        }
+        let rdv = mir.resolve_dbg_vars_for_arch(f, target.ARCH_X86_64, spill_base, local_base, 8)
+        st.fn_dbg_vars.push(rdv)
+    }
+    if fi >= 0 && fi < st.fn_stack.len() {
+        let leaf_now = if !f.is_extern && st.fn_unwind.len() > 0 {
+            st.fn_unwind[st.fn_unwind.len() - 1].is_leaf
+        } else {
+            false
+        }
+        st.fn_stack[fi] = f.extract_stack_summary(st.p, leaf_now)
+    }
+    res
+}
+
+pub pure fn emit_x64_module_fast_o0(
+    mm mir.MirModule,
+    p target.TargetPack
+) Result[mir.EmittedModule, Text] {
+    var st = x64_stream_new(mm.data_blobs, mm.target_op_names, mm.funcs.len(), p, false)?
+    var fi = 0
+    while fi < mm.funcs.len() {
+        discard x64_stream_emit_func_fast_o0(st, fi, mm.funcs[fi])?
+        fi += 1
+    }
+    x64_stream_finish(st)
+}
+
+// =========================================================================
+// Isolated Base-0 Single-Function Emission & 0-Byte-Diff Stream Stitching
+// =========================================================================
+
+pub pure fn x64_emit_isolated_func(
+    fi Int,
+    f mir.MirFunc,
+    func_names List[Text],
+    func_is_extern List[Bool],
+    p target.TargetPack,
+    cold_traps Bool,
+    target_op_names List[Text],
+    ds mir.DataSections,
+    fast_o0 Bool
+) Result[mir.EmittedFuncUnit, Text] {
+    if f.is_extern {
+        return Err(f"emit_x64: cannot emit isolated unit for extern @{f.name}")
+    }
+    let nf = func_names.len()
+    let is_win64 = p.is_windows()
+    var code = Bytes.new(0)
+    var fn_names List[Text] = []
+    var fn_offsets List[Int32] = []
+    var fn_sym_flags List[Int32] = []
+    var extern_syms List[Text] = []
+    var relocs List[mir.CodeReloc] = []
+    var data_relocs List[mir.CodeReloc] = []
+    var mm_fn_offsets = List.filled(nf, -1i32)
+    var mm_def_idx = List.filled(nf, -1i32)
+    var mm_ext_idx = List.filled(nf, -1i32)
+    var efi = 0
+    while efi < nf && efi < func_is_extern.len() {
+        if func_is_extern[efi] {
+            mm_ext_idx[efi] = extern_syms.len().as!(Int32)
+            extern_syms.push(func_names[efi])
+        }
+        efi += 1
+    }
+    var inter_fixups List[X64PatchSite] = []
+    var call_sites List[mir.CallSiteInfo] = []
+    var fn_unwind List[mir.FuncUnwindInfo] = []
+
+    if fast_o0 {
+        discard emit_x64_one_func_fast_o0(
+            fi, f, p, cold_traps, is_win64, target_op_names, ds,
+            code, fn_names, fn_offsets, fn_sym_flags, extern_syms, relocs, data_relocs,
+            mm_fn_offsets, mm_def_idx, mm_ext_idx, inter_fixups, call_sites, fn_unwind
+        )?
+    } else {
+        discard emit_x64_one_func(
+            fi, f, p, cold_traps, is_win64, target_op_names, ds,
+            code, fn_names, fn_offsets, fn_sym_flags, extern_syms, relocs, data_relocs,
+            mm_fn_offsets, mm_def_idx, mm_ext_idx, inter_fixups, call_sites, fn_unwind
+        )?
+    }
+    if fn_unwind.len() != 1 {
+        return Err(f"emit_x64: isolated emit @{f.name} produced {len(fn_unwind)} unwind entries")
+    }
+
+    var ext_relocs List[mir.EmittedExtReloc] = []
+    var ri = 0
+    while ri < relocs.len() {
+        let r = relocs[ri]
+        let sidx = r.sym_idx.as_int()
+        let sname = if sidx >= 0 && sidx < extern_syms.len() { extern_syms[sidx] } else { "" }
+        ext_relocs.push(mir.EmittedExtReloc {
+                off_in_fn = r.byte_off.as_int().as!(Int32),
+                sym_name = sname,
+                kind = r.kind,
+        })
+        ri += 1
+    }
+
+    var out_fixups List[mir.EmittedInterFixup] = []
+    var xi = 0
+    while xi < inter_fixups.len() {
+        let fx = inter_fixups[xi]
+        let tname = if fx.target >= 0 && fx.target < func_names.len() { func_names[fx.target] } else { "" }
+        out_fixups.push(mir.EmittedInterFixup {
+                off_in_fn = fx.disp_off.as!(Int32),
+                next_pc_in_fn = fx.next_pc.as!(Int32),
+                kind = fx.kind.as!(Int32),
+                target_fi = fx.target.as!(Int32),
+                target_name = tname,
+                reg = 0i32,
+        })
+        xi += 1
+    }
+
+    let callee_bytes = x64_callee_save_bytes(f.used_callee_regs, is_win64)
+    let realign = x64_realign_bytes(f, is_win64)
+    let spill_base = if realign > 16 { f.out_arg_bytes } else { f.out_arg_bytes + 16 + callee_bytes }
+    let local_base = if realign > 16 {
+        x64_align_pow2(spill_base + x64_align16(f.total_spill_bytes(8)), realign)
+    } else {
+        spill_base + x64_align16(f.total_spill_bytes(8))
+    }
+    let dvs = mir.resolve_dbg_vars_for_arch(f, target.ARCH_X86_64, spill_base, local_base, 8)
+    let unw = fn_unwind[0]
+    let st_sum = f.extract_stack_summary(p, unw.is_leaf)
+
+    Ok(mir.EmittedFuncUnit {
+            name = f.name,
+            sym_flags = f.sym_flags.as!(Int32),
+            section_name = f.section_name,
+            code = code,
+            ext_relocs = ext_relocs,
+            data_relocs = data_relocs,
+            inter_fixups = out_fixups,
+            call_sites = call_sites,
+            unwind = unw,
+            dbg_vars = dvs,
+            stack_summary = st_sum,
+    })
+}
+
+pure fn x64_find_or_add_extern_sym(inout extern_syms List[Text], name Text) Int {
+    var i = 0
+    while i < extern_syms.len() {
+        if extern_syms[i] == name {
+            return i
+        }
+        i += 1
+    }
+    let idx = extern_syms.len()
+    extern_syms.push(name)
+    idx
+}
+
+pure fn x64_resolve_target_fi(func_names List[Text], hint Int, target_name Text) Result[Int, Text] {
+    if hint >= 0 && hint < func_names.len() && (target_name == "" || func_names[hint] == target_name) {
+        return Ok(hint)
+    }
+    if target_name != "" {
+        var i = 0
+        while i < func_names.len() {
+            if func_names[i] == target_name {
+                return Ok(i)
+            }
+            i += 1
+        }
+    }
+    Err(f"emit_x64: cached inter-function fixup target `{target_name}` (hint={hint}) not found in module")
+}
+
+pub pure fn x64_stream_append_unit(
+    inout st X64StreamEmitter,
+    fi Int,
+    unit mir.EmittedFuncUnit,
+    func_names List[Text]
+) Result[Bool, Text] {
+    x64_align_code_16(st.code)
+    let f_off = st.code.len()
+    let cur_def_idx = st.fn_names.len()
+    if fi >= 0 && fi < st.mm_fn_offsets.len() {
+        st.mm_fn_offsets[fi] = f_off.as!(Int32)
+    }
+    if fi >= 0 && fi < st.mm_def_idx.len() {
+        st.mm_def_idx[fi] = cur_def_idx.as!(Int32)
+    }
+    st.fn_names.push(unit.name)
+    st.fn_offsets.push(f_off.as!(Int32))
+    st.fn_sym_flags.push(unit.sym_flags)
+    st.fn_sections.push(unit.section_name)
+    st.fn_dbg_vars.push(unit.dbg_vars)
+    st.fn_unwind.push(unit.unwind)
+    if fi >= 0 && fi < st.fn_stack.len() {
+        st.fn_stack[fi] = unit.stack_summary
+    }
+    st.code.append(unit.code)
+
+    var ri = 0
+    while ri < unit.ext_relocs.len() {
+        let er = unit.ext_relocs[ri]
+        let sidx = x64_find_or_add_extern_sym(st.extern_syms, er.sym_name)
+        st.relocs.push(mir.CodeReloc {
+                byte_off = ir.RelocOff.from_int(f_off + (er.off_in_fn.as(Int))),
+                sym_idx = ir.SymId.from_int(sidx),
+                kind = er.kind,
+        })
+        ri += 1
+    }
+    var di = 0
+    while di < unit.data_relocs.len() {
+        let dr = unit.data_relocs[di]
+        st.data_relocs.push(mir.CodeReloc {
+                byte_off = ir.RelocOff.from_int(f_off + dr.byte_off.as_int()),
+                sym_idx = dr.sym_idx,
+                kind = dr.kind,
+        })
+        di += 1
+    }
+    var xi = 0
+    while xi < unit.inter_fixups.len() {
+        let fx = unit.inter_fixups[xi]
+        let tfi = x64_resolve_target_fi(func_names, fx.target_fi.as(Int), fx.target_name)?
+        st.inter_fixups.push(X64PatchSite {
+                disp_off = f_off + (fx.off_in_fn.as(Int)),
+                next_pc = f_off + (fx.next_pc_in_fn.as(Int)),
+                kind = fx.kind.as(Int),
+                target = tfi,
+        })
+        xi += 1
+    }
+    var ci = 0
+    while ci < unit.call_sites.len() {
+        let cs = unit.call_sites[ci]
+        let lp_raw = cs.lpad_off.as(Int)
+        let lp_shifted = if lp_raw >= 0 { (f_off + lp_raw).as!(Int32) } else { -1i32 }
+        st.call_sites.push(mir.CallSiteInfo {
+                fn_idx = ir.FuncId.from_int(cur_def_idx),
+                call_off = ir.RelocOff.from_int(f_off + cs.call_off.as_int()),
+                call_len = cs.call_len,
+                lpad_off = lp_shifted,
+                lp_flags = cs.lp_flags,
+                clause_start = cs.clause_start,
+                clause_count = cs.clause_count,
+        })
+        ci += 1
+    }
+    Ok(true)
+}

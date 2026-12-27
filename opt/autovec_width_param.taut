@@ -1,0 +1,830 @@
+// opt/autovec_width_param.taut — Layer 2: A-11 v2 Step 4 Width-Parameterized Loop Auto-Vectorizer
+// Recognizes canonical numeric loops (`saxpy_f32`, `dot_f32`, `sum_i32`, `relu2_f32`) when the
+// target exposes 256-bit fixed-width AVX2 (`has_v256_avx2`) OR scalable runtime-`vl` RVV
+// (`has_rvv_scalable`) via `ir.TargetOptCaps` (ZERO `target` imports — strict Layer-2 purity!).
+//
+// Soundness & Semantics Guarantees:
+//   - Strict IEEE-754 FMA gate: `saxpy_f32` sets `FLAG_CONTRACT`/`FLAG_FAST_FP` ONLY when the
+//     source KIR fadd explicitly carries it (zero silent FMA contraction).
+//   - Strict vs Fast FP Reduction Order:
+//     * `dot_f32` with `FLAG_FAST_FP` lowers on BOTH AVX2 (`v256`) and RVV (`vfmacc.vv` + `vfredusum.vs`).
+//     * `dot_f32` WITHOUT `FLAG_FAST_FP` (strict IEEE-754 left-to-right order) lowers ONLY on
+//       RVV (`vfredosum.vs` hardware ordered reduction) and remains untouched scalar on AVX2!
+//   - Runtime Alias Safety: `saxpy_f32` and `relu2_f32` emit exact non-overlap byte-range checks
+//     (plus pointer-wrap & exact-identity `y == x` checks) whenever `!av_ptrs_disjoint(...)`,
+//     falling back cleanly to the original scalar loop on overlapping pointers!
+//   - Zero Overread & Arbitrary Tail Lengths: lowered `INTRIN_VLOOP_*` primitives handle every
+//     `n <= 0` and every sub-vector tail (`1, 3, 7, 15, 16, 17, 31, 33`) without reading 1 byte past `n`.
+
+import ir
+import guard
+
+@derive(Eq)
+enum VLoopKind {
+    None
+    SaxpyF32
+    Relu2F32
+    DotF32
+    SumI32
+}
+
+pure fn vlp_op_uses_arg_pool(op Int) Bool {
+    ir.is_pool_args_op(op) || op == ir.OP_CALL_INDIRECT || op == ir.OP_INVOKE
+}
+
+pure fn vlp_op_has_no_val_args(op Int) Bool {
+    ir.is_nullary_val_op(op) || op.match(ir.OP_CONST_INT | ir.OP_CONST_FLOAT | ir.OP_PARAM)
+}
+
+pure fn vlp_op_is_side_effect(op Int) Bool {
+    ir.is_atomic_op(op)
+        || op.match(ir.OP_CALL | ir.OP_CALL_INDIRECT | ir.OP_TAILCALL | ir.OP_TAILCALL_INDIRECT)
+        || op.match(ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT | ir.OP_TRAP | ir.OP_BARRIER)
+        || op.match(ir.OP_TARGET_OP | ir.OP_STACK_SLOT)
+}
+
+pure fn vlp_val_used_outside(f ir.KirFunc, v Int, hdr_bb Int, body_bb Int) Bool {
+    let nb = f.blocks.len()
+    let nap = f.arg_pool.len()
+    var b = 0
+    while b < nb {
+        if b != hdr_bb && b != body_bb {
+            let blk = f.blocks[b]
+            let st = blk.inst_start.as(Int)
+            let ic = blk.inst_count.as(Int)
+            var k = 0
+            while k < ic {
+                let ins = f.insts[st + k]
+                let op = ins.op()
+                let a0 = ins.arg0.as(Int)
+                let a1 = ins.arg1.as(Int)
+                if op == ir.OP_JMP {
+                    var ai = 0
+                    while ai < a1 && a0 >= 0 && a0 + ai < nap {
+                        if (f.arg_pool[a0 + ai].as(Int)) == v { return true }
+                        ai += 1
+                    }
+                } else if op == ir.OP_BR {
+                    if a0 == v { return true }
+                    if a1 >= 0 && a1 + 5 < nap {
+                        let t_st = f.arg_pool[a1 + 1].as(Int)
+                        let t_cn = f.arg_pool[a1 + 2].as(Int)
+                        var ti = 0
+                        while ti < t_cn && t_st >= 0 && t_st + ti < nap {
+                            if (f.arg_pool[t_st + ti].as(Int)) == v { return true }
+                            ti += 1
+                        }
+                        let f_st = f.arg_pool[a1 + 4].as(Int)
+                        let f_cn = f.arg_pool[a1 + 5].as(Int)
+                        var fi = 0
+                        while fi < f_cn && f_st >= 0 && f_st + fi < nap {
+                            if (f.arg_pool[f_st + fi].as(Int)) == v { return true }
+                            fi += 1
+                        }
+                    }
+                } else if op == ir.OP_TAILCALL_INDIRECT || op == ir.OP_INVOKE_INDIRECT {
+                    if a0 == v { return true }
+                    let argc = ins.extra()
+                    var ai = 0
+                    while ai < argc && a1 >= 0 && a1 + ai < nap {
+                        if (f.arg_pool[a1 + ai].as(Int)) == v { return true }
+                        ai += 1
+                    }
+                } else if vlp_op_uses_arg_pool(op) {
+                    var ai = 0
+                    while ai < a1 && a0 >= 0 && a0 + ai < nap {
+                        if (f.arg_pool[a0 + ai].as(Int)) == v { return true }
+                        ai += 1
+                    }
+                } else if !vlp_op_has_no_val_args(op) {
+                    if a0 == v || a1 == v { return true }
+                }
+                k += 1
+            }
+        }
+        b += 1
+    }
+    false
+}
+
+pure fn vlp_is_f32_pos_zero(f ir.KirFunc, v Int) Bool {
+    if v < 0 || v >= f.insts.len() { return false }
+    let ins = f.insts[v]
+    if ins.op() != ir.OP_CONST_FLOAT || ins.ty() != ir.TY_F32 { return false }
+    let ci = ins.arg0.as(Int)
+    ci >= 0 && ci < f.consts.len() && (f.consts[ci] & 0xffffffff) == 0
+}
+
+pure fn vlp_match_simple_ptr(
+    f ir.KirFunc,
+    ptr_v Int,
+    iv_v Int,
+    hdr_st Int,
+    b_st Int,
+    b_end Int
+) (Bool, Int) {
+    let ap = avg_match_affine_ptr_ext(f, ptr_v, iv_v, hdr_st, b_st, b_end, 4)
+    if !ap.ok || ap.inv_v >= 0 || ap.inv_bytes_v >= 0 || ap.delta != 0 {
+        return (false, -1)
+    }
+    if ap.base_v < 0 || ap.base_v >= hdr_st {
+        return (false, -1)
+    }
+    if f.insts[ap.base_v].ty() != ir.TY_PTR_AS0 {
+        return (false, -1)
+    }
+    (true, ap.base_v)
+}
+
+pure fn vlp_match_f32_load_ptr(
+    f ir.KirFunc,
+    v Int,
+    iv_v Int,
+    hdr_st Int,
+    b_st Int,
+    b_end Int
+) (Bool, Int) {
+    if v < b_st || v >= b_end { return (false, -1) }
+    let ins = f.insts[v]
+    if ins.op() != ir.OP_LOAD || ins.ty() != ir.TY_F32 || (ins.flags() & ir.FLAG_VOLATILE) != 0 {
+        return (false, -1)
+    }
+    vlp_match_simple_ptr(f, ins.arg0.as(Int), iv_v, hdr_st, b_st, b_end)
+}
+
+pure fn vlp_match_gt_zero_f32(f ir.KirFunc, cmp_v Int, x_v Int, b_st Int, b_end Int) (Bool, Bool) {
+    if cmp_v < b_st || cmp_v >= b_end { return (false, true) }
+    let ins = f.insts[cmp_v]
+    if ins.op() != ir.OP_FCMP { return (false, true) }
+    let pr = ins.extra()
+    let a0 = ins.arg0.as(Int)
+    let a1 = ins.arg1.as(Int)
+    if a0 == x_v && vlp_is_f32_pos_zero(f, a1) {
+        if pr == ir.FCMP_OGT { return (true, true) }
+        if pr == ir.FCMP_OLE { return (true, false) }
+    }
+    if a1 == x_v && vlp_is_f32_pos_zero(f, a0) {
+        if pr == ir.FCMP_OLT { return (true, true) }
+        if pr == ir.FCMP_OGE { return (true, false) }
+    }
+    (false, true)
+}
+
+pure fn vlp_match_relu2_val(
+    f ir.KirFunc,
+    sv Int,
+    iv_v Int,
+    hdr_st Int,
+    b_st Int,
+    b_end Int
+) (Bool, Int) {
+    if sv < b_st || sv >= b_end { return (false, -1) }
+    let ins = f.insts[sv]
+    if ins.op() == ir.OP_SELECT && (ins.arg1.as(Int)) == 3 {
+        let a0 = ins.arg0.as(Int)
+        if a0 >= 0 && a0 + 2 < f.arg_pool.len() {
+            let vc = f.arg_pool[a0].as(Int)
+            let vt = f.arg_pool[a0 + 1].as(Int)
+            let vf = f.arg_pool[a0 + 2].as(Int)
+            var sq_v = -1
+            var want_pos = true
+            if vlp_is_f32_pos_zero(f, vf) {
+                sq_v = vt
+                want_pos = true
+            } else if vlp_is_f32_pos_zero(f, vt) {
+                sq_v = vf
+                want_pos = false
+            }
+            if sq_v >= b_st && sq_v < b_end {
+                let sins = f.insts[sq_v]
+                if sins.op() == ir.OP_FMUL && sins.ty() == ir.TY_F32 && (sins.arg0.as(Int)) == (sins.arg1.as(Int)) {
+                    let xv = sins.arg0.as(Int)
+                    let (cm_ok, is_pos) = vlp_match_gt_zero_f32(f, vc, xv, b_st, b_end)
+                    if cm_ok && is_pos == want_pos {
+                        return vlp_match_f32_load_ptr(f, xv, iv_v, hdr_st, b_st, b_end)
+                    }
+                }
+            }
+        }
+    }
+    if ins.op() == ir.OP_FMUL && ins.ty() == ir.TY_F32 && (ins.arg0.as(Int)) == (ins.arg1.as(Int)) {
+        let mv = ins.arg0.as(Int)
+        if mv >= b_st && mv < b_end && f.insts[mv].op() == ir.OP_SELECT && (f.insts[mv].arg1.as(Int)) == 3 {
+            let a0 = f.insts[mv].arg0.as(Int)
+            if a0 >= 0 && a0 + 2 < f.arg_pool.len() {
+                let vc = f.arg_pool[a0].as(Int)
+                let vt = f.arg_pool[a0 + 1].as(Int)
+                let vf = f.arg_pool[a0 + 2].as(Int)
+                var xv = -1
+                var want_pos = true
+                if vlp_is_f32_pos_zero(f, vf) {
+                    xv = vt
+                    want_pos = true
+                } else if vlp_is_f32_pos_zero(f, vt) {
+                    xv = vf
+                    want_pos = false
+                }
+                if xv >= b_st && xv < b_end {
+                    let (cm_ok, is_pos) = vlp_match_gt_zero_f32(f, vc, xv, b_st, b_end)
+                    if cm_ok && is_pos == want_pos {
+                        return vlp_match_f32_load_ptr(f, xv, iv_v, hdr_st, b_st, b_end)
+                    }
+                }
+            }
+        }
+    }
+    (false, -1)
+}
+
+pure fn vlp_match_saxpy_val(
+    f ir.KirFunc,
+    sv Int,
+    dst_base Int,
+    iv_v Int,
+    hdr_st Int,
+    b_st Int,
+    b_end Int
+) (Bool, Int, Int, Int) {
+    if sv < b_st || sv >= b_end { return (false, -1, -1, 0) }
+    let ins = f.insts[sv]
+    if ins.op() == ir.OP_INTRIN && ins.ty() == ir.TY_F32 && ins.extra() == ir.INTRIN_FMA && (ins.arg1.as(Int)) == 3 {
+        let a0 = ins.arg0.as(Int)
+        if a0 >= 0 && a0 + 2 < f.arg_pool.len() {
+            let p0 = f.arg_pool[a0].as(Int)
+            let p1 = f.arg_pool[a0 + 1].as(Int)
+            let p2 = f.arg_pool[a0 + 2].as(Int)
+            let (y_ok, yb) = vlp_match_f32_load_ptr(f, p2, iv_v, hdr_st, b_st, b_end)
+            if y_ok && yb == dst_base {
+                let (x0_ok, x0b) = vlp_match_f32_load_ptr(f, p0, iv_v, hdr_st, b_st, b_end)
+                if x0_ok && p1 >= 0 && p1 < hdr_st {
+                    return (true, x0b, p1, ir.FLAG_CONTRACT | (ins.flags() & ir.FLAG_FAST_FP))
+                }
+                let (x1_ok, x1b) = vlp_match_f32_load_ptr(f, p1, iv_v, hdr_st, b_st, b_end)
+                if x1_ok && p0 >= 0 && p0 < hdr_st {
+                    return (true, x1b, p0, ir.FLAG_CONTRACT | (ins.flags() & ir.FLAG_FAST_FP))
+                }
+            }
+        }
+        return (false, -1, -1, 0)
+    }
+    if ins.op() != ir.OP_FADD || ins.ty() != ir.TY_F32 {
+        return (false, -1, -1, 0)
+    }
+    let add_fl = ins.flags()
+    let a0 = ins.arg0.as(Int)
+    let a1 = ins.arg1.as(Int)
+    var mul_v = -1
+    var vy_v = -1
+    let (y0_ok, y0b) = vlp_match_f32_load_ptr(f, a0, iv_v, hdr_st, b_st, b_end)
+    if y0_ok && y0b == dst_base && a1 >= b_st && a1 < b_end && f.insts[a1].op() == ir.OP_FMUL {
+        vy_v = a0
+        mul_v = a1
+    } else {
+        let (y1_ok, y1b) = vlp_match_f32_load_ptr(f, a1, iv_v, hdr_st, b_st, b_end)
+        if y1_ok && y1b == dst_base && a0 >= b_st && a0 < b_end && f.insts[a0].op() == ir.OP_FMUL {
+            vy_v = a1
+            mul_v = a0
+        }
+    }
+    if mul_v < 0 || vy_v < 0 { return (false, -1, -1, 0) }
+    let mins = f.insts[mul_v]
+    let m0 = mins.arg0.as(Int)
+    let m1 = mins.arg1.as(Int)
+    // Match `autovec_general.taut`: FMA contraction opt-in lives on `fadd` (`FLAG_CONTRACT` / `FLAG_FAST_FP`).
+    let contract_fl = add_fl & (ir.FLAG_FAST_FP | ir.FLAG_CONTRACT)
+    let (x0_ok, x0b) = vlp_match_f32_load_ptr(f, m0, iv_v, hdr_st, b_st, b_end)
+    if x0_ok && m1 >= 0 && m1 < hdr_st {
+        return (true, x0b, m1, contract_fl)
+    }
+    let (x1_ok, x1b) = vlp_match_f32_load_ptr(f, m1, iv_v, hdr_st, b_st, b_end)
+    if x1_ok && m0 >= 0 && m0 < hdr_st {
+        return (true, x1b, m0, contract_fl)
+    }
+    (false, -1, -1, 0)
+}
+
+pure fn vlp_emit_start_and_count(
+    f ir.KirFunc,
+    inout out ir.KirFunc,
+    remap List[Int32],
+    init_iv Int,
+    lim_v Int,
+    iv_ty Int,
+    base_a Int,
+    base_b Int
+) (Int, Int, Int) {
+    let r_init_raw = ir_remap_val(remap, init_iv)
+    let r_lim_raw = av_remap_or_const(f, out, remap, lim_v)
+    let r_init = if iv_ty == ir.TY_I32 {
+        out.emit(ir.InstData.new(ir.OP_SEXT, ir.FLAG_NONE, ir.TY_I64, 0, r_init_raw, 0))
+    } else {
+        r_init_raw
+    }
+    let r_lim = if iv_ty == ir.TY_I32 {
+        out.emit(ir.InstData.new(ir.OP_SEXT, ir.FLAG_NONE, ir.TY_I64, 0, r_lim_raw, 0))
+    } else {
+        r_lim_raw
+    }
+    let r_ba = ir_remap_val(remap, base_a)
+    let r_bb = if base_b >= 0 { ir_remap_val(remap, base_b) } else { -1 }
+    let (zk, zv) = ir_const_int(f, init_iv)
+    if zk && zv == 0 {
+        return (r_ba, r_bb, r_lim)
+    }
+    let c2 = out.emit_const_int(ir.TY_I64, 2)
+    let c0 = out.emit_const_int(ir.TY_I64, 0)
+    let off = out.emit(ir.InstData.new(ir.OP_SHL, ir.FLAG_NONE, ir.TY_I64, 0, r_init, c2))
+    let sa = out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, r_ba, off))
+    let sb = if r_bb >= 0 {
+        out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, r_bb, off))
+    } else {
+        -1
+    }
+    let has_w = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SLT, r_init, r_lim))
+    let diff = out.emit(ir.InstData.new(ir.OP_SUB, ir.FLAG_NONE, ir.TY_I64, 0, r_lim, r_init))
+    let cnt = out.emit_with_args(
+        ir.OP_SELECT, ir.FLAG_NONE, ir.TY_I64, 0,
+        [guard.checked_i32(has_w), guard.checked_i32(diff), guard.checked_i32(c0)]
+    )
+    (sa, sb, cnt)
+}
+
+pure fn vlp_clone_all_blocks_redirect(
+    f ir.KirFunc,
+    pre_bb Int,
+    pre_is_br Bool,
+    pre_br_true Bool,
+    target_bb Int
+) (ir.KirFunc, List[Int32]) {
+    let nb = f.blocks.len()
+    let ni = f.insts.len()
+    let nap = f.arg_pool.len()
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(ni, -1i32)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, true)
+        let copy_end = if b == pre_bb { ic - 1 } else { ic }
+        ir_clone_inst_range(f, st, pc, copy_end, [], true, out, remap)
+        if b == pre_bb && st >= 0 && ic > 0 && st <= ni - ic {
+            let pt = f.insts[st + ic - 1]
+            if !pre_is_br {
+                discard ir_emit_jmp_with_args(out, ir.FLAG_NONE, target_bb, [])
+            } else {
+                let pbp = pt.arg1.as(Int)
+                let rc = ir_remap_val(remap, pt.arg0.as(Int))
+                if pbp >= 0 && pbp <= nap - 6 {
+                    let tb = f.arg_pool[pbp].as(Int)
+                    let t_st = f.arg_pool[pbp + 1].as(Int)
+                    let t_cn = f.arg_pool[pbp + 2].as(Int)
+                    let fb = f.arg_pool[pbp + 3].as(Int)
+                    let f_st = f.arg_pool[pbp + 4].as(Int)
+                    let f_cn = f.arg_pool[pbp + 5].as(Int)
+                    if pre_br_true {
+                        let fp = ir_remap_slice(f.arg_pool, f_st, f_cn, remap, out)
+                        discard ir_emit_br_desc(out, pt.flags(), rc, target_bb, 0, 0, fb, fp, f_cn)
+                    } else {
+                        let tp = ir_remap_slice(f.arg_pool, t_st, t_cn, remap, out)
+                        discard ir_emit_br_desc(out, pt.flags(), rc, tb, tp, t_cn, target_bb, 0, 0)
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    (out, remap)
+}
+
+pure fn vlp_rewrite_val_uses_outside(
+    inout f ir.KirFunc,
+    old_v Int,
+    new_v Int,
+    skip_hdr Int,
+    skip_body Int,
+    skip_vloop Int
+) {
+    let nb = f.blocks.len()
+    let nap = f.arg_pool.len()
+    let new_i32 = guard.checked_i32(new_v)
+    var b = 0
+    while b < nb {
+        if b != skip_hdr && b != skip_body && b != skip_vloop {
+            let blk = f.blocks[b]
+            let st = blk.inst_start.as(Int)
+            let ic = blk.inst_count.as(Int)
+            var k = 0
+            while k < ic {
+                let idx = st + k
+                let ins = f.insts[idx]
+                let op = ins.op()
+                let a0 = ins.arg0.as(Int)
+                let a1 = ins.arg1.as(Int)
+                if op == ir.OP_JMP || vlp_op_uses_arg_pool(op) {
+                    var ai = 0
+                    while ai < a1 && a0 >= 0 && a0 + ai < nap {
+                        if (f.arg_pool[a0 + ai].as(Int)) == old_v {
+                            f.arg_pool[a0 + ai] = new_i32
+                        }
+                        ai += 1
+                    }
+                } else if op == ir.OP_BR {
+                    if a0 == old_v { f.insts[idx].arg0 = new_i32 }
+                    if a1 >= 0 && a1 + 5 < nap {
+                        let t_st = f.arg_pool[a1 + 1].as(Int)
+                        let t_cn = f.arg_pool[a1 + 2].as(Int)
+                        var ti = 0
+                        while ti < t_cn && t_st >= 0 && t_st + ti < nap {
+                            if (f.arg_pool[t_st + ti].as(Int)) == old_v { f.arg_pool[t_st + ti] = new_i32 }
+                            ti += 1
+                        }
+                        let f_st = f.arg_pool[a1 + 4].as(Int)
+                        let f_cn = f.arg_pool[a1 + 5].as(Int)
+                        var fi = 0
+                        while fi < f_cn && f_st >= 0 && f_st + fi < nap {
+                            if (f.arg_pool[f_st + fi].as(Int)) == old_v { f.arg_pool[f_st + fi] = new_i32 }
+                            fi += 1
+                        }
+                    }
+                } else if op == ir.OP_TAILCALL_INDIRECT || op == ir.OP_INVOKE_INDIRECT {
+                    if a0 == old_v { f.insts[idx].arg0 = new_i32 }
+                    let argc = ins.extra()
+                    var ai = 0
+                    while ai < argc && a1 >= 0 && a1 + ai < nap {
+                        if (f.arg_pool[a1 + ai].as(Int)) == old_v { f.arg_pool[a1 + ai] = new_i32 }
+                        ai += 1
+                    }
+                } else if !vlp_op_has_no_val_args(op) {
+                    if a0 == old_v { f.insts[idx].arg0 = new_i32 }
+                    if a1 == old_v { f.insts[idx].arg1 = new_i32 }
+                }
+                k += 1
+            }
+        }
+        b += 1
+    }
+}
+
+pure fn vlp_try_apply_1param(
+    f ir.KirFunc,
+    h Int,
+    pcnt List[Int32],
+    p0 List[Int32],
+    p1 List[Int32]
+) (Bool, ir.KirFunc) {
+    let lp = avg_match_counted_1param_loop_ext(f, h, pcnt, p0, p1)
+    if !lp.ok || lp.guards.len() != 0 || lp.exit_cn != 0 || lp.is_unsigned {
+        return (false, f)
+    }
+    if av_loop_already_vectorized(f, lp.hdr_bb, lp.body_bb, lp.pre_bb) {
+        return (false, f)
+    }
+    if vlp_val_used_outside(f, lp.iv_v, lp.hdr_bb, lp.body_bb) {
+        return (false, f)
+    }
+    var store_idx = -1
+    var i = lp.b_st
+    while i < lp.b_end - 1 {
+        let ins = f.insts[i]
+        let op = ins.op()
+        if op == ir.OP_STORE {
+            if store_idx >= 0 || (ins.flags() & ir.FLAG_VOLATILE) != 0 { return (false, f) }
+            store_idx = i
+        } else if vlp_op_is_side_effect(op) {
+            return (false, f)
+        } else if op == ir.OP_INTRIN && ins.extra() != ir.INTRIN_FMA {
+            return (false, f)
+        } else if op == ir.OP_LOAD && (ins.flags() & ir.FLAG_VOLATILE) != 0 {
+            return (false, f)
+        }
+        i += 1
+    }
+    if store_idx < 0 { return (false, f) }
+    let st_ins = f.insts[store_idx]
+    let sv = st_ins.arg1.as(Int)
+    if sv < lp.b_st || sv >= lp.b_end || f.insts[sv].ty() != ir.TY_F32 {
+        return (false, f)
+    }
+    let (dst_ok, dst_base) = vlp_match_simple_ptr(f, st_ins.arg0.as(Int), lp.iv_v, lp.h_st, lp.b_st, lp.b_end)
+    if !dst_ok { return (false, f) }
+
+    var kind = VLoopKind.None
+    var src_base = -1
+    var alpha_v = -1
+    var vloop_flags = ir.FLAG_NONE
+    let (sax_ok, sax_src, sax_alpha, sax_fl) = vlp_match_saxpy_val(
+        f, sv, dst_base, lp.iv_v, lp.h_st, lp.b_st, lp.b_end
+    )
+    if sax_ok {
+        kind = VLoopKind.SaxpyF32
+        src_base = sax_src
+        alpha_v = sax_alpha
+        vloop_flags = sax_fl
+    } else {
+        let (rel_ok, rel_src) = vlp_match_relu2_val(f, sv, lp.iv_v, lp.h_st, lp.b_st, lp.b_end)
+        if !rel_ok { return (false, f) }
+        kind = VLoopKind.Relu2F32
+        src_base = rel_src
+    }
+    let disjoint = dst_base == src_base || av_ptrs_disjoint(f, dst_base, src_base)
+    let chk_bb = f.blocks.len()
+    if chk_bb + 2 > 65535 { return (false, f) }
+    let (mut_out, remap) = vlp_clone_all_blocks_redirect(f, lp.pre_bb, lp.pre_is_br, lp.pre_br_true, chk_bb)
+    var out = mut_out
+    discard out.add_block([])
+    let (s_dst, s_src, cnt) = vlp_emit_start_and_count(
+        f, out, remap, lp.init_iv, lp.lim_v, lp.iv_ty, dst_base, src_base
+    )
+    if !disjoint {
+        let run_bb = chk_bb + 1
+        let c0 = out.emit_const_int(ir.TY_I64, 0)
+        let c2 = out.emit_const_int(ir.TY_I64, 2)
+        let cmax = out.emit_const_int(ir.TY_I64, 0x1fffffff)
+        let gt0 = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SGT, cnt, c0))
+        let npos = out.emit_with_args(
+            ir.OP_SELECT, ir.FLAG_NONE, ir.TY_I64, 0,
+            [guard.checked_i32(gt0), guard.checked_i32(cnt), guard.checked_i32(c0)]
+        )
+        let no_ovf = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, npos, cmax))
+        let nbytes = out.emit(ir.InstData.new(ir.OP_SHL, ir.FLAG_NONE, ir.TY_I64, 0, npos, c2))
+        let d_lo = out.emit(ir.InstData.new(ir.OP_BITCAST, ir.FLAG_NONE, ir.TY_I64, 0, s_dst, 0))
+        let s_lo = out.emit(ir.InstData.new(ir.OP_BITCAST, ir.FLAG_NONE, ir.TY_I64, 0, s_src, 0))
+        let d_hi = out.emit(ir.InstData.new(ir.OP_ADD, ir.FLAG_NONE, ir.TY_I64, 0, d_lo, nbytes))
+        let s_hi = out.emit(ir.InstData.new(ir.OP_ADD, ir.FLAG_NONE, ir.TY_I64, 0, s_lo, nbytes))
+        let nw_d = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, d_lo, d_hi))
+        let nw_s = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, s_lo, s_hi))
+        let no_wrap = out.emit(ir.InstData.new(ir.OP_AND, ir.FLAG_NONE, ir.TY_I1, 0, nw_d, nw_s))
+        let disj1 = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, d_hi, s_lo))
+        let disj2 = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, s_hi, d_lo))
+        let same_p = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_EQ, d_lo, s_lo))
+        let d12 = out.emit(ir.InstData.new(ir.OP_OR, ir.FLAG_NONE, ir.TY_I1, 0, disj1, disj2))
+        let no_alias = out.emit(ir.InstData.new(ir.OP_OR, ir.FLAG_NONE, ir.TY_I1, 0, d12, same_p))
+        let ok1 = out.emit(ir.InstData.new(ir.OP_AND, ir.FLAG_NONE, ir.TY_I1, 0, no_ovf, no_wrap))
+        let fast_ok = out.emit(ir.InstData.new(ir.OP_AND, ir.FLAG_NONE, ir.TY_I1, 0, ok1, no_alias))
+        let r_init_orig = ir_remap_val(remap, lp.init_iv)
+        discard ir_emit_br_with_args(
+            out,
+            ir.FLAG_NONE,
+            fast_ok,
+            run_bb,
+            [],
+            lp.hdr_bb,
+            [guard.checked_i32(r_init_orig)]
+        )
+        discard out.add_block([])
+    }
+    let fl_u16 = vloop_flags & 65535
+    if kind == VLoopKind.SaxpyF32 {
+        let pair = out.emit(ir.InstData.new(ir.OP_STACK_SLOT, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, 16, 8))
+        let c8 = out.emit_const_int(ir.TY_I64, 8)
+        let pair_x = out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, pair, c8))
+        discard out.emit(ir.InstData.new(ir.OP_STORE, ir.FLAG_NONE, ir.TY_VOID, 8, pair, s_dst))
+        discard out.emit(ir.InstData.new(ir.OP_STORE, ir.FLAG_NONE, ir.TY_VOID, 8, pair_x, s_src))
+        let r_alpha = ir_remap_val(remap, alpha_v)
+        discard out.emit_with_args(
+            ir.OP_INTRIN,
+            fl_u16,
+            ir.TY_VOID,
+            ir.INTRIN_VLOOP_SAXPY_F32,
+            [guard.checked_i32(pair), guard.checked_i32(r_alpha), guard.checked_i32(cnt)]
+        )
+    } else {
+        discard out.emit_with_args(
+            ir.OP_INTRIN,
+            ir.FLAG_NONE,
+            ir.TY_VOID,
+            ir.INTRIN_VLOOP_RELU2_F32,
+            [guard.checked_i32(s_dst), guard.checked_i32(s_src), guard.checked_i32(cnt)]
+        )
+    }
+    discard ir_emit_jmp_with_args(out, ir.FLAG_NONE, lp.exit_bb, [])
+    let out_v = ir_canonicalize_dom_order_func(out)
+    match out_v.verify_ssa_cfg() {
+        Ok(_) => (true, out_v)
+        Err(_) => (false, f)
+    }
+}
+
+pure fn vlp_try_apply_2param(
+    f ir.KirFunc,
+    h Int,
+    pcnt List[Int32],
+    p0 List[Int32],
+    p1 List[Int32],
+    caps ir.TargetOptCaps
+) (Bool, ir.KirFunc) {
+    let lp = avr_match_counted_2param_loop_ext(f, h, pcnt, p0, p1)
+    if !lp.ok || lp.guards.len() != 0 || lp.is_unsigned {
+        return (false, f)
+    }
+    if (pcnt[lp.exit_bb].as(Int)) != 1 || (f.blocks[lp.exit_bb].param_count.as(Int)) != 0 {
+        return (false, f)
+    }
+    if av_loop_already_vectorized(f, lp.hdr_bb, lp.body_bb, lp.pre_bb) {
+        return (false, f)
+    }
+    if vlp_val_used_outside(f, lp.iv_v, lp.hdr_bb, lp.body_bb) {
+        return (false, f)
+    }
+    var i = lp.b_st
+    while i < lp.b_end - 1 {
+        let ins = f.insts[i]
+        let op = ins.op()
+        if op == ir.OP_STORE || vlp_op_is_side_effect(op) {
+            return (false, f)
+        }
+        if op == ir.OP_INTRIN && ins.extra() != ir.INTRIN_FMA {
+            return (false, f)
+        }
+        if op == ir.OP_LOAD && (ins.flags() & ir.FLAG_VOLATILE) != 0 {
+            return (false, f)
+        }
+        i += 1
+    }
+    if lp.next_acc < lp.b_st || lp.next_acc >= lp.b_end { return (false, f) }
+    let acc_ins = f.insts[lp.next_acc]
+    var kind = VLoopKind.None
+    var a_base = -1
+    var b_base = -1
+    var vloop_flags = ir.FLAG_NONE
+    var init_is_z = false
+    if lp.acc_ty == ir.TY_I32 && acc_ins.op() == ir.OP_ADD && (acc_ins.flags() & ir.FLAG_OVF) == 0 {
+        let a0 = acc_ins.arg0.as(Int)
+        let a1 = acc_ins.arg1.as(Int)
+        let ld_v = if a0 == lp.acc_v { a1 } else if a1 == lp.acc_v { a0 } else { -1 }
+        if ld_v >= lp.b_st && ld_v < lp.b_end && f.insts[ld_v].op() == ir.OP_LOAD && f.insts[ld_v].ty() == ir.TY_I32 {
+            let (pok, sbase) = vlp_match_simple_ptr(f, f.insts[ld_v].arg0.as(Int), lp.iv_v, lp.h_st, lp.b_st, lp.b_end)
+            if pok {
+                let (zk, zv) = ir_const_int(f, lp.init_acc)
+                kind = VLoopKind.SumI32
+                a_base = sbase
+                init_is_z = zk && (zv & 0xffffffff) == 0
+            }
+        }
+    } else if lp.acc_ty == ir.TY_F32 {
+        init_is_z = vlp_is_f32_pos_zero(f, lp.init_acc)
+        if acc_ins.op() == ir.OP_FADD {
+            let fast_fp = (acc_ins.flags() & ir.FLAG_FAST_FP) != 0
+            if fast_fp || (caps.has_rvv_scalable && init_is_z) {
+                let a0 = acc_ins.arg0.as(Int)
+                let a1 = acc_ins.arg1.as(Int)
+                let mul_v = if a0 == lp.acc_v { a1 } else if a1 == lp.acc_v { a0 } else { -1 }
+                if mul_v >= lp.b_st && mul_v < lp.b_end && f.insts[mul_v].op() == ir.OP_FMUL {
+                    let mins = f.insts[mul_v]
+                    let (ok_a, ab) = vlp_match_f32_load_ptr(f, mins.arg0.as(Int), lp.iv_v, lp.h_st, lp.b_st, lp.b_end)
+                    let (ok_b, bb) = vlp_match_f32_load_ptr(f, mins.arg1.as(Int), lp.iv_v, lp.h_st, lp.b_st, lp.b_end)
+                    if ok_a && ok_b {
+                        kind = VLoopKind.DotF32
+                        a_base = ab
+                        b_base = bb
+                        vloop_flags = if fast_fp { ir.FLAG_FAST_FP } else { ir.FLAG_NONE }
+                    }
+                }
+            }
+        } else if acc_ins.op() == ir.OP_INTRIN && acc_ins.extra() == ir.INTRIN_FMA
+            && (acc_ins.flags() & ir.FLAG_FAST_FP) != 0 && (acc_ins.arg1.as(Int)) == 3
+        {
+            let a0 = acc_ins.arg0.as(Int)
+            if a0 >= 0 && a0 + 2 < f.arg_pool.len() && (f.arg_pool[a0 + 2].as(Int)) == lp.acc_v {
+                let (ok_a, ab) = vlp_match_f32_load_ptr(f, f.arg_pool[a0].as(Int), lp.iv_v, lp.h_st, lp.b_st, lp.b_end)
+                let (ok_b, bb) = vlp_match_f32_load_ptr(f, f.arg_pool[a0 + 1].as(Int), lp.iv_v, lp.h_st, lp.b_st, lp.b_end)
+                if ok_a && ok_b {
+                    kind = VLoopKind.DotF32
+                    a_base = ab
+                    b_base = bb
+                    vloop_flags = ir.FLAG_FAST_FP
+                }
+            }
+        }
+    }
+    if kind == VLoopKind.None { return (false, f) }
+    let vloop_bb = f.blocks.len()
+    if vloop_bb + 1 > 65535 { return (false, f) }
+    let (mut_out, remap) = vlp_clone_all_blocks_redirect(f, lp.pre_bb, lp.pre_is_br, lp.pre_br_true, vloop_bb)
+    var out = mut_out
+    let vb = out.add_block([])
+    let (s_a, s_b, cnt) = vlp_emit_start_and_count(
+        f, out, remap, lp.init_iv, lp.lim_v, lp.iv_ty, a_base, b_base
+    )
+    let r_init_acc = ir_remap_val(remap, lp.init_acc)
+    let fl_u16 = vloop_flags & 65535
+    var final_acc = r_init_acc
+    if kind == VLoopKind.SumI32 {
+        let sum_v = out.emit_with_args(
+            ir.OP_INTRIN,
+            ir.FLAG_NONE,
+            ir.TY_I32,
+            ir.INTRIN_VLOOP_SUM_I32,
+            [guard.checked_i32(s_a), guard.checked_i32(cnt)]
+        )
+        final_acc = if init_is_z {
+            sum_v
+        } else {
+            out.emit(ir.InstData.new(ir.OP_ADD, ir.FLAG_NONE, ir.TY_I32, 0, r_init_acc, sum_v))
+        }
+    } else {
+        let dot_v = out.emit_with_args(
+            ir.OP_INTRIN,
+            fl_u16,
+            ir.TY_F32,
+            ir.INTRIN_VLOOP_DOT_F32,
+            [guard.checked_i32(s_a), guard.checked_i32(s_b), guard.checked_i32(cnt)]
+        )
+        final_acc = if init_is_z {
+            dot_v
+        } else {
+            out.emit(ir.InstData.new(ir.OP_FADD, fl_u16, ir.TY_F32, 0, r_init_acc, dot_v))
+        }
+    }
+    discard ir_emit_jmp_with_args(out, ir.FLAG_NONE, lp.exit_bb, [])
+    let old_acc_mapped = ir_remap_val(remap, lp.acc_v)
+    vlp_rewrite_val_uses_outside(out, old_acc_mapped, final_acc, lp.hdr_bb, lp.body_bb, vb)
+    let out_v = ir_canonicalize_dom_order_func(out)
+    match out_v.verify_ssa_cfg() {
+        Ok(_) => (true, out_v)
+        Err(_) => (false, f)
+    }
+}
+
+pub pure fn autovec_width_param_loops_func(
+    f ir.KirFunc,
+    caps ir.TargetOptCaps,
+    inout stats AutoVecStats
+) ir.KirFunc {
+    if !caps.supports_width_param_vloop() || f.is_extern || f.blocks.len() < 3 {
+        return f
+    }
+    var cur = f
+    var iter = 0
+    while iter < 8 {
+        let nb = cur.blocks.len()
+        let nap = cur.arg_pool.len()
+        var pcnt = List.filled(nb, 0i32)
+        var p0 = List.filled(nb, -1i32)
+        var p1 = List.filled(nb, -1i32)
+        var b = 0
+        while b < nb {
+            let blk = cur.blocks[b]
+            let st = blk.inst_start.as(Int)
+            let ic = blk.inst_count.as(Int)
+            if ic > 0 {
+                let term = cur.insts[st + ic - 1]
+                let op = term.op()
+                if op == ir.OP_JMP {
+                    let t = term.extra()
+                    if t >= 0 && t < nb {
+                        let c = pcnt[t].as(Int)
+                        if c == 0 { p0[t] = guard.checked_i32(b) } else if c == 1 { p1[t] = guard.checked_i32(b) }
+                        pcnt[t] = guard.checked_i32(c + 1)
+                    }
+                } else if op == ir.OP_BR {
+                    let bp = term.arg1.as(Int)
+                    if bp >= 0 && bp + 5 < nap {
+                        let tb = cur.arg_pool[bp].as(Int)
+                        let fb = cur.arg_pool[bp + 3].as(Int)
+                        if tb >= 0 && tb < nb {
+                            let c = pcnt[tb].as(Int)
+                            if c == 0 { p0[tb] = guard.checked_i32(b) } else if c == 1 { p1[tb] = guard.checked_i32(b) }
+                            pcnt[tb] = guard.checked_i32(c + 1)
+                        }
+                        if fb >= 0 && fb < nb && fb != tb {
+                            let c = pcnt[fb].as(Int)
+                            if c == 0 { p0[fb] = guard.checked_i32(b) } else if c == 1 { p1[fb] = guard.checked_i32(b) }
+                            pcnt[fb] = guard.checked_i32(c + 1)
+                        }
+                    }
+                }
+            }
+            b += 1
+        }
+        var transformed = false
+        var h = 1
+        while h < nb {
+            let (ok1, nxt1) = vlp_try_apply_1param(cur, h, pcnt, p0, p1)
+            if ok1 {
+                cur = nxt1
+                stats.packs_vectorized += 1
+                stats.scalar_ops_saved += 8
+                transformed = true
+                break
+            }
+            let (ok2, nxt2) = vlp_try_apply_2param(cur, h, pcnt, p0, p1, caps)
+            if ok2 {
+                cur = nxt2
+                stats.packs_vectorized += 1
+                stats.scalar_ops_saved += 8
+                transformed = true
+                break
+            }
+            h += 1
+        }
+        if !transformed {
+            break
+        }
+        iter += 1
+    }
+    cur
+}

@@ -1872,7 +1872,7 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
     ),
     "dp_1_2_3_src_csel": (
         "enc_clz_w", "enc_clz_x", "enc_crc32cb", "enc_crc32cw", "enc_crc32cx",
-        "enc_csel_w", "enc_csel_x", "enc_cset_x", "enc_csinc_w", "enc_csinc_x",
+        "enc_csel_w", "enc_csel_x", "enc_cset_x", "enc_csinc_w", "enc_csinc_x", "enc_csinv_x",
         "enc_lslv_x", "enc_lsrv_x", "enc_madd_w", "enc_madd_x", "enc_mul_x",
         "enc_rbit_w", "enc_rbit_x", "enc_rev16_w", "enc_rev_w", "enc_rev_x",
         "enc_rorv_w", "enc_rorv_x", "enc_sdiv_w", "enc_sdiv_x", "enc_smulh_x",
@@ -2218,9 +2218,14 @@ X64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
     ),
     "sse_avx_xmm_ymm_only": (
         "x64_emit_phaddd", "x64_emit_pmaddwd", "x64_emit_pmovsxbw", "x64_emit_pshufb",
-        "x64_emit_vbroadcastss", "x64_emit_vfmadd231pd", "x64_emit_vfmadd231ps",
-        "x64_emit_vfmadd231ps_ymm_mem", "x64_emit_vmovddup", "x64_emit_vmovdqu_ymm_load",
-        "x64_emit_vmovdqu_ymm_store", "x64_emit_vzeroupper",
+        "x64_emit_vaddps_xmm", "x64_emit_vaddps_ymm",
+        "x64_emit_vbroadcastss", "x64_emit_vbroadcastss_ymm",
+        "x64_emit_vextractf128", "x64_emit_vextracti128",
+        "x64_emit_vfmadd231pd", "x64_emit_vfmadd231ps", "x64_emit_vfmadd231ps_ymm_mem",
+        "x64_emit_vmovddup", "x64_emit_vmovdqu_ymm_load", "x64_emit_vmovdqu_ymm_store",
+        "x64_emit_vmovups_ymm_load", "x64_emit_vmovups_ymm_store", "x64_emit_vmulps_ymm",
+        "x64_emit_vpaddd_xmm", "x64_emit_vpaddd_ymm", "x64_emit_vpxor_ymm",
+        "x64_emit_vxorps_ymm", "x64_emit_vzeroupper",
     ),
     "x64_privileged_os_sys_ops": (
         "x64_emit_cli", "x64_emit_cpuid", "x64_emit_hlt", "x64_emit_in_dx",
@@ -2428,7 +2433,14 @@ RV_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "riscv64.rv64_fcvt_d_s", "riscv64.rv64_fcvt_s_d", "riscv64.rv64_fld", "riscv64.rv64_flw",
         "riscv64.rv64_fmv_d", "riscv64.rv64_fmv_d_x", "riscv64.rv64_fmv_w_x",
         "riscv64.rv64_fmv_x_d", "riscv64.rv64_fmv_x_w", "riscv64.rv64_fneg_d",
-        "riscv64.rv64_fsd", "riscv64.rv64_fsw", "riscv64.rv64_vsetvli",
+        "riscv64.rv64_fsd", "riscv64.rv64_fsw",
+        "riscv64.rv64_vfadd_vv", "riscv64.rv64_vfmacc_vf", "riscv64.rv64_vfmacc_vv",
+        "riscv64.rv64_vfmul_vf", "riscv64.rv64_vfmul_vv", "riscv64.rv64_vfmul_vv_masked",
+        "riscv64.rv64_vfmv_f_s", "riscv64.rv64_vfmv_s_f", "riscv64.rv64_vfmv_v_f",
+        "riscv64.rv64_vfredosum_vs", "riscv64.rv64_vfredusum_vs", "riscv64.rv64_vle32_v",
+        "riscv64.rv64_vmfgt_vf", "riscv64.rv64_vmv_s_x", "riscv64.rv64_vmv_x_s",
+        "riscv64.rv64_vredsum_vs", "riscv64.rv64_vse32_v", "riscv64.rv64_vsetivli",
+        "riscv64.rv64_vsetvli",
     ),
     "rvc_compressed_16b": (
         "riscv64.rvc_add", "riscv64.rvc_addi", "riscv64.rvc_jr", "riscv64.rvc_ldsp",
@@ -6374,6 +6386,484 @@ def build_perf_vec_multiarch_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_a11_step2_step3_obligations() -> List[Tuple[str, str, bool]]:
+    """A-11 v2 Step 2 & Step 3 full-width (32/64-bit) Z3 QF_BV rule-ingestion proofs & neg controls."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. Step 2: 32-bit overflow-free signed reduction step under KirFact IntRange bound (`UNSAT`)
+    obs.append(("a11_s2_fact_ovf_reduce_step_bv32", """
+(set-logic QF_BV)
+(declare-const acc (_ BitVec 32))
+(declare-const elem (_ BitVec 32))
+(declare-const k (_ BitVec 32))
+; Induction hypothesis: |k| < 1000, |elem| <= 1_000_000, |acc| <= 999 * 1_000_000
+(assert (bvsge elem (bvneg (_ bv1000000 32))))
+(assert (bvsle elem (_ bv1000000 32)))
+(assert (bvsge acc (bvneg (_ bv999000000 32))))
+(assert (bvsle acc (_ bv999000000 32)))
+(define-fun s33 () (_ BitVec 33) (bvadd ((_ sign_extend 1) acc) ((_ sign_extend 1) elem)))
+(define-fun smin33 () (_ BitVec 33) (concat #b1 #x80000000))
+(define-fun smax33 () (_ BitVec 33) (concat #b0 #x7fffffff))
+; Assert signed overflow is impossible (UNSAT => add.ovf == add.nsw!)
+(assert (or (bvslt s33 smin33) (bvsgt s33 smax33)))
+(check-sat)
+""", False))
+
+    # 2. Step 2: 64-bit overflow-free signed reduction step under KirFact IntRange bound (`UNSAT`)
+    obs.append(("a11_s2_fact_ovf_reduce_step_bv64", """
+(set-logic QF_BV)
+(declare-const acc (_ BitVec 64))
+(declare-const elem (_ BitVec 64))
+; Bounded: |elem| <= 10^9, |acc| <= 999_999 * 10^9 < 10^15 << 2^63-1
+(assert (bvsge elem (bvneg (_ bv1000000000 64))))
+(assert (bvsle elem (_ bv1000000000 64)))
+(assert (bvsge acc (bvneg (_ bv999999000000000 64))))
+(assert (bvsle acc (_ bv999999000000000 64)))
+(define-fun s65 () (_ BitVec 65) (bvadd ((_ sign_extend 1) acc) ((_ sign_extend 1) elem)))
+(define-fun smin65 () (_ BitVec 65) (concat #b1 #x8000000000000000))
+(define-fun smax65 () (_ BitVec 65) (concat #b0 #x7fffffffffffffff))
+(assert (or (bvslt s65 smin65) (bvsgt s65 smax65)))
+(check-sat)
+""", False))
+
+    # 3. Step 2 NEG-CTRL: widened 32-bit input range (n=1000, elem in [-3M, 3M]) CAN overflow (`SAT`)
+    obs.append(("a11_s2_neg_widened_range_can_ovf_bv32", """
+(set-logic QF_BV)
+(declare-const acc (_ BitVec 32))
+(declare-const elem (_ BitVec 32))
+; After 716 iterations of elem=3_000_000, acc = 2_145_000_000 <= INT32_MAX, next step overflows!
+(assert (bvsge elem (bvneg (_ bv3000000 32))))
+(assert (bvsle elem (_ bv3000000 32)))
+(assert (= acc (_ bv2145000000 32)))
+(define-fun s33 () (_ BitVec 33) (bvadd ((_ sign_extend 1) acc) ((_ sign_extend 1) elem)))
+(define-fun smax33 () (_ BitVec 33) (concat #b0 #x7fffffff))
+(assert (bvsgt s33 smax33))
+(check-sat)
+""", True))
+
+    # 4. Step 3 (DEF-297): Full-width 64-bit bidirectional algebraic identities with exact .ovf (`UNSAT`)
+    obs.append(("a11_s3_fullwidth_bv64_bidir_mul2_add_ovf", """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun sx () (_ BitVec 65) ((_ sign_extend 1) x))
+(define-fun smin65 () (_ BitVec 65) (concat #b1 #x8000000000000000))
+(define-fun smax65 () (_ BitVec 65) (concat #b0 #x7fffffffffffffff))
+(define-fun mul2_exact () (_ BitVec 65) (bvmul sx (_ bv2 65)))
+(define-fun addx_exact () (_ BitVec 65) (bvadd sx sx))
+(define-fun mul2_ovf () Bool (or (bvslt mul2_exact smin65) (bvsgt mul2_exact smax65)))
+(define-fun addx_ovf () Bool (or (bvslt addx_exact smin65) (bvsgt addx_exact smax65)))
+(assert (or (distinct (bvmul x (_ bv2 64)) (bvadd x x))
+            (distinct mul2_ovf addx_ovf)))
+(check-sat)
+""", False))
+
+    # 5. Step 3 (AEGraph Discipline): 64-bit `mul.nsw(x, 4) -> shl(x, 2)` forward refinement holds
+    #    when no signed overflow (`UNSAT`), proving one-way refinement validity!
+    obs.append(("a11_s3_fullwidth_bv64_mul4_nsw_refines_shl2", """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun sx () (_ BitVec 65) ((_ sign_extend 1) x))
+(define-fun p65 () (_ BitVec 65) (bvmul sx (_ bv4 65)))
+(define-fun smin65 () (_ BitVec 65) (concat #b1 #x8000000000000000))
+(define-fun smax65 () (_ BitVec 65) (concat #b0 #x7fffffffffffffff))
+(assert (and (bvsge p65 smin65) (bvsle p65 smax65)))
+(assert (distinct (bvmul x (_ bv4 64)) (bvshl x (_ bv2 64))))
+(check-sat)
+""", False))
+
+    # 6. Step 3 NEG-CTRL (AEGraph Discipline): reverse `shl(x, 2) -> mul.nsw/ovf(x, 4)` is UNSOUND
+    #    because `shl(x, 2)` is defined when `mul.nsw/ovf(x, 4)` overflows (`SAT` counterexample)!
+    obs.append(("a11_s3_neg_reverse_shl2_to_mul4_ovf_bv64", """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun sx () (_ BitVec 65) ((_ sign_extend 1) x))
+(define-fun p65 () (_ BitVec 65) (bvmul sx (_ bv4 65)))
+(define-fun smin65 () (_ BitVec 65) (concat #b1 #x8000000000000000))
+(define-fun smax65 () (_ BitVec 65) (concat #b0 #x7fffffffffffffff))
+; shl(x, 2) never traps/poisons, whereas mul.ovf/nsw(x, 4) overflows!
+(assert (or (bvslt p65 smin65) (bvsgt p65 smax65)))
+(check-sat)
+""", True))
+
+    return obs
+
+
+def build_a11_step4_and_v2_direct_obligations() -> List[Tuple[str, str, bool]]:
+    """64-bit QF_BV proofs for A-11 v2 Step 4 (v256 AVX2 + scalable RVV tail non-overread,
+    runtime non-overlap alias check, strict FP reduction gate) and kova#99 Direct-Exe / Lazy-Libs."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. Fixed-width v256 (VL=8) vector main loop (`iv <= n - 8`, i.e., `rcx >= 8`) has ZERO overread.
+    obs.append(("a11_s4_v256_main_plus_tail_zero_overread", """(set-logic QF_BV)
+(declare-const n (_ BitVec 64))
+(declare-const iv (_ BitVec 64))
+(declare-const lane (_ BitVec 64))
+(assert (bvuge n (_ bv8 64)))
+(assert (bvule n (_ bv1073741824 64)))
+(assert (bvule iv (bvsub n (_ bv8 64))))
+(assert (bvult lane (_ bv8 64)))
+(assert (not (bvult (bvadd iv lane) n)))
+(check-sat)
+""", False))
+
+    # 2. Scalable RVV vsetvli step `vl = min(rem, vlmax)` guarantees `1 <= vl <= rem`, `vl <= vlmax`,
+    #    and strict termination `rem - vl < rem` for all positive 64-bit `rem` and `vlmax >= 1`.
+    obs.append(("a11_s4_rvv_vsetvli_step_non_overread_term", """(set-logic QF_BV)
+(declare-const rem (_ BitVec 64))
+(declare-const vlmax (_ BitVec 64))
+(assert (bvugt rem (_ bv0 64)))
+(assert (bvugt vlmax (_ bv0 64)))
+(assert (bvule vlmax (_ bv2048 64)))
+(define-fun vl () (_ BitVec 64) (ite (bvult rem vlmax) rem vlmax))
+(assert (not (and (bvugt vl (_ bv0 64))
+                  (bvule vl rem)
+                  (bvule vl vlmax)
+                  (bvult (bvsub rem vl) rem))))
+(check-sat)
+""", False))
+
+    # 3. Runtime non-overlap alias check for SAXPY/ReLU^2:
+    #    If `no_ovf && no_wrap && (d_hi <= s_lo || s_hi <= d_lo)` then for ANY `i, j < n`,
+    #    `dst[i]` and `src[j]` occupy disjoint 4-byte memory ranges (no cross-lane alias hazard!).
+    obs.append(("a11_s4_runtime_alias_disjoint_4b_sound", """(set-logic QF_BV)
+(declare-const d_lo (_ BitVec 64))
+(declare-const s_lo (_ BitVec 64))
+(declare-const n (_ BitVec 64))
+(declare-const i (_ BitVec 64))
+(declare-const j (_ BitVec 64))
+(assert (bvule n (_ bv536870911 64)))
+(define-fun nbytes () (_ BitVec 64) (bvshl n (_ bv2 64)))
+(define-fun d_hi () (_ BitVec 64) (bvadd d_lo nbytes))
+(define-fun s_hi () (_ BitVec 64) (bvadd s_lo nbytes))
+(assert (bvule d_lo d_hi))
+(assert (bvule s_lo s_hi))
+(assert (or (bvule d_hi s_lo) (bvule s_hi d_lo)))
+(assert (bvult i n))
+(assert (bvult j n))
+(define-fun di () (_ BitVec 64) (bvadd d_lo (bvshl i (_ bv2 64))))
+(define-fun sj () (_ BitVec 64) (bvadd s_lo (bvshl j (_ bv2 64))))
+(assert (not (or (bvule (bvadd di (_ bv4 64)) sj) (bvule (bvadd sj (_ bv4 64)) di))))
+(check-sat)
+""", False))
+
+    # 4. Strict FP reduction gate: FLAG_CONTRACT (2048) alone NEVER satisfies FLAG_FAST_FP (4096).
+    obs.append(("a11_s4_strict_fp_contract_forbids_reassoc", """(set-logic QF_BV)
+(declare-const fl (_ BitVec 64))
+(assert (= (bvand fl (_ bv4096 64)) (_ bv0 64)))
+(assert (= (bvand (bvor fl (_ bv2048 64)) (_ bv4096 64)) (_ bv4096 64)))
+(check-sat)
+""", False))
+
+    # 5. Negative control: an unguarded 8-wide v256 load at `iv < n` (forgetting `iv + 8 <= n`)
+    #    MUST be refuted with a concrete sub-vector tail counterexample (e.g. n=7, iv=0, lane=7).
+    obs.append(("a11_s4_neg_ctrl_unguarded_v256_overread_refuted", """(set-logic QF_BV)
+(declare-const n (_ BitVec 64))
+(declare-const iv (_ BitVec 64))
+(declare-const lane (_ BitVec 64))
+(assert (= n (_ bv7 64)))
+(assert (bvult iv n))
+(assert (bvult lane (_ bv8 64)))
+(assert (bvuge (bvadd iv lane) n))
+(check-sat)
+""", True))
+
+    return obs
+
+
+def build_stack_slot_coloring_obligations() -> List[Tuple[str, str, bool]]:
+    """Z3 QF_ABV / QF_BV obligations for Lifetime-Aware Stack Slot Coloring & DEF-301."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. Positive (unsat): Disjoint non-escaping slots mapped to aligned shared offset preserve
+    #    both power-of-2 alignments, size coverage, and 64-bit byte-array load-after-store memory.
+    obs.append(("slot_color_disjoint_align_and_mem_sound", f"""(set-logic QF_ABV)
+(declare-const off (_ BitVec 64))
+(declare-const s1 (_ BitVec 64))
+(declare-const s2 (_ BitVec 64))
+(declare-const a1 (_ BitVec 64))
+(declare-const a2 (_ BitVec 64))
+(declare-const l1 (_ BitVec 64))
+(declare-const r1 (_ BitVec 64))
+(declare-const l2 (_ BitVec 64))
+(declare-const r2 (_ BitVec 64))
+(declare-const t (_ BitVec 64))
+(declare-const m0 {MEM8})
+(declare-const v1 (_ BitVec 64))
+(declare-const v2 (_ BitVec 64))
+(assert (bvuge s1 (_ bv1 64)))
+(assert (bvule s1 (_ bv65536 64)))
+(assert (bvuge s2 (_ bv1 64)))
+(assert (bvule s2 (_ bv65536 64)))
+(assert (or (= a1 (_ bv1 64)) (= a1 (_ bv2 64)) (= a1 (_ bv4 64)) (= a1 (_ bv8 64))
+            (= a1 (_ bv16 64)) (= a1 (_ bv32 64)) (= a1 (_ bv64 64))))
+(assert (or (= a2 (_ bv1 64)) (= a2 (_ bv2 64)) (= a2 (_ bv4 64)) (= a2 (_ bv8 64))
+            (= a2 (_ bv16 64)) (= a2 (_ bv32 64)) (= a2 (_ bv64 64))))
+(define-fun ms () (_ BitVec 64) (ite (bvuge s1 s2) s1 s2))
+(define-fun ma () (_ BitVec 64) (ite (bvuge a1 a2) a1 a2))
+(assert (= (bvurem off ma) (_ bv0 64)))
+(assert (bvule l1 r1))
+(assert (bvule l2 r2))
+(assert (or (bvult r1 l2) (bvult r2 l1)))
+(define-fun m1 () {MEM8} {store_le("m0", "off", "v1", 8)})
+(define-fun m2 () {MEM8} {store_le("m1", "off", "v2", 8)})
+(assert (or
+    (distinct (bvurem off a1) (_ bv0 64))
+    (distinct (bvurem off a2) (_ bv0 64))
+    (bvult ms s1)
+    (bvult ms s2)
+    (and (bvule l1 t) (bvule t r1) (bvule l2 t) (bvule t r2))
+    (distinct {load_le("m1", "off", 8)} v1)
+    (distinct {load_le("m2", "off", 8)} v2)))
+(check-sat)
+""", False))
+
+    # 2. Positive (unsat): Aligned frame-bound monotonicity:
+    #    align_up(max(s1, s2), max(a1, a2)) <= align_up(s1, a1) + align_up(s2, a2).
+    obs.append(("slot_color_frame_bound_monotonic", """(set-logic QF_BV)
+(declare-const s1 (_ BitVec 64))
+(declare-const s2 (_ BitVec 64))
+(declare-const a1 (_ BitVec 64))
+(declare-const a2 (_ BitVec 64))
+(assert (bvuge s1 (_ bv1 64)))
+(assert (bvule s1 (_ bv65536 64)))
+(assert (bvuge s2 (_ bv1 64)))
+(assert (bvule s2 (_ bv65536 64)))
+(assert (or (= a1 (_ bv1 64)) (= a1 (_ bv2 64)) (= a1 (_ bv4 64)) (= a1 (_ bv8 64))
+            (= a1 (_ bv16 64)) (= a1 (_ bv32 64)) (= a1 (_ bv64 64))))
+(assert (or (= a2 (_ bv1 64)) (= a2 (_ bv2 64)) (= a2 (_ bv4 64)) (= a2 (_ bv8 64))
+            (= a2 (_ bv16 64)) (= a2 (_ bv32 64)) (= a2 (_ bv64 64))))
+(define-fun align_up ((v (_ BitVec 64)) (a (_ BitVec 64))) (_ BitVec 64)
+  (let ((r (bvurem v a)))
+    (ite (= r (_ bv0 64)) v (bvadd v (bvsub a r)))))
+(define-fun ms () (_ BitVec 64) (ite (bvuge s1 s2) s1 s2))
+(define-fun ma () (_ BitVec 64) (ite (bvuge a1 a2) a1 a2))
+(assert (bvugt (align_up ms ma) (bvadd (align_up s1 a1) (align_up s2 a2))))
+(check-sat)
+""", False))
+
+    # 3. Positive (unsat): Cross-target DEF-301 recursive frame budget depends strictly on target
+    #    `(arch_id, os_abi, ptr_bytes)`: all Host64 targets enforce 2048B identically!
+    obs.append(("def301_cross_target_host64_2048_parity", """(set-logic QF_BV)
+(declare-const arch (_ BitVec 8))
+(declare-const os_abi (_ BitVec 8))
+(declare-const ptr_b (_ BitVec 8))
+(declare-const frame (_ BitVec 32))
+(assert (or (= arch (_ bv1 8)) (= arch (_ bv4 8)) (= arch (_ bv6 8))))
+(assert (or (= os_abi (_ bv1 8)) (= os_abi (_ bv2 8)) (= os_abi (_ bv3 8))))
+(assert (= ptr_b (_ bv8 8)))
+(define-fun is_mcu () Bool
+  (or (= arch (_ bv2 8)) (= arch (_ bv3 8)) (= arch (_ bv7 8)) (= arch (_ bv8 8))
+      (and (= os_abi (_ bv0 8)) (bvule ptr_b (_ bv4 8)))))
+(define-fun rec_lim () (_ BitVec 32) (ite is_mcu (_ bv512 32) (_ bv2048 32)))
+(assert (bvugt frame (_ bv2048 32)))
+(assert (not (bvugt frame rec_lim)))
+(check-sat)
+""", False))
+
+    # 4. Negative control (sat): Overlapping intervals sharing an offset clobber live slot `s1`!
+    obs.append(("slot_color_neg_ctrl_overlap_clobber", f"""(set-logic QF_ABV)
+(declare-const off (_ BitVec 64))
+(declare-const l1 (_ BitVec 64))
+(declare-const r1 (_ BitVec 64))
+(declare-const l2 (_ BitVec 64))
+(declare-const r2 (_ BitVec 64))
+(declare-const t (_ BitVec 64))
+(declare-const m0 {MEM8})
+(declare-const v1 (_ BitVec 64))
+(declare-const v2 (_ BitVec 64))
+(assert (= l1 (_ bv0 64)))
+(assert (= r1 (_ bv2 64)))
+(assert (= l2 (_ bv1 64)))
+(assert (= r2 (_ bv1 64)))
+(assert (and (bvule l1 t) (bvule t r1) (bvule l2 t) (bvule t r2)))
+(assert (= v1 (_ bv65 64)))
+(assert (= v2 (_ bv66 64)))
+(define-fun m1 () {MEM8} {store_le("m0", "off", "v1", 8)})
+(define-fun m2 () {MEM8} {store_le("m1", "off", "v2", 8)})
+(assert (distinct {load_le("m2", "off", 8)} v1))
+(check-sat)
+""", True))
+
+    # 5. Negative control (sat): Escaped slot merged while live across a callee violates safety!
+    obs.append(("slot_color_neg_ctrl_escaped_slot_clobber", f"""(set-logic QF_ABV)
+(declare-const off (_ BitVec 64))
+(declare-const m0 {MEM8})
+(declare-const callee_val (_ BitVec 64))
+(declare-const s2_val (_ BitVec 64))
+(assert (distinct callee_val s2_val))
+(define-fun m_after_callee () {MEM8} {store_le("m0", "off", "callee_val", 8)})
+(define-fun m_after_s2 () {MEM8} {store_le("m_after_callee", "off", "s2_val", 8)})
+(assert (distinct {load_le("m_after_s2", "off", 8)} callee_val))
+(check-sat)
+""", True))
+
+    return obs
+
+
+def build_neon_avx2_multi_accum_and_def302_obligations() -> List[Tuple[str, str, bool]]:
+    """64-bit QF_BV/QF_ABV obligations + adversarial negative controls for:
+    1. Outer-loop affine alias hoisting & non-wrap 64-bit unsigned range disjointness (`vec_outer_affine_range_disjoint`)
+    2. Multi-accumulator vector reduction exactness (`i32`/`i64` 4-acc tree-combine + AVX2 2x`v256` `vpaddd`)
+       & strict IEEE-754 non-reassociation lock (`vec_multi_accum_count_valid`)
+    3. Strict IEEE-754 4-lane `f32` SLP contiguity (`vec_slp4_lanes_contiguous`) + arbitrary-length 3-tier
+       partition (`0, 1, 3, 4, 5, 7, 15, 16, 17, 31, 33`)
+    4. `DEF-302` branchless 128-bit SSE2/NEON `M_SELECT` (`(mask & rn) | (~mask & rm)`) & alias-proof temp plan!
+    """
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. Positive (unsat): 64-bit unsigned outer-range disjointness implies EVERY inner iteration
+    #    sub-interval `[src_lo + c*stride, src_lo + c*stride + inner_span)` is disjoint from `[dst_lo, dst_hi)`!
+    obs.append(("vec_outer_alias_hoist_64bit_disjoint_sound", """(set-logic QF_BV)
+(declare-const dst_lo (_ BitVec 64))
+(declare-const dst_hi (_ BitVec 64))
+(declare-const src_lo (_ BitVec 64))
+(declare-const src_hi (_ BitVec 64))
+(declare-const iter_lo (_ BitVec 64))
+(declare-const iter_hi (_ BitVec 64))
+(declare-const addr (_ BitVec 64))
+; Outer non-wrap + disjointness guard emitted by `opt/loop_v128_alias_hoist.taut`
+(assert (bvule dst_lo dst_hi))
+(assert (bvule src_lo src_hi))
+(assert (or (bvule dst_hi src_lo) (bvule src_hi dst_lo)))
+; Any inner iteration accesses sub-interval `[iter_lo, iter_hi) ⊆ [src_lo, src_hi)`
+(assert (bvule src_lo iter_lo))
+(assert (bvule iter_lo iter_hi))
+(assert (bvule iter_hi src_hi))
+; Try to find an overlapping address `addr ∈ [dst_lo, dst_hi) ∩ [iter_lo, iter_hi)`
+(assert (bvule dst_lo addr))
+(assert (bvult addr dst_hi))
+(assert (bvule iter_lo addr))
+(assert (bvult addr iter_hi))
+(check-sat)
+""", False))
+
+    # 2. Negative control (sat): Omitting `src_lo <=u src_hi` non-wrap check allows 64-bit wraparound alias!
+    obs.append(("vec_outer_alias_neg_ctrl_wraparound_overlap", """(set-logic QF_BV)
+(declare-const dst_lo (_ BitVec 64))
+(declare-const dst_hi (_ BitVec 64))
+(declare-const src_lo (_ BitVec 64))
+(declare-const src_span (_ BitVec 64))
+(declare-const off (_ BitVec 64))
+(assert (bvule dst_lo dst_hi))
+(assert (bvugt src_span (_ bv0 64)))
+; Wrapped `src_hi = src_lo + src_span <u src_lo` passes `src_hi <=u dst_lo` even while `src_lo + off ∈ [dst_lo, dst_hi)`!
+(define-fun src_hi () (_ BitVec 64) (bvadd src_lo src_span))
+(assert (bvult src_hi src_lo))
+(assert (bvule src_hi dst_lo))
+(assert (bvult off src_span))
+(define-fun a () (_ BitVec 64) (bvadd src_lo off))
+(assert (bvule dst_lo a))
+(assert (bvult a dst_hi))
+(check-sat)
+""", True))
+
+    # 3. Positive (unsat): 4-acc tree-combine + 2-acc AVX2 `vpaddd` 16-elem modular `i32`/`i64` exactness!
+    obs.append(("vec_multi_accum_4way_and_avx2_2way_exact", """(set-logic QF_BV)
+(declare-const init32 (_ BitVec 32))
+(declare-const a0 (_ BitVec 32)) (declare-const a1 (_ BitVec 32))
+(declare-const a2 (_ BitVec 32)) (declare-const a3 (_ BitVec 32))
+(declare-const x0 (_ BitVec 32)) (declare-const x1 (_ BitVec 32))
+(declare-const x2 (_ BitVec 32)) (declare-const x3 (_ BitVec 32))
+(declare-const x4 (_ BitVec 32)) (declare-const x5 (_ BitVec 32))
+(declare-const x6 (_ BitVec 32)) (declare-const x7 (_ BitVec 32))
+(declare-const init64 (_ BitVec 64))
+(declare-const b0 (_ BitVec 64)) (declare-const b1 (_ BitVec 64))
+(declare-const b2 (_ BitVec 64)) (declare-const b3 (_ BitVec 64))
+(define-fun tree32 () (_ BitVec 32) (bvadd init32 (bvadd (bvadd a0 a1) (bvadd a2 a3))))
+(define-fun seq32 () (_ BitVec 32) (bvadd (bvadd (bvadd (bvadd init32 a0) a1) a2) a3))
+(define-fun avx2_2acc () (_ BitVec 32)
+  (bvadd init32 (bvadd (bvadd (bvadd x0 x4) (bvadd x1 x5)) (bvadd (bvadd x2 x6) (bvadd x3 x7)))))
+(define-fun seq8 () (_ BitVec 32)
+  (bvadd (bvadd (bvadd (bvadd (bvadd (bvadd (bvadd (bvadd init32 x0) x1) x2) x3) x4) x5) x6) x7))
+(define-fun tree64 () (_ BitVec 64) (bvadd init64 (bvadd (bvadd b0 b1) (bvadd b2 b3))))
+(define-fun seq64 () (_ BitVec 64) (bvadd (bvadd (bvadd (bvadd init64 b0) b1) b2) b3))
+(assert (or (distinct tree32 seq32) (distinct avx2_2acc seq8) (distinct tree64 seq64)))
+(check-sat)
+""", False))
+
+    # 4. Positive (unsat): Strict IEEE-754 non-reassociation lock (`vec_multi_accum_count_valid` forces `n_acc == 1`
+    #    when `is_fp == true` and `(flags & 4096) == 0`, including `.contract` `2048`!).
+    obs.append(("vec_multi_accum_strict_ieee754_lock", """(set-logic QF_BV)
+(declare-const n_acc (_ BitVec 32))
+(declare-const flags (_ BitVec 32))
+(assert (= (bvand flags (_ bv4096 32)) (_ bv0 32)))
+(define-fun valid () Bool
+  (and (bvsge n_acc (_ bv1 32)) (bvsle n_acc (_ bv4 32))
+       (or (= n_acc (_ bv1 32)) (distinct (bvand flags (_ bv4096 32)) (_ bv0 32)))))
+(assert valid)
+(assert (distinct n_acc (_ bv1 32)))
+(check-sat)
+""", False))
+
+    # 5. Negative control (sat): IEEE-754 float addition is non-associative (concrete QF_FP counterexample
+    #    proving why `FLAG_FAST_FP == 0` MUST forbid 2-acc/4-acc FP reassociation!).
+    obs.append(("vec_multi_accum_neg_ctrl_fp_nonassoc", """(set-logic QF_FP)
+(define-fun a () Float32 ((_ to_fp 8 24) RNE 16777216.0))
+(define-fun b () Float32 ((_ to_fp 8 24) RNE 1.0))
+(define-fun c () Float32 ((_ to_fp 8 24) RNE 1.0))
+(define-fun d () Float32 ((_ to_fp 8 24) RNE (- 16777216.0)))
+(define-fun seq_sum () Float32 (fp.add RNE (fp.add RNE (fp.add RNE a b) c) d))
+(define-fun acc2_sum () Float32 (fp.add RNE (fp.add RNE a c) (fp.add RNE b d)))
+(assert (not (fp.eq seq_sum acc2_sum)))
+(check-sat)
+""", True))
+
+    # 6. Positive (unsat): 4-lane `f32` SLP contiguity + arbitrary-length 3-tier vector partition
+    #    (`4*vl` main + `1*vl` cleanup + `< vl` tail) exact coverage for ALL `n ∈ [0, 2^32)` & `vl ∈ {2, 4, 8, 16}`!
+    obs.append(("vec_slp4_and_3tier_tail_partition_sound", """(set-logic QF_BV)
+(declare-const n (_ BitVec 64))
+(declare-const vl (_ BitVec 64))
+(declare-const o0 (_ BitVec 64))
+(declare-const off (_ BitVec 64))
+(assert (bvule n (_ bv4294967295 64)))
+(assert (or (= vl (_ bv2 64)) (= vl (_ bv4 64)) (= vl (_ bv8 64)) (= vl (_ bv16 64))))
+(define-fun step4 () (_ BitVec 64) (bvmul (_ bv4 64) vl))
+(define-fun q4 () (_ BitVec 64) (bvudiv n step4))
+(define-fun r4 () (_ BitVec 64) (bvurem n step4))
+(define-fun q1 () (_ BitVec 64) (bvudiv r4 vl))
+(define-fun tail () (_ BitVec 64) (bvurem r4 vl))
+(define-fun covered () (_ BitVec 64) (bvadd (bvadd (bvmul q4 step4) (bvmul q1 vl)) tail))
+; Also verify 16B SLP partition `o0..o0+16` matches 4 contiguous 4B lanes when no wrap
+(assert (bvule o0 (_ bv18446744073709551599 64)))
+(define-fun in16 () Bool (and (bvule o0 off) (bvult off (bvadd o0 (_ bv16 64)))))
+(define-fun in4s () Bool
+  (or (and (bvule o0 off) (bvult off (bvadd o0 (_ bv4 64))))
+      (and (bvule (bvadd o0 (_ bv4 64)) off) (bvult off (bvadd o0 (_ bv8 64))))
+      (and (bvule (bvadd o0 (_ bv8 64)) off) (bvult off (bvadd o0 (_ bv12 64))))
+      (and (bvule (bvadd o0 (_ bv12 64)) off) (bvult off (bvadd o0 (_ bv16 64))))))
+(assert (or (distinct covered n) (bvuge q1 (_ bv4 64)) (bvuge tail vl) (distinct in16 in4s)))
+(check-sat)
+""", False))
+
+    # 7. Positive (unsat): `DEF-302` branchless 128-bit SSE2/NEON `M_SELECT` (`gtmp = -(rc != 0);
+    #    mask128 = dup2d(gtmp); rd = (mask128 & rn) | ((~mask128) & rm)`) exact equivalence!
+    obs.append(("def302_branchless_128bit_fp_select_exact", """(set-logic QF_BV)
+(declare-const rc (_ BitVec 64))
+(declare-const rn (_ BitVec 128))
+(declare-const rm (_ BitVec 128))
+(define-fun gtmp () (_ BitVec 64) (bvneg (ite (distinct rc (_ bv0 64)) (_ bv1 64) (_ bv0 64))))
+(define-fun mask128 () (_ BitVec 128) (concat gtmp gtmp))
+(define-fun res () (_ BitVec 128) (bvor (bvand mask128 rn) (bvand (bvnot mask128) rm)))
+(define-fun spec () (_ BitVec 128) (ite (distinct rc (_ bv0 64)) rn rm))
+(assert (distinct res spec))
+(check-sat)
+""", False))
+
+    # 8. Negative control (sat): Track-C RAW clobber refutation for old `x64 M_SELECT` when `rd == rm == xmm8`
+    #    (emits `movapd xmm8, xmm0` writing `0x100` while `xmm8` is unread in `{xmm0, xmm8} = 0x101`)!
+    obs.append(("def302_neg_ctrl_old_x64_select_xmm8_raw", """(set-logic QF_BV)
+(define-fun unread_before () (_ BitVec 16) #x0101) ; xmm0 | xmm8
+(define-fun read_mask () (_ BitVec 16) #x0001)     ; movapd xmm8, xmm0 reads xmm0 only
+(define-fun write_mask () (_ BitVec 16) #x0100)    ; writes xmm8 (0x100)
+(define-fun unread_after () (_ BitVec 16) (bvand unread_before (bvnot read_mask)))
+(define-fun raw_hit () (_ BitVec 16) (bvand write_mask unread_after))
+(assert (= raw_hit #x0100))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -6402,6 +6892,10 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("MEM-LEAF", build_mem_leaf_narrow_soundness_obligations()),
         ("SOFT64  ", build_mcu32_soft64_obligations()),
         ("PVM-OPT ", build_perf_vec_multiarch_obligations()),
+        ("A11-S23 ", build_a11_step2_step3_obligations()),
+        ("A11-S4V2", build_a11_step4_and_v2_direct_obligations()),
+        ("SLOT-COL", build_stack_slot_coloring_obligations()),
+        ("VEC-IPC ", build_neon_avx2_multi_accum_and_def302_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

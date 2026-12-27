@@ -1,0 +1,331 @@
+// backend/emit/x64/avx2_x64.taut — A-11 v2 Step 4 Fixed-Width `v256` AVX2 / FMA3 Vector Loop Emitters
+// Emits alias-proof, Track-C GPR+VEC verified 256-bit YMM main loops (`8×f32` / `8×i32`) + exact `< 8`
+// scalar tails + `vzeroupper` for `INTRIN_VLOOP_{SAXPY_F32, DOT_F32, SUM_I32, RELU2_F32}`.
+//
+// Invariants:
+//   - Uses ONLY architectural vector scratches `ymm14`/`ymm15` (ZERO extra YMM saves; Win64 & SysV safe!).
+//   - Stages all GPR inputs via stack onto `rdi(7)`, `rsi(6)`, `rcx(1)` (saved/restored) — 100% alias-proof.
+//   - Guarded by `test rcx, rcx; jle done` BEFORE any memory dereference (`n <= 0` touches 0 bytes).
+//   - Main loop iterates strictly while `rcx >= 8` (reading `32B` only when `>= 8` elements remain);
+//     exact scalar tail processes remaining `0..7` elements 4 bytes at a time -> ZERO out-of-bounds overread!
+
+import target
+import target.x86_64
+
+// Helper: emit `cmp rcx, imm8` (`48 83 F9 imm8`) + `jb <rel32>` and return `(disp, next_pc)`.
+pure fn x64_avx2_emit_cmp_rcx_imm_jb(inout code Bytes, imm UInt8) (Int, Int) {
+    code.push(0x48u8); code.push(0x83u8); code.push(0xf9u8); code.push(imm)
+    code.push(0x0fu8); code.push(0x82u8)
+    let disp = code.len()
+    code.push_u32_le(0)
+    (disp, code.len())
+}
+
+// Helper: emit `cmp rcx, 8` (`48 83 F9 08`) + `jb <rel32>` and return disp patch offset.
+pure fn x64_avx2_emit_cmp_rcx_8_jb(inout code Bytes) (Int, Int) {
+    x64_avx2_emit_cmp_rcx_imm_jb(code, 8u8)
+}
+
+// Helper: emit `test rcx, rcx` (`48 85 C9`) + `jle <rel32>` and return `(disp, next_pc)`.
+pure fn x64_avx2_emit_test_rcx_jle(inout code Bytes) (Int, Int) {
+    code.push(0x48u8); code.push(0x85u8); code.push(0xc9u8)
+    code.push(0x0fu8); code.push(0x8eu8)
+    let disp = code.len()
+    code.push_u32_le(0)
+    (disp, code.len())
+}
+
+// Helper: emit `test rcx, rcx` (`48 85 C9`) + `je <rel32>` and return `(disp, next_pc)`.
+pure fn x64_avx2_emit_test_rcx_je(inout code Bytes) (Int, Int) {
+    code.push(0x48u8); code.push(0x85u8); code.push(0xc9u8)
+    code.push(0x0fu8); code.push(0x84u8)
+    let disp = code.len()
+    code.push_u32_le(0)
+    (disp, code.len())
+}
+
+// Helper: emit `add rdi, imm8` (`48 83 C7 imm8`) / `add rsi, imm8` (`48 83 C6 imm8`) / `sub rcx, imm8` (`48 83 E9 imm8`).
+pure fn x64_avx2_advance_ptrs(inout code Bytes, step_bytes UInt8, step_elems UInt8, with_rsi Bool) {
+    code.push(0x48u8); code.push(0x83u8); code.push(0xc7u8); code.push(step_bytes)
+    if with_rsi {
+        code.push(0x48u8); code.push(0x83u8); code.push(0xc6u8); code.push(step_bytes)
+    }
+    code.push(0x48u8); code.push(0x83u8); code.push(0xe9u8); code.push(step_elems)
+}
+
+pure fn x64_avx2_patch_rel32(inout code Bytes, disp_off Int, next_pc Int, target_pc Int) {
+    code.write_u32_le(disp_off, ((target_pc - next_pc) & 4294967295).as(UInt32))
+}
+
+pure fn x64_avx2_emit_jmp_back(inout code Bytes, target_pc Int) {
+    code.push(0xe9u8)
+    code.push_u32_le((target_pc - (code.len() + 4)) & 4294967295)
+}
+
+// 1. `INTRIN_VLOOP_SAXPY_F32(r0=pair_ptr, r1=alpha_xmm, r2=n)` (void)
+pure fn x64_emit_vloop_saxpy_f32(
+    inout code Bytes,
+    p target.TargetPack,
+    bw Int,
+    r0 x86_64.X64Reg,
+    r1 x86_64.X64Reg,
+    r2 x86_64.X64Reg
+) Result[Bool, Text] {
+    if !p.has_feat(target.FEAT_AVX2) {
+        return Err("emit_x64: INTRIN_VLOOP_SAXPY_F32 requires FEAT_AVX2")
+    }
+    let use_fma = (bw & 128) != 0 && p.has_feat(target.FEAT_FMA)
+    // Broadcast `alpha` (`xmm(r1)`) -> `ymm14` FIRST so Track-C sees FPR input read uncorrupted!
+    x86_64.x64_emit_vbroadcastss_ymm(code, 14, r1)
+    // Alias-proof GPR staging: save rdi(7), rsi(6), rcx(1); copy (r0 -> rdi, r2 -> rcx)
+    x64_push_r(code, 7); x64_push_r(code, 6); x64_push_r(code, 1)
+    x64_push_r(code, r0); x64_push_r(code, r2)
+    x64_pop_r(code, 1); x64_pop_r(code, 7)
+
+    let (jle_d, jle_n) = x64_avx2_emit_test_rcx_jle(code)
+    // Load `rsi = [rdi + 8]` (`x_ptr`) then `rdi = [rdi + 0]` (`y_ptr`)
+    code.push(0x48u8); code.push(0x8bu8); code.push(0x77u8); code.push(0x08u8) // mov rsi, [rdi+8]
+    code.push(0x48u8); code.push(0x8bu8); code.push(0x3fu8)                  // mov rdi, [rdi]
+
+    // 8-wide YMM main loop (`while rcx >= 8`)
+    let vloop = code.len()
+    let (jb_d, jb_n) = x64_avx2_emit_cmp_rcx_8_jb(code)
+    if use_fma {
+        x86_64.x64_emit_vmovups_ymm_load(code, 15, 7, 0)         // vmovups ymm15, [rdi] (y)
+        x86_64.x64_emit_vfmadd231ps_ymm_mem(code, 15, 14, 6, 0)  // vfmadd231ps ymm15, ymm14, [rsi]
+        x86_64.x64_emit_vmovups_ymm_store(code, 7, 0, 15)        // vmovups [rdi], ymm15
+    } else {
+        x86_64.x64_emit_vmovups_ymm_load(code, 15, 6, 0)         // vmovups ymm15, [rsi] (x)
+        x86_64.x64_emit_vmulps_ymm(code, 15, 15, 14)             // vmulps ymm15, ymm15, ymm14
+        // vaddps ymm15, ymm15, [rdi] (`C5 04 58 3F`)
+        code.push(0xc5u8); code.push(0x04u8); code.push(0x58u8); code.push(0x3fu8)
+        x86_64.x64_emit_vmovups_ymm_store(code, 7, 0, 15)        // vmovups [rdi], ymm15
+    }
+    x64_avx2_advance_ptrs(code, 32u8, 8u8, true)
+    x64_avx2_emit_jmp_back(code, vloop)
+
+    // Exact `< 8` scalar tail (`while rcx > 0`, 4B per iter -> ZERO overread!)
+    let tloop = code.len()
+    x64_avx2_patch_rel32(code, jb_d, jb_n, tloop)
+    let (je_d, je_n) = x64_avx2_emit_test_rcx_je(code)
+    if use_fma {
+        // movss xmm15, [rdi] (`F3 44 0F 10 3F`); vfmadd231ss xmm15, xmm14, [rsi] (`C4 62 09 B9 3E`)
+        code.push(0xf3u8); code.push(0x44u8); code.push(0x0fu8); code.push(0x10u8); code.push(0x3fu8)
+        code.push(0xc4u8); code.push(0x62u8); code.push(0x09u8); code.push(0xb9u8); code.push(0x3eu8)
+    } else {
+        // movss xmm15, [rsi]; mulss xmm15, xmm14; addss xmm15, [rdi]
+        code.push(0xf3u8); code.push(0x44u8); code.push(0x0fu8); code.push(0x10u8); code.push(0x3eu8)
+        code.push(0xf3u8); code.push(0x45u8); code.push(0x0fu8); code.push(0x59u8); code.push(0xfeu8)
+        code.push(0xf3u8); code.push(0x44u8); code.push(0x0fu8); code.push(0x58u8); code.push(0x3fu8)
+    }
+    // movss [rdi], xmm15 (`F3 44 0F 11 3F`)
+    code.push(0xf3u8); code.push(0x44u8); code.push(0x0fu8); code.push(0x11u8); code.push(0x3fu8)
+    x64_avx2_advance_ptrs(code, 4u8, 1u8, true)
+    x64_avx2_emit_jmp_back(code, tloop)
+
+    let done_pc = code.len()
+    x64_avx2_patch_rel32(code, jle_d, jle_n, done_pc)
+    x64_avx2_patch_rel32(code, je_d, je_n, done_pc)
+    x86_64.x64_emit_vzeroupper(code)
+    x64_pop_r(code, 1); x64_pop_r(code, 6); x64_pop_r(code, 7)
+    Ok(true)
+}
+
+// 2. `INTRIN_VLOOP_DOT_F32(r0=a_ptr, r1=b_ptr, r2=n) -> rd (xmm)`
+pure fn x64_emit_vloop_dot_f32(
+    inout code Bytes,
+    p target.TargetPack,
+    bw Int,
+    rd x86_64.X64Reg,
+    r0 x86_64.X64Reg,
+    r1 x86_64.X64Reg,
+    r2 x86_64.X64Reg
+) Result[Bool, Text] {
+    if !p.has_feat(target.FEAT_AVX2) {
+        return Err("emit_x64: INTRIN_VLOOP_DOT_F32 requires FEAT_AVX2")
+    }
+    let fast_fp = (bw & 128) != 0
+    let use_fma = fast_fp && p.has_feat(target.FEAT_FMA)
+    x64_push_r(code, 7); x64_push_r(code, 6); x64_push_r(code, 1)
+    x64_push_r(code, r0); x64_push_r(code, r1); x64_push_r(code, r2)
+    x64_pop_r(code, 1); x64_pop_r(code, 6); x64_pop_r(code, 7) // rdi=a, rsi=b, rcx=n
+
+    x86_64.x64_emit_vxorps_ymm(code, 14, 14, 14) // ymm14 = 0.0
+    let (jle_d, jle_n) = x64_avx2_emit_test_rcx_jle(code)
+
+    if fast_fp {
+        let vloop = code.len()
+        let (jb_d, jb_n) = x64_avx2_emit_cmp_rcx_8_jb(code)
+        x86_64.x64_emit_vmovups_ymm_load(code, 15, 7, 0) // ymm15 = a[0..8]
+        if use_fma {
+            x86_64.x64_emit_vfmadd231ps_ymm_mem(code, 14, 15, 6, 0) // ymm14 += ymm15 * b[0..8]
+        } else {
+            // vmulps ymm15, ymm15, [rsi] (`C5 04 59 3E`)
+            code.push(0xc5u8); code.push(0x04u8); code.push(0x59u8); code.push(0x3eu8)
+            x86_64.x64_emit_vaddps_ymm(code, 14, 14, 15)
+        }
+        x64_avx2_advance_ptrs(code, 32u8, 8u8, true)
+        x64_avx2_emit_jmp_back(code, vloop)
+
+        // Horizontal 8 -> 1 reduction (`ymm14` -> `xmm14[0]`) using ONLY `ymm14`/`ymm15`
+        let hred = code.len()
+        x64_avx2_patch_rel32(code, jb_d, jb_n, hred)
+        x86_64.x64_emit_vextractf128(code, 15, 14, 1)
+        x86_64.x64_emit_vaddps_xmm(code, 14, 14, 15)
+        // pshufd xmm15, xmm14, 0x0e (`66 45 0F 70 FE 0E`)
+        code.push(0x66u8); code.push(0x45u8); code.push(0x0fu8); code.push(0x70u8); code.push(0xfeu8); code.push(0x0eu8)
+        x86_64.x64_emit_vaddps_xmm(code, 14, 14, 15)
+        // pshufd xmm15, xmm14, 0x01 (`66 45 0F 70 FE 01`)
+        code.push(0x66u8); code.push(0x45u8); code.push(0x0fu8); code.push(0x70u8); code.push(0xfeu8); code.push(0x01u8)
+        // addss xmm14, xmm15 (`F3 45 0F 58 F7`)
+        code.push(0xf3u8); code.push(0x45u8); code.push(0x0fu8); code.push(0x58u8); code.push(0xf7u8)
+    }
+
+    // Scalar tail (fast `< 8`, or strict full left-to-right IEEE-754 order when `!fast_fp`)
+    let tloop = code.len()
+    let (je_d, je_n) = x64_avx2_emit_test_rcx_je(code)
+    // movss xmm15, [rdi] (`F3 44 0F 10 3F`)
+    code.push(0xf3u8); code.push(0x44u8); code.push(0x0fu8); code.push(0x10u8); code.push(0x3fu8)
+    if use_fma {
+        // vfmadd231ss xmm14, xmm15, [rsi] (`C4 62 01 B9 36`)
+        code.push(0xc4u8); code.push(0x62u8); code.push(0x01u8); code.push(0xb9u8); code.push(0x36u8)
+    } else {
+        // mulss xmm15, [rsi] (`F3 44 0F 59 3E`); addss xmm14, xmm15 (`F3 45 0F 58 F7`)
+        code.push(0xf3u8); code.push(0x44u8); code.push(0x0fu8); code.push(0x59u8); code.push(0x3eu8)
+        code.push(0xf3u8); code.push(0x45u8); code.push(0x0fu8); code.push(0x58u8); code.push(0xf7u8)
+    }
+    x64_avx2_advance_ptrs(code, 4u8, 1u8, true)
+    x64_avx2_emit_jmp_back(code, tloop)
+
+    let done_pc = code.len()
+    x64_avx2_patch_rel32(code, jle_d, jle_n, done_pc)
+    x64_avx2_patch_rel32(code, je_d, je_n, done_pc)
+    x86_64.x64_emit_vzeroupper(code)
+    if rd != 14 {
+        x64_mov_xmm_xmm(code, rd, 14)
+    }
+    x64_pop_r(code, 1); x64_pop_r(code, 6); x64_pop_r(code, 7)
+    Ok(true)
+}
+
+// 3. `INTRIN_VLOOP_SUM_I32(rn=src_ptr, rm=n) -> rd (gpr)`
+pure fn x64_emit_vloop_sum_i32(
+    inout code Bytes,
+    p target.TargetPack,
+    rd x86_64.X64Reg,
+    rn x86_64.X64Reg,
+    rm x86_64.X64Reg
+) Result[Bool, Text] {
+    if !p.has_feat(target.FEAT_AVX2) {
+        return Err("emit_x64: INTRIN_VLOOP_SUM_I32 requires FEAT_AVX2")
+    }
+    x64_push_r(code, 7); x64_push_r(code, 1)
+    x64_push_r(code, rn); x64_push_r(code, rm)
+    x64_pop_r(code, 1); x64_pop_r(code, 7) // rdi=src, rcx=n
+
+    // xor r10d, r10d (`45 31 D2`)
+    code.push(0x45u8); code.push(0x31u8); code.push(0xd2u8)
+    x86_64.x64_emit_vpxor_ymm(code, 14, 14, 14)
+    x86_64.x64_emit_vpxor_ymm(code, 15, 15, 15)
+    let (jle_d, jle_n) = x64_avx2_emit_test_rcx_jle(code)
+
+    // 2×v256 (16-elem) dual-accumulator YMM int32 loop using ONLY `ymm14`/`ymm15` (0 extra reg saves!)
+    let vloop16 = code.len()
+    let (jb16_d, jb16_n) = x64_avx2_emit_cmp_rcx_imm_jb(code, 16u8)
+    // vpaddd ymm14, ymm14, ymmword ptr [rdi] (`C5 0D FE 37`)
+    code.push(0xc5u8); code.push(0x0du8); code.push(0xfeu8); code.push(0x37u8)
+    // vpaddd ymm15, ymm15, ymmword ptr [rdi + 32] (`C5 05 FE 7F 20`)
+    code.push(0xc5u8); code.push(0x05u8); code.push(0xfeu8); code.push(0x7fu8); code.push(0x20u8)
+    x64_avx2_advance_ptrs(code, 64u8, 16u8, false)
+    x64_avx2_emit_jmp_back(code, vloop16)
+
+    // Merge dual accumulators ONCE + optional 1×v256 (8-elem) cleanup before horizontal reduction!
+    let rem8_pc = code.len()
+    x64_avx2_patch_rel32(code, jb16_d, jb16_n, rem8_pc)
+    x86_64.x64_emit_vpaddd_ymm(code, 14, 14, 15)
+    let (jb_d, jb_n) = x64_avx2_emit_cmp_rcx_8_jb(code)
+    // vpaddd ymm14, ymm14, ymmword ptr [rdi] (`C5 0D FE 37`)
+    code.push(0xc5u8); code.push(0x0du8); code.push(0xfeu8); code.push(0x37u8)
+    x64_avx2_advance_ptrs(code, 32u8, 8u8, false)
+
+    // Horizontal 8 -> 1 int32 reduction into `r10d`
+    let hred = code.len()
+    x64_avx2_patch_rel32(code, jb_d, jb_n, hred)
+    x86_64.x64_emit_vextracti128(code, 15, 14, 1)
+    x86_64.x64_emit_vpaddd_xmm(code, 14, 14, 15)
+    code.push(0x66u8); code.push(0x45u8); code.push(0x0fu8); code.push(0x70u8); code.push(0xfeu8); code.push(0x0eu8)
+    x86_64.x64_emit_vpaddd_xmm(code, 14, 14, 15)
+    code.push(0x66u8); code.push(0x45u8); code.push(0x0fu8); code.push(0x70u8); code.push(0xfeu8); code.push(0x01u8)
+    x86_64.x64_emit_vpaddd_xmm(code, 14, 14, 15)
+    x64_emit_mov_gpr_from_xmm(code, 10, 14, false) // movd r10d, xmm14
+
+    // Exact `< 8` scalar tail
+    let tloop = code.len()
+    let (je_d, je_n) = x64_avx2_emit_test_rcx_je(code)
+    // add r10d, dword ptr [rdi] (`44 03 17`)
+    code.push(0x44u8); code.push(0x03u8); code.push(0x17u8)
+    x64_avx2_advance_ptrs(code, 4u8, 1u8, false)
+    x64_avx2_emit_jmp_back(code, tloop)
+
+    let done_pc = code.len()
+    x64_avx2_patch_rel32(code, jle_d, jle_n, done_pc)
+    x64_avx2_patch_rel32(code, je_d, je_n, done_pc)
+    x86_64.x64_emit_vzeroupper(code)
+    x64_pop_r(code, 1); x64_pop_r(code, 7)
+    // mov rd32, r10d (zero-extends 32-bit sum cleanly!)
+    x64_emit_rex_rr(code, false, 10, rd)
+    code.push(0x89u8)
+    code.push(x86_64.x64_modrm(3, x64_lo(10), x64_lo(rd)))
+    Ok(true)
+}
+
+// 4. `INTRIN_VLOOP_RELU2_F32(r0=dst_ptr, r1=src_ptr, r2=n)` (void)
+// Uses IEEE-754 exact `vmaxps ymm15, ymm15, ymm14(+0.0)` + `vmulps ymm15, ymm15, ymm15`:
+// `x > +0.0 ? x*x : +0.0` (exact for `-0.0` and `NaN`, using ONLY `ymm14`/`ymm15`!).
+pure fn x64_emit_vloop_relu2_f32(
+    inout code Bytes,
+    p target.TargetPack,
+    r0 x86_64.X64Reg,
+    r1 x86_64.X64Reg,
+    r2 x86_64.X64Reg
+) Result[Bool, Text] {
+    if !p.has_feat(target.FEAT_AVX2) {
+        return Err("emit_x64: INTRIN_VLOOP_RELU2_F32 requires FEAT_AVX2")
+    }
+    x64_push_r(code, 7); x64_push_r(code, 6); x64_push_r(code, 1)
+    x64_push_r(code, r0); x64_push_r(code, r1); x64_push_r(code, r2)
+    x64_pop_r(code, 1); x64_pop_r(code, 6); x64_pop_r(code, 7) // rdi=dst, rsi=src, rcx=n
+
+    x86_64.x64_emit_vxorps_ymm(code, 14, 14, 14) // ymm14 = +0.0
+    let (jle_d, jle_n) = x64_avx2_emit_test_rcx_jle(code)
+
+    // 8-wide YMM ReLU^2 loop
+    let vloop = code.len()
+    let (jb_d, jb_n) = x64_avx2_emit_cmp_rcx_8_jb(code)
+    x86_64.x64_emit_vmovups_ymm_load(code, 15, 6, 0)
+    // vmaxps ymm15, ymm15, ymm14 (`C4 41 04 5F FE`): `(x > +0.0) ? x : +0.0`
+    code.push(0xc4u8); code.push(0x41u8); code.push(0x04u8); code.push(0x5fu8); code.push(0xfeu8)
+    x86_64.x64_emit_vmulps_ymm(code, 15, 15, 15)
+    x86_64.x64_emit_vmovups_ymm_store(code, 7, 0, 15)
+    x64_avx2_advance_ptrs(code, 32u8, 8u8, true)
+    x64_avx2_emit_jmp_back(code, vloop)
+
+    // Exact `< 8` scalar tail
+    let tloop = code.len()
+    x64_avx2_patch_rel32(code, jb_d, jb_n, tloop)
+    let (je_d, je_n) = x64_avx2_emit_test_rcx_je(code)
+    // movss xmm15, [rsi]; maxss xmm15, xmm14; mulss xmm15, xmm15; movss [rdi], xmm15
+    code.push(0xf3u8); code.push(0x44u8); code.push(0x0fu8); code.push(0x10u8); code.push(0x3eu8)
+    code.push(0xf3u8); code.push(0x45u8); code.push(0x0fu8); code.push(0x5fu8); code.push(0xfeu8)
+    code.push(0xf3u8); code.push(0x45u8); code.push(0x0fu8); code.push(0x59u8); code.push(0xffu8)
+    code.push(0xf3u8); code.push(0x44u8); code.push(0x0fu8); code.push(0x11u8); code.push(0x3fu8)
+    x64_avx2_advance_ptrs(code, 4u8, 1u8, true)
+    x64_avx2_emit_jmp_back(code, tloop)
+
+    let done_pc = code.len()
+    x64_avx2_patch_rel32(code, jle_d, jle_n, done_pc)
+    x64_avx2_patch_rel32(code, je_d, je_n, done_pc)
+    x86_64.x64_emit_vzeroupper(code)
+    x64_pop_r(code, 1); x64_pop_r(code, 6); x64_pop_r(code, 7)
+    Ok(true)
+}

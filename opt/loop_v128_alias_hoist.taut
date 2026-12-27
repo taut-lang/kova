@@ -1,0 +1,675 @@
+// opt/loop_v128_alias_hoist.taut — Layer 2: Outer-Loop Runtime-Alias Hoisting & Multi-Slot `v128` RMW Promotion
+// Rewriter, outer alias-guard emitter, and LSR register-promotion half (matcher & alias implication
+// verifier live in `opt/loop_v128_alias_hoist_match.taut`).
+
+import ir
+import guard
+
+// Compute live instruction mask for `body_bb` and `vf_bb` (dropping dead inner alias checks and LSR addr DAGs).
+pure fn vah_compute_live_masks(
+    f ir.KirFunc,
+    cand VahCand,
+    lsr_roots List[Int32],
+    use_cd Bool
+) (List[Bool], List[Bool]) {
+    let bblk = f.blocks[cand.body_bb]
+    let b_st = bblk.inst_start.as(Int)
+    let b_ic = bblk.inst_count.as(Int)
+    let vblk = f.blocks[cand.vf_bb]
+    let v_st = vblk.inst_start.as(Int)
+    let v_ic = vblk.inst_count.as(Int)
+    let v_pc = vblk.param_count.as(Int)
+    let h_st = f.blocks[cand.hdr_bb].inst_start.as(Int)
+    var live_v = List.filled(v_ic, false)
+    var live_b = List.filled(b_ic, false)
+
+    // Seed roots from `v128_store` value operands in `vf_bb` (plus `next_iv` if `!use_cd` & Topology B).
+    var vk = v_pc
+    while vk < v_ic - 1 {
+        let idx = v_st + vk
+        let ins = f.insts[idx]
+        if ins.op() == ir.OP_INTRIN && ins.extra() == ir.INTRIN_V128_STORE {
+            let val_v = f.arg_pool[(ins.arg0.as(Int)) + 1].as(Int)
+            let ua = vah_unalias_vf(f, val_v, v_st, v_pc, cand.vf_edge_st, cand.vf_edge_cn)
+            if ua >= v_st && ua < v_st + v_ic - 1 {
+                live_v[ua - v_st] = true
+            } else if cand.is_diamond && ua >= b_st && ua < b_st + b_ic - 1 {
+                live_b[ua - b_st] = true
+            }
+        }
+        vk += 1
+    }
+    if !use_cd && !cand.is_diamond && cand.next_iv >= v_st && cand.next_iv < v_st + v_ic - 1 {
+        live_v[cand.next_iv - v_st] = true
+    }
+
+    // Backward walk over `vf_bb`.
+    var uops List[Int32] = []
+    vk = v_ic - 2
+    while vk >= v_pc {
+        if live_v[vk] {
+            let idx = v_st + vk
+            var skip_u = false
+            let ins = f.insts[idx]
+            if ins.op() == ir.OP_INTRIN && ins.extra() == ir.INTRIN_V128_LOAD {
+                let q_v = f.arg_pool[ins.arg0.as(Int)].as(Int)
+                let (qok, qb, qoff) = vah_resolve_inv_ptr(
+                    f, q_v, h_st, v_st, v_pc, cand.vf_edge_st, cand.vf_edge_cn
+                )
+                if qok && qb == cand.inv_base {
+                    var oi = 0
+                    while oi < cand.offs.len() {
+                        if cand.offs[oi] == qoff { skip_u = true }
+                        oi += 1
+                    }
+                }
+            }
+            var ri = 0
+            while ri < lsr_roots.len() {
+                if (lsr_roots[ri].as(Int)) == idx { skip_u = true }
+                ri += 1
+            }
+            if !skip_u {
+                uops.clear()
+                ir_push_inst_uses(f, idx, uops)
+                var ui = 0
+                while ui < uops.len() {
+                    let uv = vah_unalias_vf(f, uops[ui].as(Int), v_st, v_pc, cand.vf_edge_st, cand.vf_edge_cn)
+                    if uv >= v_st + v_pc && uv < v_st + v_ic - 1 {
+                        live_v[uv - v_st] = true
+                    } else if cand.is_diamond && uv >= b_st && uv < b_st + b_ic - 1 {
+                        live_b[uv - b_st] = true
+                    }
+                    ui += 1
+                }
+            }
+        }
+        vk -= 1
+    }
+
+    // Backward walk over `body_bb` (when diamond).
+    if cand.is_diamond {
+        var bk = b_ic - 2
+        while bk >= 0 {
+            if live_b[bk] {
+                let idx = b_st + bk
+                var is_r = false
+                var ri = 0
+                while ri < lsr_roots.len() {
+                    if (lsr_roots[ri].as(Int)) == idx { is_r = true }
+                    ri += 1
+                }
+                if !is_r {
+                    uops.clear()
+                    ir_push_inst_uses(f, idx, uops)
+                    var ui = 0
+                    while ui < uops.len() {
+                        let uv = uops[ui].as(Int)
+                        if uv >= b_st && uv < b_st + b_ic - 1 {
+                            live_b[uv - b_st] = true
+                        }
+                        ui += 1
+                    }
+                }
+            }
+            bk -= 1
+        }
+    }
+    (live_b, live_v)
+}
+
+pure fn vah_live_uses_iv(
+    f ir.KirFunc,
+    cand VahCand,
+    lsr_roots List[Int32],
+    live_b List[Bool],
+    live_v List[Bool]
+) Bool {
+    let h_st = f.blocks[cand.hdr_bb].inst_start.as(Int)
+    let b_st = f.blocks[cand.body_bb].inst_start.as(Int)
+    let b_ic = f.blocks[cand.body_bb].inst_count.as(Int)
+    let v_st = f.blocks[cand.vf_bb].inst_start.as(Int)
+    let v_ic = f.blocks[cand.vf_bb].inst_count.as(Int)
+    let v_pc = f.blocks[cand.vf_bb].param_count.as(Int)
+    var uops List[Int32] = []
+    if cand.is_diamond {
+        var bk = 0
+        while bk < b_ic - 1 {
+            if live_b[bk] {
+                let idx = b_st + bk
+                var is_r = false
+                var ri = 0
+                while ri < lsr_roots.len() {
+                    if (lsr_roots[ri].as(Int)) == idx { is_r = true }
+                    ri += 1
+                }
+                if !is_r {
+                    uops.clear()
+                    ir_push_inst_uses(f, idx, uops)
+                    var ui = 0
+                    while ui < uops.len() {
+                        if (uops[ui].as(Int)) == h_st { return true }
+                        ui += 1
+                    }
+                }
+            }
+            bk += 1
+        }
+    }
+    var vk = v_pc
+    while vk < v_ic - 1 {
+        if live_v[vk] {
+            let idx = v_st + vk
+            var is_r = false
+            var ri = 0
+            while ri < lsr_roots.len() {
+                if (lsr_roots[ri].as(Int)) == idx { is_r = true }
+                ri += 1
+            }
+            if !is_r {
+                uops.clear()
+                ir_push_inst_uses(f, idx, uops)
+                var ui = 0
+                while ui < uops.len() {
+                    let uv = vah_unalias_vf(f, uops[ui].as(Int), v_st, v_pc, cand.vf_edge_st, cand.vf_edge_cn)
+                    if uv == h_st { return true }
+                    ui += 1
+                }
+            }
+        }
+        vk += 1
+    }
+    false
+}
+
+// Emit hoisted outer-loop range non-overlap guard into current block (`outer_pre` or `guard_bb`)
+// and branch `(outer_ok -> pre_ld_bb, false -> orig hdr_bb(r_init))`.
+pure fn vah_emit_outer_guard(
+    f ir.KirFunc,
+    inout out ir.KirFunc,
+    cand VahCand,
+    remap List[Int32],
+    bb_map List[Int32],
+    pre_ld_bb Int
+) Int {
+    let r_init_raw = ir_remap_val(remap, cand.init_v)
+    let r_lim_raw = av_remap_or_const(f, out, remap, cand.lim_v)
+    let r_inv_base = ir_remap_val(remap, cand.inv_base)
+    let inv_pty = f.insts[cand.inv_base].ty() & 65535
+    let init64 = if cand.iv_ty == ir.TY_I32 {
+        out.emit(ir.InstData.new(ir.OP_SEXT, ir.FLAG_NONE, ir.TY_I64, 0, r_init_raw, 0))
+    } else {
+        r_init_raw
+    }
+    let lim64 = if cand.iv_ty == ir.TY_I32 {
+        out.emit(ir.InstData.new(ir.OP_SEXT, ir.FLAG_NONE, ir.TY_I64, 0, r_lim_raw, 0))
+    } else {
+        r_lim_raw
+    }
+    let trip64 = out.emit(ir.InstData.new(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, lim64, init64))
+    let has_trip = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SLT, init64, lim64))
+    let c_max_trip = out.emit_const_int(ir.TY_I64, 1 << 40)
+    let trip_small = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, trip64, c_max_trip))
+    var guard_ok = out.emit(ir.InstData.new(ir.OP_AND, ir.FLAG_NONE, ir.TY_I1, 0, has_trip, trip_small))
+
+    var any_chk = false
+    var si_a = 0
+    while si_a < cand.streams.len() {
+        if cand.streams[si_a].needs_chk { any_chk = true }
+        si_a += 1
+    }
+    if any_chk {
+        let dst_lo = if cand.dst_lo_off == 0 {
+            r_inv_base
+        } else {
+            let cd0 = out.emit_const_int(ir.TY_I64, cand.dst_lo_off)
+            out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, inv_pty, 0, r_inv_base, cd0))
+        }
+        let c_dspan = out.emit_const_int(ir.TY_I64, cand.dst_hi_off - cand.dst_lo_off)
+        let dst_hi = out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, inv_pty, 0, dst_lo, c_dspan))
+        let dst_nw = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, dst_lo, dst_hi))
+        guard_ok = out.emit(ir.InstData.new(ir.OP_AND, ir.FLAG_NONE, ir.TY_I1, 0, guard_ok, dst_nw))
+
+        let c1 = out.emit_const_int(ir.TY_I64, 1)
+        let trip_m1 = out.emit(ir.InstData.new(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, trip64, c1))
+        let h_st = f.blocks[cand.hdr_bb].inst_start.as(Int)
+        let b_st = f.blocks[cand.body_bb].inst_start.as(Int)
+        let b_end = b_st + (f.blocks[cand.body_bb].inst_count.as(Int))
+        var pre_map = remap
+        var ck = b_st
+        while ck < b_end && ck < pre_map.len() {
+            pre_map[ck] = -1i32
+            ck += 1
+        }
+        if h_st >= 0 && h_st < pre_map.len() { pre_map[h_st] = guard.checked_i32(r_init_raw) }
+
+        var si = 0
+        while si < cand.streams.len() {
+            let st = cand.streams[si]
+            if st.needs_chk {
+                let p0 = if st.root_v < h_st {
+                    ir_remap_val(remap, st.root_v)
+                } else {
+                    rmw_clone_pure_addr_dag(f, out, st.root_v, b_st, b_end, pre_map, bb_map, 0)
+                }
+                let src_lo = if st.min_delta == 0 {
+                    p0
+                } else {
+                    let cmn = out.emit_const_int(ir.TY_I64, st.min_delta)
+                    out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, st.pty & 65535, 0, p0, cmn))
+                }
+                let inner_span = st.max_end - st.min_delta
+                let total_span = if st.stride == 0 {
+                    out.emit_const_int(ir.TY_I64, inner_span)
+                } else {
+                    let c_str = out.emit_const_int(ir.TY_I64, st.stride)
+                    let step_span = out.emit(ir.InstData.new(ir.OP_MUL, ir.FLAG_WRAP, ir.TY_I64, 0, trip_m1, c_str))
+                    let c_in = out.emit_const_int(ir.TY_I64, inner_span)
+                    out.emit(ir.InstData.new(ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, step_span, c_in))
+                }
+                let src_hi = out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, st.pty & 65535, 0, src_lo, total_span))
+                let s_nw = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, src_lo, src_hi))
+                let d_lt_s = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, dst_hi, src_lo))
+                let s_lt_d = out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_ULE, src_hi, dst_lo))
+                let disj = out.emit(ir.InstData.new(ir.OP_OR, ir.FLAG_NONE, ir.TY_I1, 0, d_lt_s, s_lt_d))
+                let ok_s = out.emit(ir.InstData.new(ir.OP_AND, ir.FLAG_NONE, ir.TY_I1, 0, s_nw, disj))
+                guard_ok = out.emit(ir.InstData.new(ir.OP_AND, ir.FLAG_NONE, ir.TY_I1, 0, guard_ok, ok_s))
+            }
+            si += 1
+        }
+    }
+    discard ir_emit_br_with_args(
+        out, ir.FLAG_NONE, guard_ok, pre_ld_bb, [], cand.hdr_bb, [guard.checked_i32(r_init_raw)]
+    )
+    trip64
+}
+
+pure fn vah_emit_rot_body(
+    f ir.KirFunc,
+    inout out ir.KirFunc,
+    cand VahCand,
+    remap List[Int32],
+    bb_map List[Int32],
+    lsr_roots List[Int32],
+    lsr_strides List[Int],
+    lsr_ptys List[Int32],
+    live_b List[Bool],
+    live_v List[Bool],
+    use_cd Bool,
+    rot_bb Int,
+    exit_st_bb Int
+) {
+    let n_slots = cand.offs.len()
+    let n_lsr = lsr_roots.len()
+    let rot_iv_ty = if use_cd { ir.TY_I64 } else { cand.iv_ty }
+    var rot_ptys List[Int32] = [guard.checked_i32(rot_iv_ty)]
+    var si = 0
+    while si < n_slots {
+        rot_ptys.push(ir.TY_V128.as(Int32))
+        si += 1
+    }
+    var pi = 0
+    while pi < n_lsr {
+        rot_ptys.push(lsr_ptys[pi])
+        pi += 1
+    }
+    discard out.add_block(rot_ptys)
+    let rot_st = out.blocks[rot_bb].inst_start.as(Int)
+    let h_st = f.blocks[cand.hdr_bb].inst_start.as(Int)
+    let b_st = f.blocks[cand.body_bb].inst_start.as(Int)
+    let b_ic = f.blocks[cand.body_bb].inst_count.as(Int)
+    let v_st = f.blocks[cand.vf_bb].inst_start.as(Int)
+    let v_ic = f.blocks[cand.vf_bb].inst_count.as(Int)
+    let v_pc = f.blocks[cand.vf_bb].param_count.as(Int)
+
+    var body_remap = remap
+    if h_st >= 0 && h_st < body_remap.len() { body_remap[h_st] = guard.checked_i32(rot_st) }
+    var cur_slots List[Int32] = []
+    si = 0
+    while si < n_slots {
+        cur_slots.push(guard.checked_i32(rot_st + 1 + si))
+        si += 1
+    }
+    pi = 0
+    while pi < n_lsr {
+        let rv = lsr_roots[pi].as(Int)
+        if rv >= 0 && rv < body_remap.len() {
+            body_remap[rv] = guard.checked_i32(rot_st + 1 + n_slots + pi)
+        }
+        pi += 1
+    }
+
+    if cand.is_diamond {
+        var bk = 0
+        while bk < b_ic - 1 {
+            if live_b[bk] {
+                let idx = b_st + bk
+                var is_r = false
+                pi = 0
+                while pi < n_lsr {
+                    if (lsr_roots[pi].as(Int)) == idx { is_r = true }
+                    pi += 1
+                }
+                if !is_r {
+                    let cl = opt_clone_inst(f, out, idx, body_remap, bb_map)
+                    body_remap[idx] = guard.checked_i32(cl)
+                }
+            }
+            bk += 1
+        }
+        var vp = 0
+        while vp < v_pc && vp < cand.vf_edge_cn {
+            let src_v = f.arg_pool[cand.vf_edge_st + vp].as(Int)
+            body_remap[v_st + vp] = guard.checked_i32(ir_remap_val(body_remap, src_v))
+            vp += 1
+        }
+    }
+
+    var vk = v_pc
+    while vk < v_ic - 1 {
+        let idx = v_st + vk
+        let ins = f.insts[idx]
+        let op = ins.op()
+        if op == ir.OP_INTRIN && ins.extra() == ir.INTRIN_V128_STORE {
+            let ap = ins.arg0.as(Int)
+            let p_v = f.arg_pool[ap].as(Int)
+            let val_v = f.arg_pool[ap + 1].as(Int)
+            let (_, _, boff) = vah_resolve_inv_ptr(f, p_v, h_st, v_st, v_pc, cand.vf_edge_st, cand.vf_edge_cn)
+            var oi = 0
+            while oi < n_slots {
+                if cand.offs[oi] == boff {
+                    cur_slots[oi] = guard.checked_i32(ir_remap_val(body_remap, val_v))
+                    break
+                }
+                oi += 1
+            }
+        } else if live_v[vk] {
+            var is_r = false
+            pi = 0
+            while pi < n_lsr {
+                if (lsr_roots[pi].as(Int)) == idx { is_r = true }
+                pi += 1
+            }
+            if !is_r {
+                if op == ir.OP_INTRIN && ins.extra() == ir.INTRIN_V128_LOAD {
+                    let q_v = f.arg_pool[ins.arg0.as(Int)].as(Int)
+                    let (qok, qb, qoff) = vah_resolve_inv_ptr(
+                        f, q_v, h_st, v_st, v_pc, cand.vf_edge_st, cand.vf_edge_cn
+                    )
+                    var hit = -1
+                    if qok && qb == cand.inv_base {
+                        var oi = 0
+                        while oi < n_slots {
+                            if cand.offs[oi] == qoff {
+                                hit = oi
+                                break
+                            }
+                            oi += 1
+                        }
+                    }
+                    if hit >= 0 {
+                        body_remap[idx] = cur_slots[hit]
+                    } else {
+                        body_remap[idx] = guard.checked_i32(opt_clone_inst(f, out, idx, body_remap, bb_map))
+                    }
+                } else {
+                    body_remap[idx] = guard.checked_i32(opt_clone_inst(f, out, idx, body_remap, bb_map))
+                }
+            }
+        }
+        vk += 1
+    }
+
+    let next_iv_out = if use_cd {
+        let c1 = out.emit_const_int(ir.TY_I64, 1)
+        out.emit(ir.InstData.new(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, rot_st, c1))
+    } else if !cand.is_diamond && cand.next_iv >= 0 && cand.next_iv < body_remap.len()
+        && (body_remap[cand.next_iv].as(Int)) >= 0
+    {
+        body_remap[cand.next_iv].as(Int)
+    } else {
+        let c1 = out.emit_const_int(cand.iv_ty & 65535, 1)
+        out.emit(ir.InstData.new(ir.OP_ADD, ir.FLAG_WRAP, cand.iv_ty & 65535, 0, rot_st, c1))
+    }
+    let cont = if use_cd {
+        let c0 = out.emit_const_int(ir.TY_I64, 0)
+        out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_NE, next_iv_out, c0))
+    } else {
+        let r_lim = av_remap_or_const(f, out, remap, cand.lim_v)
+        out.emit(ir.InstData.new(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SLT, next_iv_out, r_lim))
+    }
+    var back_args List[Int32] = [guard.checked_i32(next_iv_out)]
+    si = 0
+    while si < n_slots {
+        back_args.push(cur_slots[si])
+        si += 1
+    }
+    pi = 0
+    while pi < n_lsr {
+        let cs = out.emit_const_int(ir.TY_I64, lsr_strides[pi])
+        let np = out.emit(ir.InstData.new(
+                ir.OP_PTR_ADD, ir.FLAG_NONE, (lsr_ptys[pi].as(Int)) & 65535, 0, rot_st + 1 + n_slots + pi, cs
+        ))
+        back_args.push(guard.checked_i32(np))
+        pi += 1
+    }
+    discard ir_emit_br_with_args(out, ir.FLAG_NONE, cont, rot_bb, back_args, exit_st_bb, cur_slots)
+}
+
+pure fn vah_build_promoted_func(f ir.KirFunc, cand VahCand) (Bool, ir.KirFunc) {
+    let nb = f.blocks.len()
+    let ni = f.insts.len()
+    if nb > 65528 {
+        return (false, f)
+    }
+    var lsr_roots List[Int32] = []
+    var lsr_strides List[Int] = []
+    var lsr_ptys List[Int32] = []
+    var si = 0
+    while si < cand.streams.len() && lsr_roots.len() < 4 {
+        let st = cand.streams[si]
+        if st.is_lsr {
+            lsr_roots.push(guard.checked_i32(st.root_v))
+            lsr_strides.push(st.stride)
+            lsr_ptys.push(guard.checked_i32(st.pty))
+        }
+        si += 1
+    }
+    let (live_b0, live_v0) = vah_compute_live_masks(f, cand, lsr_roots, true)
+    let use_cd = !vah_live_uses_iv(f, cand, lsr_roots, live_b0, live_v0)
+    let (live_b, live_v) = if use_cd {
+        (live_b0, live_v0)
+    } else {
+        vah_compute_live_masks(f, cand, lsr_roots, false)
+    }
+
+    let guard_bb = if cand.pre_is_br { nb } else { -1 }
+    let pre_ld_bb = if cand.pre_is_br { nb + 1 } else { nb }
+    let rot_bb = pre_ld_bb + 1
+    let exit_st_bb = pre_ld_bb + 2
+
+    var bb_map List[Int32] = []
+    var b = 0
+    while b < nb {
+        bb_map.push(guard.checked_i32(b))
+        b += 1
+    }
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(ni, -1i32)
+    var trip64_v = -1
+
+    let hoist_hdr_consts = !cand.pre_is_br
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, false)
+        let copy_end = if b == cand.pre_bb && ic > 0 { ic - 1 } else { ic }
+        if hoist_hdr_consts && b == cand.hdr_bb {
+            var hk = pc
+            while hk < copy_end {
+                let hidx = st + hk
+                if hidx >= 0 && hidx < ni && (remap[hidx].as(Int)) < 0 {
+                    remap[hidx] = guard.checked_i32(opt_clone_inst(f, out, hidx, remap, []))
+                }
+                hk += 1
+            }
+        } else {
+            ir_clone_inst_range(f, st, pc, copy_end, [], true, out, remap)
+        }
+        if b == cand.pre_bb {
+            if cand.pre_is_br {
+                let pt = f.insts[st + ic - 1]
+                let pbp = pt.arg1.as(Int)
+                let rc = ir_remap_val(remap, pt.arg0.as(Int))
+                let tb = f.arg_pool[pbp].as(Int)
+                let t_st = f.arg_pool[pbp + 1].as(Int)
+                let t_cn = f.arg_pool[pbp + 2].as(Int)
+                let fb = f.arg_pool[pbp + 3].as(Int)
+                let f_st = f.arg_pool[pbp + 4].as(Int)
+                let f_cn = f.arg_pool[pbp + 5].as(Int)
+                if cand.pre_br_true {
+                    let fp = ir_remap_slice(f.arg_pool, f_st, f_cn, remap, out)
+                    discard ir_emit_br_desc(out, pt.flags(), rc, guard_bb, 0, 0, fb, fp, f_cn)
+                } else {
+                    let tp = ir_remap_slice(f.arg_pool, t_st, t_cn, remap, out)
+                    discard ir_emit_br_desc(out, pt.flags(), rc, tb, tp, t_cn, guard_bb, 0, 0)
+                }
+            } else {
+                if hoist_hdr_consts {
+                    let hblk_c = f.blocks[cand.hdr_bb]
+                    let hst_c = hblk_c.inst_start.as(Int)
+                    let hic_c = hblk_c.inst_count.as(Int)
+                    let hpc_c = hblk_c.param_count.as(Int)
+                    var hk_c = hpc_c
+                    while hk_c < hic_c - 1 {
+                        let hidx_c = hst_c + hk_c
+                        if hidx_c >= 0 && hidx_c < ni
+                            && f.insts[hidx_c].op().match(ir.OP_CONST_INT | ir.OP_CONST_FLOAT) {
+                            remap[hidx_c] = guard.checked_i32(opt_clone_inst(f, out, hidx_c, remap, []))
+                        }
+                        hk_c += 1
+                    }
+                }
+                trip64_v = vah_emit_outer_guard(f, out, cand, remap, bb_map, pre_ld_bb)
+            }
+        }
+        b += 1
+    }
+
+    if cand.pre_is_br {
+        discard out.add_block([])
+        trip64_v = vah_emit_outer_guard(f, out, cand, remap, bb_map, pre_ld_bb)
+    }
+
+    // Emit `pre_ld_bb`: load all `n_slots` accumulators once & initialize LSR pointer IVs.
+    discard out.add_block([])
+    let r_inv_base = ir_remap_val(remap, cand.inv_base)
+    let r_init_raw = ir_remap_val(remap, cand.init_v)
+    let inv_pty = f.insts[cand.inv_base].ty() & 65535
+    let first_iv = if use_cd { trip64_v } else { r_init_raw }
+    var rot_init_args List[Int32] = [guard.checked_i32(first_iv)]
+    var c_ptrs List[Int32] = []
+    si = 0
+    while si < cand.offs.len() {
+        let boff = cand.offs[si]
+        let cp = if boff == 0 {
+            r_inv_base
+        } else {
+            let co = out.emit_const_int(ir.TY_I64, boff)
+            out.emit(ir.InstData.new(ir.OP_PTR_ADD, ir.FLAG_NONE, inv_pty, 0, r_inv_base, co))
+        }
+        c_ptrs.push(guard.checked_i32(cp))
+        let iv0 = out.emit_with_args(
+            ir.OP_INTRIN,
+            ir.FLAG_NONE,
+            ir.TY_V128,
+            ir.INTRIN_V128_LOAD,
+            [guard.checked_i32(cp)]
+        )
+        rot_init_args.push(guard.checked_i32(iv0))
+        si += 1
+    }
+    if lsr_roots.len() > 0 {
+        let h_st = f.blocks[cand.hdr_bb].inst_start.as(Int)
+        let b_st = f.blocks[cand.body_bb].inst_start.as(Int)
+        let b_end = b_st + (f.blocks[cand.body_bb].inst_count.as(Int))
+        var pre_map = remap
+        var ck = b_st
+        while ck < b_end && ck < pre_map.len() {
+            pre_map[ck] = -1i32
+            ck += 1
+        }
+        if h_st >= 0 && h_st < pre_map.len() { pre_map[h_st] = guard.checked_i32(r_init_raw) }
+        var pi = 0
+        while pi < lsr_roots.len() {
+            let p0 = rmw_clone_pure_addr_dag(f, out, lsr_roots[pi].as(Int), b_st, b_end, pre_map, bb_map, 0)
+            rot_init_args.push(guard.checked_i32(p0))
+            pi += 1
+        }
+    }
+    discard ir_emit_jmp_with_args(out, ir.FLAG_NONE, rot_bb, rot_init_args)
+
+    // Emit `rot_bb`.
+    vah_emit_rot_body(
+        f, out, cand, remap, bb_map, lsr_roots, lsr_strides, lsr_ptys, live_b, live_v, use_cd, rot_bb, exit_st_bb
+    )
+
+    // Emit `exit_st_bb`: store all `n_slots` accumulators back once and jump to `cand.exit_bb`.
+    var st_ptys List[Int32] = []
+    si = 0
+    while si < cand.offs.len() {
+        st_ptys.push(ir.TY_V128.as(Int32))
+        si += 1
+    }
+    discard out.add_block(st_ptys)
+    let est_id = out.blocks[exit_st_bb].inst_start.as(Int)
+    si = 0
+    while si < cand.offs.len() {
+        discard out.emit_with_args(
+            ir.OP_INTRIN, ir.FLAG_NONE, ir.TY_VOID, ir.INTRIN_V128_STORE,
+            [c_ptrs[si], guard.checked_i32(est_id + si)]
+        )
+        si += 1
+    }
+    discard out.emit(ir.InstData.new(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, cand.exit_bb & 65535, 0, 0))
+
+    let out_v = ir_canonicalize_dom_order_func(out)
+    match out_v.verify_ssa_cfg() {
+        Ok(_) => (true, out_v)
+        Err(_) => (false, f)
+    }
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn hoist_and_promote_v128_rmw_loops_func(
+    f ir.KirFunc,
+    caps ir.TargetOptCaps
+) ir.KirFunc {
+    let nb = f.blocks.len()
+    if f.is_extern || nb < 4 || nb > 512 || caps.v128_rmw_max_slots() <= 0 || !vah_func_has_v128_store(f) {
+        return f
+    }
+    var cur = f
+    var round = 0
+    while round < 6 {
+        if cur.blocks.len() > 512 {
+            break
+        }
+        let (pcnt, p0, p1) = ir_count_preds_with_p01(cur)
+        let cand = vah_find_candidate(cur, caps, pcnt, p0, p1)
+        if !cand.ok {
+            break
+        }
+        let (ok, nxt) = vah_build_promoted_func(cur, cand)
+        if !ok {
+            break
+        }
+        cur = nxt
+        round += 1
+    }
+    cur
+}

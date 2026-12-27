@@ -1,0 +1,337 @@
+// backend/link/direct_exe.taut — Layer 7: Single-Process Multi-TU Direct Executable Emission (`kova#99`)
+//
+// Unified `<50ms` Dev-Loop Direct-Link Fast Path (`kova build-exe`, `kova link-kbc`, `libkova`):
+//   1. Accepts `1..N` `.kbc`/`.kir` app modules + `0..M` `.klib` IR-only lazy libraries.
+//   2. Performs in-memory demand-driven `.klib` pull + whole-program merge + reachability DCE +
+//      pre-codegen identical-body generic dedup (`lazy_lib.taut`).
+//   3. Compiles directly in-process via:
+//        - Fast `-O0` (`compile_module_fast_o0_for_pack`) at `-O0` (zero opt pass overhead!), OR
+//        - Per-function byte cache (`compile_module_with_fn_byte_cache`) when configured, OR
+//        - Whole-program `-O1`/`-O2`/`-O3`/`-Oz` with cross-TU inlining + built-in Safe Object ICF
+//          (`obj.fold_emitted_module_icf`) prior to executable emission!
+//   4. Writes ready-to-run native executables in-process with ZERO `.o` disk churn & ZERO external `ld`:
+//        - macOS ARM64 (`MH_EXECUTE` + `LC_MAIN` + `LC_LOAD_DYLINKER` + `libSystem` + ad-hoc SHA-256 `LC_CODE_SIGNATURE`)
+//        - Linux ELF64 (`x86_64`, `aarch64`, `riscv64` static `ET_EXEC` or dynamic `PT_INTERP+GOT`)
+//        - Linux ELF32 (`i686` static `ET_EXEC`)
+//        - Windows PE32+ (`x86_64`, `aarch64` `.exe`)
+//      while preserving full `--ext` `.o`/`.a` external merge & `--dynamic`/`--dylib` fallback!
+
+import std.ffi
+import ir
+import opt
+import target
+import backend.mir
+import backend.obj
+import backend.pipeline
+
+@derive(Eq, FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum DirectExeMode {
+    PureDirectFastPath = 0
+    ExternalObjMerged  = 1
+    DynamicLinked      = 2
+}
+
+// Pinned formal mode selector (Lean 4 verified: `KovaMetatheory.v2_direct_exe_mode_and_entry_icf_sound`):
+// Guarantees pure in-process direct emission when no external `.o`/`.a` or dynamic libraries are requested,
+// and cleanly routes to external-object merge or dynamic linking whenever external inputs are present!
+pub pure fn direct_exe_select_mode(has_ext_objs Bool, use_dynamic Bool) DirectExeMode {
+    if use_dynamic {
+        DirectExeMode.DynamicLinked
+    } else if has_ext_objs {
+        DirectExeMode.ExternalObjMerged
+    } else {
+        DirectExeMode.PureDirectFastPath
+    }
+}
+
+// Pinned formal entry-preservation invariant (Lean 4 verified: `KovaMetatheory.v2_direct_exe_mode_and_entry_icf_sound`):
+// Safe ICF before executable emission MUST preserve the entry point at a valid in-bounds code offset!
+pub pure fn direct_exe_entry_safe_after_icf(
+    entry_found_before Bool,
+    entry_found_after Bool,
+    entry_offset Int,
+    code_len Int
+) Bool
+    ensures result == (entry_found_before && entry_found_after && entry_offset >= 0 && entry_offset < code_len)
+{
+    entry_found_before && entry_found_after && entry_offset >= 0 && entry_offset < code_len
+}
+
+pub record DirectExeConfig {
+    pub target_name      Text
+    pub entry_fn         Text
+    pub ident            Text
+    pub opt_level        Int  // 0 (-O0), 1 (-O1), 2 (-O2), 3 (-O3)
+    pub opt_size         Bool // -Os / -Oz
+    pub no_fast_o0       Bool
+    pub no_icf           Bool
+    pub enable_kir_dedup Bool
+    pub print_ret        Bool
+    pub use_dynamic      Bool
+    pub extra_dylibs     List[Text]
+    pub extra_dll        Text
+    pub ext_objs         List[ExtractedObject]
+    pub fn_cache_dir     Text
+    pub fn_cache_mode    pipeline.FnCacheMode
+    pub jobs             Int
+    pub allow_large_stack Bool
+}
+
+impl DirectExeConfig {
+    pub pure fn defaults(target_name Text) DirectExeConfig {
+        DirectExeConfig {
+            target_name = target_name,
+            entry_fn = "",
+            ident = "kova_app",
+            opt_level = 0,
+            opt_size = false,
+            no_fast_o0 = false,
+            no_icf = false,
+            enable_kir_dedup = true,
+            print_ret = false,
+            use_dynamic = false,
+            extra_dylibs = [],
+            extra_dll = "",
+            ext_objs = [],
+            fn_cache_dir = "",
+            fn_cache_mode = pipeline.FnCacheMode.Disabled,
+            jobs = 0,
+            allow_large_stack = false,
+        }
+    }
+}
+
+pub record DirectExeResult {
+    pub exe_bytes       Bytes
+    pub format_name     Text
+    pub mode            DirectExeMode
+    pub entry_fn        Text
+    pub lazy_stats      LazyLinkStats
+    pub obj_icf_stats   obj.ObjIcfStats
+    pub code_bytes      Int
+    pub fast_o0_used    Int
+    pub fn_cache_hits   Int
+    pub fn_cache_misses Int
+    pub code_slots      Int
+    pub fn_stack        List[mir.FuncStackSummary]
+}
+
+pure fn dexe_resolve_entry_name(app_mods List[ir.KirModule], requested Text) Text {
+    if requested.len() > 0 {
+        return requested
+    }
+    var i = 0
+    while i < app_mods.len() {
+        if app_mods[i].find_func("taut_main") >= 0 {
+            return "taut_main"
+        }
+        i += 1
+    }
+    "main"
+}
+
+pure fn dexe_pin_entry_exported(inout em mir.EmittedModule, entry_fn Text) {
+    var i = 0
+    while i < em.fn_names.len() {
+        if em.fn_names[i] == entry_fn && i < em.fn_sym_flags.len() {
+            let fl = em.fn_sym_flags[i].as(Int)
+            em.fn_sym_flags[i] = (fl & (~ir.SYM_LINK_LOCAL)).as!(Int32)
+        }
+        i += 1
+    }
+}
+
+fn dexe_compile_merged(
+    inout work_m ir.KirModule,
+    tp target.TargetPack,
+    cfg DirectExeConfig
+) Result[(mir.EmittedModule, Int, Int, Int), Text] {
+    let aid = tp.arch_id.as(Int)
+    let is_v2_arch = aid == target.ARCH_AARCH64 || aid == target.ARCH_X86_64
+    let use_fn_cache = is_v2_arch && cfg.fn_cache_dir.len() > 0
+        && cfg.fn_cache_mode != pipeline.FnCacheMode.Disabled
+    if use_fn_cache {
+        let fcfg = pipeline.FnByteCacheConfig {
+            cache_dir = cfg.fn_cache_dir,
+            mode = cfg.fn_cache_mode,
+            opt_level = cfg.opt_level,
+            opt_size = cfg.opt_size,
+            fast_o0 = cfg.opt_level == 0 && !cfg.no_fast_o0,
+            debug_info = false,
+            cold_traps = true,
+            tune_spec = "",
+        }
+        let (em, st) = pipeline.compile_module_with_fn_byte_cache(work_m, tp, fcfg)?
+        return Ok((em, st.fast_o0_used, st.cache_hits, st.cache_misses))
+    }
+    if is_v2_arch && cfg.opt_level == 0 && !cfg.opt_size && !cfg.no_fast_o0 {
+        let (em, st) = pipeline.compile_module_fast_o0_for_pack(work_m, tp, false)?
+        return Ok((em, st.fast_o0_used, 0, 0))
+    }
+    let do_opt = cfg.opt_level >= 1 || cfg.opt_size
+    let eff_t = pipeline.resolve_tuning_for_v2_opt(tp, cfg.opt_level, cfg.opt_size, false, "")?
+    let em = pipeline.compile_module_with_pack_verified_inplace(
+        work_m, tp, do_opt, eff_t, opt.PgoProfile.empty(), cfg.jobs, true
+    )?
+    Ok((em, 0, 0, 0))
+}
+
+pure fn dexe_apply_safe_icf(
+    em0 mir.EmittedModule,
+    tp target.TargetPack,
+    cfg DirectExeConfig,
+    entry_fn Text
+) Result[(mir.EmittedModule, obj.ObjIcfStats), Text] {
+    if !obj.icf_is_enabled_for_opt(cfg.opt_level, cfg.opt_size, cfg.no_icf) {
+        return Ok((em0, obj.ObjIcfStats.empty()))
+    }
+    let aid = tp.arch_id.as(Int)
+    let is_a64 = aid == target.ARCH_AARCH64
+    let is_x64 = aid == target.ARCH_X86_64
+    if !is_a64 && !is_x64 {
+        return Ok((em0, obj.ObjIcfStats.empty()))
+    }
+    let before_off = find_fn_offset(em0, entry_fn)
+    var pinned_em = em0
+    dexe_pin_entry_exported(pinned_em, entry_fn)
+    let (folded, stats) = obj.fold_emitted_module_icf(pinned_em, is_a64, is_x64)?
+    let after_off = find_fn_offset(folded, entry_fn)
+    if !direct_exe_entry_safe_after_icf(before_off >= 0, after_off >= 0, after_off, folded.code.len()) {
+        return Err(f"direct-exe: ICF failed entry preservation invariant for `@{entry_fn}`")
+    }
+    Ok((folded, stats))
+}
+
+pure fn dexe_emit_native_image(
+    em0 mir.EmittedModule,
+    tp target.TargetPack,
+    cfg DirectExeConfig,
+    entry_fn Text,
+    entry_returns_unit Bool
+) Result[(Bytes, Text, Int), Text] {
+    let aid = tp.arch_id.as(Int)
+    let ofmt = tp.obj_format.as(Int)
+    let is_a64 = aid == target.ARCH_AARCH64
+    let ident = if cfg.ident.len() > 0 { cfg.ident } else { "kova_app" }
+    let em = if cfg.ext_objs.len() > 0 {
+        merge_emitted_with_external_objects(em0, cfg.ext_objs, is_a64)?
+    } else {
+        em0
+    }
+
+    if ofmt == target.OBJ_FMT_MACHO64 && is_a64 {
+        let signed = if cfg.use_dynamic {
+            write_macho_arm64_dynamic_executable(
+                em, entry_fn, ident, cfg.extra_dylibs, cfg.print_ret, entry_returns_unit
+            )?
+        } else {
+            write_macho_arm64_executable(em, entry_fn, ident, cfg.print_ret, entry_returns_unit)?
+        }
+        let fmt = if cfg.use_dynamic {
+            "Mach-O arm64 dynamic MH_EXECUTE (ad-hoc SHA-256 signed)"
+        } else {
+            "Mach-O arm64 MH_EXECUTE (ad-hoc SHA-256 signed, ZERO cc/ld/codesign)"
+        }
+        return Ok((signed.bytes, fmt, signed.code_slots))
+    }
+    if ofmt == target.OBJ_FMT_ELF64 {
+        let e_mach = if aid == target.ARCH_AARCH64 {
+            obj.EM_AARCH64
+        } else if aid == target.ARCH_RISCV64 {
+            obj.EM_RISCV
+        } else {
+            obj.EM_X86_64
+        }
+        let arch_tag = if aid == target.ARCH_AARCH64 {
+            "AArch64"
+        } else if aid == target.ARCH_RISCV64 {
+            "RV64GC"
+        } else {
+            "x86_64"
+        }
+        let raw = if cfg.use_dynamic && aid != target.ARCH_RISCV64 {
+            write_elf64_dynamic_executable(
+                em, e_mach, entry_fn, cfg.extra_dylibs, cfg.print_ret, entry_returns_unit
+            )?
+        } else {
+            write_elf64_executable(em, e_mach, entry_fn, cfg.print_ret, entry_returns_unit)?
+        }
+        let fmt = if cfg.use_dynamic && aid != target.ARCH_RISCV64 {
+            f"ELF64 {arch_tag} dynamic ET_EXEC (PT_INTERP+GOT, ZERO cc/ld)"
+        } else {
+            f"ELF64 {arch_tag} static ET_EXEC (ZERO cc/ld)"
+        }
+        return Ok((raw, fmt, 0))
+    }
+    if ofmt == target.OBJ_FMT_ELF32 && aid == target.ARCH_X86_32 {
+        let raw = write_elf32_x86_executable(em, entry_fn, entry_returns_unit)?
+        return Ok((raw, "ELF32 i686 static ET_EXEC (ZERO cc/ld)", 0))
+    }
+    if ofmt == target.OBJ_FMT_COFF64 {
+        if is_a64 {
+            let raw = write_pe64_arm64_executable(em, entry_fn)?
+            return Ok((raw, "PE32+ ARM64 .exe (ZERO MSVC/lld)", 0))
+        }
+        let raw = if cfg.use_dynamic {
+            write_pe64_x64_dynamic_executable(em, entry_fn, cfg.extra_dll)?
+        } else {
+            write_pe64_x64_executable(em, entry_fn)?
+        }
+        return Ok((raw, "PE32+ AMD64 .exe (ZERO MSVC/lld)", 0))
+    }
+    Err(f"direct-exe: unsupported direct-executable target `{cfg.target_name}`")
+}
+
+// End-to-End Single-Process Multi-TU Direct Executable Fast Path!
+pub fn build_direct_executable(
+    app_mods List[ir.KirModule],
+    klibs List[ir.KlibArchive],
+    cfg DirectExeConfig
+) Result[DirectExeResult, Text] {
+    if app_mods.len() == 0 {
+        return Err("direct-exe: at least one `.kbc`/`.kir` module is required")
+    }
+    let tp = pipeline.build_named_target_pack(cfg.target_name)?
+    let entry_fn = dexe_resolve_entry_name(app_mods, cfg.entry_fn)
+    let mode = direct_exe_select_mode(cfg.ext_objs.len() > 0, cfg.use_dynamic)
+    let run_gc = cfg.ext_objs.len() == 0
+    let (merged0, lstats) = lazy_pull_and_link_modules(
+        app_mods, klibs, [entry_fn], run_gc, cfg.enable_kir_dedup
+    )?
+
+    let entry_idx = merged0.find_func(entry_fn)
+    if entry_idx < 0 {
+        return Err(f"direct-exe: entry function `@{entry_fn}` not found across {app_mods.len()} module(s)")
+    }
+    let entry_returns_unit = merged0.funcs[entry_idx].ret_tys.len() == 0
+
+    var work_m = merged0
+    let (em_raw, fast_o0_used, hits, misses) = dexe_compile_merged(work_m, tp, cfg)?
+    work_m = ir.KirModule.new("")
+    let fn_stack = em_raw.fn_stack
+    if !cfg.allow_large_stack {
+        discard mir.check_target_stack_frame_limits(fn_stack, tp)?
+    }
+
+    let (em_folded, icf_stats) = dexe_apply_safe_icf(em_raw, tp, cfg, entry_fn)?
+    let code_bytes = em_folded.code.len()
+    let (exe_bytes, fmt_name, code_slots) = dexe_emit_native_image(
+        em_folded, tp, cfg, entry_fn, entry_returns_unit
+    )?
+
+    Ok(DirectExeResult {
+            exe_bytes = exe_bytes,
+            format_name = fmt_name,
+            mode = mode,
+            entry_fn = entry_fn,
+            lazy_stats = lstats,
+            obj_icf_stats = icf_stats,
+            code_bytes = code_bytes,
+            fast_o0_used = fast_o0_used,
+            fn_cache_hits = hits,
+            fn_cache_misses = misses,
+            code_slots = code_slots,
+            fn_stack = fn_stack,
+    })
+}

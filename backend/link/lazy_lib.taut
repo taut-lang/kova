@@ -1,0 +1,491 @@
+// backend/link/lazy_lib.taut — Layer 7: Lazy-Libs (`.klib` IR-Only Packaging) & Whole-Program
+// Demand-Driven Pull + Pre-Codegen Identical-Body Generic Dedup (`kova#99`)
+//
+// Eliminates wasted `.o` codegen for library builds and duplicate generic monomorphizations:
+//   1. `pack_klib_from_modules`: verifies (and optionally early-opts) library KIR modules and
+//      packs them into a SHA-256-sealed `.klib` archive with an O(1) symbol directory index.
+//   2. `lazy_pull_and_link_modules`: loads ONLY `.klib` members demanded by transitive unresolved
+//      `extern fn` calls from app modules (skipping all unreferenced library members without
+//      even decoding their `.kbc` payloads!), disambiguates multi-TU local data blob names,
+//      runs reachability DCE from `root_syms`, and performs whole-program identical-body generic
+//      dedup BEFORE optimization & codegen!
+
+import ir
+import opt
+import std.collections
+
+pub record LazyLinkStats {
+    pub app_modules          Int
+    pub klib_archives        Int
+    pub klib_members_total   Int
+    pub klib_members_loaded  Int
+    pub klib_members_skipped Int
+    pub klib_funcs_total     Int
+    pub klib_funcs_pulled    Int
+    pub resolved_externs     Int
+    pub dead_funcs_stripped  Int
+    pub kir_deduped_funcs    Int
+    pub kir_dedup_insts_saved Int
+}
+
+impl LazyLinkStats {
+    pub pure fn empty() LazyLinkStats {
+        LazyLinkStats {
+            app_modules = 0,
+            klib_archives = 0,
+            klib_members_total = 0,
+            klib_members_loaded = 0,
+            klib_members_skipped = 0,
+            klib_funcs_total = 0,
+            klib_funcs_pulled = 0,
+            resolved_externs = 0,
+            dead_funcs_stripped = 0,
+            kir_deduped_funcs = 0,
+            kir_dedup_insts_saved = 0,
+        }
+    }
+}
+
+// Pinned formal safety predicate (Lean 4 verified: `KovaMetatheory.v2_klib_seal_and_lazy_kir_dedup_sound`):
+// A function may be deduplicated at KIR level before codegen ONLY if it is a concrete, non-root,
+// non-address-taken, non-special-linkage function whose body & ABI match its canonical peer bit-for-bit!
+pub pure fn lazy_kir_dedup_fn_foldable(
+    is_extern Bool,
+    is_root Bool,
+    is_addr_taken Bool,
+    has_special_sym Bool,
+    exact_body_eq Bool
+) Bool
+    ensures result == (!is_extern && !is_root && !is_addr_taken && !has_special_sym && exact_body_eq)
+{
+    !is_extern && !is_root && !is_addr_taken && !has_special_sym && exact_body_eq
+}
+
+pure fn lazy_early_opt_tuning() opt.OptTuning {
+    // Lightweight IR cleanup for `.klib` library packaging (mem2reg + SROA + CFG + AEGraph,
+    // skipping heavy loop unrolling/autovec/inlining so cross-TU optimization runs at exe link!).
+    var t = opt.OptTuning.new(false, false)
+    t.enable_inline = false
+    t.enable_licm = false
+    t.enable_loop_opt = false
+    t.enable_autovec = false
+    t.unroll_max_insts = 0
+    t
+}
+
+pure fn lazy_sym_has_special_flags(sym_flags Int) Bool {
+    (sym_flags & (ir.SYM_INIT_CTOR | ir.SYM_USED | ir.SYM_NAKED | ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON)) != 0
+}
+
+// Pack 1..N KIR modules into a sealed IR-only `.klib` archive (stopping at verified `.kbc`,
+// skipping redundant `.o` codegen completely until final executable link!).
+pub pure fn pack_klib_from_modules(
+    lib_name Text,
+    mods List[ir.KirModule],
+    early_opt Bool
+) Result[ir.KlibArchive, Text] {
+    if mods.len() == 0 {
+        return Err("klib pack: no input modules provided")
+    }
+    var members List[ir.KlibMember] = []
+    var symbols List[ir.KlibSymbolEntry] = []
+    var seen_exports = collections.Map[Text, Int].new()
+    let e_tuning = lazy_early_opt_tuning()
+    let empty_pgo = opt.PgoProfile.empty()
+
+    var mi = 0
+    while mi < mods.len() {
+        let raw_m = mods[mi]
+        match raw_m.verify() {
+            Ok(_) => {}
+            Err(ve) => return Err(f"klib pack: verify error in `{raw_m.name}` @{ve.fn_name}: {ve.message}")
+        }
+        let work_m = if early_opt {
+            let (om, _) = opt.run_opt_pipeline_tuned(raw_m, e_tuning, empty_pgo)?
+            om
+        } else {
+            raw_m
+        }
+        let kbc = work_m.encode()
+        let mname = if work_m.name.len() > 0 { work_m.name } else { f"member_{mi}" }
+        members.push(ir.KlibMember {
+                name = mname,
+                kbc_bytes = kbc,
+        })
+        var fi = 0
+        while fi < work_m.funcs.len() {
+            let f = work_m.funcs[fi]
+            if !f.is_extern && (f.sym_flags & ir.SYM_LINK_LOCAL) == 0 {
+                if seen_exports.has(f.name) {
+                    return Err(f"klib pack `{lib_name}`: duplicate exported symbol `@{f.name}`")
+                }
+                seen_exports.set(f.name, mi)
+                let dflags = if !lazy_sym_has_special_flags(f.sym_flags) {
+                    ir.KLIB_DEDUP_ELIGIBLE
+                } else {
+                    0
+                }
+                symbols.push(ir.KlibSymbolEntry {
+                        name = f.name,
+                        member_idx = mi,
+                        fn_idx = fi,
+                        inst_count = f.insts.len(),
+                        sym_flags = f.sym_flags,
+                        dedup_flags = dflags,
+                        structural_hash = f.content_hash_hex(true),
+                })
+            }
+            fi += 1
+        }
+        mi += 1
+    }
+
+    Ok(ir.KlibArchive {
+            lib_name = lib_name,
+            flags = if early_opt { ir.KLIB_FLAG_EARLY_OPT } else { 0 },
+            symbols = symbols,
+            members = members,
+    })
+}
+
+// Disambiguate colliding local data-blob names across distinct TUs (e.g. `@.str.0` in both `a.kbc` and `b.kbc`)
+// while updating intra-module data relocations consistently.
+pure fn lazy_disambiguate_data_blobs(mods List[ir.KirModule]) List[ir.KirModule] {
+    var seen_names = collections.Map[Text, Int].new()
+    var out List[ir.KirModule] = []
+    var mi = 0
+    while mi < mods.len() {
+        var m = mods[mi]
+        var renames = collections.Map[Text, Text].new()
+        var renamed_any = false
+        var di = 0
+        while di < m.data_blobs.len() {
+            let bn = m.data_blobs[di].name
+            if seen_names.has(bn) {
+                let unique_n = f"__kova_tu{mi}_{di}_{bn}"
+                renames.set(bn, unique_n)
+                m.data_blobs[di].name = unique_n
+                seen_names.set(unique_n, mi)
+                renamed_any = true
+            } else {
+                seen_names.set(bn, mi)
+            }
+            di += 1
+        }
+        if renamed_any {
+            di = 0
+            while di < m.data_blobs.len() {
+                var ri = 0
+                while ri < m.data_blobs[di].relocs.len() {
+                    let tsym = m.data_blobs[di].relocs[ri].target_sym
+                    if let Some(rn) = renames.get(tsym) {
+                        m.data_blobs[di].relocs[ri].target_sym = rn
+                    }
+                    let bsym = m.data_blobs[di].relocs[ri].base_sym
+                    if let Some(rn2) = renames.get(bsym) {
+                        m.data_blobs[di].relocs[ri].base_sym = rn2
+                    }
+                    ri += 1
+                }
+                di += 1
+            }
+        }
+        out.push(m)
+        mi += 1
+    }
+    out
+}
+
+pure fn lazy_collect_addr_taken(m ir.KirModule) List[Bool] {
+    let nf = m.funcs.len()
+    var addr_taken = List.filled(nf, false)
+    var fi = 0
+    while fi < nf {
+        let f = m.funcs[fi]
+        if !f.is_extern {
+            var ii = 0
+            while ii < f.insts.len() {
+                let ins = f.insts[ii]
+                if ins.op() == ir.OP_SYM_ADDR && (ins.arg0.as(Int)) == 1 {
+                    let tid = ins.extra()
+                    if tid >= 0 && tid < nf {
+                        addr_taken[tid] = true
+                    }
+                }
+                ii += 1
+            }
+        }
+        fi += 1
+    }
+    var di = 0
+    while di < m.data_blobs.len() {
+        let db = m.data_blobs[di]
+        var ri = 0
+        while ri < db.relocs.len() {
+            let tf = m.find_func(db.relocs[ri].target_sym)
+            if tf >= 0 && tf < nf { addr_taken[tf] = true }
+            let bf = m.find_func(db.relocs[ri].base_sym)
+            if bf >= 0 && bf < nf { addr_taken[bf] = true }
+            ri += 1
+        }
+        di += 1
+    }
+    addr_taken
+}
+
+// Whole-program identical-body generic dedup BEFORE optimization & codegen!
+// Folds identical non-root, non-address-taken concrete functions (e.g. monomorphized generics
+// `sum$Int64` / `sum$UInt64` / `sum$Ptr` across app + `.klib`s), redirecting direct calls to
+// the canonical peer and dropping dead duplicates prior to codegen!
+pub pure fn dedup_identical_kir_funcs(
+    m ir.KirModule,
+    pinned_roots List[Text]
+) Result[(ir.KirModule, Int, Int), Text] {
+    let nf = m.funcs.len()
+    if nf < 2 {
+        return Ok((m, 0, 0))
+    }
+    let addr_taken = lazy_collect_addr_taken(m)
+    var is_root = List.filled(nf, false)
+    var ri = 0
+    while ri < pinned_roots.len() {
+        let idx = m.find_func(pinned_roots[ri])
+        if idx >= 0 && idx < nf { is_root[idx] = true }
+        ri += 1
+    }
+
+    var hashes List[Text] = []
+    var special List[Bool] = []
+    var fi = 0
+    while fi < nf {
+        let f = m.funcs[fi]
+        let sp = lazy_sym_has_special_flags(f.sym_flags)
+            || f.section_name.len() > 0
+            || f.personality_sym.len() > 0
+            || lnk_func_uses_cabi(f)
+        special.push(sp)
+        if !f.is_extern && !is_root[fi] && !addr_taken[fi] && !sp {
+            hashes.push(f.content_hash_hex(true))
+        } else {
+            hashes.push("")
+        }
+        fi += 1
+    }
+
+    var canon_of = List.filled(nf, -1)
+    var bucket_head = collections.Map[Text, List[Int]].new()
+    var folded_cnt = 0
+    var insts_saved = 0
+    fi = 0
+    while fi < nf {
+        canon_of[fi] = fi
+        let hx = hashes[fi]
+        if hx.len() > 0 {
+            let cands = bucket_head.get(hx) ?? []
+            var matched_canon = -1
+            var ci = 0
+            while ci < cands.len() {
+                let c_idx = cands[ci]
+                let exact_eq = m.funcs[c_idx].structural_body_eq(m.funcs[fi])
+                if lazy_kir_dedup_fn_foldable(
+                    m.funcs[fi].is_extern,
+                    is_root[fi],
+                    addr_taken[fi],
+                    special[fi],
+                    exact_eq
+                ) {
+                    matched_canon = c_idx
+                    break
+                }
+                ci += 1
+            }
+            if matched_canon >= 0 {
+                canon_of[fi] = matched_canon
+                folded_cnt += 1
+                insts_saved += m.funcs[fi].insts.len()
+            } else {
+                var next_cands = cands
+                next_cands.push(fi)
+                bucket_head.set(hx, next_cands)
+            }
+        }
+        fi += 1
+    }
+    if folded_cnt == 0 {
+        return Ok((m, 0, 0))
+    }
+
+    var old_to_new = List.filled(nf, -1i32)
+    var kept_cnt = 0
+    fi = 0
+    while fi < nf {
+        if canon_of[fi] == fi {
+            old_to_new[fi] = kept_cnt.as!(Int32)
+            kept_cnt += 1
+        }
+        fi += 1
+    }
+    fi = 0
+    while fi < nf {
+        if canon_of[fi] != fi {
+            old_to_new[fi] = old_to_new[canon_of[fi]]
+        }
+        fi += 1
+    }
+
+    var out = ir.KirModule.new_like(m)
+    fi = 0
+    while fi < nf {
+        if canon_of[fi] == fi {
+            let f = m.funcs[fi]
+            if f.is_extern {
+                discard out.add_func(f)
+            } else {
+                discard out.add_func(lnk_remap_callees(f, old_to_new))
+            }
+        }
+        fi += 1
+    }
+    match out.verify() {
+        Ok(_) => Ok((out, folded_cnt, insts_saved))
+        Err(ve) => Err(f"lazy-lib dedup post-verify failed in @{ve.fn_name}: {ve.message}")
+    }
+}
+
+pure fn lazy_enqueue_externs(
+    m ir.KirModule,
+    def_set collections.Map[Text, Bool],
+    inout queued collections.Map[Text, Bool],
+    inout worklist List[Text]
+) {
+    var fi = 0
+    while fi < m.funcs.len() {
+        let f = m.funcs[fi]
+        if f.is_extern && !def_set.has(f.name) && !queued.has(f.name) {
+            queued.set(f.name, true)
+            worklist.push(f.name)
+        }
+        fi += 1
+    }
+}
+
+// Demand-driven symbol pull from 0..N `.klib` archives + merge + reachability DCE + pre-codegen generic dedup!
+pub pure fn lazy_pull_and_link_modules(
+    app_mods List[ir.KirModule],
+    klibs List[ir.KlibArchive],
+    root_syms List[Text],
+    run_gc Bool,
+    run_kir_dedup Bool
+) Result[(ir.KirModule, LazyLinkStats), Text] {
+    if app_mods.len() == 0 {
+        return Err("lazy-lib link: no app modules provided")
+    }
+    var stats = LazyLinkStats.empty()
+    stats.app_modules = app_mods.len()
+    stats.klib_archives = klibs.len()
+
+    // Build global O(1) symbol -> (klib_idx, member_idx) directory WITHOUT decoding any member `.kbc`!
+    var sym_to_klib = collections.Map[Text, Int].new()
+    var sym_to_mem = collections.Map[Text, Int].new()
+    var loaded_flags List[List[Bool]] = []
+    var ki = 0
+    while ki < klibs.len() {
+        let kl = klibs[ki]
+        stats.klib_members_total += kl.members.len()
+        stats.klib_funcs_total += kl.symbols.len()
+        loaded_flags.push(List.filled(kl.members.len(), false))
+        var si = 0
+        while si < kl.symbols.len() {
+            let sym = kl.symbols[si]
+            if !sym_to_klib.has(sym.name) {
+                sym_to_klib.set(sym.name, ki)
+                sym_to_mem.set(sym.name, sym.member_idx)
+            }
+            si += 1
+        }
+        ki += 1
+    }
+
+    var def_set = collections.Map[Text, Bool].new()
+    var queued = collections.Map[Text, Bool].new()
+    var worklist List[Text] = []
+    var all_mods List[ir.KirModule] = []
+
+    var ai = 0
+    while ai < app_mods.len() {
+        let am = app_mods[ai]
+        all_mods.push(am)
+        var fi = 0
+        while fi < am.funcs.len() {
+            if !am.funcs[fi].is_extern {
+                def_set.set(am.funcs[fi].name, true)
+            }
+            fi += 1
+        }
+        ai += 1
+    }
+    ai = 0
+    while ai < app_mods.len() {
+        lazy_enqueue_externs(app_mods[ai], def_set, queued, worklist)
+        ai += 1
+    }
+    var ri = 0
+    while ri < root_syms.len() {
+        let rnm = root_syms[ri]
+        if !def_set.has(rnm) && !queued.has(rnm) {
+            queued.set(rnm, true)
+            worklist.push(rnm)
+        }
+        ri += 1
+    }
+
+    // BFS demand-driven pull: decode ONLY `.klib` members supplying needed symbols!
+    var wi = 0
+    while wi < worklist.len() {
+        let need = worklist[wi]
+        wi += 1
+        if def_set.has(need) {
+            continue
+        }
+        let Some(k_idx) = sym_to_klib.get(need) else { continue }
+        let Some(m_idx) = sym_to_mem.get(need) else { continue }
+        if loaded_flags[k_idx][m_idx] {
+            continue
+        }
+        loaded_flags[k_idx][m_idx] = true
+        stats.klib_members_loaded += 1
+        let pulled = klibs[k_idx].decode_member(m_idx)?
+        var fi = 0
+        while fi < pulled.funcs.len() {
+            if !pulled.funcs[fi].is_extern {
+                def_set.set(pulled.funcs[fi].name, true)
+                stats.klib_funcs_pulled += 1
+            }
+            fi += 1
+        }
+        lazy_enqueue_externs(pulled, def_set, queued, worklist)
+        all_mods.push(pulled)
+    }
+    stats.klib_members_skipped = stats.klib_members_total - stats.klib_members_loaded
+
+    let disamb_mods = lazy_disambiguate_data_blobs(all_mods)
+    let (merged0, res_ext) = merge_kir_modules_raw(disamb_mods)?
+    stats.resolved_externs = res_ext
+
+    let (gc_m, stripped) = if run_gc && root_syms.len() > 0 {
+        gc_unreachable_funcs(merged0, root_syms)
+    } else {
+        (merged0, 0)
+    }
+    stats.dead_funcs_stripped = stripped
+
+    let (final_m, dedup_cnt, dedup_insts) = if run_kir_dedup {
+        dedup_identical_kir_funcs(gc_m, root_syms)?
+    } else {
+        (gc_m, 0, 0)
+    }
+    stats.kir_deduped_funcs = dedup_cnt
+    stats.kir_dedup_insts_saved = dedup_insts
+
+    Ok((final_m, stats))
+}

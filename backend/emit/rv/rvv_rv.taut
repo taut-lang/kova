@@ -1,0 +1,264 @@
+// backend/emit/rv/rvv_rv.taut — A-11 v2 Step 4 Scalable RVV 1.0 (`vsetvli` / Mask / Tail) Vector Loop Emitters
+// Emits Track-C verified, alias-proof RV64+V scalable loops for all 4 `INTRIN_VLOOP_*` kernels:
+//   1. `saxpy_f32`: `vsetvli (e32,m1,ta,ma)` + `vle32.v` + `vfmacc.vf` (contract) / `vfmul.vf+vfadd.vv` (strict) + `vse32.v`
+//   2. `dot_f32`:
+//      - fast FP: `vsetvli (e32,m1,tu,ma)` tail-undisturbed `vfmacc.vv` + `vfredusum.vs`
+//      - strict IEEE-754: `vsetvli (e32,m1,ta,ma)` + `vfmul.vv` + hardware ordered `vfredosum.vs`!
+//   3. `sum_i32`: `vsetvli (e32,m1,ta,ma)` + `vle32.v` + `vredsum.vs` + `vmv.x.s`
+//   4. `relu2_f32`: `vsetvli (e32,m1,ta,mu)` mask-undisturbed + `vmfgt.vf v0` + masked `vfmul.vv v2, v1, v1, v0.t`!
+//
+// Invariants:
+//   - Zero scalar tail needed: RVV `vsetvli` hardware `vl = min(n_rem, VLMAX)` handles EVERY arbitrary
+//     array length (`0, 1, 3, 7, 15, 16, 17, 31, 33`) across ANY hardware `VLEN` with ZERO overread!
+//   - Guards `n <= 0` (`bge zero, x7, done`) BEFORE any memory read (`n = 0` touches 0 bytes).
+//   - Stages GPRs onto stack-saved `(x5, x6, x7)` and uses ONLY arch scratches `x30`/`x31` + `ft10(f30)` + `v0..v3`.
+
+import target
+import target.riscv32
+import target.riscv64
+
+pure fn rv_rvv_patch_bge_zero_le(inout code Bytes, br_pos Int, target_pc Int, reg riscv32.RvReg) Result[Bool, Text] {
+    // `BGE zero, reg, off` branches iff `0 >= reg` iff `reg <= 0`.
+    let off = target_pc - br_pos
+    if off < -4096 || off > 4094 || (off & 1) != 0 {
+        return Err(f"emit_rv: RVV forward branch offset {off} out of B-type range")
+    }
+    code.write_u32_le(br_pos, riscv32.enc_b(off, reg, 0, 5))
+    Ok(true)
+}
+
+pure fn rv_rvv_emit_bne_zero(inout code Bytes, reg riscv32.RvReg, target_pc Int) Result[Bool, Text] {
+    let off = target_pc - code.len()
+    if off < -4096 || off > 4094 || (off & 1) != 0 {
+        return Err(f"emit_rv: RVV backward branch offset {off} out of B-type range")
+    }
+    rv_emit(code, riscv32.enc_b(off, 0, reg, 1))
+    Ok(true)
+}
+
+// 1. `INTRIN_VLOOP_SAXPY_F32(r0=pair_ptr, r1=alpha_fpr, r2=n)` (void)
+pure fn rv_emit_vloop_saxpy_f32(
+    inout code Bytes,
+    p target.TargetPack,
+    bw Int,
+    r0 riscv32.RvReg,
+    r1 riscv32.RvReg,
+    r2 riscv32.RvReg,
+    is64 Bool
+) Result[Bool, Text] {
+    if !is64 || !p.has_feat(target.FEAT_RVV) {
+        return Err("emit_rv: INTRIN_VLOOP_SAXPY_F32 requires RV64 + FEAT_RVV")
+    }
+    let use_fma = (bw & 128) != 0
+    let alpha_fp = rv_clamp64(r1)
+    // Alias-proof staging: save x5, x6, x7; load (r0 -> x5, r2 -> x7)
+    rv_emit(code, riscv32.rv_addi(2, 2, -48))
+    rv_emit_word_store(code, 5, 2, 0, true)
+    rv_emit_word_store(code, 6, 2, 8, true)
+    rv_emit_word_store(code, 7, 2, 16, true)
+    rv_emit_word_store(code, r0, 2, 24, true)
+    rv_emit_word_store(code, r2, 2, 32, true)
+    rv_emit_word_load(code, 5, 2, 24, true) // x5 = pair_ptr
+    rv_emit_word_load(code, 7, 2, 32, true) // x7 = n
+
+    let br_done = code.len()
+    rv_emit(code, 0u32) // patched: ble x7, zero, done
+    rv_emit_word_load(code, 6, 5, 8, true)  // x6 = x_ptr
+    rv_emit_word_load(code, 5, 5, 0, true)  // x5 = y_ptr
+
+    let loop_pc = code.len()
+    rv_emit(code, riscv64.rv64_vsetvli(30, 7, riscv64.RVV_E32_M1_TA_MA)) // t5(x30) = vl
+    rv_emit(code, riscv64.rv64_vle32_v(1, 6))                            // v1 = x[0..vl]
+    rv_emit(code, riscv64.rv64_vle32_v(2, 5))                            // v2 = y[0..vl]
+    if use_fma {
+        rv_emit(code, riscv64.rv64_vfmacc_vf(2, alpha_fp, 1))            // v2 += alpha * v1
+    } else {
+        rv_emit(code, riscv64.rv64_vfmul_vf(1, 1, alpha_fp))             // v1 = alpha * v1
+        rv_emit(code, riscv64.rv64_vfadd_vv(2, 2, 1))                    // v2 = v2 + v1
+    }
+    rv_emit(code, riscv64.rv64_vse32_v(2, 5))                            // store y[0..vl]
+    rv_emit(code, riscv32.rv_sub(7, 7, 30))                              // n -= vl
+    rv_emit(code, riscv64.rv64_slli(31, 30, 2))                          // t6 = vl * 4
+    rv_emit(code, riscv32.rv_add(5, 5, 31))                              // y += vl * 4
+    rv_emit(code, riscv32.rv_add(6, 6, 31))                              // x += vl * 4
+    discard rv_rvv_emit_bne_zero(code, 7, loop_pc)?
+
+    let done_pc = code.len()
+    discard rv_rvv_patch_bge_zero_le(code, br_done, done_pc, 7)?
+    rv_emit_word_load(code, 5, 2, 0, true)
+    rv_emit_word_load(code, 6, 2, 8, true)
+    rv_emit_word_load(code, 7, 2, 16, true)
+    rv_emit(code, riscv32.rv_addi(2, 2, 48))
+    Ok(true)
+}
+
+// 2. `INTRIN_VLOOP_DOT_F32(r0=a_ptr, r1=b_ptr, r2=n) -> rd (fpr)`
+pure fn rv_emit_vloop_dot_f32(
+    inout code Bytes,
+    p target.TargetPack,
+    bw Int,
+    rd riscv32.RvReg,
+    r0 riscv32.RvReg,
+    r1 riscv32.RvReg,
+    r2 riscv32.RvReg,
+    is64 Bool
+) Result[Bool, Text] {
+    if !is64 || !p.has_feat(target.FEAT_RVV) {
+        return Err("emit_rv: INTRIN_VLOOP_DOT_F32 requires RV64 + FEAT_RVV")
+    }
+    let fast_fp = (bw & 128) != 0
+    let rd_fp = rv_clamp64(rd)
+    rv_emit(code, riscv32.rv_addi(2, 2, -48))
+    rv_emit_word_store(code, 5, 2, 0, true)
+    rv_emit_word_store(code, 6, 2, 8, true)
+    rv_emit_word_store(code, 7, 2, 16, true)
+    rv_emit_word_store(code, r0, 2, 24, true)
+    rv_emit_word_store(code, r1, 2, 32, true)
+    rv_emit_word_store(code, r2, 2, 40, true)
+    rv_emit_word_load(code, 5, 2, 24, true) // x5 = a
+    rv_emit_word_load(code, 6, 2, 32, true) // x6 = b
+    rv_emit_word_load(code, 7, 2, 40, true) // x7 = n
+
+    // Default result = +0.0f32 when n <= 0
+    rv_emit(code, riscv64.rv64_fmv_w_x(rd_fp, 0))
+    let br_done = code.len()
+    rv_emit(code, 0u32) // patched: ble x7, zero, done
+
+    rv_emit(code, riscv64.rv64_vsetivli(0, 1, riscv64.RVV_E32_M1_TA_MA))
+    rv_emit(code, riscv64.rv64_vfmv_s_f(0, rd_fp)) // v0[0] = +0.0f32
+    if fast_fp {
+        // Initialize ALL VLMAX lanes of v3 to +0.0 (`vsetvli x31, x0` sets vl = VLMAX),
+        // then accumulate using tail-undisturbed (`tu, ma`) `vfmacc.vv` + unordered `vfredusum.vs`!
+        rv_emit(code, riscv64.rv64_vsetvli(31, 0, riscv64.RVV_E32_M1_TA_MA))
+        rv_emit(code, riscv64.rv64_vfmv_v_f(3, rd_fp))
+        let loop_pc = code.len()
+        rv_emit(code, riscv64.rv64_vsetvli(30, 7, riscv64.RVV_E32_M1_TU_MA))
+        rv_emit(code, riscv64.rv64_vle32_v(1, 5))
+        rv_emit(code, riscv64.rv64_vle32_v(2, 6))
+        rv_emit(code, riscv64.rv64_vfmacc_vv(3, 2, 1)) // v3[0..vl] += v1 * v2 (tail undisturbed!)
+        rv_emit(code, riscv32.rv_sub(7, 7, 30))
+        rv_emit(code, riscv64.rv64_slli(31, 30, 2))
+        rv_emit(code, riscv32.rv_add(5, 5, 31))
+        rv_emit(code, riscv32.rv_add(6, 6, 31))
+        discard rv_rvv_emit_bne_zero(code, 7, loop_pc)?
+        rv_emit(code, riscv64.rv64_vsetvli(31, 0, riscv64.RVV_E32_M1_TA_MA))
+        rv_emit(code, riscv64.rv64_vfredusum_vs(0, 3, 0))
+    } else {
+        // Strict IEEE-754 left-to-right ordered dot product: `vfmul.vv` + `vfredosum.vs`!
+        let loop_pc = code.len()
+        rv_emit(code, riscv64.rv64_vsetvli(30, 7, riscv64.RVV_E32_M1_TA_MA))
+        rv_emit(code, riscv64.rv64_vle32_v(1, 5))
+        rv_emit(code, riscv64.rv64_vle32_v(2, 6))
+        rv_emit(code, riscv64.rv64_vfmul_vv(1, 1, 2))
+        rv_emit(code, riscv64.rv64_vfredosum_vs(0, 1, 0))
+        rv_emit(code, riscv32.rv_sub(7, 7, 30))
+        rv_emit(code, riscv64.rv64_slli(31, 30, 2))
+        rv_emit(code, riscv32.rv_add(5, 5, 31))
+        rv_emit(code, riscv32.rv_add(6, 6, 31))
+        discard rv_rvv_emit_bne_zero(code, 7, loop_pc)?
+    }
+    rv_emit(code, riscv64.rv64_vfmv_f_s(rd_fp, 0))
+
+    let done_pc = code.len()
+    discard rv_rvv_patch_bge_zero_le(code, br_done, done_pc, 7)?
+    rv_emit_word_load(code, 5, 2, 0, true)
+    rv_emit_word_load(code, 6, 2, 8, true)
+    rv_emit_word_load(code, 7, 2, 16, true)
+    rv_emit(code, riscv32.rv_addi(2, 2, 48))
+    Ok(true)
+}
+
+// 3. `INTRIN_VLOOP_SUM_I32(rn=src_ptr, rm=n) -> rd (gpr)`
+pure fn rv_emit_vloop_sum_i32(
+    inout code Bytes,
+    p target.TargetPack,
+    rd riscv32.RvReg,
+    rn riscv32.RvReg,
+    rm riscv32.RvReg,
+    is64 Bool
+) Result[Bool, Text] {
+    if !is64 || !p.has_feat(target.FEAT_RVV) {
+        return Err("emit_rv: INTRIN_VLOOP_SUM_I32 requires RV64 + FEAT_RVV")
+    }
+    rv_emit(code, riscv32.rv_addi(2, 2, -32))
+    rv_emit_word_store(code, 5, 2, 0, true)
+    rv_emit_word_store(code, 6, 2, 8, true)
+    rv_emit_word_store(code, rn, 2, 16, true)
+    rv_emit_word_store(code, rm, 2, 24, true)
+    rv_emit_word_load(code, 5, 2, 16, true) // x5 = src
+    rv_emit_word_load(code, 6, 2, 24, true) // x6 = n
+
+    rv_emit(code, riscv32.rv_addi(30, 0, 0)) // t5 = 0
+    let br_done = code.len()
+    rv_emit(code, 0u32) // patched: ble x6, zero, done
+
+    rv_emit(code, riscv64.rv64_vsetivli(0, 1, riscv64.RVV_E32_M1_TA_MA))
+    rv_emit(code, riscv64.rv64_vmv_s_x(0, 0)) // v0[0] = 0
+    let loop_pc = code.len()
+    rv_emit(code, riscv64.rv64_vsetvli(30, 6, riscv64.RVV_E32_M1_TA_MA))
+    rv_emit(code, riscv64.rv64_vle32_v(1, 5))
+    rv_emit(code, riscv64.rv64_vredsum_vs(0, 1, 0))
+    rv_emit(code, riscv32.rv_sub(6, 6, 30))
+    rv_emit(code, riscv64.rv64_slli(31, 30, 2))
+    rv_emit(code, riscv32.rv_add(5, 5, 31))
+    discard rv_rvv_emit_bne_zero(code, 6, loop_pc)?
+    rv_emit(code, riscv64.rv64_vmv_x_s(30, 0))
+
+    let done_pc = code.len()
+    discard rv_rvv_patch_bge_zero_le(code, br_done, done_pc, 6)?
+    rv_emit_word_load(code, 5, 2, 0, true)
+    rv_emit_word_load(code, 6, 2, 8, true)
+    rv_emit(code, riscv32.rv_addi(2, 2, 32))
+    rv_emit(code, riscv64.rv64_addw(rv_clamp64(rd), 30, 0))
+    Ok(true)
+}
+
+// 4. `INTRIN_VLOOP_RELU2_F32(r0=dst_ptr, r1=src_ptr, r2=n)` (void)
+// Uses mask-undisturbed (`ta, mu`) + `vmfgt.vf v0, v1, ft10(+0.0)` + masked `vfmul.vv v2, v1, v1, v0.t`!
+pure fn rv_emit_vloop_relu2_f32(
+    inout code Bytes,
+    p target.TargetPack,
+    r0 riscv32.RvReg,
+    r1 riscv32.RvReg,
+    r2 riscv32.RvReg,
+    is64 Bool
+) Result[Bool, Text] {
+    if !is64 || !p.has_feat(target.FEAT_RVV) {
+        return Err("emit_rv: INTRIN_VLOOP_RELU2_F32 requires RV64 + FEAT_RVV")
+    }
+    rv_emit(code, riscv32.rv_addi(2, 2, -48))
+    rv_emit_word_store(code, 5, 2, 0, true)
+    rv_emit_word_store(code, 6, 2, 8, true)
+    rv_emit_word_store(code, 7, 2, 16, true)
+    rv_emit_word_store(code, r0, 2, 24, true)
+    rv_emit_word_store(code, r1, 2, 32, true)
+    rv_emit_word_store(code, r2, 2, 40, true)
+    rv_emit_word_load(code, 5, 2, 24, true) // x5 = dst
+    rv_emit_word_load(code, 6, 2, 32, true) // x6 = src
+    rv_emit_word_load(code, 7, 2, 40, true) // x7 = n
+
+    let br_done = code.len()
+    rv_emit(code, 0u32) // patched: ble x7, zero, done
+    rv_emit(code, riscv64.rv64_fmv_w_x(30, 0)) // ft10(f30) = +0.0f32
+
+    let loop_pc = code.len()
+    rv_emit(code, riscv64.rv64_vsetvli(30, 7, riscv64.RVV_E32_M1_TA_MU)) // tail-agnostic, mask-undisturbed
+    rv_emit(code, riscv64.rv64_vle32_v(1, 6))                            // v1 = src[0..vl]
+    rv_emit(code, riscv64.rv64_vfmv_v_f(2, 30))                          // v2 = +0.0f32 (inactive lanes!)
+    rv_emit(code, riscv64.rv64_vmfgt_vf(0, 1, 30))                       // v0 = (v1 > +0.0)
+    rv_emit(code, riscv64.rv64_vfmul_vv_masked(2, 1, 1))                 // v2[i] = v0[i] ? v1[i]*v1[i] : +0.0
+    rv_emit(code, riscv64.rv64_vse32_v(2, 5))                            // store dst[0..vl]
+    rv_emit(code, riscv32.rv_sub(7, 7, 30))
+    rv_emit(code, riscv64.rv64_slli(31, 30, 2))
+    rv_emit(code, riscv32.rv_add(5, 5, 31))
+    rv_emit(code, riscv32.rv_add(6, 6, 31))
+    discard rv_rvv_emit_bne_zero(code, 7, loop_pc)?
+
+    let done_pc = code.len()
+    discard rv_rvv_patch_bge_zero_le(code, br_done, done_pc, 7)?
+    rv_emit_word_load(code, 5, 2, 0, true)
+    rv_emit_word_load(code, 6, 2, 8, true)
+    rv_emit_word_load(code, 7, 2, 16, true)
+    rv_emit(code, riscv32.rv_addi(2, 2, 48))
+    Ok(true)
+}
