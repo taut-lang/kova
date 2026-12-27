@@ -6374,6 +6374,108 @@ def build_perf_vec_multiarch_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_a11_step2_step3_obligations() -> List[Tuple[str, str, bool]]:
+    """A-11 v2 Step 2 & Step 3 full-width (32/64-bit) Z3 QF_BV rule-ingestion proofs & neg controls."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. Step 2: 32-bit overflow-free signed reduction step under KirFact IntRange bound (`UNSAT`)
+    obs.append(("a11_s2_fact_ovf_reduce_step_bv32", """
+(set-logic QF_BV)
+(declare-const acc (_ BitVec 32))
+(declare-const elem (_ BitVec 32))
+(declare-const k (_ BitVec 32))
+; Induction hypothesis: |k| < 1000, |elem| <= 1_000_000, |acc| <= 999 * 1_000_000
+(assert (bvsge elem (bvneg (_ bv1000000 32))))
+(assert (bvsle elem (_ bv1000000 32)))
+(assert (bvsge acc (bvneg (_ bv999000000 32))))
+(assert (bvsle acc (_ bv999000000 32)))
+(define-fun s33 () (_ BitVec 33) (bvadd ((_ sign_extend 1) acc) ((_ sign_extend 1) elem)))
+(define-fun smin33 () (_ BitVec 33) (concat #b1 #x80000000))
+(define-fun smax33 () (_ BitVec 33) (concat #b0 #x7fffffff))
+; Assert signed overflow is impossible (UNSAT => add.ovf == add.nsw!)
+(assert (or (bvslt s33 smin33) (bvsgt s33 smax33)))
+(check-sat)
+""", False))
+
+    # 2. Step 2: 64-bit overflow-free signed reduction step under KirFact IntRange bound (`UNSAT`)
+    obs.append(("a11_s2_fact_ovf_reduce_step_bv64", """
+(set-logic QF_BV)
+(declare-const acc (_ BitVec 64))
+(declare-const elem (_ BitVec 64))
+; Bounded: |elem| <= 10^9, |acc| <= 999_999 * 10^9 < 10^15 << 2^63-1
+(assert (bvsge elem (bvneg (_ bv1000000000 64))))
+(assert (bvsle elem (_ bv1000000000 64)))
+(assert (bvsge acc (bvneg (_ bv999999000000000 64))))
+(assert (bvsle acc (_ bv999999000000000 64)))
+(define-fun s65 () (_ BitVec 65) (bvadd ((_ sign_extend 1) acc) ((_ sign_extend 1) elem)))
+(define-fun smin65 () (_ BitVec 65) (concat #b1 #x8000000000000000))
+(define-fun smax65 () (_ BitVec 65) (concat #b0 #x7fffffffffffffff))
+(assert (or (bvslt s65 smin65) (bvsgt s65 smax65)))
+(check-sat)
+""", False))
+
+    # 3. Step 2 NEG-CTRL: widened 32-bit input range (n=1000, elem in [-3M, 3M]) CAN overflow (`SAT`)
+    obs.append(("a11_s2_neg_widened_range_can_ovf_bv32", """
+(set-logic QF_BV)
+(declare-const acc (_ BitVec 32))
+(declare-const elem (_ BitVec 32))
+; After 716 iterations of elem=3_000_000, acc = 2_145_000_000 <= INT32_MAX, next step overflows!
+(assert (bvsge elem (bvneg (_ bv3000000 32))))
+(assert (bvsle elem (_ bv3000000 32)))
+(assert (= acc (_ bv2145000000 32)))
+(define-fun s33 () (_ BitVec 33) (bvadd ((_ sign_extend 1) acc) ((_ sign_extend 1) elem)))
+(define-fun smax33 () (_ BitVec 33) (concat #b0 #x7fffffff))
+(assert (bvsgt s33 smax33))
+(check-sat)
+""", True))
+
+    # 4. Step 3 (DEF-297): Full-width 64-bit bidirectional algebraic identities with exact .ovf (`UNSAT`)
+    obs.append(("a11_s3_fullwidth_bv64_bidir_mul2_add_ovf", """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun sx () (_ BitVec 65) ((_ sign_extend 1) x))
+(define-fun smin65 () (_ BitVec 65) (concat #b1 #x8000000000000000))
+(define-fun smax65 () (_ BitVec 65) (concat #b0 #x7fffffffffffffff))
+(define-fun mul2_exact () (_ BitVec 65) (bvmul sx (_ bv2 65)))
+(define-fun addx_exact () (_ BitVec 65) (bvadd sx sx))
+(define-fun mul2_ovf () Bool (or (bvslt mul2_exact smin65) (bvsgt mul2_exact smax65)))
+(define-fun addx_ovf () Bool (or (bvslt addx_exact smin65) (bvsgt addx_exact smax65)))
+(assert (or (distinct (bvmul x (_ bv2 64)) (bvadd x x))
+            (distinct mul2_ovf addx_ovf)))
+(check-sat)
+""", False))
+
+    # 5. Step 3 (AEGraph Discipline): 64-bit `mul.nsw(x, 4) -> shl(x, 2)` forward refinement holds
+    #    when no signed overflow (`UNSAT`), proving one-way refinement validity!
+    obs.append(("a11_s3_fullwidth_bv64_mul4_nsw_refines_shl2", """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun sx () (_ BitVec 65) ((_ sign_extend 1) x))
+(define-fun p65 () (_ BitVec 65) (bvmul sx (_ bv4 65)))
+(define-fun smin65 () (_ BitVec 65) (concat #b1 #x8000000000000000))
+(define-fun smax65 () (_ BitVec 65) (concat #b0 #x7fffffffffffffff))
+(assert (and (bvsge p65 smin65) (bvsle p65 smax65)))
+(assert (distinct (bvmul x (_ bv4 64)) (bvshl x (_ bv2 64))))
+(check-sat)
+""", False))
+
+    # 6. Step 3 NEG-CTRL (AEGraph Discipline): reverse `shl(x, 2) -> mul.nsw/ovf(x, 4)` is UNSOUND
+    #    because `shl(x, 2)` is defined when `mul.nsw/ovf(x, 4)` overflows (`SAT` counterexample)!
+    obs.append(("a11_s3_neg_reverse_shl2_to_mul4_ovf_bv64", """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun sx () (_ BitVec 65) ((_ sign_extend 1) x))
+(define-fun p65 () (_ BitVec 65) (bvmul sx (_ bv4 65)))
+(define-fun smin65 () (_ BitVec 65) (concat #b1 #x8000000000000000))
+(define-fun smax65 () (_ BitVec 65) (concat #b0 #x7fffffffffffffff))
+; shl(x, 2) never traps/poisons, whereas mul.ovf/nsw(x, 4) overflows!
+(assert (or (bvslt p65 smin65) (bvsgt p65 smax65)))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -6402,6 +6504,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("MEM-LEAF", build_mem_leaf_narrow_soundness_obligations()),
         ("SOFT64  ", build_mcu32_soft64_obligations()),
         ("PVM-OPT ", build_perf_vec_multiarch_obligations()),
+        ("A11-S23 ", build_a11_step2_step3_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

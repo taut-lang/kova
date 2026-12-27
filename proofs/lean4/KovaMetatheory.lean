@@ -6633,4 +6633,391 @@ theorem a11_kernighan_popcnt_step_bv64
   · simp [a11PopcntStepValid]
   · simp [a11PopcntStepValid]
 
+-- ============================================================================
+-- A-11 v2 Step 2 & Step 3: Versioned `.kbc` v2 Facts, Scoped Fact Maintenance,
+-- Overflow-Free Prefix-Sum Reduction & Full-Width Rule-Ingestion / AEGraph Gate
+-- ============================================================================
+
+/-- Exact model of `ir/binary.taut::kbc_header_valid_versioned`. -/
+def a11KbcHeaderValidVersioned (ver flags : Nat) : Bool :=
+  if ver == 1 then
+    ((flags &&& 127) == flags) && (((flags &&& 32) == 0) || ((flags &&& 1) != 0))
+  else if ver == 2 then
+    ((flags &&& 255) == flags) && (((flags &&& 32) == 0) || ((flags &&& 1) != 0))
+  else
+    false
+
+/-- Theorem (`ir/binary.taut::kbc_header_valid_versioned`):
+    1. Legacy v1 keeps strict `0..=127` mask (`0x80` `HAS_FACTS` rejected on v1!).
+    2. Versioned v2 accepts `0..=255` (`HAS_FACTS = 128`) while rejecting bits `>= 256` and
+       orphan `DATA_RELOC_EXT` (`32` / `160` without `EXT_META = 1`).
+    3. Unknown versions (`0`, `>= 3`) always fail closed. -/
+theorem a11_kbc_v2_versioned_header_sound (ver flags : Nat) :
+    (a11KbcHeaderValidVersioned 1 128 = false) ∧
+    (a11KbcHeaderValidVersioned 2 128 = true) ∧
+    (a11KbcHeaderValidVersioned 2 255 = true) ∧
+    (a11KbcHeaderValidVersioned 2 256 = false) ∧
+    (a11KbcHeaderValidVersioned 2 160 = false) ∧
+    (a11KbcHeaderValidVersioned 0 flags = false) ∧
+    (ver ≥ 3 → a11KbcHeaderValidVersioned ver flags = false) ∧
+    (a11KbcHeaderValidVersioned ver flags = true →
+      (ver = 1 ∧ flags ≤ 127) ∨ (ver = 2 ∧ flags ≤ 255)) := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, ?_, ?_, ?_⟩
+  · simp [a11KbcHeaderValidVersioned]
+  · intro hv
+    have h1 : (ver == 1) = false := by simp; omega
+    have h2 : (ver == 2) = false := by simp; omega
+    simp [a11KbcHeaderValidVersioned, h1, h2]
+  · intro h
+    by_cases hv1 : ver = 1
+    · subst hv1
+      simp only [a11KbcHeaderValidVersioned, beq_self_eq_true, ↓reduceIte, Bool.and_eq_true,
+        beq_iff_eq] at h
+      have hle : flags ≤ 127 := by
+        have := Nat.and_le_right (n := flags) (m := 127)
+        omega
+      exact Or.inl ⟨rfl, hle⟩
+    · by_cases hv2 : ver = 2
+      · subst hv2
+        have h21 : ((2 : Nat) == 1) = false := by decide
+        simp only [a11KbcHeaderValidVersioned, h21, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte,
+          Bool.and_eq_true, beq_iff_eq] at h
+        have hle : flags ≤ 255 := by
+          have := Nat.and_le_right (n := flags) (m := 255)
+          omega
+        exact Or.inr ⟨rfl, hle⟩
+      · have h1 : (ver == 1) = false := beq_false_of_ne hv1
+        have h2 : (ver == 2) = false := beq_false_of_ne hv2
+        simp [a11KbcHeaderValidVersioned, h1, h2] at h
+
+/-- Exact model of `ir/facts.taut::mem_fact_invalidated_by_write`. -/
+def a11MemFactInvalidatedByWrite
+    (factIsMemRegion : Bool) (factMemRegion : Int)
+    (mayWrite : Bool) (writtenRegion : Int) (disjointFromWritten : Bool) : Bool :=
+  if !mayWrite || !factIsMemRegion then false
+  else if writtenRegion < 0 || factMemRegion < 0 || writtenRegion == factMemRegion then true
+  else !disjointFromWritten
+
+/-- Theorem (`ir/facts.taut::kir_fact_bounds_valid`, `intersect_facts_at_join`,
+    `mem_fact_invalidated_by_write`):
+    1. CFG join interval hull `[min lo1 lo2, max hi1 hi2]` soundly contains all values from
+       either predecessor path and preserves `lo ≤ hi`.
+    2. CFG join ULP error bound `max u1 u2` upper-bounds both predecessor error budgets.
+    3. Memory-write invalidation preserves SSA facts and read-only calls, and fails closed
+       (invalidates) any `MemRegion` fact on unknown-region writes (`writtenRegion < 0`),
+       same-region writes, or unproved disjointness (`disjointFromWritten = false`). -/
+theorem a11_fact_maintenance_join_and_invalidation_sound
+    (lo1 hi1 lo2 hi2 x u1 u2 : Int)
+    (factIsMemRegion mayWrite disjointFromWritten : Bool)
+    (factMemRegion writtenRegion : Int) :
+    (((lo1 ≤ x ∧ x ≤ hi1) ∨ (lo2 ≤ x ∧ x ≤ hi2)) →
+      min lo1 lo2 ≤ x ∧ x ≤ max hi1 hi2) ∧
+    ((lo1 ≤ hi1 ∧ lo2 ≤ hi2) → min lo1 lo2 ≤ max hi1 hi2) ∧
+    (u1 ≤ max u1 u2 ∧ u2 ≤ max u1 u2) ∧
+    (a11MemFactInvalidatedByWrite factIsMemRegion factMemRegion false writtenRegion disjointFromWritten = false) ∧
+    (a11MemFactInvalidatedByWrite false factMemRegion mayWrite writtenRegion disjointFromWritten = false) ∧
+    (writtenRegion < 0 →
+      a11MemFactInvalidatedByWrite true factMemRegion true writtenRegion disjointFromWritten = true) ∧
+    (a11MemFactInvalidatedByWrite true factMemRegion true factMemRegion true = true) ∧
+    (a11MemFactInvalidatedByWrite true factMemRegion true writtenRegion false = true) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro h
+    rcases h with ⟨h1, h2⟩ | ⟨h1, h2⟩ <;> omega
+  · intro ⟨h1, h2⟩; omega
+  · constructor <;> omega
+  · simp [a11MemFactInvalidatedByWrite]
+  · simp [a11MemFactInvalidatedByWrite]
+  · intro hlt
+    have hd : decide (writtenRegion < 0) = true := decide_eq_true hlt
+    simp [a11MemFactInvalidatedByWrite, hd]
+  · simp [a11MemFactInvalidatedByWrite]
+  · simp [a11MemFactInvalidatedByWrite]
+
+/-- Exact signed min/max helpers matching `ir/facts.taut::fact_signed_{min,max}`. -/
+def a11FactSmin (bw : Int) : Int :=
+  if bw == 32 then -2147483648 else -9223372036854775808
+
+def a11FactSmax (bw : Int) : Int :=
+  if bw == 32 then 2147483647 else 9223372036854775807
+
+/-- Exact model of `opt/fact_overflow_reduce.taut::fact_reduction_no_signed_overflow`. -/
+def a11FactRedNoSignedOvf
+    (bw initLo initHi nMax elemLo elemHi : Int) : Bool :=
+  if bw != 32 && bw != 64 then false
+  else if nMax < 0 || initLo > initHi || elemLo > elemHi then false
+  else
+    let smin := a11FactSmin bw
+    let smax := a11FactSmax bw
+    if initLo < smin || initHi > smax || elemLo < smin || elemHi > smax then false
+    else if nMax == 0 then true
+    else
+      let hiOk :=
+        if elemHi <= 0 then true
+        else if initHi >= 0 || bw == 32 then nMax <= (smax - initHi) / elemHi
+        else nMax <= smax / elemHi
+      if !hiOk then false
+      else if elemLo >= 0 then true
+      else if elemLo == smin then nMax == 1 && initLo >= 0
+      else
+        let absLo := 0 - elemLo
+        if bw == 32 then nMax <= (initLo - smin) / absLo
+        else if initLo < 0 then
+          let headroom := (initLo - (smin + 1)) + 1
+          nMax <= headroom / absLo
+        else nMax <= smax / absLo
+
+/-- Exact mathematical prefix sum `initAcc + ∑_{j < k} elems j`. -/
+def a11PrefixSum (initAcc : Int) (elems : Nat → Int) : Nat → Int
+  | 0 => initAcc
+  | k + 1 => a11PrefixSum initAcc elems k + elems k
+
+private theorem a11_prefix_sum_bounds
+    (initAcc elemLo elemHi : Int) (elems : Nat → Int)
+    (hEl : ∀ j, elemLo ≤ elems j ∧ elems j ≤ elemHi) (k : Nat) :
+    initAcc + (k : Int) * elemLo ≤ a11PrefixSum initAcc elems k ∧
+    a11PrefixSum initAcc elems k ≤ initAcc + (k : Int) * elemHi := by
+  induction k with
+  | zero =>
+    simp [a11PrefixSum]
+  | succ m ih =>
+    have hm := hEl m
+    have hsucc : ((m + 1 : Nat) : Int) = (m : Int) + 1 := by omega
+    simp only [a11PrefixSum, hsucc]
+    have hmul_lo : ((m : Int) + 1) * elemLo = (m : Int) * elemLo + elemLo := by
+      rw [Int.add_mul, Int.one_mul]
+    have hmul_hi : ((m : Int) + 1) * elemHi = (m : Int) * elemHi + elemHi := by
+      rw [Int.add_mul, Int.one_mul]
+    rw [hmul_lo, hmul_hi]
+    omega
+
+private theorem a11_int_le_ediv_mul_le (n num den : Int)
+    (hden : den > 0) (hle : n ≤ num / den) : n * den ≤ num :=
+  (Int.le_ediv_iff_mul_le hden).mp hle
+
+/-- Theorem (`opt/fact_overflow_reduce.taut::fact_reduction_no_signed_overflow`):
+    1. Soundness over ALL intermediate prefix sums `0 ≤ k ≤ nMax`: whenever the guard returns
+       `true` for `bw ∈ {32, 64}`, for ANY `initAcc ∈ [initLo, initHi]` and ANY sequence
+       `elems : Nat → Int` bounded in `[elemLo, elemHi]`, EVERY prefix sum `a11PrefixSum initAcc elems k`
+       (`0 ≤ k ≤ nMax`) stays strictly within `[smin(bw), smax(bw)]` (zero signed overflow!).
+    2. Positive control: 32-bit `nMax = 1000`, `elem ∈ [-1000000, 1000000]` passes (`= true`).
+    3. Negative control: widened 32-bit `nMax = 1000`, `elem ∈ [-3000000, 3000000]` fails (`= false`). -/
+theorem a11_fact_overflow_reduce_prefix_sound
+    (bw initLo initHi nMax elemLo elemHi initAcc : Int)
+    (elems : Nat → Int) (k : Nat) :
+    (a11FactRedNoSignedOvf bw initLo initHi nMax elemLo elemHi = true →
+      initLo ≤ initAcc → initAcc ≤ initHi →
+      (∀ j, elemLo ≤ elems j ∧ elems j ≤ elemHi) →
+      (k : Int) ≤ nMax →
+      a11FactSmin bw ≤ a11PrefixSum initAcc elems k ∧
+      a11PrefixSum initAcc elems k ≤ a11FactSmax bw) ∧
+    (a11FactRedNoSignedOvf 32 0 0 1000 (-1000000) 1000000 = true) ∧
+    (a11FactRedNoSignedOvf 32 0 0 1000 (-3000000) 3000000 = false) := by
+  refine ⟨?_, by decide, by decide⟩
+  intro hGuard hAccLo hAccHi hEl hkLe
+  have hbw : bw = 32 ∨ bw = 64 := by
+    by_cases h32 : bw = 32
+    · exact Or.inl h32
+    · by_cases h64 : bw = 64
+      · exact Or.inr h64
+      · exfalso
+        have c1 : (bw != 32) = true := by simp [bne, h32]
+        have c2 : (bw != 64) = true := by simp [bne, h64]
+        simp [a11FactRedNoSignedOvf, c1, c2] at hGuard
+  have hBnd := a11_prefix_sum_bounds initAcc elemLo elemHi elems hEl k
+  have hSminNeg : a11FactSmin bw < 0 := by rcases hbw with rfl | rfl <;> decide
+  have hSmaxPos : a11FactSmax bw > 0 := by rcases hbw with rfl | rfl <;> decide
+  have hSmaxLtNegSmin : a11FactSmax bw < 0 - a11FactSmin bw := by rcases hbw with rfl | rfl <;> decide
+  have hbwCond : (bw != 32 && bw != 64) = false := by rcases hbw with rfl | rfl <;> decide
+  unfold a11FactRedNoSignedOvf at hGuard
+  rw [hbwCond] at hGuard
+  simp only [Bool.false_eq_true, ↓reduceIte] at hGuard
+  by_cases hBad0 : nMax < 0 ∨ initLo > initHi ∨ elemLo > elemHi
+  · have : (decide (nMax < 0) || decide (initLo > initHi) || decide (elemLo > elemHi)) = true := by
+      rcases hBad0 with h | h | h <;> simp [h]
+    rw [this] at hGuard
+    simp at hGuard
+  · have hn0 : 0 ≤ nMax := by omega
+    have hiOrd : initLo ≤ initHi := by omega
+    have heOrd : elemLo ≤ elemHi := by omega
+    have hBad0F : (decide (nMax < 0) || decide (initLo > initHi) || decide (elemLo > elemHi)) = false := by
+      simp [show ¬(nMax < 0) by omega, show ¬(initLo > initHi) by omega, show ¬(elemLo > elemHi) by omega]
+    rw [hBad0F] at hGuard
+    simp only [Bool.false_eq_true, ↓reduceIte] at hGuard
+    by_cases hBad1 : initLo < a11FactSmin bw ∨ initHi > a11FactSmax bw ∨
+        elemLo < a11FactSmin bw ∨ elemHi > a11FactSmax bw
+    · have : (decide (initLo < a11FactSmin bw) || decide (initHi > a11FactSmax bw) ||
+          decide (elemLo < a11FactSmin bw) || decide (elemHi > a11FactSmax bw)) = true := by
+        rcases hBad1 with h | h | h | h <;> simp [h]
+      rw [this] at hGuard
+      simp at hGuard
+    · have hInitLoGe : a11FactSmin bw ≤ initLo := by omega
+      have hInitHiLe : initHi ≤ a11FactSmax bw := by omega
+      have hElemLoGe : a11FactSmin bw ≤ elemLo := by omega
+      have hElemHiLe : elemHi ≤ a11FactSmax bw := by omega
+      have hBad1F : (decide (initLo < a11FactSmin bw) || decide (initHi > a11FactSmax bw) ||
+          decide (elemLo < a11FactSmin bw) || decide (elemHi > a11FactSmax bw)) = false := by
+        simp [show ¬(initLo < a11FactSmin bw) by omega, show ¬(initHi > a11FactSmax bw) by omega,
+          show ¬(elemLo < a11FactSmin bw) by omega, show ¬(elemHi > a11FactSmax bw) by omega]
+      rw [hBad1F] at hGuard
+      simp only [Bool.false_eq_true, ↓reduceIte] at hGuard
+      by_cases hZero : nMax = 0
+      · have hk0 : k = 0 := by omega
+        subst hk0
+        simp [a11PrefixSum]
+        omega
+      · have hnPos : nMax ≥ 1 := by omega
+        have hZeroF : (nMax == 0) = false := beq_false_of_ne hZero
+        rw [hZeroF] at hGuard
+        simp only [Bool.false_eq_true, ↓reduceIte] at hGuard
+        have hUpper : a11PrefixSum initAcc elems k ≤ a11FactSmax bw := by
+          by_cases heh : elemHi ≤ 0
+          · have hkMul : (k : Int) * elemHi ≤ 0 := Int.mul_nonpos_of_nonneg_of_nonpos (by omega) heh
+            omega
+          · have hehPos : elemHi > 0 := by omega
+            have hHiTrue : (if (decide (initHi ≥ 0) || (bw == 32)) = true
+                then decide (nMax ≤ (a11FactSmax bw - initHi) / elemHi)
+                else decide (nMax ≤ a11FactSmax bw / elemHi)) = true := by
+              simp only [heh, ↓reduceIte] at hGuard
+              cases hCond : (if (decide (initHi ≥ 0) || (bw == 32)) = true
+                  then decide (nMax ≤ (a11FactSmax bw - initHi) / elemHi)
+                  else decide (nMax ≤ a11FactSmax bw / elemHi)) with
+              | true => rfl
+              | false => rw [hCond] at hGuard; simp at hGuard
+            have hkMulLe : (k : Int) * elemHi ≤ nMax * elemHi :=
+              Int.mul_le_mul_of_nonneg_right hkLe (by omega)
+            by_cases hBr : (decide (initHi ≥ 0) || (bw == 32)) = true
+            · rw [hBr] at hHiTrue
+              simp only [↓reduceIte, decide_eq_true_eq] at hHiTrue
+              have hProd := a11_int_le_ediv_mul_le nMax (a11FactSmax bw - initHi) elemHi hehPos hHiTrue
+              omega
+            · have hInitNeg : initHi < 0 := by
+                by_cases hge : initHi ≥ 0
+                · have ht : decide (initHi ≥ 0) = true := decide_eq_true hge
+                  exact False.elim (hBr (by simp [ht]))
+                · omega
+              have hBrF : (decide (initHi ≥ 0) || (bw == 32)) = false := by
+                cases h : (decide (initHi ≥ 0) || (bw == 32)) with
+                | false => rfl
+                | true => exact False.elim (hBr h)
+              rw [hBrF] at hHiTrue
+              simp only [Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq] at hHiTrue
+              have hProd := a11_int_le_ediv_mul_le nMax (a11FactSmax bw) elemHi hehPos hHiTrue
+              omega
+        have hLower : a11FactSmin bw ≤ a11PrefixSum initAcc elems k := by
+          have hHiOkTrue : (if elemHi ≤ 0 then true
+              else if (decide (initHi ≥ 0) || (bw == 32)) = true
+              then decide (nMax ≤ (a11FactSmax bw - initHi) / elemHi)
+              else decide (nMax ≤ a11FactSmax bw / elemHi)) = true := by
+            cases hC : (if elemHi ≤ 0 then true
+                else if (decide (initHi ≥ 0) || (bw == 32)) = true
+                then decide (nMax ≤ (a11FactSmax bw - initHi) / elemHi)
+                else decide (nMax ≤ a11FactSmax bw / elemHi)) with
+            | true => rfl
+            | false => rw [hC] at hGuard; simp at hGuard
+          rw [hHiOkTrue] at hGuard
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hGuard
+          by_cases hel : elemLo ≥ 0
+          · have hkMul : 0 ≤ (k : Int) * elemLo := Int.mul_nonneg (by omega) hel
+            omega
+          · have helNeg : elemLo < 0 := by omega
+            simp only [hel, ↓reduceIte] at hGuard
+            by_cases hEqMin : elemLo = a11FactSmin bw
+            · have hEqT : (elemLo == a11FactSmin bw) = true := by simp [hEqMin]
+              rw [hEqT] at hGuard
+              simp only [↓reduceIte, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hGuard
+              have hk01 : k = 0 ∨ k = 1 := by omega
+              rcases hk01 with rfl | rfl
+              · simp [a11PrefixSum]; omega
+              · have hm0 := hEl 0
+                simp [a11PrefixSum]; omega
+            · have hEqF : (elemLo == a11FactSmin bw) = false := beq_false_of_ne hEqMin
+              rw [hEqF] at hGuard
+              simp only [Bool.false_eq_true, ↓reduceIte] at hGuard
+              have hAbsPos : (0 - elemLo) > 0 := by omega
+              have hkMulAbs : (k : Int) * (0 - elemLo) ≤ nMax * (0 - elemLo) :=
+                Int.mul_le_mul_of_nonneg_right hkLe (by omega)
+              have hkNegEq : (k : Int) * elemLo = -((k : Int) * (0 - elemLo)) := by
+                have : elemLo = -(0 - elemLo) := by omega
+                conv => lhs; rw [this]
+                rw [Int.mul_neg]
+              by_cases h32 : bw = 32
+              · have h32T : (bw == 32) = true := by simp [h32]
+                rw [h32T] at hGuard
+                simp only [↓reduceIte, decide_eq_true_eq] at hGuard
+                have hProd := a11_int_le_ediv_mul_le nMax (initLo - a11FactSmin bw) (0 - elemLo) hAbsPos hGuard
+                omega
+              · have h32F : (bw == 32) = false := beq_false_of_ne h32
+                rw [h32F] at hGuard
+                simp only [Bool.false_eq_true, ↓reduceIte] at hGuard
+                by_cases hILNeg : initLo < 0
+                · simp only [hILNeg, ↓reduceIte, decide_eq_true_eq] at hGuard
+                  have hHeadEq : initLo - (a11FactSmin bw + 1) + 1 = initLo - a11FactSmin bw := by omega
+                  rw [hHeadEq] at hGuard
+                  have hProd := a11_int_le_ediv_mul_le nMax (initLo - a11FactSmin bw) (0 - elemLo) hAbsPos hGuard
+                  omega
+                · simp only [hILNeg, ↓reduceIte, decide_eq_true_eq] at hGuard
+                  have hProd := a11_int_le_ediv_mul_le nMax (a11FactSmax bw) (0 - elemLo) hAbsPos hGuard
+                  omega
+        exact ⟨hLower, hUpper⟩
+
+/-- Exact models of `verify/rule_ingest_cert.taut::{rule_ingest_cert_valid,
+    aegraph_eclass_merge_allowed, compile_time_verify_gate}`. -/
+def a11RuleIngestCertValid
+    (bitWidth solverTag : Int) (isSmokeOnly hasValidDigest anchorNonempty : Bool) : Bool :=
+  (decide (bitWidth = 32) || decide (bitWidth = 64) || decide (bitWidth = 128)) &&
+  decide (0 ≤ solverTag ∧ solverTag ≤ 2) &&
+  !isSmokeOnly && hasValidDigest && anchorNonempty
+
+def a11AegraphEclassMergeAllowed (semTag : Int) (lhsFlags rhsFlags : Nat) : Bool :=
+  decide (semTag = 0) && decide ((lhsFlags &&& 6158) = (rhsFlags &&& 6158))
+
+def a11CompileTimeVerifyGate
+    (certValid premiseOk codeBound decodeCovered nonVacuous : Bool) : Bool :=
+  certValid && premiseOk && codeBound && decodeCovered && nonVacuous
+
+/-- Theorem (`A-11 v2` Step 3 / `DEF-297`):
+    1. `rule_ingest_cert_valid` strictly rejects 4-bit smoke (`bitWidth = 4`), `BoundedSmoke4Bit`
+       (`solverTag = 3`), `isSmokeOnly = true`, missing digest, and empty proof anchor, and
+       accepts ONLY `bitWidth ≥ 32` with a full-width Z3/Lean4 solver.
+    2. `aegraph_eclass_merge_allowed` strictly permits ONLY `BidirectionalEquiv` (`0`) with
+       identical sensitive trap/poison/FP flags (`FLAG_OVF|NSW|NUW|FAST_FP|CONTRACT = 6158`),
+       rejecting `OneWayRefinement` (`1`), `ErrorBoundedApprox` (`2`), and mismatched flags!
+    3. `compile_time_verify_gate` fails closed unless ALL 5 conditions hold simultaneously. -/
+theorem a11_rule_ingest_and_aegraph_discipline_sound
+    (bitWidth solverTag semTag : Int) (lhsFlags rhsFlags : Nat)
+    (isSmokeOnly hasValidDigest anchorNonempty : Bool)
+    (certValid premiseOk codeBound decodeCovered nonVacuous : Bool) :
+    (a11RuleIngestCertValid 4 solverTag isSmokeOnly hasValidDigest anchorNonempty = false) ∧
+    (a11RuleIngestCertValid bitWidth 3 isSmokeOnly hasValidDigest anchorNonempty = false) ∧
+    (a11RuleIngestCertValid bitWidth solverTag true hasValidDigest anchorNonempty = false) ∧
+    (a11RuleIngestCertValid bitWidth solverTag isSmokeOnly false anchorNonempty = false) ∧
+    (a11RuleIngestCertValid bitWidth solverTag isSmokeOnly hasValidDigest false = false) ∧
+    (a11RuleIngestCertValid bitWidth solverTag isSmokeOnly hasValidDigest anchorNonempty = true →
+      bitWidth ≥ 32 ∧ 0 ≤ solverTag ∧ solverTag ≤ 2 ∧ isSmokeOnly = false) ∧
+    (a11AegraphEclassMergeAllowed 1 lhsFlags rhsFlags = false) ∧
+    (a11AegraphEclassMergeAllowed 2 lhsFlags rhsFlags = false) ∧
+    (a11AegraphEclassMergeAllowed 0 8 2 = false) ∧
+    (a11AegraphEclassMergeAllowed 0 0 4096 = false) ∧
+    (a11AegraphEclassMergeAllowed 0 0 2048 = false) ∧
+    (a11AegraphEclassMergeAllowed semTag lhsFlags rhsFlags = true →
+      semTag = 0 ∧ (lhsFlags &&& 6158) = (rhsFlags &&& 6158)) ∧
+    (a11CompileTimeVerifyGate certValid premiseOk codeBound decodeCovered nonVacuous = true ↔
+      certValid = true ∧ premiseOk = true ∧ codeBound = true ∧
+      decodeCovered = true ∧ nonVacuous = true) := by
+  refine ⟨by simp [a11RuleIngestCertValid], by simp [a11RuleIngestCertValid],
+    by simp [a11RuleIngestCertValid], by simp [a11RuleIngestCertValid],
+    by simp [a11RuleIngestCertValid], ?_, by simp [a11AegraphEclassMergeAllowed],
+    by simp [a11AegraphEclassMergeAllowed], by decide, by decide, by decide, ?_, ?_⟩
+  · intro h
+    simp only [a11RuleIngestCertValid, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+      decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨⟨hw, hs0, hs2⟩, hsm⟩, _⟩, _⟩
+    refine ⟨?_, hs0, hs2, hsm⟩
+    rcases hw with (rfl | rfl) | rfl <;> omega
+  · intro h
+    simp only [a11AegraphEclassMergeAllowed, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact h
+  · cases certValid <;> cases premiseOk <;> cases codeBound <;>
+      cases decodeCovered <;> cases nonVacuous <;> simp [a11CompileTimeVerifyGate]
+
 end KovaMetatheory

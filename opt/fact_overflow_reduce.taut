@@ -1,0 +1,551 @@
+// opt/fact_overflow_reduce.taut — Layer 2 Proof-Driven Overflow-Free Integer Reduction (`A-11 v2` Step 2)
+//
+// Consumes scoped proof-carrying `KirFact`s (`IntRange` / `MemIntRange`) to prove that a counted
+// integer accumulation loop (`add.ovf.i32` / `add.ovf.i64`) cannot signed-overflow on ANY
+// intermediate prefix sum `0 <= k <= n_max`:
+//   - Proved safe -> lowers `OP_ADD` (`FLAG_OVF`) to trap-free `OP_ADD` (`FLAG_NSW`), eliminating
+//     per-iteration overflow traps AND unlocking Stage 2 `autovec_reduce` vector reductions!
+//   - Missing fact, stale/mismatched SSA ValId, non-dominating `valid_bb`, invalidated `MemRegion`
+//     fact (memory-writing call/store), or widened range where `n_max * max_abs > INT_MAX` ->
+//     strictly fails closed and preserves `FLAG_OVF`!
+
+import ir
+import guard
+
+pub record FactOptStats {
+    pub reductions_elided Int
+    pub iv_ovfs_elided    Int
+}
+
+// Formally pinned & Lean 4 verified (`KovaMetatheory.a11_fact_overflow_reduce_prefix_sound`):
+// Returns `true` ONLY when EVERY intermediate prefix sum
+//   `S_k = init_acc + sum_{j=0..k-1} elem_j` (`0 <= k <= n_max`)
+// is guaranteed to remain within signed `[smin(bw), smax(bw)]` with ZERO signed overflow,
+// for ALL `init_acc in [init_lo, init_hi]` and ALL `elem_j in [elem_lo, elem_hi]`.
+pub pure fn fact_reduction_no_signed_overflow(
+    bw Int,
+    init_lo Int,
+    init_hi Int,
+    n_max Int,
+    elem_lo Int,
+    elem_hi Int
+) Bool {
+    if bw != 32 && bw != 64 {
+        return false
+    }
+    if n_max < 0 || init_lo > init_hi || elem_lo > elem_hi {
+        return false
+    }
+    let smin = ir.fact_signed_min(bw)
+    let smax = ir.fact_signed_max(bw)
+    if init_lo < smin || init_hi > smax || elem_lo < smin || elem_hi > smax {
+        return false
+    }
+    if n_max == 0 {
+        return true
+    }
+    let hi_ok = if elem_hi <= 0 {
+        true
+    } else if init_hi >= 0 || bw == 32 {
+        n_max <= (smax - init_hi) / elem_hi
+    } else {
+        n_max <= smax / elem_hi
+    }
+    if !hi_ok {
+        return false
+    }
+    if elem_lo >= 0 {
+        return true
+    }
+    if elem_lo == smin {
+        return n_max == 1 && init_lo >= 0
+    }
+    let abs_lo = 0 - elem_lo
+    if bw == 32 {
+        n_max <= (init_lo - smin) / abs_lo
+    } else if init_lo < 0 {
+        let headroom = (init_lo - (smin + 1)) + 1
+        n_max <= headroom / abs_lo
+    } else {
+        n_max <= smax / abs_lo
+    }
+}
+
+pure fn fr_const_int_signed(f ir.KirFunc, vid Int) (Bool, Int) {
+    if vid < 0 || vid >= f.insts.len() {
+        return (false, 0)
+    }
+    let ins = f.insts[vid]
+    if ins.op() != ir.OP_CONST_INT {
+        return (false, 0)
+    }
+    let cid = ins.arg0.as(Int)
+    if cid < 0 || cid >= f.consts.len() {
+        return (false, 0)
+    }
+    let ty = ins.ty()
+    let raw = f.consts[cid]
+    if !ir.is_int_type(ty) {
+        return (false, 0)
+    }
+    let bw = ir.int_bit_width(ty)
+    if bw == 32 {
+        let u = raw & 4294967295
+        let s = if u >= 2147483648 { u - 4294967296 } else { u }
+        return (true, s)
+    }
+    if bw == 16 {
+        let u = raw & 65535
+        let s = if u >= 32768 { u - 65536 } else { u }
+        return (true, s)
+    }
+    if bw == 8 {
+        let u = raw & 255
+        let s = if u >= 128 { u - 256 } else { u }
+        return (true, s)
+    }
+    if bw == 1 {
+        return (true, raw & 1)
+    }
+    (true, raw)
+}
+
+// Look up exact SSA `IntRange` for `target_val` at `use_bb`:
+//   - Accepts constant integer directly `[c, c]`.
+//   - Otherwise requires at least one verified `KirFact` with `target_kind == SsaVal`,
+//     `kind == IntRange`, exact `ssa_val == target_val`, `def_bb` dominating `valid_bb`,
+//     `valid_bb` dominating `use_bb`, non-empty `evidence_tag`, and valid width bounds!
+pub pure fn fact_ssa_range_valid_at(
+    f ir.KirFunc,
+    val_block List[Int32],
+    dom_euler List[Int32],
+    target_val Int,
+    use_bb Int
+) (Bool, Int, Int) {
+    if target_val < 0 || target_val >= f.insts.len() || target_val >= val_block.len() {
+        return (false, 0, 0)
+    }
+    let ty = f.insts[target_val].ty()
+    if !ir.is_int_type(ty) {
+        return (false, 0, 0)
+    }
+    let (is_c, cv) = fr_const_int_signed(f, target_val)
+    if is_c {
+        return (true, cv, cv)
+    }
+    let bw = ir.int_bit_width(ty)
+    let def_bb = val_block[target_val].as(Int)
+    if def_bb < 0 {
+        return (false, 0, 0)
+    }
+    var found = false
+    var lo = ir.fact_signed_min(bw)
+    var hi = ir.fact_signed_max(bw)
+    var i = 0
+    while i < f.facts.len() {
+        let cf = f.facts[i]
+        if cf.target_kind == ir.KirFactTargetKind.SsaVal
+            && cf.kind == ir.KirFactKind.IntRange
+            && cf.ssa_val.as_int() == target_val
+            && cf.evidence_tag.len() > 0
+            && ir.kir_fact_bounds_valid(0, bw, cf.val0, cf.val1, -1)
+        {
+            let vbb = cf.valid_bb.as_int()
+            if ir.dominates_euler(dom_euler, def_bb, vbb) && ir.dominates_euler(dom_euler, vbb, use_bb) {
+                if !found {
+                    lo = cf.val0
+                    hi = cf.val1
+                    found = true
+                } else {
+                    if cf.val0 > lo { lo = cf.val0 }
+                    if cf.val1 < hi { hi = cf.val1 }
+                }
+            }
+        }
+        i += 1
+    }
+    if !found || lo > hi {
+        return (false, 0, 0)
+    }
+    (true, lo, hi)
+}
+
+pure fn fr_trace_base_ptr(f ir.KirFunc, ptr_v Int) Int {
+    var cur = ptr_v
+    var hops = 0
+    while hops < 4 && cur >= 0 && cur < f.insts.len() {
+        let ins = f.insts[cur]
+        if ins.op() == ir.OP_PTR_ADD {
+            cur = ins.arg0.as(Int)
+            hops += 1
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+// Conservative fail-closed check: returns `true` if ANY instruction in `f` (other than `OP_LOAD`)
+// may write memory (including any non-readonly call, store, atomic, or barrier) without an
+// explicit disjointness proof against `mem_region`.
+pure fn fr_mem_region_may_be_clobbered(f ir.KirFunc, mem_region ir.MemRegionId) Bool {
+    if !mem_region.is_valid() {
+        return true
+    }
+    var i = 0
+    while i < f.insts.len() {
+        let ins = f.insts[i]
+        if ins.may_write_memory(false) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn fact_elem_range_valid_at(
+    f ir.KirFunc,
+    val_block List[Int32],
+    dom_euler List[Int32],
+    elem_v Int,
+    body_bb Int
+) (Bool, Int, Int) {
+    let (ok_ssa, slo, shi) = fact_ssa_range_valid_at(f, val_block, dom_euler, elem_v, body_bb)
+    if ok_ssa {
+        return (true, slo, shi)
+    }
+    if elem_v < 0 || elem_v >= f.insts.len() {
+        return (false, 0, 0)
+    }
+    let ins = f.insts[elem_v]
+    if ins.op() != ir.OP_LOAD || (ins.flags() & ir.FLAG_VOLATILE) != 0 {
+        return (false, 0, 0)
+    }
+    let ty = ins.ty()
+    if !ir.is_int_type(ty) {
+        return (false, 0, 0)
+    }
+    let bw = ir.int_bit_width(ty)
+    let base_ptr = fr_trace_base_ptr(f, ins.arg0.as(Int))
+    if base_ptr < 0 || base_ptr >= val_block.len() {
+        return (false, 0, 0)
+    }
+    let base_bb = val_block[base_ptr].as(Int)
+    if base_bb < 0 {
+        return (false, 0, 0)
+    }
+    var found = false
+    var lo = ir.fact_signed_min(bw)
+    var hi = ir.fact_signed_max(bw)
+    var i = 0
+    while i < f.facts.len() {
+        let cf = f.facts[i]
+        if cf.target_kind == ir.KirFactTargetKind.MemRegion
+            && cf.kind == ir.KirFactKind.MemIntRange
+            && cf.ssa_val.as_int() == base_ptr
+            && cf.evidence_tag.len() > 0
+            && ir.kir_fact_bounds_valid(5, bw, cf.val0, cf.val1, cf.mem_region.as_int())
+        {
+            let vbb = cf.valid_bb.as_int()
+            if ir.dominates_euler(dom_euler, base_bb, vbb)
+                && ir.dominates_euler(dom_euler, vbb, body_bb)
+                && !fr_mem_region_may_be_clobbered(f, cf.mem_region)
+            {
+                if !found {
+                    lo = cf.val0
+                    hi = cf.val1
+                    found = true
+                } else {
+                    if cf.val0 > lo { lo = cf.val0 }
+                    if cf.val1 < hi { hi = cf.val1 }
+                }
+            }
+        }
+        i += 1
+    }
+    if !found || lo > hi {
+        return (false, 0, 0)
+    }
+    (true, lo, hi)
+}
+
+pure fn fr_match_step_one(f ir.KirFunc, next_iv Int, iv_v Int, b_st Int, b_end Int) (Bool, Bool) {
+    if next_iv < b_st || next_iv >= b_end {
+        return (false, false)
+    }
+    let ins = f.insts[next_iv]
+    if ins.op() != ir.OP_ADD {
+        return (false, false)
+    }
+    let a0 = ins.arg0.as(Int)
+    let a1 = ins.arg1.as(Int)
+    let has_ovf = (ins.flags() & ir.FLAG_OVF) != 0
+    let (ok1, c1) = fr_const_int_signed(f, a1)
+    if a0 == iv_v && ok1 && c1 == 1 {
+        return (true, has_ovf)
+    }
+    let (ok0, c0) = fr_const_int_signed(f, a0)
+    if a1 == iv_v && ok0 && c0 == 1 {
+        return (true, has_ovf)
+    }
+    (false, false)
+}
+
+pure fn fr_match_hdr_cmp(
+    f ir.KirFunc,
+    cmp_v Int,
+    iv_v Int,
+    bp Int
+) (Bool, Int, Int, Bool) {
+    if cmp_v < 0 || cmp_v >= f.insts.len() || bp < 0 || bp + 5 >= f.arg_pool.len() {
+        return (false, -1, -1, false)
+    }
+    let cins = f.insts[cmp_v]
+    if cins.op() != ir.OP_ICMP {
+        return (false, -1, -1, false)
+    }
+    let pred = cins.extra()
+    let a0 = cins.arg0.as(Int)
+    let a1 = cins.arg1.as(Int)
+    let tb = f.arg_pool[bp].as(Int)
+    let fb = f.arg_pool[bp + 3].as(Int)
+    if a0 == iv_v && (pred == ir.ICMP_SLT || pred == ir.ICMP_ULT) {
+        return (true, a1, tb, pred == ir.ICMP_ULT)
+    }
+    if a1 == iv_v && (pred == ir.ICMP_SGT || pred == ir.ICMP_UGT) {
+        return (true, a0, tb, pred == ir.ICMP_UGT)
+    }
+    if a0 == iv_v && (pred == ir.ICMP_SGE || pred == ir.ICMP_UGE) {
+        return (true, a1, fb, pred == ir.ICMP_UGE)
+    }
+    if a1 == iv_v && (pred == ir.ICMP_SLE || pred == ir.ICMP_ULE) {
+        return (true, a0, fb, pred == ir.ICMP_ULE)
+    }
+    (false, -1, -1, false)
+}
+
+pure fn fr_find_pre_args_start(f ir.KirFunc, pre_bb Int, hdr_bb Int) Int {
+    if pre_bb < 0 || pre_bb >= f.blocks.len() {
+        return -1
+    }
+    let pblk = f.blocks[pre_bb]
+    let pst = pblk.inst_start.as(Int)
+    let pic = pblk.inst_count.as(Int)
+    if pic <= 0 || pst + pic > f.insts.len() {
+        return -1
+    }
+    let term = f.insts[pst + pic - 1]
+    let op = term.op()
+    if op == ir.OP_JMP && term.extra() == hdr_bb && (term.arg1.as(Int)) == 2 {
+        return term.arg0.as(Int)
+    }
+    if op == ir.OP_BR {
+        let bp = term.arg1.as(Int)
+        if bp >= 0 && bp + 5 < f.arg_pool.len() {
+            if f.arg_pool[bp].as(Int) == hdr_bb && f.arg_pool[bp + 2].as(Int) == 2 {
+                return f.arg_pool[bp + 1].as(Int)
+            }
+            if f.arg_pool[bp + 3].as(Int) == hdr_bb && f.arg_pool[bp + 5].as(Int) == 2 {
+                return f.arg_pool[bp + 4].as(Int)
+            }
+        }
+    }
+    -1
+}
+
+pure fn fr_try_elide_header_loop(
+    f ir.KirFunc,
+    h Int,
+    pred_off List[Int32],
+    pred_flat List[Int32],
+    val_block List[Int32],
+    dom_euler List[Int32],
+    inout insts List[ir.InstData],
+    inout stats FactOptStats
+) Bool {
+    let nb = f.blocks.len()
+    let ni = f.insts.len()
+    let p_st = pred_off[h].as(Int)
+    let p_en = pred_off[h + 1].as(Int)
+    let hblk = f.blocks[h]
+    let h_st = hblk.inst_start.as(Int)
+    let h_ic = hblk.inst_count.as(Int)
+    let h_pc = hblk.param_count.as(Int)
+    if p_en - p_st != 2 || h_pc != 2 || h_ic < 4 || h_st + h_ic > ni {
+        return false
+    }
+    let h_term = f.insts[h_st + h_ic - 1]
+    if h_term.op() != ir.OP_BR {
+        return false
+    }
+    let cmp_v = h_term.arg0.as(Int)
+    let bp = h_term.arg1.as(Int)
+    var iv_slot = -1
+    var lim_v = -1
+    var body_bb = -1
+    var is_unsigned = false
+    let (ok0, l0, bb0, u0) = fr_match_hdr_cmp(f, cmp_v, h_st, bp)
+    if ok0 {
+        iv_slot = 0; lim_v = l0; body_bb = bb0; is_unsigned = u0
+    } else {
+        let (ok1, l1, bb1, u1) = fr_match_hdr_cmp(f, cmp_v, h_st + 1, bp)
+        if ok1 {
+            iv_slot = 1; lim_v = l1; body_bb = bb1; is_unsigned = u1
+        }
+    }
+    if iv_slot < 0 || body_bb <= 0 || body_bb >= nb || body_bb == h {
+        return false
+    }
+    let pa = pred_flat[p_st].as(Int)
+    let pb = pred_flat[p_st + 1].as(Int)
+    let pre_bb = if pa == body_bb { pb } else if pb == body_bb { pa } else { -1 }
+    if pre_bb < 0 || !ir.dominates_euler(dom_euler, pre_bb, h) {
+        return false
+    }
+    let pre_args = fr_find_pre_args_start(f, pre_bb, h)
+    if pre_args < 0 || pre_args + 1 >= f.arg_pool.len() {
+        return false
+    }
+    let bblk = f.blocks[body_bb]
+    let b_st = bblk.inst_start.as(Int)
+    let b_ic = bblk.inst_count.as(Int)
+    let b_end = b_st + b_ic
+    if bblk.param_count.as(Int) != 0 || b_ic < 3 || b_end > ni {
+        return false
+    }
+    let b_term = f.insts[b_end - 1]
+    if b_term.op() != ir.OP_JMP || b_term.extra() != h || b_term.arg1.as(Int) != 2 {
+        return false
+    }
+    let b_args = b_term.arg0.as(Int)
+    if b_args < 0 || b_args + 1 >= f.arg_pool.len() {
+        return false
+    }
+    let acc_slot = 1 - iv_slot
+    let iv_v = h_st + iv_slot
+    let acc_v = h_st + acc_slot
+    let iv_ty = f.insts[iv_v].ty()
+    let acc_ty = f.insts[acc_v].ty()
+    if (iv_ty != ir.TY_I32 && iv_ty != ir.TY_I64) || (acc_ty != ir.TY_I32 && acc_ty != ir.TY_I64) {
+        return false
+    }
+    let init_iv = f.arg_pool[pre_args + iv_slot].as(Int)
+    let init_acc = f.arg_pool[pre_args + acc_slot].as(Int)
+    let next_iv = f.arg_pool[b_args + iv_slot].as(Int)
+    let next_acc = f.arg_pool[b_args + acc_slot].as(Int)
+    let (step_ok, iv_has_ovf) = fr_match_step_one(f, next_iv, iv_v, b_st, b_end)
+    if !step_ok || next_acc < b_st || next_acc >= b_end {
+        return false
+    }
+    let acc_ins = f.insts[next_acc]
+    if acc_ins.op() != ir.OP_ADD || (acc_ins.flags() & ir.FLAG_OVF) == 0 {
+        return false
+    }
+    let aa0 = acc_ins.arg0.as(Int)
+    let aa1 = acc_ins.arg1.as(Int)
+    let elem_v = if aa0 == acc_v && aa1 != acc_v {
+        aa1
+    } else if aa1 == acc_v && aa0 != acc_v {
+        aa0
+    } else {
+        -1
+    }
+    if elem_v < 0 {
+        return false
+    }
+    let (ok_i0, i0_lo, _) = fact_ssa_range_valid_at(f, val_block, dom_euler, init_iv, pre_bb)
+    let (ok_lim, lim_lo, lim_hi) = fact_ssa_range_valid_at(f, val_block, dom_euler, lim_v, h)
+    let (ok_a0, a0_lo, a0_hi) = fact_ssa_range_valid_at(f, val_block, dom_euler, init_acc, pre_bb)
+    let (ok_el, el_lo, el_hi) = fact_elem_range_valid_at(f, val_block, dom_euler, elem_v, body_bb)
+    if !ok_i0 || !ok_lim || !ok_a0 || !ok_el {
+        return false
+    }
+    let iv_bw = ir.int_bit_width(iv_ty)
+    let iv_smax = ir.fact_signed_max(iv_bw)
+    if i0_lo < 0 || lim_hi > iv_smax || (is_unsigned && lim_lo < 0) {
+        return false
+    }
+    let n_max = if lim_hi <= i0_lo { 0 } else { lim_hi - i0_lo }
+    let acc_bw = ir.int_bit_width(acc_ty)
+    if !fact_reduction_no_signed_overflow(acc_bw, a0_lo, a0_hi, n_max, el_lo, el_hi) {
+        return false
+    }
+    let new_flags = (acc_ins.flags() & (~ir.FLAG_OVF)) | ir.FLAG_NSW
+    insts[next_acc] = ir.InstData.new(
+        ir.OP_ADD, new_flags & 65535, acc_ins.ty(), acc_ins.extra(), aa0, aa1
+    )
+    stats.reductions_elided += 1
+    if iv_has_ovf && lim_hi <= iv_smax {
+        let iv_ins = f.insts[next_iv]
+        let new_iv_fl = (iv_ins.flags() & (~ir.FLAG_OVF)) | ir.FLAG_NSW
+        insts[next_iv] = ir.InstData.new(
+            ir.OP_ADD, new_iv_fl & 65535, iv_ins.ty(), iv_ins.extra(),
+            iv_ins.arg0.as(Int), iv_ins.arg1.as(Int)
+        )
+        stats.iv_ovfs_elided += 1
+    }
+    true
+}
+
+// Proof-driven overflow-free integer reduction pass (`A-11 v2` Step 2).
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn fact_overflow_reduce_func(
+    f ir.KirFunc,
+    inout stats FactOptStats
+) ir.KirFunc {
+    let nb = f.blocks.len()
+    let ni = f.insts.len()
+    if f.is_extern || nb < 3 || ni == 0 || f.facts.len() == 0 {
+        return f
+    }
+    let (pred_off, pred_flat, idom, _) = ir.compute_cfg_csr_and_idom_pub(f)
+    if idom.len() < nb || pred_off.len() <= nb {
+        return f
+    }
+    let dom_euler = ir.compute_dom_euler(idom)
+    var val_block = List.filled(ni, -1i32)
+    var b = 0
+    while b < nb {
+        let st = f.blocks[b].inst_start.as(Int)
+        let ic = f.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic && st + k < ni {
+            val_block[st + k] = guard.checked_i32(b)
+            k += 1
+        }
+        b += 1
+    }
+
+    var insts = f.insts
+    var changed = false
+    var h = 1
+    while h < nb {
+        if fr_try_elide_header_loop(f, h, pred_off, pred_flat, val_block, dom_euler, insts, stats) {
+            changed = true
+        }
+        h += 1
+    }
+
+    if !changed {
+        return f
+    }
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    out.arg_pool = f.arg_pool
+    out.blocks = f.blocks
+    out.insts = insts
+    out.facts = f.facts
+    out
+}
+
+pub pure fn fact_overflow_reduce_module(m ir.KirModule) (ir.KirModule, FactOptStats) {
+    var stats = FactOptStats { reductions_elided = 0, iv_ovfs_elided = 0 }
+    var out = ir.KirModule.new_like(m)
+    var fi = 0
+    while fi < m.funcs.len() {
+        discard out.add_func(fact_overflow_reduce_func(m.funcs[fi], stats))
+        fi += 1
+    }
+    (out, stats)
+}
