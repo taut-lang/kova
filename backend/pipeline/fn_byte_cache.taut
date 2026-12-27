@@ -1,0 +1,1151 @@
+// backend/pipeline/fn_byte_cache.taut — Kova v2 Fast `-O0` Driver & Content-Addressed Per-Function
+// Opt + Codegen Machine-Code Byte Cache (`KOVA_FN_CACHE_DIR` / `--fn-cache`, `KOVA_FN_CACHE_MODE=verify`)
+//
+// Built cleanly on top of `backend/codegen/disk_cache.taut` (reusing its TargetPack, CalleeSig,
+// CABI, and LE binary codec helpers with ZERO duplication) and `backend/mir/func_unit.taut`:
+//   1. Dedicated Fast `-O0` pipeline (`compile_module_fast_o0_for_pack`, opt-out `KOVA_NO_FAST_O0=1`):
+//      compiles eligible AArch64/x86_64 functions via `codegen.compile_single_func_fast_o0` +
+//      `a64.a64_stream_emit_func_fast_o0` / `x64.x64_stream_emit_func_fast_o0`, transparently falling
+//      back per-function to full codegen for unsupported shapes or targets.
+//   2. Content-Addressed Per-Function Opt & Codegen Byte Cache (`KFBC` v1):
+//      - Domain-separated SHA-256 key (`"KOVA-FBC-V1"`, 100% path-independent) hashing pre-opt KIR +
+//        opt level/size/tuning + TargetPack/ABI/ISA features + referenced callee signatures/bodies +
+//        referenced data blobs + CABI types.
+//      - Caches full `mir.EmittedFuncUnit` (machine code bytes + symbolic relocs + inter-fn fixups +
+//        call sites + unwind + DWARF vars + stack summary) protected by a 32-byte trailing SHA-256
+//        integrity seal (`"KOVA-FBC-SEAL-V1"`). Any tampered/corrupted/renamed cache entry FAILS CLOSED!
+//      - `FnCacheMode.Verify`: on cache hit, recomputes fresh opt+codegen+emit and asserts 0-byte diff
+//        across code bytes, relocations, fixups, call sites, unwind, debug vars, and stack summary!
+
+import std.crypto
+import std.ffi
+import std.os.env
+import std.os.fs
+import ir
+import opt
+import target
+import backend.mir
+import backend.codegen
+import backend.emit.a64
+import backend.emit.x64
+
+pub const KFBC_MAGIC   Int = 0x4342464b // "KFBC" LE
+pub const KFBC_VERSION Int = 1
+
+@derive(Eq, FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum FnCacheMode {
+    Disabled  = 0
+    ReadWrite = 1
+    Verify    = 2
+}
+
+pub record FnByteCacheConfig {
+    pub cache_dir  Text
+    pub mode       FnCacheMode
+    pub opt_level  Int  // 0 (-O0), 1 (-O1), 2 (-O2), 3 (-O3)
+    pub opt_size   Bool // -Os / -Oz
+    pub fast_o0    Bool // true when opt_level == 0 && KOVA_NO_FAST_O0 != 1
+    pub debug_info Bool
+    pub cold_traps Bool
+    pub tune_spec  Text
+}
+
+pub record FnByteCacheStats {
+    pub total_defined    Int
+    pub cache_hits       Int
+    pub cache_misses     Int
+    pub verified_hits    Int
+    pub fast_o0_used     Int
+    pub fast_o0_fallback Int
+}
+
+impl FnByteCacheStats {
+    pub pure fn empty() FnByteCacheStats {
+        FnByteCacheStats {
+            total_defined = 0,
+            cache_hits = 0,
+            cache_misses = 0,
+            verified_hits = 0,
+            fast_o0_used = 0,
+            fast_o0_fallback = 0,
+        }
+    }
+}
+
+pub record V2EnvToggles {
+    pub no_fast_o0    Bool
+    pub fn_cache_dir  Text
+    pub fn_cache_mode FnCacheMode
+    pub no_icf        Bool
+}
+
+// Pure formal policy predicates (pinned & Lean 4 verified):
+//   - Valid `verify` mode requires an active cache directory and valid opt level (0..=3).
+//   - Verify verdict succeeds iff integrity seal matched AND bit-exact diff is strictly 0 bytes.
+pub pure fn fn_byte_cache_verify_verdict(
+    is_verify_mode Bool,
+    seal_ok Bool,
+    diff_bytes Int
+) Bool {
+    if !seal_ok {
+        return false
+    }
+    if is_verify_mode {
+        diff_bytes == 0
+    } else {
+        true
+    }
+}
+
+pub pure fn parse_fn_cache_mode_text(s Text) Result[FnCacheMode, Text] {
+    match s {
+        "" | "rw" | "readwrite" | "on" | "1" => Ok(FnCacheMode.ReadWrite)
+        "verify" | "check" | "diff" => Ok(FnCacheMode.Verify)
+        "off" | "disabled" | "none" | "0" => Ok(FnCacheMode.Disabled)
+        _ => Err(f"invalid KOVA_FN_CACHE_MODE `{s}` (expected `rw`, `verify`, or `off`)")
+    }
+}
+
+pub fn read_v2_env_toggles() Result[V2EnvToggles, Text] {
+    let no_fast_o0 = match env.Env.get("KOVA_NO_FAST_O0") {
+        Some(v) => v.match("1" | "true" | "yes")
+        None => false
+    }
+    let no_icf = match env.Env.get("KOVA_NO_ICF") {
+        Some(v) => v.match("1" | "true" | "yes")
+        None => false
+    }
+    let cdir = env.Env.get("KOVA_FN_CACHE_DIR") ?? ""
+    let mode = match env.Env.get("KOVA_FN_CACHE_MODE") {
+        Some(v) => parse_fn_cache_mode_text(v)?
+        None => if cdir != "" { FnCacheMode.ReadWrite } else { FnCacheMode.Disabled }
+    }
+    Ok(V2EnvToggles {
+            no_fast_o0 = no_fast_o0,
+            fn_cache_dir = cdir,
+            fn_cache_mode = mode,
+            no_icf = no_icf,
+    })
+}
+
+pub pure fn resolve_tuning_for_v2_opt(
+    p target.TargetPack,
+    opt_level Int,
+    opt_size Bool,
+    debug_info Bool,
+    tune_spec Text
+) Result[opt.OptTuning, Text] {
+    var base = if opt_level >= 3 && !opt_size {
+        opt.OptTuning.o3(debug_info)
+    } else {
+        opt.OptTuning.new(opt_size, debug_info)
+    }
+    if opt_level == 1 && !opt_size {
+        // `-O1`: fast SSA + MemOpt + CFG + AEGraph, skip heavy loop/inline/autovec
+        base.enable_inline = false
+        base.enable_licm = false
+        base.enable_loop_opt = false
+        base.enable_autovec = false
+        base.unroll_max_insts = 0
+    }
+    let hw = effective_tuning_for_pack(base, p)
+    if tune_spec == "" {
+        Ok(hw)
+    } else {
+        hw.parse_overrides(tune_spec)
+    }
+}
+
+// =========================================================================
+// Fast `-O0` Compilation Driver (AArch64 + x86_64, per-fn safe fallback)
+// =========================================================================
+
+pub pure fn compile_module_fast_o0_for_pack(
+    m ir.KirModule,
+    p target.TargetPack,
+    no_fast_o0 Bool
+) Result[(mir.EmittedModule, FnByteCacheStats), Text] {
+    match m.verify() {
+        Ok(_) => {}
+        Err(ve) => {
+            return Err(f"KIR verify error in @{ve.fn_name}: {ve.message}")
+        }
+    }
+    discard p.verify()?
+    var stats = FnByteCacheStats.empty()
+    if no_fast_o0 || !codegen.fast_o0_target_supported(p) {
+        let eff_t = effective_tuning_for_pack(opt.OptTuning.new(false, false), p)
+        let em = compile_module_streaming_pure(m, p, false, eff_t, opt.PgoProfile.empty())?
+        stats.total_defined = em.fn_names.len()
+        stats.fast_o0_fallback = em.fn_names.len()
+        return Ok((em, stats))
+    }
+
+    var work_m = lower_cabi_module(m, p)?
+    work_m.ensure_unwind_resume_decl()
+    codegen.ensure_libc_memset_extern_inplace(work_m, p)
+    let eff_p = codegen.effective_pack_for_mod(work_m, p)?
+    let mod_sigs = codegen.build_mod_sigs(work_m)
+    let mblobs = codegen.collect_mir_data_blobs(work_m)
+    let nf = work_m.funcs.len()
+
+    if (p.arch_id.as(Int)) == target.ARCH_AARCH64 {
+        var st = a64.a64_stream_new(mblobs, work_m.target_op_names, nf, p, false)?
+        var efi = 0
+        while efi < nf {
+            if work_m.funcs[efi].is_extern {
+                a64.a64_stream_preregister_extern(st, efi, work_m.funcs[efi].name)
+            }
+            efi += 1
+        }
+        var fi = 0
+        while fi < nf {
+            let kf = work_m.funcs[fi]
+            if kf.is_extern {
+                discard a64.a64_stream_emit_func_fast_o0(st, fi, mod_sigs[fi])?
+            } else {
+                stats.total_defined += 1
+                let (mf, used_fast) = codegen.compile_single_func_fast_o0_tracked(work_m, mod_sigs, kf, eff_p, false)?
+                if used_fast {
+                    stats.fast_o0_used += 1
+                    discard a64.a64_stream_emit_func_fast_o0(st, fi, mf)?
+                } else {
+                    stats.fast_o0_fallback += 1
+                    discard a64.a64_stream_emit_func(st, fi, mf)?
+                }
+            }
+            fi += 1
+        }
+        let em = a64.a64_stream_finish(st)?
+        return Ok((em, stats))
+    }
+
+    var st = x64.x64_stream_new(mblobs, work_m.target_op_names, nf, p, false)?
+    var fi = 0
+    while fi < nf {
+        let kf = work_m.funcs[fi]
+        if kf.is_extern {
+            discard x64.x64_stream_emit_func_fast_o0(st, fi, mod_sigs[fi])?
+        } else {
+            stats.total_defined += 1
+            let (mf, used_fast) = codegen.compile_single_func_fast_o0_tracked(work_m, mod_sigs, kf, eff_p, false)?
+            if used_fast {
+                stats.fast_o0_used += 1
+                discard x64.x64_stream_emit_func_fast_o0(st, fi, mf)?
+            } else {
+                stats.fast_o0_fallback += 1
+                discard x64.x64_stream_emit_func(st, fi, mf)?
+            }
+        }
+        fi += 1
+    }
+    let em = x64.x64_stream_finish(st)?
+    Ok((em, stats))
+}
+
+// =========================================================================
+// Content-Addressed Pre-Opt Per-Function Cache Key (`"KOVA-FBC-V1"`)
+// =========================================================================
+
+pure fn collect_reachable_callees(
+    m ir.KirModule,
+    root_fi Int,
+    include_transitive_bodies Bool
+) List[Int] {
+    let nf = m.funcs.len()
+    var visited = List.filled(nf, false)
+    var queue List[Int] = []
+    if root_fi >= 0 && root_fi < nf {
+        visited[root_fi] = true
+        queue.push(root_fi)
+    }
+    var head = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        if !include_transitive_bodies && cur != root_fi {
+            continue
+        }
+        let cf = m.funcs[cur]
+        var ii = 0
+        while ii < cf.insts.len() {
+            let ins = cf.insts[ii]
+            let op = ins.op()
+            let extra = ins.extra()
+            if op.match(ir.OP_CALL | ir.OP_INVOKE | ir.OP_TAILCALL) {
+                if extra >= 0 && extra < nf && !visited[extra] {
+                    visited[extra] = true
+                    queue.push(extra)
+                }
+            }
+            ii += 1
+        }
+    }
+    queue
+}
+
+pure fn push_opt_tuning_for_fbc_key(inout b Bytes, t opt.OptTuning) {
+    codegen.push_i32_le(b, if t.opt_size { 1 } else { 0 })
+    codegen.push_i32_le(b, if t.debug_info { 1 } else { 0 })
+    codegen.push_i32_le(b, if t.enable_mem2reg { 1 } else { 0 })
+    codegen.push_i32_le(b, if t.enable_mem_opt { 1 } else { 0 })
+    codegen.push_i32_le(b, t.mem2reg_mut_cap_large)
+    codegen.push_i32_le(b, t.mem2reg_mut_cap_med)
+    codegen.push_i32_le(b, if t.enable_inline { 1 } else { 0 })
+    codegen.push_i32_le(b, t.inline_budget)
+    codegen.push_i32_le(b, t.inline_hot_budget)
+    codegen.push_i32_le(b, t.inline_const_arg_bonus)
+    codegen.push_i32_le(b, t.inline_max_passes)
+    codegen.push_i32_le(b, t.inline_max_blocks)
+    codegen.push_i32_le(b, if t.enable_cfg_opt { 1 } else { 0 })
+    codegen.push_i32_le(b, t.ifcvt_max_params)
+    codegen.push_i32_le(b, if t.enable_licm { 1 } else { 0 })
+    codegen.push_i32_le(b, t.licm_max_nonconst)
+    codegen.push_i32_le(b, if t.enable_loop_opt { 1 } else { 0 })
+    codegen.push_i32_le(b, t.loop_rotate_max_hdr)
+    codegen.push_i32_le(b, t.lsr_max_loop_params)
+    codegen.push_i32_le(b, t.lsr_max_per_func)
+    codegen.push_i32_le(b, t.unroll_max_insts)
+    codegen.push_i32_le(b, t.unroll_factor)
+    codegen.push_i32_le(b, if t.enable_autovec { 1 } else { 0 })
+    codegen.push_i32_le(b, if t.cold_trap_outlining { 1 } else { 0 })
+    codegen.push_i32_le(b, if t.enable_sched { 1 } else { 0 })
+    codegen.push_i32_le(b, if t.emit_assert_traps { 1 } else { 0 })
+    codegen.push_i32_le(b, if t.enable_internal_cc { 1 } else { 0 })
+}
+
+pure fn fn_byte_cache_config_hash(
+    m ir.KirModule,
+    p target.TargetPack,
+    eff_p target.TargetPack,
+    eff_t opt.OptTuning,
+    cfg FnByteCacheConfig
+) Bytes {
+    let has_ext = codegen.module_has_extern_syms(m)
+    let (ms_idx, ms_rty, ms_a1ty) = codegen.find_libc_memset_decl(m, eff_p)
+    var b = Bytes.new(0)
+    codegen.push_text_lp(b, "KOVA-FBC-CFG-V1")
+    codegen.push_i32_le(b, KFBC_VERSION)
+    codegen.push_i32_le(b, cfg.opt_level)
+    codegen.push_i32_le(b, if cfg.opt_size { 1 } else { 0 })
+    codegen.push_i32_le(b, if cfg.fast_o0 { 1 } else { 0 })
+    codegen.push_i32_le(b, if cfg.debug_info { 1 } else { 0 })
+    codegen.push_i32_le(b, if cfg.cold_traps { 1 } else { 0 })
+    codegen.push_text_lp(b, cfg.tune_spec)
+    codegen.push_text_lp(b, p.name)
+    codegen.push_target_pack_for_cache_key(b, eff_p)
+    push_opt_tuning_for_fbc_key(b, eff_t)
+    codegen.push_i32_le(b, m.pinned_reg_count)
+    codegen.push_i32_le(b, if has_ext { 1 } else { 0 })
+    codegen.push_i32_le(b, ms_idx)
+    codegen.push_i32_le(b, ms_rty)
+    codegen.push_i32_le(b, ms_a1ty)
+    crypto.crypto_sha256_bytes(b)
+}
+
+// Path-independent, domain-separated SHA-256 cache key for a single function's opt + codegen +
+// machine-code byte emission. Changing opt_level, opt_size, fast_o0, target triple/ABI/ISA features,
+// function body, any reachable callee body (at opt_level >= 1), or referenced data blobs changes the key!
+pure fn fn_byte_cache_key_hex_prehashed(
+    m ir.KirModule,
+    ds mir.DataSections,
+    cfg FnByteCacheConfig,
+    fi Int,
+    cfg_hash Bytes,
+    fn_hashes List[Text],
+    ro_hashes List[Text]
+) Text {
+    var b = Bytes.new(0)
+    codegen.push_text_lp(b, "KOVA-FBC-V1")
+    codegen.push_i32_le(b, cfg_hash.len())
+    b.append(cfg_hash)
+    codegen.push_i32_le(b, fi)
+    let self_h = if fi >= 0 && fi < fn_hashes.len() {
+        fn_hashes[fi]
+    } else {
+        m.funcs[fi].content_hash_hex(cfg.debug_info)
+    }
+    codegen.push_text_lp(b, self_h)
+
+    let nf = m.funcs.len()
+    let nd = m.data_blobs.len()
+    let nt = m.target_op_names.len()
+    let closure = collect_reachable_callees(m, fi, cfg.opt_level >= 1)
+
+    var seen_fn = List.filled(nf, false)
+    var seen_db = List.filled(nd, false)
+    var seen_top = List.filled(nt, false)
+    var has_indirect = false
+    var has_cabi = false
+    var has_resume = false
+
+    // Hash every reachable callee (signature + full body hash when opt_level >= 1!)
+    var ci = 0
+    while ci < closure.len() {
+        let cf_idx = closure[ci]
+        let cf = m.funcs[cf_idx]
+        if cf_idx != fi {
+            seen_fn[cf_idx] = true
+            codegen.push_i32_le(b, 10)
+            codegen.push_callee_sig_for_cache_key(b, cf_idx, cf)
+            if cfg.opt_level >= 1 && !cf.is_extern {
+                let ch = if cf_idx >= 0 && cf_idx < fn_hashes.len() {
+                    fn_hashes[cf_idx]
+                } else {
+                    cf.content_hash_hex(cfg.debug_info)
+                }
+                codegen.push_text_lp(b, ch)
+            }
+        }
+        var ii = 0
+        while ii < cf.insts.len() {
+            let ins = cf.insts[ii]
+            let op = ins.op()
+            let extra = ins.extra()
+            let a0 = ins.arg0.as(Int)
+            if op.match(ir.OP_CALL | ir.OP_INVOKE | ir.OP_TAILCALL) {
+                if extra >= 0 && extra < nf && !seen_fn[extra] {
+                    seen_fn[extra] = true
+                    codegen.push_i32_le(b, 11)
+                    codegen.push_callee_sig_for_cache_key(b, extra, m.funcs[extra])
+                }
+            } else if op == ir.OP_SYM_ADDR {
+                if a0 == 1 {
+                    if extra >= 0 && extra < nf && !seen_fn[extra] {
+                        seen_fn[extra] = true
+                        codegen.push_i32_le(b, 12)
+                        codegen.push_callee_sig_for_cache_key(b, extra, m.funcs[extra])
+                    }
+                } else if a0 == 0 {
+                    if extra >= 0 && extra < nd && !seen_db[extra] {
+                        seen_db[extra] = true
+                        let db = m.data_blobs[extra]
+                        codegen.push_i32_le(b, 13)
+                        codegen.push_i32_le(b, extra)
+                        codegen.push_text_lp(b, db.name)
+                        codegen.push_i32_le(b, db.kind.as(Int))
+                        codegen.push_i32_le(b, db.align)
+                        codegen.push_i32_le(b, db.sym_flags)
+                        codegen.push_text_lp(b, db.section_name)
+                        if extra < ds.blob_sec_idx.len() {
+                            codegen.push_i32_le(b, ds.blob_sec_idx[extra].as(Int))
+                            codegen.push_i32_le(b, if ds.blob_is_rw[extra] { 1 } else { 0 })
+                            codegen.push_i32_le(b, if ds.blob_is_tls[extra] { 1 } else { 0 })
+                        }
+                        if db.kind == ir.DataKind.Rodata {
+                            let rh = if extra < ro_hashes.len() && ro_hashes[extra] != "" {
+                                ro_hashes[extra]
+                            } else {
+                                crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(db.bytes))
+                            }
+                            codegen.push_text_lp(b, rh)
+                        }
+                    }
+                }
+            } else if op.match(ir.OP_CALL_INDIRECT | ir.OP_INVOKE_INDIRECT | ir.OP_TAILCALL_INDIRECT) {
+                has_indirect = true
+                if (ins.flags() & ir.FLAG_CALL_CABI) != 0 {
+                    has_cabi = true
+                }
+            } else if op == ir.OP_RESUME {
+                has_resume = true
+            } else if op == ir.OP_TARGET_OP {
+                if extra >= 0 && extra < nt && !seen_top[extra] {
+                    seen_top[extra] = true
+                    codegen.push_i32_le(b, 14)
+                    codegen.push_i32_le(b, extra)
+                    codegen.push_text_lp(b, m.target_op_names[extra])
+                }
+            }
+            ii += 1
+        }
+        ci += 1
+    }
+    if has_indirect {
+        codegen.push_i32_le(b, 15)
+        codegen.push_i32_le(b, nf)
+    }
+    if has_cabi {
+        codegen.push_i32_le(b, 16)
+        codegen.push_cabi_for_cache_key(b, m)
+    }
+    if has_resume {
+        var rfi = -1
+        var ri = 0
+        while ri < nf {
+            if m.funcs[ri].name == "_Unwind_Resume" {
+                rfi = ri
+                break
+            }
+            ri += 1
+        }
+        codegen.push_i32_le(b, 17)
+        codegen.push_i32_le(b, rfi)
+    }
+    crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(b))
+}
+
+pub pure fn fn_byte_cache_key_hex(
+    m ir.KirModule,
+    ds mir.DataSections,
+    p target.TargetPack,
+    eff_p target.TargetPack,
+    eff_t opt.OptTuning,
+    cfg FnByteCacheConfig,
+    fi Int
+) Text {
+    let cfg_hash = fn_byte_cache_config_hash(m, p, eff_p, eff_t, cfg)
+    fn_byte_cache_key_hex_prehashed(m, ds, cfg, fi, cfg_hash, [], [])
+}
+
+// =========================================================================
+// Fail-Closed Binary Codec with 32-Byte SHA-256 Integrity Seal (`KFBC` v1)
+// =========================================================================
+
+pure fn fbc_compute_seal(payload Bytes) Bytes {
+    var sb = Bytes.new(20 + payload.len())
+    codegen.push_text_lp(sb, "KOVA-FBC-SEAL-V1")
+    sb.append(payload)
+    crypto.crypto_sha256_bytes(sb)
+}
+
+pub pure fn encode_cached_func_unit(key_hex Text, u mir.EmittedFuncUnit) Bytes {
+    var b = Bytes.new(0)
+    b.push_u32_le(KFBC_MAGIC)
+    b.push_u32_le(KFBC_VERSION)
+    codegen.push_text_lp(b, key_hex)
+    codegen.push_text_lp(b, u.name)
+    codegen.push_i32_le(b, u.sym_flags.as(Int))
+    codegen.push_text_lp(b, u.section_name)
+    codegen.push_i32_le(b, u.code.len())
+    b.append(u.code)
+
+    codegen.push_i32_le(b, u.ext_relocs.len())
+    var i = 0
+    while i < u.ext_relocs.len() {
+        let er = u.ext_relocs[i]
+        codegen.push_i32_le(b, er.off_in_fn.as(Int))
+        codegen.push_text_lp(b, er.sym_name)
+        codegen.push_i32_le(b, er.kind.as(Int))
+        i += 1
+    }
+
+    codegen.push_i32_le(b, u.data_relocs.len())
+    i = 0
+    while i < u.data_relocs.len() {
+        let dr = u.data_relocs[i]
+        codegen.push_i32_le(b, dr.byte_off.as_int())
+        codegen.push_i32_le(b, dr.sym_idx.as_int())
+        codegen.push_i32_le(b, dr.kind.as(Int))
+        i += 1
+    }
+
+    codegen.push_i32_le(b, u.inter_fixups.len())
+    i = 0
+    while i < u.inter_fixups.len() {
+        let fx = u.inter_fixups[i]
+        codegen.push_i32_le(b, fx.off_in_fn.as(Int))
+        codegen.push_i32_le(b, fx.next_pc_in_fn.as(Int))
+        codegen.push_i32_le(b, fx.kind.as(Int))
+        codegen.push_i32_le(b, fx.target_fi.as(Int))
+        codegen.push_text_lp(b, fx.target_name)
+        codegen.push_i32_le(b, fx.reg.as(Int))
+        i += 1
+    }
+
+    codegen.push_i32_le(b, u.call_sites.len())
+    i = 0
+    while i < u.call_sites.len() {
+        let cs = u.call_sites[i]
+        codegen.push_i32_le(b, cs.fn_idx.as_int())
+        codegen.push_i32_le(b, cs.call_off.as_int())
+        codegen.push_i32_le(b, cs.call_len.as(Int))
+        codegen.push_i32_le(b, cs.lpad_off.as(Int))
+        codegen.push_i32_le(b, cs.lp_flags.as(Int))
+        codegen.push_i32_le(b, cs.clause_start.as(Int))
+        codegen.push_i32_le(b, cs.clause_count.as(Int))
+        i += 1
+    }
+
+    let uw = u.unwind
+    codegen.push_i32_le(b, uw.frame_size.as(Int))
+    codegen.push_i32_le(b, uw.out_arg_bytes.as(Int))
+    codegen.push_i32_le(b, uw.prologue_len.as(Int))
+    codegen.push_i32_le(b, if uw.is_leaf { 1 } else { 0 })
+    codegen.push_text_lp(b, uw.personality_sym)
+    codegen.push_i32_le(b, uw.stack_realign.as(Int))
+    codegen.push_i32_le(b, uw.used_callee_regs.len())
+    i = 0
+    while i < uw.used_callee_regs.len() {
+        codegen.push_i32_le(b, uw.used_callee_regs[i].as_int())
+        i += 1
+    }
+    codegen.push_i32_le(b, uw.eh_type_syms.len())
+    i = 0
+    while i < uw.eh_type_syms.len() {
+        codegen.push_text_lp(b, uw.eh_type_syms[i])
+        i += 1
+    }
+    codegen.push_i32_list(b, uw.eh_clause_pool)
+    codegen.push_i32_list(b, uw.epilog_offsets)
+
+    codegen.push_i32_le(b, u.dbg_vars.len())
+    i = 0
+    while i < u.dbg_vars.len() {
+        let dv = u.dbg_vars[i]
+        codegen.push_text_lp(b, dv.name)
+        codegen.push_i32_le(b, dv.ty.as(Int))
+        codegen.push_i32_le(b, if dv.is_param { 1 } else { 0 })
+        codegen.push_i32_le(b, dv.line.as(Int))
+        codegen.push_i32_le(b, dv.dwarf_reg.as(Int))
+        codegen.push_i32_le(b, dv.fbreg_off.as(Int))
+        i += 1
+    }
+
+    let ss = u.stack_summary
+    codegen.push_text_lp(b, ss.fn_name)
+    codegen.push_i32_le(b, if ss.is_extern { 1 } else { 0 })
+    codegen.push_i32_le(b, if ss.is_naked { 1 } else { 0 })
+    codegen.push_i32_le(b, if ss.is_true_leaf { 1 } else { 0 })
+    codegen.push_i32_le(b, ss.frame_size)
+    codegen.push_i32_le(b, ss.static_stack_bytes)
+    codegen.push_i32_le(b, ss.local_stack_bytes)
+    codegen.push_i32_le(b, ss.spill_bytes)
+    codegen.push_i32_le(b, ss.out_arg_bytes)
+    codegen.push_i32_le(b, ss.max_slot_align)
+    codegen.push_i32_list(b, ss.direct_callees)
+    codegen.push_i32_list(b, ss.tail_callees)
+    codegen.push_i32_le(b, if ss.has_indirect_call { 1 } else { 0 })
+
+    let seal = fbc_compute_seal(b)
+    b.append(seal)
+    b
+}
+
+pub pure fn decode_cached_func_unit_checked(
+    raw Bytes,
+    expected_key_hex Text
+) Result[mir.EmittedFuncUnit, Text] {
+    if raw.len() < 44 {
+        return Err("fn_cache: corrupted or truncated cache file (< 44B)")
+    }
+    let payload_len = raw.len() - 32
+    let payload = raw[0..payload_len]
+    let want_seal = fbc_compute_seal(payload)
+    if want_seal.len() != 32 {
+        return Err("fn_cache: internal SHA-256 seal error")
+    }
+    var si = 0
+    while si < 32 {
+        if raw[payload_len + si] != want_seal[si] {
+            return Err("fn_cache: tampered or corrupted cache entry (SHA-256 integrity seal mismatch)")
+        }
+        si += 1
+    }
+
+    var pos = 0
+    let magic = codegen.read_i32_le(payload, pos)?
+    let ver = codegen.read_i32_le(payload, pos)?
+    if magic != KFBC_MAGIC || ver != KFBC_VERSION {
+        return Err(f"fn_cache: invalid magic/version (magic=0x{magic:x} ver={ver})")
+    }
+    let stored_key = codegen.read_text_lp(payload, pos, "fn_cache: bad key_hex")?
+    if stored_key != expected_key_hex {
+        return Err("fn_cache: key mismatch inside sealed cache entry (fail-closed)")
+    }
+    let name = codegen.read_text_lp(payload, pos, "fn_cache: bad fn name")?
+    let sym_flags = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+    let section_name = codegen.read_text_lp(payload, pos, "fn_cache: bad section_name")?
+    let code_len = codegen.read_i32_le(payload, pos)?
+    if code_len < 0 || pos + code_len > payload.len() {
+        return Err("fn_cache: invalid code length")
+    }
+    var code = Bytes.new(code_len)
+    if code_len > 0 {
+        code.append(payload[pos..pos + code_len])
+    }
+    pos += code_len
+
+    let n_ext = codegen.read_i32_le(payload, pos)?
+    if n_ext < 0 || n_ext > 1048576 { return Err("fn_cache: invalid ext_relocs count") }
+    var ext_relocs List[mir.EmittedExtReloc] = []
+    var i = 0
+    while i < n_ext {
+        let off = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let sname = codegen.read_text_lp(payload, pos, "fn_cache: bad ext_reloc sym")?
+        let rk = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        ext_relocs.push(mir.EmittedExtReloc { off_in_fn = off, sym_name = sname, kind = rk })
+        i += 1
+    }
+
+    let n_data = codegen.read_i32_le(payload, pos)?
+    if n_data < 0 || n_data > 1048576 { return Err("fn_cache: invalid data_relocs count") }
+    var data_relocs List[mir.CodeReloc] = []
+    i = 0
+    while i < n_data {
+        let bo = codegen.read_i32_le(payload, pos)?
+        let sidx = codegen.read_i32_le(payload, pos)?
+        let rk = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        data_relocs.push(mir.CodeReloc {
+                byte_off = ir.RelocOff.from_int(bo),
+                sym_idx = ir.SymId.from_int(sidx),
+                kind = rk,
+        })
+        i += 1
+    }
+
+    let n_fx = codegen.read_i32_le(payload, pos)?
+    if n_fx < 0 || n_fx > 1048576 { return Err("fn_cache: invalid inter_fixups count") }
+    var inter_fixups List[mir.EmittedInterFixup] = []
+    i = 0
+    while i < n_fx {
+        let off = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let npc = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let kind = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let tfi = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let tnm = codegen.read_text_lp(payload, pos, "fn_cache: bad fixup target_name")?
+        let reg = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        inter_fixups.push(mir.EmittedInterFixup {
+                off_in_fn = off,
+                next_pc_in_fn = npc,
+                kind = kind,
+                target_fi = tfi,
+                target_name = tnm,
+                reg = reg,
+        })
+        i += 1
+    }
+
+    let n_cs = codegen.read_i32_le(payload, pos)?
+    if n_cs < 0 || n_cs > 1048576 { return Err("fn_cache: invalid call_sites count") }
+    var call_sites List[mir.CallSiteInfo] = []
+    i = 0
+    while i < n_cs {
+        let fidx = codegen.read_i32_le(payload, pos)?
+        let coff = codegen.read_i32_le(payload, pos)?
+        let clen = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let lpoff = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let lpfl = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let cst = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let ccnt = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        call_sites.push(mir.CallSiteInfo {
+                fn_idx = ir.FuncId.from_int(fidx),
+                call_off = ir.RelocOff.from_int(coff),
+                call_len = clen,
+                lpad_off = lpoff,
+                lp_flags = lpfl,
+                clause_start = cst,
+                clause_count = ccnt,
+        })
+        i += 1
+    }
+
+    let u_fsz = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+    let u_oab = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+    let u_plen = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+    let u_leaf = (codegen.read_i32_le(payload, pos)?) != 0
+    let u_pers = codegen.read_text_lp(payload, pos, "fn_cache: bad personality_sym")?
+    let u_realign = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+    let n_cr = codegen.read_i32_le(payload, pos)?
+    if n_cr < 0 || n_cr > 256 { return Err("fn_cache: invalid callee_regs count") }
+    var u_cregs List[mir.PhysReg] = []
+    i = 0
+    while i < n_cr {
+        u_cregs.push(mir.PhysReg.from_int(codegen.read_i32_le(payload, pos)?))
+        i += 1
+    }
+    let n_et = codegen.read_i32_le(payload, pos)?
+    if n_et < 0 || n_et > 65536 { return Err("fn_cache: invalid eh_type_syms count") }
+    var u_et List[Text] = []
+    i = 0
+    while i < n_et {
+        u_et.push(codegen.read_text_lp(payload, pos, "fn_cache: bad eh_type_sym")?)
+        i += 1
+    }
+    let u_ecp = codegen.read_i32_list(payload, pos, 65536, "fn_cache: bad eh_clause_pool")?
+    let u_epi = codegen.read_i32_list(payload, pos, 65536, "fn_cache: bad epilog_offsets")?
+    let unwind = mir.FuncUnwindInfo {
+        frame_size = u_fsz,
+        out_arg_bytes = u_oab,
+        prologue_len = u_plen,
+        is_leaf = u_leaf,
+        personality_sym = u_pers,
+        used_callee_regs = u_cregs,
+        eh_type_syms = u_et,
+        eh_clause_pool = u_ecp,
+        epilog_offsets = u_epi,
+        stack_realign = u_realign,
+    }
+
+    let n_dv = codegen.read_i32_le(payload, pos)?
+    if n_dv < 0 || n_dv > 65536 { return Err("fn_cache: invalid dbg_vars count") }
+    var dbg_vars List[mir.EmittedDbgVar] = []
+    i = 0
+    while i < n_dv {
+        let dnm = codegen.read_text_lp(payload, pos, "fn_cache: bad dbg_var name")?
+        let dty = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let dip = (codegen.read_i32_le(payload, pos)?) != 0
+        let dln = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let dreg = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        let dfbo = (codegen.read_i32_le(payload, pos)?).as!(Int32)
+        dbg_vars.push(mir.EmittedDbgVar {
+                name = dnm,
+                ty = dty,
+                is_param = dip,
+                line = dln,
+                dwarf_reg = dreg,
+                fbreg_off = dfbo,
+        })
+        i += 1
+    }
+
+    let ss_name = codegen.read_text_lp(payload, pos, "fn_cache: bad stack_summary name")?
+    let ss_ext = (codegen.read_i32_le(payload, pos)?) != 0
+    let ss_naked = (codegen.read_i32_le(payload, pos)?) != 0
+    let ss_leaf = (codegen.read_i32_le(payload, pos)?) != 0
+    let ss_fsz = codegen.read_i32_le(payload, pos)?
+    let ss_stat = codegen.read_i32_le(payload, pos)?
+    let ss_loc = codegen.read_i32_le(payload, pos)?
+    let ss_sp = codegen.read_i32_le(payload, pos)?
+    let ss_oab = codegen.read_i32_le(payload, pos)?
+    let ss_msa = codegen.read_i32_le(payload, pos)?
+    let ss_dir = codegen.read_i32_list(payload, pos, 65536, "fn_cache: bad direct_callees")?
+    let ss_tail = codegen.read_i32_list(payload, pos, 65536, "fn_cache: bad tail_callees")?
+    let ss_ind = (codegen.read_i32_le(payload, pos)?) != 0
+    if pos != payload.len() {
+        return Err("fn_cache: trailing bytes after decoded payload")
+    }
+    let stack_summary = mir.FuncStackSummary {
+        fn_name = ss_name,
+        is_extern = ss_ext,
+        is_naked = ss_naked,
+        is_true_leaf = ss_leaf,
+        frame_size = ss_fsz,
+        static_stack_bytes = ss_stat,
+        local_stack_bytes = ss_loc,
+        spill_bytes = ss_sp,
+        out_arg_bytes = ss_oab,
+        max_slot_align = ss_msa,
+        direct_callees = ss_dir,
+        tail_callees = ss_tail,
+        has_indirect_call = ss_ind,
+    }
+
+    Ok(mir.EmittedFuncUnit {
+            name = name,
+            sym_flags = sym_flags,
+            section_name = section_name,
+            code = code,
+            ext_relocs = ext_relocs,
+            data_relocs = data_relocs,
+            inter_fixups = inter_fixups,
+            call_sites = call_sites,
+            unwind = unwind,
+            dbg_vars = dbg_vars,
+            stack_summary = stack_summary,
+    })
+}
+
+// =========================================================================
+// Isolated Per-Function Opt + Codegen + Emit Worker & Cached Module Driver
+// =========================================================================
+
+pure fn make_extern_shell_func(f ir.KirFunc) ir.KirFunc {
+    var sh = ir.KirFunc.new_extern(f.name, f.cc, f.param_tys, f.ret_tys)
+    sh.cc = f.cc
+    sh.sym_flags = f.sym_flags
+    sh.param_attrs = f.param_attrs
+    sh.ret_attrs = f.ret_attrs
+    sh.fixed_param_count = f.fixed_param_count
+    sh.personality_sym = f.personality_sym
+    sh.section_name = f.section_name
+    sh
+}
+
+pure fn build_isolated_opt_submodule(
+    work_m ir.KirModule,
+    fi Int,
+    include_callees Bool
+) ir.KirModule {
+    let nf = work_m.funcs.len()
+    var keep = List.filled(nf, false)
+    let closure = collect_reachable_callees(work_m, fi, include_callees)
+    var ci = 0
+    while ci < closure.len() {
+        keep[closure[ci]] = true
+        ci += 1
+    }
+    var sub = ir.KirModule.new(work_m.name)
+    sub.data_blobs = work_m.data_blobs
+    sub.cabi_structs = work_m.cabi_structs
+    sub.cabi_sigs = work_m.cabi_sigs
+    sub.target_op_names = work_m.target_op_names
+    sub.pinned_reg_count = work_m.pinned_reg_count
+    var i = 0
+    while i < nf {
+        if keep[i] && !work_m.funcs[i].is_extern {
+            discard sub.add_func(work_m.funcs[i])
+        } else {
+            discard sub.add_func(make_extern_shell_func(work_m.funcs[i]))
+        }
+        i += 1
+    }
+    sub
+}
+
+pure fn compile_one_func_to_isolated_unit(
+    work_m ir.KirModule,
+    mod_sigs List[mir.MirFunc],
+    func_names List[Text],
+    func_is_extern List[Bool],
+    ds mir.DataSections,
+    p target.TargetPack,
+    eff_p target.TargetPack,
+    enc_idx List[Int32],
+    eff_t opt.OptTuning,
+    cfg FnByteCacheConfig,
+    fi Int,
+    inout stats FnByteCacheStats
+) Result[mir.EmittedFuncUnit, Text] {
+    var kf = work_m.funcs[fi]
+    var use_fast_o0 = false
+    if cfg.opt_level >= 1 {
+        var sub_m = build_isolated_opt_submodule(work_m, fi, eff_t.enable_inline)
+        discard opt.run_opt_pipeline_tuned_inplace(sub_m, eff_t, opt.PgoProfile.empty())?
+        kf = sub_m.funcs[fi]
+    }
+    let mf = if cfg.opt_level == 0 && cfg.fast_o0 && codegen.fast_o0_target_supported(eff_p) {
+        let (fm, used_f) = codegen.compile_single_func_fast_o0_tracked(
+            work_m, mod_sigs, kf, eff_p, eff_t.emit_assert_traps
+        )?
+        use_fast_o0 = used_f
+        if used_f { stats.fast_o0_used += 1 } else { stats.fast_o0_fallback += 1 }
+        fm
+    } else {
+        if cfg.opt_level == 0 {
+            stats.fast_o0_fallback += 1
+        }
+        codegen.compile_single_func_opts(
+            work_m, mod_sigs, kf, eff_p, eff_t.emit_assert_traps, eff_t.enable_sched
+        )?
+    }
+    if (p.arch_id.as(Int)) == target.ARCH_AARCH64 {
+        a64.a64_emit_isolated_func(
+            fi, mf, func_names, func_is_extern, p, enc_idx, cfg.cold_traps,
+            work_m.target_op_names, ds, use_fast_o0
+        )
+    } else {
+        x64.x64_emit_isolated_func(
+            fi, mf, func_names, func_is_extern, p, cfg.cold_traps,
+            work_m.target_op_names, ds, use_fast_o0
+        )
+    }
+}
+
+// Content-Addressed Per-Function Opt + Codegen Byte Cache Driver (AArch64 & x86_64 across O0/O1/O2/O3/Os):
+//   - `Disabled`: compiles directly without touching disk cache.
+//   - `ReadWrite`: hits skip opt + legalize + ISel + RegAlloc + emit completely; misses populate cache;
+//     tampered/corrupted cache files fail closed with `Err`.
+//   - `Verify`: on hit, recomputes fresh opt + codegen + emit and asserts 0-byte diff across machine code,
+//     relocations, fixups, call sites, unwind, debug vars, and stack summaries (fail-closed on any diff!).
+pub fn compile_module_with_fn_byte_cache(
+    m ir.KirModule,
+    p target.TargetPack,
+    cfg FnByteCacheConfig
+) Result[(mir.EmittedModule, FnByteCacheStats), Text] {
+    match m.verify() {
+        Ok(_) => {}
+        Err(ve) => {
+            return Err(f"KIR verify error in @{ve.fn_name}: {ve.message}")
+        }
+    }
+    discard p.verify()?
+    let aid = p.arch_id.as(Int)
+    if aid != target.ARCH_AARCH64 && aid != target.ARCH_X86_64 {
+        // Cleanly fall back to standard pipeline for non-A64/x64 targets
+        let eff_t = resolve_tuning_for_v2_opt(p, cfg.opt_level, cfg.opt_size, cfg.debug_info, cfg.tune_spec)?
+        let em = compile_module_streaming_pure(m, p, cfg.opt_level >= 1, eff_t, opt.PgoProfile.empty())?
+        var st_fb = FnByteCacheStats.empty()
+        st_fb.total_defined = em.fn_names.len()
+        st_fb.cache_misses = em.fn_names.len()
+        return Ok((em, st_fb))
+    }
+
+    var eff_t = resolve_tuning_for_v2_opt(p, cfg.opt_level, cfg.opt_size, cfg.debug_info, cfg.tune_spec)?
+    // Per-function independent caching requires stable declared ABI across partial rebuilds
+    eff_t.enable_internal_cc = false
+    eff_t.cold_trap_outlining = cfg.cold_traps
+    if cfg.opt_level == 0 {
+        eff_t.enable_sched = false
+    }
+
+    let use_disk = cfg.mode != FnCacheMode.Disabled && cfg.cache_dir != ""
+    if use_disk {
+        discard fs.mkdir_all(cfg.cache_dir)
+    }
+
+    var work_m = lower_cabi_module(m, p)?
+    work_m.ensure_unwind_resume_decl()
+    codegen.ensure_libc_memset_extern_inplace(work_m, p)
+    let eff_p = codegen.effective_pack_for_mod(work_m, p)?
+    let mod_sigs = codegen.build_mod_sigs(work_m)
+    let mblobs = codegen.collect_mir_data_blobs(work_m)
+    let ds = mir.DataSections.build(mblobs)
+    let nf = work_m.funcs.len()
+
+    var func_names List[Text] = []
+    var func_is_extern List[Bool] = []
+    var fn_hashes List[Text] = []
+    var fi = 0
+    while fi < nf {
+        let kf = work_m.funcs[fi]
+        func_names.push(kf.name)
+        func_is_extern.push(kf.is_extern)
+        fn_hashes.push(if use_disk && !kf.is_extern { kf.content_hash_hex(cfg.debug_info) } else { "" })
+        fi += 1
+    }
+    var ro_hashes List[Text] = []
+    var dbi = 0
+    while dbi < work_m.data_blobs.len() {
+        let db = work_m.data_blobs[dbi]
+        ro_hashes.push(
+            if use_disk && db.kind == ir.DataKind.Rodata {
+                crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(db.bytes))
+            } else {
+                ""
+            }
+        )
+        dbi += 1
+    }
+
+    let cfg_hash = if use_disk {
+        fn_byte_cache_config_hash(work_m, p, eff_p, eff_t, cfg)
+    } else {
+        Bytes.new(0)
+    }
+    let enc_idx = if aid == target.ARCH_AARCH64 { mir.build_pack_enc_index(p) } else { [] }
+    var stats = FnByteCacheStats.empty()
+
+    if aid == target.ARCH_AARCH64 {
+        var st = a64.a64_stream_new(mblobs, work_m.target_op_names, nf, p, cfg.cold_traps)?
+        fi = 0
+        while fi < nf {
+            if func_is_extern[fi] {
+                a64.a64_stream_preregister_extern(st, fi, func_names[fi])
+            }
+            fi += 1
+        }
+        fi = 0
+        while fi < nf {
+            if !func_is_extern[fi] {
+                stats.total_defined += 1
+                let key = if use_disk {
+                    fn_byte_cache_key_hex_prehashed(work_m, ds, cfg, fi, cfg_hash, fn_hashes, ro_hashes)
+                } else {
+                    ""
+                }
+                let path = if use_disk { f"{cfg.cache_dir}/{key[0..32]}.kfbc" } else { "" }
+                var unit_opt Option[mir.EmittedFuncUnit] = None
+                if use_disk {
+                    match fs.read_bytes(path) {
+                        Ok(raw) => {
+                            // Fail-closed: any tampered/corrupted/key-mismatched entry returns Err!
+                            let dec = decode_cached_func_unit_checked(raw, key)?
+                            if cfg.mode == FnCacheMode.Verify {
+                                let fresh = compile_one_func_to_isolated_unit(
+                                    work_m, mod_sigs, func_names, func_is_extern, ds, p, eff_p,
+                                    enc_idx, eff_t, cfg, fi, stats
+                                )?
+                                discard mir.verify_func_units_bit_equal(dec, fresh)?
+                                stats.verified_hits += 1
+                            }
+                            stats.cache_hits += 1
+                            unit_opt = Some(dec)
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let unit = match unit_opt {
+                    Some(u) => u
+                    None => {
+                        let fresh = compile_one_func_to_isolated_unit(
+                            work_m, mod_sigs, func_names, func_is_extern, ds, p, eff_p,
+                            enc_idx, eff_t, cfg, fi, stats
+                        )?
+                        stats.cache_misses += 1
+                        if use_disk {
+                            let enc = encode_cached_func_unit(key, fresh)
+                            discard fs.write_bytes(path, enc)
+                        }
+                        fresh
+                    }
+                }
+                discard a64.a64_stream_append_unit(st, fi, unit, func_names)?
+            }
+            fi += 1
+        }
+        let em = a64.a64_stream_finish(st)?
+        return Ok((em, stats))
+    }
+
+    // x86_64 path
+    var st = x64.x64_stream_new(mblobs, work_m.target_op_names, nf, p, cfg.cold_traps)?
+    fi = 0
+    while fi < nf {
+        if func_is_extern[fi] {
+            x64.x64_stream_preregister_extern(st, fi, func_names[fi])
+        }
+        fi += 1
+    }
+    fi = 0
+    while fi < nf {
+        if !func_is_extern[fi] {
+            stats.total_defined += 1
+            let key = if use_disk {
+                fn_byte_cache_key_hex_prehashed(work_m, ds, cfg, fi, cfg_hash, fn_hashes, ro_hashes)
+            } else {
+                ""
+            }
+            let path = if use_disk { f"{cfg.cache_dir}/{key[0..32]}.kfbc" } else { "" }
+            var unit_opt Option[mir.EmittedFuncUnit] = None
+            if use_disk {
+                match fs.read_bytes(path) {
+                    Ok(raw) => {
+                        let dec = decode_cached_func_unit_checked(raw, key)?
+                        if cfg.mode == FnCacheMode.Verify {
+                            let fresh = compile_one_func_to_isolated_unit(
+                                work_m, mod_sigs, func_names, func_is_extern, ds, p, eff_p,
+                                enc_idx, eff_t, cfg, fi, stats
+                            )?
+                            discard mir.verify_func_units_bit_equal(dec, fresh)?
+                            stats.verified_hits += 1
+                        }
+                        stats.cache_hits += 1
+                        unit_opt = Some(dec)
+                    }
+                    Err(_) => {}
+                }
+            }
+            let unit = match unit_opt {
+                Some(u) => u
+                None => {
+                    let fresh = compile_one_func_to_isolated_unit(
+                        work_m, mod_sigs, func_names, func_is_extern, ds, p, eff_p,
+                        enc_idx, eff_t, cfg, fi, stats
+                    )?
+                    stats.cache_misses += 1
+                    if use_disk {
+                        let enc = encode_cached_func_unit(key, fresh)
+                        discard fs.write_bytes(path, enc)
+                    }
+                    fresh
+                }
+            }
+            discard x64.x64_stream_append_unit(st, fi, unit, func_names)?
+        }
+        fi += 1
+    }
+    let em = x64.x64_stream_finish(st)?
+    Ok((em, stats))
+}
