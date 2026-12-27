@@ -1,0 +1,1243 @@
+// backend/obj/icf.taut — Kova v2 Built-In Object-Writer ICF (Identical Code & Read-Only Constant Folding)
+// Runs at `-O2`/`-O3`/`-Os`/`-Oz` (unless `KOVA_NO_ICF=1`) directly on `mir.EmittedModule` prior to
+// Mach-O 64 / ELF64 / PE-COFF 64 serialization, preserving:
+//   1. Exact pointer-identity semantics on address-taken functions (`--icf=safe`: any function referenced
+//      by `RELOC_LOCAL_FN_ADDR`/`PAGE21`/`PAGEOFF12` or `.rodata`/`.data` pointer tables is NEVER folded!).
+//   2. Exact relocation equality: two functions or `.rodata` blobs fold ONLY when their masked machine
+//      bytes AND every external/data/local relocation (offset, kind, target identity, addend) AND
+//      unwind descriptors match identically (verified byte-for-byte after SHA-256 bucketing).
+//   3. Zero-byte elimination for duplicate internal `.rodata` constants and `SYM_LINK_LOCAL` functions;
+//      minimal 4B (`b canon`, AArch64) / 5B (`jmp rel32 canon`, x86_64) tail-jump stubs for exported
+//      non-address-taken duplicate functions (keeping strictly increasing `fn_offsets`, valid Apple
+//      `MH_SUBSECTIONS_VIA_SYMBOLS` atoms, compact unwind, `.eh_frame`, and `.pdata`!).
+
+import std.crypto
+import ir
+import backend.mir
+
+const ICF_KEEP   Int = 0
+const ICF_STUB   Int = 1
+const ICF_REMOVE Int = 2
+
+pub record ObjIcfStats {
+    pub rodata_folded      Int
+    pub rodata_bytes_saved Int
+    pub funcs_removed      Int
+    pub funcs_stubbed      Int
+    pub text_bytes_saved   Int
+}
+
+impl ObjIcfStats {
+    pub pure fn empty() ObjIcfStats {
+        ObjIcfStats {
+            rodata_folded = 0,
+            rodata_bytes_saved = 0,
+            funcs_removed = 0,
+            funcs_stubbed = 0,
+            text_bytes_saved = 0,
+        }
+    }
+
+    pub pure fn total_bytes_saved(self) Int {
+        self.rodata_bytes_saved + self.text_bytes_saved
+    }
+
+    pub pure fn total_funcs_folded(self) Int {
+        self.funcs_removed + self.funcs_stubbed
+    }
+}
+
+// Pure formal policy predicate (pinned & Lean 4 verified): ICF is enabled at O2/O3/Os/Oz
+// unless explicitly opted out (`no_icf == true` / `KOVA_NO_ICF=1`).
+pub pure fn icf_is_enabled_for_opt(opt_level Int, opt_size Bool, no_icf Bool) Bool {
+    if no_icf {
+        return false
+    }
+    opt_level >= 2 || opt_size
+}
+
+// Pure formal safety predicate (pinned & Lean 4 verified): returns `true` iff two candidate
+// functions may soundly fold under Safe ICF without breaking pointer identity, EH/special
+// linkage, unwind semantics, or relocation target equivalence.
+pub pure fn icf_fn_pair_foldable(
+    addr_taken_a Bool,
+    addr_taken_b Bool,
+    has_special_a Bool,
+    has_special_b Bool,
+    body_bytes_eq Bool,
+    relocs_eq Bool,
+    unwind_eq Bool
+) Bool {
+    !addr_taken_a
+        && !addr_taken_b
+        && !has_special_a
+        && !has_special_b
+        && body_bytes_eq
+        && relocs_eq
+        && unwind_eq
+}
+
+pure fn icf_push_i32(inout b Bytes, v Int) {
+    b.push_u32_le(v & 0xffffffff)
+}
+
+pure fn icf_push_text(inout b Bytes, s Text) {
+    let sb = s.to_bytes()
+    icf_push_i32(b, sb.len())
+    b.append(sb)
+}
+
+pure fn icf_bytes_eq(a Bytes, b Bytes) Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pure fn icf_slice_bytes(src Bytes, start Int, end Int) Bytes {
+    if start < 0 || end <= start || end > src.len() {
+        return Bytes.new(0)
+    }
+    var out = Bytes.new(end - start)
+    out.append(src[start..end])
+    out
+}
+
+pure fn icf_align_up(v Int, a Int) Int {
+    if a <= 1 {
+        return v
+    }
+    let rem = v % a
+    if rem == 0 { v } else { v + (a - rem) }
+}
+
+pure fn icf_a64_nop() UInt32 {
+    0xd503201fu32
+}
+
+pure fn icf_a64_enc_b(rel_insts Int) UInt32 {
+    (0x14000000 | (rel_insts & 0x03ffffff)).as(UInt32)
+}
+
+pure fn icf_a64_enc_bl(rel_insts Int) UInt32 {
+    (0x94000000 | (rel_insts & 0x03ffffff)).as(UInt32)
+}
+
+pure fn icf_a64_enc_adr(rd Int, imm21 Int) UInt32 {
+    let immlo = imm21 & 3
+    let immhi = (imm21 >> 2) & 0x7ffff
+    (0x10000000 | (immlo << 29) | (immhi << 5) | (rd & 31)).as(UInt32)
+}
+
+pure fn icf_a64_enc_adrp(rd Int, imm21 Int) UInt32 {
+    let immlo = imm21 & 3
+    let immhi = (imm21 >> 2) & 0x7ffff
+    (0x90000000 | (immlo << 29) | (immhi << 5) | (rd & 31)).as(UInt32)
+}
+
+pure fn icf_a64_enc_add_imm_x(rd Int, rn Int, imm12 Int, lsl12 Bool) UInt32 {
+    let sh = if lsl12 { 1 << 22 } else { 0 }
+    (0x91000000 | sh | ((imm12 & 4095) << 10) | ((rn & 31) << 5) | (rd & 31)).as(UInt32)
+}
+
+pure fn icf_a64_enc_sub_imm_x(rd Int, rn Int, imm12 Int, lsl12 Bool) UInt32 {
+    let sh = if lsl12 { 1 << 22 } else { 0 }
+    (0xd1000000 | sh | ((imm12 & 4095) << 10) | ((rn & 31) << 5) | (rd & 31)).as(UInt32)
+}
+
+pure fn icf_a64_patch_local_fn_addr(
+    inout code Bytes,
+    byte_off Int,
+    rd Int,
+    target_off Int
+) Result[Bool, Text] {
+    if byte_off < 0 || byte_off + 12 > code.len() {
+        return Err(f"icf(a64): local fn addr patch offset {byte_off} out of bounds")
+    }
+    let rel_bytes = target_off - byte_off
+    let r = rd & 31
+    if rel_bytes >= -16777215 && rel_bytes <= 16777215 {
+        code.write_u32_le(byte_off, icf_a64_enc_adr(r, 0))
+        if rel_bytes >= 0 {
+            let hi = (rel_bytes >> 12) & 4095
+            let lo = rel_bytes & 4095
+            code.write_u32_le(byte_off + 4, icf_a64_enc_add_imm_x(r, r, hi, true))
+            code.write_u32_le(byte_off + 8, icf_a64_enc_add_imm_x(r, r, lo, false))
+        } else {
+            let mag = 0 - rel_bytes
+            let hi = (mag >> 12) & 4095
+            let lo = mag & 4095
+            code.write_u32_le(byte_off + 4, icf_a64_enc_sub_imm_x(r, r, hi, true))
+            code.write_u32_le(byte_off + 8, icf_a64_enc_sub_imm_x(r, r, lo, false))
+        }
+        return Ok(true)
+    }
+    let page_delta = (target_off >> 12) - (byte_off >> 12)
+    if page_delta < -1048576 || page_delta > 1048575 {
+        return Err(f"icf(a64): PIC fn ptr offset {rel_bytes} overflows +/-4GiB ADRP range")
+    }
+    code.write_u32_le(byte_off, icf_a64_enc_adrp(r, page_delta))
+    code.write_u32_le(byte_off + 4, icf_a64_enc_add_imm_x(r, r, target_off & 4095, false))
+    code.write_u32_le(byte_off + 8, icf_a64_nop())
+    Ok(true)
+}
+
+pure fn icf_x64_emit_nop_pad(inout code Bytes, count Int) {
+    var rem = count
+    while rem > 0 {
+        let n = if rem >= 9 { 9 } else { rem }
+        match n {
+            1 => { code.push(0x90u8) }
+            2 => {
+                code.push(0x66u8)
+                code.push(0x90u8)
+            }
+            3 => {
+                code.push(0x0fu8)
+                code.push(0x1fu8)
+                code.push(0x00u8)
+            }
+            4 => {
+                code.push(0x0fu8)
+                code.push(0x1fu8)
+                code.push(0x40u8)
+                code.push(0x00u8)
+            }
+            5 => {
+                code.push(0x0fu8); code.push(0x1fu8); code.push(0x44u8); code.push(0x00u8); code.push(0x00u8)
+            }
+            6 => {
+                code.push(0x66u8); code.push(0x0fu8); code.push(0x1fu8)
+                code.push(0x44u8); code.push(0x00u8); code.push(0x00u8)
+            }
+            7 => {
+                code.push(0x0fu8)
+                code.push(0x1fu8)
+                code.push(0x80u8)
+                code.push_u32_le(0)
+            }
+            8 => {
+                code.push(0x0fu8)
+                code.push(0x1fu8)
+                code.push(0x84u8)
+                code.push(0x00u8)
+                code.push_u32_le(0)
+            }
+            _ => {
+                code.push(0x66u8); code.push(0x0fu8); code.push(0x1fu8)
+                code.push(0x84u8); code.push(0x00u8); code.push_u32_le(0)
+            }
+        }
+        rem -= n
+    }
+}
+
+pure fn icf_x64_strip_trailing_align_nops(code Bytes, s_i Int, e_i Int, min_end Int) Int {
+    if e_i <= s_i || e_i >= code.len() || (e_i % 16) != 0 {
+        return e_i
+    }
+    var pad_len = 15
+    while pad_len >= 1 {
+        let cand = e_i - pad_len
+        if cand > s_i && cand >= min_end {
+            var want = Bytes.new(pad_len)
+            icf_x64_emit_nop_pad(want, pad_len)
+            var matched = true
+            var k = 0
+            while k < pad_len {
+                if code[cand + k] != want[k] {
+                    matched = false
+                    break
+                }
+                k += 1
+            }
+            if matched {
+                return cand
+            }
+        }
+        pad_len -= 1
+    }
+    e_i
+}
+
+pure fn icf_a64_strip_trailing_align_nops(code Bytes, s_i Int, e_i Int, min_end Int) Int {
+    if e_i <= s_i || e_i >= code.len() || (e_i % 16) != 0 {
+        return e_i
+    }
+    var cur = e_i
+    var stripped = 0
+    while cur - 4 > s_i && cur - 4 >= min_end && stripped < 12 {
+        if code.read_u32_le(cur - 4) == icf_a64_nop() {
+            cur -= 4
+            stripped += 4
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+// =========================================================================
+// Phase 1: Safe Read-Only Constant Folding (`.rodata` ICF)
+// =========================================================================
+
+pure fn icf_rodata_blob_relocs_sig(
+    em mir.EmittedModule,
+    blob_idx Int,
+    s_off Int,
+    e_off Int
+) Bytes {
+    let self_name = em.rodata_names[blob_idx]
+    var sig = Bytes.new(0)
+    var cnt = 0
+    var i = 0
+    while i < em.rodata_relocs.len() {
+        let dr = em.rodata_relocs[i]
+        let off = dr.offset.as_int()
+        if off >= s_off && off < e_off {
+            cnt += 1
+            icf_push_i32(sig, off - s_off)
+            icf_push_i32(sig, dr.kind.as(Int))
+            icf_push_text(sig, dr.target_sym)
+            icf_push_i32(sig, dr.addend & 0xffffffff)
+            icf_push_i32(sig, (dr.addend >> 32) & 0xffffffff)
+            let bnorm = if dr.base_sym == self_name { "<SELF>" } else { dr.base_sym }
+            icf_push_text(sig, bnorm)
+        }
+        i += 1
+    }
+    var out = Bytes.new(4 + sig.len())
+    icf_push_i32(out, cnt)
+    out.append(sig)
+    out
+}
+
+pure fn icf_fold_rodata(
+    em mir.EmittedModule,
+    inout stats ObjIcfStats
+) mir.EmittedModule {
+    let n_ro = em.rodata_names.len()
+    if n_ro < 2 || em.rodata_offsets.len() != n_ro || em.rodata.len() == 0 {
+        return em
+    }
+    var starts List[Int] = []
+    var ends List[Int] = []
+    var eligible List[Bool] = []
+    var aligns List[Int] = []
+    var i = 0
+    while i < n_ro {
+        let s = em.rodata_offsets[i].as(Int)
+        let e = if i + 1 < n_ro { em.rodata_offsets[i + 1].as(Int) } else { em.rodata.len() }
+        if s < 0 || e < s || e > em.rodata.len() {
+            return em
+        }
+        starts.push(s)
+        ends.push(e)
+        let fl = mir.em_data_sym_flag(em.rodata_sym_flags, i)
+        let has_csec = mir.em_section_at(em.rodata_sections, i).len() > 0
+        let special = (fl & (ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON | ir.SYM_VIS_HIDDEN | ir.SYM_USED)) != 0
+        eligible.push(!has_csec && !special && e > s)
+        let al = if i < em.rodata_aligns.len() && (em.rodata_aligns[i].as(Int)) > 0 {
+            em.rodata_aligns[i].as(Int)
+        } else {
+            1
+        }
+        aligns.push(al)
+        i += 1
+    }
+
+    var slices List[Bytes] = []
+    var r_sigs List[Bytes] = []
+    var hashes List[Text] = []
+    i = 0
+    while i < n_ro {
+        if eligible[i] {
+            let sl = icf_slice_bytes(em.rodata, starts[i], ends[i])
+            let rs = icf_rodata_blob_relocs_sig(em, i, starts[i], ends[i])
+            var hbuf = Bytes.new(16 + sl.len() + rs.len())
+            icf_push_text(hbuf, "KOVA-ICF-RO-V1")
+            icf_push_i32(hbuf, sl.len())
+            hbuf.append(sl)
+            hbuf.append(rs)
+            let hx = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(hbuf))
+            slices.push(sl)
+            r_sigs.push(rs)
+            hashes.push(hx)
+        } else {
+            slices.push(Bytes.new(0))
+            r_sigs.push(Bytes.new(0))
+            hashes.push("")
+        }
+        i += 1
+    }
+
+    var canon List[Int] = []
+    var folded_any = false
+    i = 0
+    while i < n_ro {
+        canon.push(i)
+        if eligible[i] {
+            var j = 0
+            while j < i {
+                if eligible[j] && canon[j] == j && hashes[j] == hashes[i]
+                    && icf_bytes_eq(slices[j], slices[i])
+                    && icf_bytes_eq(r_sigs[j], r_sigs[i])
+                {
+                    canon[i] = j
+                    if aligns[i] > aligns[j] {
+                        aligns[j] = aligns[i]
+                    }
+                    folded_any = true
+                    break
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    if !folded_any {
+        return em
+    }
+
+    var new_ro = Bytes.new(0)
+    var new_names List[Text] = []
+    var new_offs List[Int32] = []
+    var new_flags List[Int32] = []
+    var new_secs List[Text] = []
+    var new_aligns List[Int32] = []
+    var old_to_new = List.filled(n_ro, -1)
+    var n_folded = 0
+
+    i = 0
+    while i < n_ro {
+        if canon[i] == i {
+            let al = aligns[i]
+            while al > 1 && (new_ro.len() % al) != 0 {
+                new_ro.push(0u8)
+            }
+            let nidx = new_names.len()
+            old_to_new[i] = nidx
+            new_names.push(em.rodata_names[i])
+            new_offs.push(new_ro.len().as!(Int32))
+            new_flags.push(mir.em_data_sym_flag(em.rodata_sym_flags, i).as!(Int32))
+            new_secs.push(mir.em_section_at(em.rodata_sections, i))
+            new_aligns.push(al.as!(Int32))
+            new_ro.append(icf_slice_bytes(em.rodata, starts[i], ends[i]))
+        } else {
+            n_folded += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < n_ro {
+        if canon[i] != i {
+            old_to_new[i] = old_to_new[canon[i]]
+        }
+        i += 1
+    }
+
+    // Remap `data_relocs` pointing to `.rodata`
+    var new_data_relocs List[mir.CodeReloc] = []
+    var di = 0
+    while di < em.data_relocs.len() {
+        let dr = em.data_relocs[di]
+        let dk = mir.reloc_kind_base(dr.kind.as(Int))
+        if dk.match(mir.RELOC_DATA_PC | mir.RELOC_DATA_PAGE21 | mir.RELOC_DATA_PAGEOFF12) {
+            let oi = dr.sym_idx.as_int()
+            let ni = if oi >= 0 && oi < n_ro && old_to_new[oi] >= 0 { old_to_new[oi] } else { oi }
+            new_data_relocs.push(mir.CodeReloc {
+                    byte_off = dr.byte_off,
+                    sym_idx = ir.SymId.from_int(ni),
+                    kind = dr.kind,
+            })
+        } else {
+            new_data_relocs.push(dr)
+        }
+        di += 1
+    }
+
+    // Remap `rodata_relocs` (keep relocs in canonical blobs, shift offsets, rewrite folded symbol names)
+    var new_ro_relocs List[ir.DataReloc] = []
+    var ri = 0
+    while ri < em.rodata_relocs.len() {
+        let dr = em.rodata_relocs[ri]
+        let off = dr.offset.as_int()
+        var owner = -1
+        var oi = 0
+        while oi < n_ro {
+            if off >= starts[oi] && off < ends[oi] {
+                owner = oi
+                break
+            }
+            oi += 1
+        }
+        if owner >= 0 && canon[owner] == owner {
+            let nowner = old_to_new[owner]
+            let new_off = (new_offs[nowner].as(Int)) + (off - starts[owner])
+            var tsym = dr.target_sym
+            var bsym = dr.base_sym
+            var fi = 0
+            while fi < n_ro {
+                if canon[fi] != fi {
+                    if tsym == em.rodata_names[fi] { tsym = em.rodata_names[canon[fi]] }
+                    if bsym == em.rodata_names[fi] { bsym = em.rodata_names[canon[fi]] }
+                }
+                fi += 1
+            }
+            new_ro_relocs.push(ir.DataReloc {
+                    offset = ir.RelocOff.from_int(new_off),
+                    target_sym = tsym,
+                    addend = dr.addend,
+                    kind = dr.kind,
+                    base_sym = bsym,
+            })
+        }
+        ri += 1
+    }
+
+    // Rewrite any folded `.rodata` names referenced in `rwdata_relocs`
+    var new_rw_relocs List[ir.DataReloc] = []
+    ri = 0
+    while ri < em.rwdata_relocs.len() {
+        let dr = em.rwdata_relocs[ri]
+        var tsym = dr.target_sym
+        var bsym = dr.base_sym
+        var fi = 0
+        while fi < n_ro {
+            if canon[fi] != fi {
+                if tsym == em.rodata_names[fi] { tsym = em.rodata_names[canon[fi]] }
+                if bsym == em.rodata_names[fi] { bsym = em.rodata_names[canon[fi]] }
+            }
+            fi += 1
+        }
+        new_rw_relocs.push(ir.DataReloc {
+                offset = dr.offset,
+                target_sym = tsym,
+                addend = dr.addend,
+                kind = dr.kind,
+                base_sym = bsym,
+        })
+        ri += 1
+    }
+
+    let saved = if em.rodata.len() > new_ro.len() { em.rodata.len() - new_ro.len() } else { 0 }
+    stats.rodata_folded += n_folded
+    stats.rodata_bytes_saved += saved
+
+    var out = em
+    out.rodata = new_ro
+    out.rodata_names = new_names
+    out.rodata_offsets = new_offs
+    out.rodata_sym_flags = new_flags
+    out.rodata_sections = new_secs
+    out.rodata_aligns = new_aligns
+    out.rodata_relocs = new_ro_relocs
+    out.data_relocs = new_data_relocs
+    out.rwdata_relocs = new_rw_relocs
+    out
+}
+
+// =========================================================================
+// Phase 2: Safe Identical Function Folding (`.text` ICF)
+// =========================================================================
+
+pure fn icf_find_owner_fn(fn_starts List[Int], fn_ends List[Int], bo Int) Int {
+    var i = 0
+    while i < fn_starts.len() {
+        if bo >= fn_starts[i] && bo < fn_ends[i] {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+pure fn icf_unwind_sig(em mir.EmittedModule, fi Int) Bytes {
+    var b = Bytes.new(0)
+    if fi < 0 || fi >= em.fn_unwind.len() {
+        icf_push_i32(b, 0)
+        return b
+    }
+    let u = em.fn_unwind[fi]
+    icf_push_i32(b, 1)
+    icf_push_i32(b, u.frame_size.as(Int))
+    icf_push_i32(b, u.out_arg_bytes.as(Int))
+    icf_push_i32(b, u.prologue_len.as(Int))
+    icf_push_i32(b, if u.is_leaf { 1 } else { 0 })
+    icf_push_text(b, u.personality_sym)
+    icf_push_i32(b, u.stack_realign.as(Int))
+    icf_push_i32(b, u.used_callee_regs.len())
+    var i = 0
+    while i < u.used_callee_regs.len() {
+        icf_push_i32(b, u.used_callee_regs[i].as_int())
+        i += 1
+    }
+    b
+}
+
+pure fn icf_normalize_fn_body_and_relocs(
+    em mir.EmittedModule,
+    fi Int,
+    s_i Int,
+    body_end Int,
+    is_aarch64 Bool,
+    is_x64 Bool
+) Result[(Bytes, Bytes), Text] {
+    var body = icf_slice_bytes(em.code, s_i, body_end)
+    var rsig = Bytes.new(0)
+    var rcnt = 0
+
+    // 1. External relocations inside [s_i, body_end)
+    var i = 0
+    while i < em.relocs.len() {
+        let r = em.relocs[i]
+        let bo = r.byte_off.as_int()
+        if bo >= s_i && bo < body_end {
+            let roff = bo - s_i
+            let rk = r.kind.as(Int)
+            let addend = em.reloc_addend_checked(rk)?
+            let sidx = r.sym_idx.as_int()
+            let sname = if sidx >= 0 && sidx < em.extern_syms.len() { em.extern_syms[sidx] } else { "" }
+            rcnt += 1
+            icf_push_i32(rsig, 1)
+            icf_push_i32(rsig, roff)
+            icf_push_i32(rsig, rk)
+            icf_push_text(rsig, sname)
+            icf_push_i32(rsig, addend & 0xffffffff)
+            icf_push_i32(rsig, (addend >> 32) & 0xffffffff)
+            if is_x64 && roff + 4 <= body.len() {
+                body.write_u32_le(roff, 0u32)
+            }
+        }
+        i += 1
+    }
+
+    // 2. Data relocations inside [s_i, body_end) (post-rodata-ICF canonical indices!)
+    i = 0
+    while i < em.data_relocs.len() {
+        let r = em.data_relocs[i]
+        let bo = r.byte_off.as_int()
+        if bo >= s_i && bo < body_end {
+            let roff = bo - s_i
+            let rk = r.kind.as(Int)
+            let addend = em.reloc_addend_checked(rk)?
+            rcnt += 1
+            icf_push_i32(rsig, 2)
+            icf_push_i32(rsig, roff)
+            icf_push_i32(rsig, rk)
+            icf_push_i32(rsig, r.sym_idx.as_int())
+            icf_push_i32(rsig, addend & 0xffffffff)
+            icf_push_i32(rsig, (addend >> 32) & 0xffffffff)
+            if is_x64 && roff + 4 <= body.len() {
+                body.write_u32_le(roff, 0u32)
+            }
+        }
+        i += 1
+    }
+
+    // 3. Local code relocations inside [s_i, body_end): mask PC-relative immediate bits!
+    i = 0
+    while i < em.local_relocs.len() {
+        let r = em.local_relocs[i]
+        let bo = r.byte_off.as_int()
+        if bo >= s_i && bo < body_end {
+            let roff = bo - s_i
+            let rk = r.kind.as(Int)
+            let base_k = mir.reloc_kind_base(rk)
+            let addend = em.reloc_addend_checked(rk)?
+            let tgt = r.sym_idx.as_int()
+            let norm_tgt = if tgt == fi { -1 } else { tgt }
+            rcnt += 1
+            icf_push_i32(rsig, 3)
+            icf_push_i32(rsig, roff)
+            icf_push_i32(rsig, rk)
+            icf_push_i32(rsig, norm_tgt)
+            icf_push_i32(rsig, addend & 0xffffffff)
+            icf_push_i32(rsig, (addend >> 32) & 0xffffffff)
+            if is_aarch64 {
+                if base_k.match(mir.RELOC_LOCAL_CALL_PC | mir.RELOC_LOCAL_TAIL_PC) && roff + 4 <= body.len() {
+                    let w = body.read_u32_le(roff).as(Int)
+                    body.write_u32_le(roff, (w & 0xfc000000).as(UInt32))
+                } else if base_k == mir.RELOC_LOCAL_FN_ADDR && roff + 12 <= body.len() {
+                    let rd = body.read_u32_le(roff).as(Int) & 31
+                    body.write_u32_le(roff, (0x10000000 | rd).as(UInt32))
+                    body.write_u32_le(roff + 4, icf_a64_nop())
+                    body.write_u32_le(roff + 8, icf_a64_nop())
+                }
+            } else if is_x64 && roff + 4 <= body.len() {
+                body.write_u32_le(roff, 0u32)
+            }
+        }
+        i += 1
+    }
+
+    var rout = Bytes.new(4 + rsig.len())
+    icf_push_i32(rout, rcnt)
+    rout.append(rsig)
+    Ok((body, rout))
+}
+
+pure fn icf_fold_text_one_round(
+    em mir.EmittedModule,
+    is_aarch64 Bool,
+    is_x64 Bool,
+    inout stats ObjIcfStats
+) Result[(mir.EmittedModule, Bool), Text] {
+    let n_def = em.fn_names.len()
+    if (!is_aarch64 && !is_x64) || n_def < 2 || em.fn_offsets.len() != n_def
+        || em.code.len() == 0 || em.fn_aligns.len() > 0 || em.reloc_addends.len() > 0
+    {
+        return Ok((em, false))
+    }
+
+    var fn_starts List[Int] = []
+    var fn_ends List[Int] = []
+    var i = 0
+    while i < n_def {
+        let s = em.fn_offsets[i].as(Int)
+        let e = if i + 1 < n_def { em.fn_offsets[i + 1].as(Int) } else { em.code.len() }
+        if s < 0 || e <= s || e > em.code.len() {
+            return Ok((em, false))
+        }
+        fn_starts.push(s)
+        fn_ends.push(e)
+        i += 1
+    }
+
+    // Collect address-taken functions + check unsupported raw-asm PAGE21/PAGEOFF12 relocs
+    var addr_taken = List.filled(n_def, false)
+    var min_body_end = List.filled(n_def, 0)
+    i = 0
+    while i < n_def {
+        min_body_end[i] = fn_starts[i] + 1
+        i += 1
+    }
+
+    var li = 0
+    while li < em.local_relocs.len() {
+        let lr = em.local_relocs[li]
+        let bk = mir.reloc_kind_base(lr.kind.as(Int))
+        if bk.match(mir.RELOC_LOCAL_PAGE21 | mir.RELOC_LOCAL_PAGEOFF12) {
+            return Ok((em, false))
+        }
+        let tgt = lr.sym_idx.as_int()
+        if bk == mir.RELOC_LOCAL_FN_ADDR && tgt >= 0 && tgt < n_def {
+            addr_taken[tgt] = true
+        }
+        let bo = lr.byte_off.as_int()
+        let ow = icf_find_owner_fn(fn_starts, fn_ends, bo)
+        if ow >= 0 {
+            let span_end = bo + (if is_aarch64 && bk == mir.RELOC_LOCAL_FN_ADDR { 12 } else { 4 })
+            if span_end > min_body_end[ow] { min_body_end[ow] = span_end }
+        }
+        li += 1
+    }
+    var ri = 0
+    while ri < em.relocs.len() {
+        let bo = em.relocs[ri].byte_off.as_int()
+        let ow = icf_find_owner_fn(fn_starts, fn_ends, bo)
+        if ow >= 0 && bo + 4 > min_body_end[ow] { min_body_end[ow] = bo + 4 }
+        ri += 1
+    }
+    ri = 0
+    while ri < em.data_relocs.len() {
+        let bo = em.data_relocs[ri].byte_off.as_int()
+        let ow = icf_find_owner_fn(fn_starts, fn_ends, bo)
+        if ow >= 0 && bo + 8 > min_body_end[ow] { min_body_end[ow] = bo + 8 }
+        ri += 1
+    }
+    var ci = 0
+    while ci < em.call_sites.len() {
+        let cs = em.call_sites[ci]
+        let fidx = cs.fn_idx.as_int()
+        if fidx >= 0 && fidx < n_def {
+            let cend = cs.call_off.as_int() + (cs.call_len.as(Int))
+            if cend > min_body_end[fidx] { min_body_end[fidx] = cend }
+            if (cs.lpad_off.as(Int)) >= 0 && (cs.lpad_off.as(Int)) + 4 > min_body_end[fidx] {
+                min_body_end[fidx] = (cs.lpad_off.as(Int)) + 4
+            }
+        }
+        ci += 1
+    }
+
+    // Any function referenced by `.rodata` or `.data` relocations is address-taken!
+    ri = 0
+    while ri < em.rodata_relocs.len() {
+        let dr = em.rodata_relocs[ri]
+        i = 0
+        while i < n_def {
+            if dr.target_sym == em.fn_names[i] || dr.base_sym == em.fn_names[i] {
+                addr_taken[i] = true
+            }
+            i += 1
+        }
+        ri += 1
+    }
+    ri = 0
+    while ri < em.rwdata_relocs.len() {
+        let dr = em.rwdata_relocs[ri]
+        i = 0
+        while i < n_def {
+            if dr.target_sym == em.fn_names[i] || dr.base_sym == em.fn_names[i] {
+                addr_taken[i] = true
+            }
+            i += 1
+        }
+        ri += 1
+    }
+
+    var has_special = List.filled(n_def, false)
+    i = 0
+    while i < n_def {
+        let sfl = em.fn_sym_flag(i)
+        let bad_flag = (sfl & (ir.SYM_INIT_CTOR | ir.SYM_USED | ir.SYM_NAKED | ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON)) != 0
+        let has_csec = mir.em_section_at(em.fn_sections, i).len() > 0
+        let has_pers = i < em.fn_unwind.len() && em.fn_unwind[i].personality_sym.len() > 0
+        if bad_flag || has_csec || has_pers {
+            has_special[i] = true
+        }
+        i += 1
+    }
+    ci = 0
+    while ci < em.call_sites.len() {
+        let cs = em.call_sites[ci]
+        let fidx = cs.fn_idx.as_int()
+        if fidx >= 0 && fidx < n_def && (cs.lpad_off.as(Int)) >= 0 {
+            has_special[fidx] = true
+        }
+        ci += 1
+    }
+
+    var body_ends List[Int] = []
+    var norm_bodies List[Bytes] = []
+    var norm_relocs List[Bytes] = []
+    var unw_sigs List[Bytes] = []
+    var fn_hashes List[Text] = []
+    i = 0
+    while i < n_def {
+        let bend = if is_aarch64 {
+            icf_a64_strip_trailing_align_nops(em.code, fn_starts[i], fn_ends[i], min_body_end[i])
+        } else {
+            icf_x64_strip_trailing_align_nops(em.code, fn_starts[i], fn_ends[i], min_body_end[i])
+        }
+        body_ends.push(bend)
+        if !addr_taken[i] && !has_special[i] {
+            let (nb, nr) = icf_normalize_fn_body_and_relocs(em, i, fn_starts[i], bend, is_aarch64, is_x64)?
+            let us = icf_unwind_sig(em, i)
+            var hb = Bytes.new(24 + nb.len() + nr.len() + us.len())
+            icf_push_text(hb, "KOVA-ICF-FN-V1")
+            icf_push_i32(hb, nb.len())
+            hb.append(nb)
+            hb.append(nr)
+            hb.append(us)
+            let hx = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(hb))
+            norm_bodies.push(nb)
+            norm_relocs.push(nr)
+            unw_sigs.push(us)
+            fn_hashes.push(hx)
+        } else {
+            norm_bodies.push(Bytes.new(0))
+            norm_relocs.push(Bytes.new(0))
+            unw_sigs.push(Bytes.new(0))
+            fn_hashes.push("")
+        }
+        i += 1
+    }
+
+    let stub_len = if is_aarch64 { 4 } else { 5 }
+    var canon List[Int] = []
+    var fold_kind = List.filled(n_def, ICF_KEEP)
+    var any_folded = false
+    i = 0
+    while i < n_def {
+        canon.push(i)
+        if !addr_taken[i] && !has_special[i] {
+            var j = 0
+            while j < i {
+                if !addr_taken[j] && !has_special[j] && canon[j] == j && fn_hashes[j] == fn_hashes[i] {
+                    let b_eq = icf_bytes_eq(norm_bodies[j], norm_bodies[i])
+                    let r_eq = icf_bytes_eq(norm_relocs[j], norm_relocs[i])
+                    let u_eq = icf_bytes_eq(unw_sigs[j], unw_sigs[i])
+                    if icf_fn_pair_foldable(
+                        addr_taken[j], addr_taken[i], has_special[j], has_special[i], b_eq, r_eq, u_eq
+                    ) {
+                        let is_local_i = (em.fn_sym_flag(i) & ir.SYM_LINK_LOCAL) != 0
+                        let blen_i = body_ends[i] - fn_starts[i]
+                        if is_local_i {
+                            canon[i] = j
+                            fold_kind[i] = ICF_REMOVE
+                            any_folded = true
+                            break
+                        } else if blen_i > stub_len {
+                            canon[i] = j
+                            fold_kind[i] = ICF_STUB
+                            any_folded = true
+                            break
+                        }
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    if !any_folded {
+        return Ok((em, false))
+    }
+
+    // Build compacted `.text`, symbol arrays, and old->new defined index map
+    var new_code = Bytes.new(0)
+    var new_fn_names List[Text] = []
+    var new_fn_offsets List[Int32] = []
+    var new_fn_sym_flags List[Int32] = []
+    var new_fn_sections List[Text] = []
+    var new_fn_dbg_vars List[List[mir.EmittedDbgVar]] = []
+    var new_fn_unwind List[mir.FuncUnwindInfo] = []
+    var old_to_new = List.filled(n_def, -1)
+    var stub_fixup_sites List[(Int, Int)] = [] // (new_bo, old_canon_idx)
+    var n_removed = 0
+    var n_stubbed = 0
+
+    i = 0
+    while i < n_def {
+        let fk = fold_kind[i]
+        if fk == ICF_REMOVE {
+            n_removed += 1
+            i += 1
+            continue
+        }
+        if fk == ICF_STUB {
+            if is_aarch64 {
+                while (new_code.len() % 4) != 0 {
+                    new_code.push(0u8)
+                }
+            }
+            let nidx = new_fn_names.len()
+            let f_off = new_code.len()
+            old_to_new[i] = nidx
+            new_fn_names.push(em.fn_names[i])
+            new_fn_offsets.push(f_off.as!(Int32))
+            new_fn_sym_flags.push(em.fn_sym_flag(i).as!(Int32))
+            new_fn_sections.push(mir.em_section_at(em.fn_sections, i))
+            new_fn_dbg_vars.push([])
+            new_fn_unwind.push(mir.FuncUnwindInfo {
+                    frame_size = 0i32,
+                    out_arg_bytes = 0i32,
+                    prologue_len = 0i32,
+                    is_leaf = true,
+                    personality_sym = "",
+                    used_callee_regs = [],
+                    eh_type_syms = [],
+                    eh_clause_pool = [],
+                    epilog_offsets = [],
+                    stack_realign = 0i32,
+            })
+            if is_aarch64 {
+                stub_fixup_sites.push((f_off, canon[i]))
+                new_code.push_u32_le(icf_a64_enc_b(0).as(Int))
+            } else {
+                new_code.push(0xe9u8)
+                stub_fixup_sites.push((new_code.len(), canon[i]))
+                new_code.push_u32_le(0)
+            }
+            n_stubbed += 1
+        } else {
+            // Keep canonical/unfolded function 16-byte aligned to preserve loop-header alignments
+            if is_aarch64 {
+                while (new_code.len() % 16) != 0 {
+                    new_code.push_u32_le(icf_a64_nop().as(Int))
+                }
+            } else {
+                let rem = new_code.len() % 16
+                if rem != 0 {
+                    icf_x64_emit_nop_pad(new_code, 16 - rem)
+                }
+            }
+            let nidx = new_fn_names.len()
+            let f_off = new_code.len()
+            old_to_new[i] = nidx
+            new_fn_names.push(em.fn_names[i])
+            new_fn_offsets.push(f_off.as!(Int32))
+            new_fn_sym_flags.push(em.fn_sym_flag(i).as!(Int32))
+            new_fn_sections.push(mir.em_section_at(em.fn_sections, i))
+            if i < em.fn_dbg_vars.len() {
+                new_fn_dbg_vars.push(em.fn_dbg_vars[i])
+            } else {
+                new_fn_dbg_vars.push([])
+            }
+            if i < em.fn_unwind.len() {
+                new_fn_unwind.push(em.fn_unwind[i])
+            }
+            new_code.append(icf_slice_bytes(em.code, fn_starts[i], body_ends[i]))
+        }
+        i += 1
+    }
+
+    // Resolve final canonical target indices for removed/stubbed functions
+    var call_target_new = List.filled(n_def, -1)
+    i = 0
+    while i < n_def {
+        let c = canon[i]
+        call_target_new[i] = old_to_new[c]
+        i += 1
+    }
+
+    // Remap `em.relocs`
+    var new_relocs List[mir.CodeReloc] = []
+    ri = 0
+    while ri < em.relocs.len() {
+        let r = em.relocs[ri]
+        let bo = r.byte_off.as_int()
+        let ow = icf_find_owner_fn(fn_starts, fn_ends, bo)
+        if ow >= 0 && fold_kind[ow] == ICF_KEEP {
+            let n_ow = old_to_new[ow]
+            let new_bo = (new_fn_offsets[n_ow].as(Int)) + (bo - fn_starts[ow])
+            new_relocs.push(mir.CodeReloc {
+                    byte_off = ir.RelocOff.from_int(new_bo),
+                    sym_idx = r.sym_idx,
+                    kind = r.kind,
+            })
+        }
+        ri += 1
+    }
+
+    // Remap `em.data_relocs`
+    var new_data_relocs List[mir.CodeReloc] = []
+    ri = 0
+    while ri < em.data_relocs.len() {
+        let r = em.data_relocs[ri]
+        let bo = r.byte_off.as_int()
+        let ow = icf_find_owner_fn(fn_starts, fn_ends, bo)
+        if ow >= 0 && fold_kind[ow] == ICF_KEEP {
+            let n_ow = old_to_new[ow]
+            let new_bo = (new_fn_offsets[n_ow].as(Int)) + (bo - fn_starts[ow])
+            new_data_relocs.push(mir.CodeReloc {
+                    byte_off = ir.RelocOff.from_int(new_bo),
+                    sym_idx = r.sym_idx,
+                    kind = r.kind,
+            })
+        }
+        ri += 1
+    }
+
+    // Remap `em.local_relocs` + append stub tail-jump relocs
+    var new_local_relocs List[mir.CodeReloc] = []
+    li = 0
+    while li < em.local_relocs.len() {
+        let lr = em.local_relocs[li]
+        let bo = lr.byte_off.as_int()
+        let ow = icf_find_owner_fn(fn_starts, fn_ends, bo)
+        if ow >= 0 && fold_kind[ow] == ICF_KEEP {
+            let n_ow = old_to_new[ow]
+            let new_bo = (new_fn_offsets[n_ow].as(Int)) + (bo - fn_starts[ow])
+            let old_tgt = lr.sym_idx.as_int()
+            let bk = mir.reloc_kind_base(lr.kind.as(Int))
+            let new_tgt = if old_tgt >= 0 && old_tgt < n_def {
+                if bk.match(mir.RELOC_LOCAL_CALL_PC | mir.RELOC_LOCAL_TAIL_PC) {
+                    call_target_new[old_tgt]
+                } else {
+                    old_to_new[old_tgt]
+                }
+            } else {
+                old_tgt
+            }
+            if new_tgt < 0 || new_tgt >= new_fn_offsets.len() {
+                return Err(f"icf: local reloc target {old_tgt} lost after folding")
+            }
+            new_local_relocs.push(mir.CodeReloc {
+                    byte_off = ir.RelocOff.from_int(new_bo),
+                    sym_idx = ir.SymId.from_int(new_tgt),
+                    kind = lr.kind,
+            })
+        }
+        li += 1
+    }
+    var si = 0
+    while si < stub_fixup_sites.len() {
+        let (sbo, old_c) = stub_fixup_sites[si]
+        let new_c = call_target_new[old_c]
+        if new_c < 0 || new_c >= new_fn_offsets.len() {
+            return Err(f"icf: stub target {old_c} lost after folding")
+        }
+        new_local_relocs.push(mir.CodeReloc {
+                byte_off = ir.RelocOff.from_int(sbo),
+                sym_idx = ir.SymId.from_int(new_c),
+                kind = mir.RELOC_LOCAL_TAIL_PC.as(Int32),
+        })
+        si += 1
+    }
+
+    // Re-patch ALL in-place PC-relative displacements in `new_code` for `new_local_relocs`!
+    li = 0
+    while li < new_local_relocs.len() {
+        let lr = new_local_relocs[li]
+        let bo = lr.byte_off.as_int()
+        let tgt = lr.sym_idx.as_int()
+        let tgt_off = new_fn_offsets[tgt].as(Int)
+        let raw_k = lr.kind.as(Int)
+        let bk = mir.reloc_kind_base(raw_k)
+        if is_aarch64 {
+            if bk == mir.RELOC_LOCAL_FN_ADDR {
+                if bo < 0 || bo + 12 > new_code.len() {
+                    return Err(f"icf(a64): fn addr reloc offset {bo} out of range")
+                }
+                let rd = new_code.read_u32_le(bo).as(Int) & 31
+                discard icf_a64_patch_local_fn_addr(new_code, bo, rd, tgt_off)?
+            } else {
+                let rel_bytes = tgt_off - bo
+                if (rel_bytes % 4) != 0 {
+                    return Err(f"icf(a64): unaligned branch displacement {rel_bytes}")
+                }
+                let rel_insts = rel_bytes / 4
+                if rel_insts < -33554432 || rel_insts > 33554431 {
+                    return Err(f"icf(a64): branch displacement {rel_insts} overflows imm26")
+                }
+                let word = if bk == mir.RELOC_LOCAL_CALL_PC {
+                    icf_a64_enc_bl(rel_insts)
+                } else {
+                    icf_a64_enc_b(rel_insts)
+                }
+                new_code.write_u32_le(bo, word)
+            }
+        } else if is_x64 {
+            let pc_bias = mir.reloc_kind_pc_bias(raw_k)
+            let rel32 = tgt_off - (bo + 4 + pc_bias)
+            if rel32 < -2147483648 || rel32 > 2147483647 {
+                return Err(f"icf(x64): rel32 displacement {rel32} overflow")
+            }
+            new_code.write_u32_le(bo, (rel32 & 4294967295).as(UInt32))
+        }
+        li += 1
+    }
+
+    // Remap `em.call_sites`
+    var new_call_sites List[mir.CallSiteInfo] = []
+    ci = 0
+    while ci < em.call_sites.len() {
+        let cs = em.call_sites[ci]
+        let ow = cs.fn_idx.as_int()
+        if ow >= 0 && ow < n_def && fold_kind[ow] == ICF_KEEP {
+            let n_ow = old_to_new[ow]
+            let delta = (new_fn_offsets[n_ow].as(Int)) - fn_starts[ow]
+            let lp_raw = cs.lpad_off.as(Int)
+            let new_lp = if lp_raw >= 0 { (lp_raw + delta).as!(Int32) } else { -1i32 }
+            new_call_sites.push(mir.CallSiteInfo {
+                    fn_idx = ir.FuncId.from_int(n_ow),
+                    call_off = ir.RelocOff.from_int(cs.call_off.as_int() + delta),
+                    call_len = cs.call_len,
+                    lpad_off = new_lp,
+                    lp_flags = cs.lp_flags,
+                    clause_start = cs.clause_start,
+                    clause_count = cs.clause_count,
+            })
+        }
+        ci += 1
+    }
+
+    let saved = if em.code.len() > new_code.len() { em.code.len() - new_code.len() } else { 0 }
+    stats.funcs_removed += n_removed
+    stats.funcs_stubbed += n_stubbed
+    stats.text_bytes_saved += saved
+
+    var out = em
+    out.code = new_code
+    out.fn_names = new_fn_names
+    out.fn_offsets = new_fn_offsets
+    out.fn_sym_flags = new_fn_sym_flags
+    out.fn_sections = new_fn_sections
+    out.fn_dbg_vars = new_fn_dbg_vars
+    out.fn_unwind = new_fn_unwind
+    out.relocs = new_relocs
+    out.data_relocs = new_data_relocs
+    out.local_relocs = new_local_relocs
+    out.call_sites = new_call_sites
+    Ok((out, true))
+}
+
+// Built-In Object-Writer ICF entry point: folds identical `.rodata` blobs first (exposing
+// identical data reloc targets for functions!), then folds identical safe `.text` functions
+// (bounded 2-round fixpoint to also fold callers of folded internal helpers!).
+pub pure fn fold_emitted_module_icf(
+    em mir.EmittedModule,
+    is_aarch64 Bool,
+    is_x64 Bool
+) Result[(mir.EmittedModule, ObjIcfStats), Text] {
+    var stats = ObjIcfStats.empty()
+    var cur = icf_fold_rodata(em, stats)
+    var round = 0
+    while round < 2 {
+        let (next_em, changed) = icf_fold_text_one_round(cur, is_aarch64, is_x64, stats)?
+        cur = next_em
+        if !changed {
+            break
+        }
+        round += 1
+    }
+    Ok((cur, stats))
+}
+
+// Verified Object-Writer ICF Wrappers (keep pinned `write_*_core` untouched!)
+
+pub pure fn write_macho_arm64_object_icf_verified(
+    em mir.EmittedModule,
+    enable_icf Bool
+) Result[(Bytes, ObjIcfStats), Text] {
+    if !enable_icf {
+        let bs = write_macho_arm64_object_verified(em)?
+        return Ok((bs, ObjIcfStats.empty()))
+    }
+    let (folded, stats) = fold_emitted_module_icf(em, true, false)?
+    let bs = write_macho_arm64_object_verified(folded)?
+    Ok((bs, stats))
+}
+
+pub pure fn write_macho_x86_64_object_icf_verified(
+    em mir.EmittedModule,
+    enable_icf Bool
+) Result[(Bytes, ObjIcfStats), Text] {
+    if !enable_icf {
+        let bs = write_macho_x86_64_object_verified(em)?
+        return Ok((bs, ObjIcfStats.empty()))
+    }
+    let (folded, stats) = fold_emitted_module_icf(em, false, true)?
+    let bs = write_macho_x86_64_object_verified(folded)?
+    Ok((bs, stats))
+}
+
+pub pure fn write_elf64_object_icf_verified(
+    em mir.EmittedModule,
+    e_machine Int,
+    pic_mode Bool,
+    enable_icf Bool
+) Result[(Bytes, ObjIcfStats), Text] {
+    let is_a64 = e_machine == EM_AARCH64
+    let is_x64 = e_machine == EM_X86_64
+    if !enable_icf || (!is_a64 && !is_x64) {
+        let bs = write_elf64_object_pic_verified(em, e_machine, pic_mode)?
+        return Ok((bs, ObjIcfStats.empty()))
+    }
+    let (folded, stats) = fold_emitted_module_icf(em, is_a64, is_x64)?
+    let bs = write_elf64_object_pic_verified(folded, e_machine, pic_mode)?
+    Ok((bs, stats))
+}
+
+pub pure fn write_coff_object_icf(
+    em mir.EmittedModule,
+    machine Int,
+    enable_icf Bool
+) Result[(Bytes, ObjIcfStats), Text] {
+    let is_a64 = machine == IMAGE_FILE_MACHINE_ARM64
+    let is_x64 = machine == IMAGE_FILE_MACHINE_AMD64
+    if !enable_icf || (!is_a64 && !is_x64) {
+        return Ok((write_coff_object(em, machine), ObjIcfStats.empty()))
+    }
+    let (folded, stats) = fold_emitted_module_icf(em, is_a64, is_x64)?
+    Ok((write_coff_object(folded, machine), stats))
+}
