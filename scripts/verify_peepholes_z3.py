@@ -1872,7 +1872,7 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
     ),
     "dp_1_2_3_src_csel": (
         "enc_clz_w", "enc_clz_x", "enc_crc32cb", "enc_crc32cw", "enc_crc32cx",
-        "enc_csel_w", "enc_csel_x", "enc_cset_x", "enc_csinc_w", "enc_csinc_x",
+        "enc_csel_w", "enc_csel_x", "enc_cset_x", "enc_csinc_w", "enc_csinc_x", "enc_csinv_x",
         "enc_lslv_x", "enc_lsrv_x", "enc_madd_w", "enc_madd_x", "enc_mul_x",
         "enc_rbit_w", "enc_rbit_x", "enc_rev16_w", "enc_rev_w", "enc_rev_x",
         "enc_rorv_w", "enc_rorv_x", "enc_sdiv_w", "enc_sdiv_x", "enc_smulh_x",
@@ -6700,6 +6700,170 @@ def build_stack_slot_coloring_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_neon_avx2_multi_accum_and_def302_obligations() -> List[Tuple[str, str, bool]]:
+    """64-bit QF_BV/QF_ABV obligations + adversarial negative controls for:
+    1. Outer-loop affine alias hoisting & non-wrap 64-bit unsigned range disjointness (`vec_outer_affine_range_disjoint`)
+    2. Multi-accumulator vector reduction exactness (`i32`/`i64` 4-acc tree-combine + AVX2 2x`v256` `vpaddd`)
+       & strict IEEE-754 non-reassociation lock (`vec_multi_accum_count_valid`)
+    3. Strict IEEE-754 4-lane `f32` SLP contiguity (`vec_slp4_lanes_contiguous`) + arbitrary-length 3-tier
+       partition (`0, 1, 3, 4, 5, 7, 15, 16, 17, 31, 33`)
+    4. `DEF-302` branchless 128-bit SSE2/NEON `M_SELECT` (`(mask & rn) | (~mask & rm)`) & alias-proof temp plan!
+    """
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. Positive (unsat): 64-bit unsigned outer-range disjointness implies EVERY inner iteration
+    #    sub-interval `[src_lo + c*stride, src_lo + c*stride + inner_span)` is disjoint from `[dst_lo, dst_hi)`!
+    obs.append(("vec_outer_alias_hoist_64bit_disjoint_sound", """(set-logic QF_BV)
+(declare-const dst_lo (_ BitVec 64))
+(declare-const dst_hi (_ BitVec 64))
+(declare-const src_lo (_ BitVec 64))
+(declare-const src_hi (_ BitVec 64))
+(declare-const iter_lo (_ BitVec 64))
+(declare-const iter_hi (_ BitVec 64))
+(declare-const addr (_ BitVec 64))
+; Outer non-wrap + disjointness guard emitted by `opt/loop_v128_alias_hoist.taut`
+(assert (bvule dst_lo dst_hi))
+(assert (bvule src_lo src_hi))
+(assert (or (bvule dst_hi src_lo) (bvule src_hi dst_lo)))
+; Any inner iteration accesses sub-interval `[iter_lo, iter_hi) ⊆ [src_lo, src_hi)`
+(assert (bvule src_lo iter_lo))
+(assert (bvule iter_lo iter_hi))
+(assert (bvule iter_hi src_hi))
+; Try to find an overlapping address `addr ∈ [dst_lo, dst_hi) ∩ [iter_lo, iter_hi)`
+(assert (bvule dst_lo addr))
+(assert (bvult addr dst_hi))
+(assert (bvule iter_lo addr))
+(assert (bvult addr iter_hi))
+(check-sat)
+""", False))
+
+    # 2. Negative control (sat): Omitting `src_lo <=u src_hi` non-wrap check allows 64-bit wraparound alias!
+    obs.append(("vec_outer_alias_neg_ctrl_wraparound_overlap", """(set-logic QF_BV)
+(declare-const dst_lo (_ BitVec 64))
+(declare-const dst_hi (_ BitVec 64))
+(declare-const src_lo (_ BitVec 64))
+(declare-const src_span (_ BitVec 64))
+(declare-const off (_ BitVec 64))
+(assert (bvule dst_lo dst_hi))
+(assert (bvugt src_span (_ bv0 64)))
+; Wrapped `src_hi = src_lo + src_span <u src_lo` passes `src_hi <=u dst_lo` even while `src_lo + off ∈ [dst_lo, dst_hi)`!
+(define-fun src_hi () (_ BitVec 64) (bvadd src_lo src_span))
+(assert (bvult src_hi src_lo))
+(assert (bvule src_hi dst_lo))
+(assert (bvult off src_span))
+(define-fun a () (_ BitVec 64) (bvadd src_lo off))
+(assert (bvule dst_lo a))
+(assert (bvult a dst_hi))
+(check-sat)
+""", True))
+
+    # 3. Positive (unsat): 4-acc tree-combine + 2-acc AVX2 `vpaddd` 16-elem modular `i32`/`i64` exactness!
+    obs.append(("vec_multi_accum_4way_and_avx2_2way_exact", """(set-logic QF_BV)
+(declare-const init32 (_ BitVec 32))
+(declare-const a0 (_ BitVec 32)) (declare-const a1 (_ BitVec 32))
+(declare-const a2 (_ BitVec 32)) (declare-const a3 (_ BitVec 32))
+(declare-const x0 (_ BitVec 32)) (declare-const x1 (_ BitVec 32))
+(declare-const x2 (_ BitVec 32)) (declare-const x3 (_ BitVec 32))
+(declare-const x4 (_ BitVec 32)) (declare-const x5 (_ BitVec 32))
+(declare-const x6 (_ BitVec 32)) (declare-const x7 (_ BitVec 32))
+(declare-const init64 (_ BitVec 64))
+(declare-const b0 (_ BitVec 64)) (declare-const b1 (_ BitVec 64))
+(declare-const b2 (_ BitVec 64)) (declare-const b3 (_ BitVec 64))
+(define-fun tree32 () (_ BitVec 32) (bvadd init32 (bvadd (bvadd a0 a1) (bvadd a2 a3))))
+(define-fun seq32 () (_ BitVec 32) (bvadd (bvadd (bvadd (bvadd init32 a0) a1) a2) a3))
+(define-fun avx2_2acc () (_ BitVec 32)
+  (bvadd init32 (bvadd (bvadd (bvadd x0 x4) (bvadd x1 x5)) (bvadd (bvadd x2 x6) (bvadd x3 x7)))))
+(define-fun seq8 () (_ BitVec 32)
+  (bvadd (bvadd (bvadd (bvadd (bvadd (bvadd (bvadd (bvadd init32 x0) x1) x2) x3) x4) x5) x6) x7))
+(define-fun tree64 () (_ BitVec 64) (bvadd init64 (bvadd (bvadd b0 b1) (bvadd b2 b3))))
+(define-fun seq64 () (_ BitVec 64) (bvadd (bvadd (bvadd (bvadd init64 b0) b1) b2) b3))
+(assert (or (distinct tree32 seq32) (distinct avx2_2acc seq8) (distinct tree64 seq64)))
+(check-sat)
+""", False))
+
+    # 4. Positive (unsat): Strict IEEE-754 non-reassociation lock (`vec_multi_accum_count_valid` forces `n_acc == 1`
+    #    when `is_fp == true` and `(flags & 4096) == 0`, including `.contract` `2048`!).
+    obs.append(("vec_multi_accum_strict_ieee754_lock", """(set-logic QF_BV)
+(declare-const n_acc (_ BitVec 32))
+(declare-const flags (_ BitVec 32))
+(assert (= (bvand flags (_ bv4096 32)) (_ bv0 32)))
+(define-fun valid () Bool
+  (and (bvsge n_acc (_ bv1 32)) (bvsle n_acc (_ bv4 32))
+       (or (= n_acc (_ bv1 32)) (distinct (bvand flags (_ bv4096 32)) (_ bv0 32)))))
+(assert valid)
+(assert (distinct n_acc (_ bv1 32)))
+(check-sat)
+""", False))
+
+    # 5. Negative control (sat): IEEE-754 float addition is non-associative (concrete QF_FP counterexample
+    #    proving why `FLAG_FAST_FP == 0` MUST forbid 2-acc/4-acc FP reassociation!).
+    obs.append(("vec_multi_accum_neg_ctrl_fp_nonassoc", """(set-logic QF_FP)
+(define-fun a () Float32 ((_ to_fp 8 24) RNE 16777216.0))
+(define-fun b () Float32 ((_ to_fp 8 24) RNE 1.0))
+(define-fun c () Float32 ((_ to_fp 8 24) RNE 1.0))
+(define-fun d () Float32 ((_ to_fp 8 24) RNE (- 16777216.0)))
+(define-fun seq_sum () Float32 (fp.add RNE (fp.add RNE (fp.add RNE a b) c) d))
+(define-fun acc2_sum () Float32 (fp.add RNE (fp.add RNE a c) (fp.add RNE b d)))
+(assert (not (fp.eq seq_sum acc2_sum)))
+(check-sat)
+""", True))
+
+    # 6. Positive (unsat): 4-lane `f32` SLP contiguity + arbitrary-length 3-tier vector partition
+    #    (`4*vl` main + `1*vl` cleanup + `< vl` tail) exact coverage for ALL `n ∈ [0, 2^32)` & `vl ∈ {2, 4, 8, 16}`!
+    obs.append(("vec_slp4_and_3tier_tail_partition_sound", """(set-logic QF_BV)
+(declare-const n (_ BitVec 64))
+(declare-const vl (_ BitVec 64))
+(declare-const o0 (_ BitVec 64))
+(declare-const off (_ BitVec 64))
+(assert (bvule n (_ bv4294967295 64)))
+(assert (or (= vl (_ bv2 64)) (= vl (_ bv4 64)) (= vl (_ bv8 64)) (= vl (_ bv16 64))))
+(define-fun step4 () (_ BitVec 64) (bvmul (_ bv4 64) vl))
+(define-fun q4 () (_ BitVec 64) (bvudiv n step4))
+(define-fun r4 () (_ BitVec 64) (bvurem n step4))
+(define-fun q1 () (_ BitVec 64) (bvudiv r4 vl))
+(define-fun tail () (_ BitVec 64) (bvurem r4 vl))
+(define-fun covered () (_ BitVec 64) (bvadd (bvadd (bvmul q4 step4) (bvmul q1 vl)) tail))
+; Also verify 16B SLP partition `o0..o0+16` matches 4 contiguous 4B lanes when no wrap
+(assert (bvule o0 (_ bv18446744073709551599 64)))
+(define-fun in16 () Bool (and (bvule o0 off) (bvult off (bvadd o0 (_ bv16 64)))))
+(define-fun in4s () Bool
+  (or (and (bvule o0 off) (bvult off (bvadd o0 (_ bv4 64))))
+      (and (bvule (bvadd o0 (_ bv4 64)) off) (bvult off (bvadd o0 (_ bv8 64))))
+      (and (bvule (bvadd o0 (_ bv8 64)) off) (bvult off (bvadd o0 (_ bv12 64))))
+      (and (bvule (bvadd o0 (_ bv12 64)) off) (bvult off (bvadd o0 (_ bv16 64))))))
+(assert (or (distinct covered n) (bvuge q1 (_ bv4 64)) (bvuge tail vl) (distinct in16 in4s)))
+(check-sat)
+""", False))
+
+    # 7. Positive (unsat): `DEF-302` branchless 128-bit SSE2/NEON `M_SELECT` (`gtmp = -(rc != 0);
+    #    mask128 = dup2d(gtmp); rd = (mask128 & rn) | ((~mask128) & rm)`) exact equivalence!
+    obs.append(("def302_branchless_128bit_fp_select_exact", """(set-logic QF_BV)
+(declare-const rc (_ BitVec 64))
+(declare-const rn (_ BitVec 128))
+(declare-const rm (_ BitVec 128))
+(define-fun gtmp () (_ BitVec 64) (bvneg (ite (distinct rc (_ bv0 64)) (_ bv1 64) (_ bv0 64))))
+(define-fun mask128 () (_ BitVec 128) (concat gtmp gtmp))
+(define-fun res () (_ BitVec 128) (bvor (bvand mask128 rn) (bvand (bvnot mask128) rm)))
+(define-fun spec () (_ BitVec 128) (ite (distinct rc (_ bv0 64)) rn rm))
+(assert (distinct res spec))
+(check-sat)
+""", False))
+
+    # 8. Negative control (sat): Track-C RAW clobber refutation for old `x64 M_SELECT` when `rd == rm == xmm8`
+    #    (emits `movapd xmm8, xmm0` writing `0x100` while `xmm8` is unread in `{xmm0, xmm8} = 0x101`)!
+    obs.append(("def302_neg_ctrl_old_x64_select_xmm8_raw", """(set-logic QF_BV)
+(define-fun unread_before () (_ BitVec 16) #x0101) ; xmm0 | xmm8
+(define-fun read_mask () (_ BitVec 16) #x0001)     ; movapd xmm8, xmm0 reads xmm0 only
+(define-fun write_mask () (_ BitVec 16) #x0100)    ; writes xmm8 (0x100)
+(define-fun unread_after () (_ BitVec 16) (bvand unread_before (bvnot read_mask)))
+(define-fun raw_hit () (_ BitVec 16) (bvand write_mask unread_after))
+(assert (= raw_hit #x0100))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -6731,6 +6895,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("A11-S23 ", build_a11_step2_step3_obligations()),
         ("A11-S4V2", build_a11_step4_and_v2_direct_obligations()),
         ("SLOT-COL", build_stack_slot_coloring_obligations()),
+        ("VEC-IPC ", build_neon_avx2_multi_accum_and_def302_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

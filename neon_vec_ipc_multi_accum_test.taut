@@ -1,0 +1,939 @@
+// neon_vec_ipc_multi_accum_test.taut — FTDD Regression, Differential Oracle & Adversarial Suite for:
+//   1. Pinned formal predicates (`vec_outer_affine_range_disjoint`, `vec_multi_accum_count_valid`,
+//      `vec_slp4_lanes_contiguous`, `x64_fp_select_temps`, `a64_v128_select_temp`) + negative controls
+//   2. Outer-loop runtime-alias hoisting & multi-slot `v128` RMW register promotion (disjoint fast path
+//      + aliased/overlapping/empty negative controls, KIR Oracle == Native AArch64 MAP_JIT!)
+//   3. Multi-accumulator `autovec_store_red` & `autovec_reduce` (`1×v128` cleanup) across arbitrary
+//      lengths `{0, 1, 3, 4, 5, 7, 8, 15, 16, 17, 31, 33}` + strict IEEE-754 non-reassociation lock!
+//   4. Strict IEEE-754 4-lane `f32` SLP (`lm_head` pattern): zero FMA contraction without opt-in + 0-ULP!
+//   5. AVX2 `2×v256` dual-accumulator `INTRIN_VLOOP_SUM_I32`: exact `vpaddd ymm14/ymm15` encoding + Track-C!
+//   6. `DEF-302` branchless alias-proof `M_SELECT` on `x86_64-windows` + `x86_64-linux` + `aarch64-macos`
+//      covering ALL `xmm0..xmm15` (including `xmm8` = `0x100`, `rd == rm`, `rd == rn`, `xmm14`/`xmm15`)!
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+
+pure fn nvi_parse_and_verify(src Text) ir.KirModule {
+    match ir.KirModule.parse(src) {
+        Ok(m) => match m.verify() {
+            Ok(_) => m
+            Err(ve) => { panic(f"nvi KIR verify err @{ve.fn_name}: {ve.message}") }
+        }
+        Err(e) => { panic(f"nvi KIR parse err: {e}") }
+    }
+}
+
+pure fn nvi_compile_opt(
+    m0 ir.KirModule,
+    p target.TargetPack,
+    use_o3 Bool
+) (ir.KirModule, mir.MirModule, mir.EmittedModule) {
+    var base = if use_o3 { opt.OptTuning.o3(false) } else { opt.OptTuning.new(false, false) }
+    base.verify_each = true
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    let (m, _) = match opt.run_opt_pipeline_tuned(m0, eff_t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"nvi opt failed for {p.name}: {e}") }
+    }
+    let eff_p = match codegen.effective_pack_for_mod(m, p) {
+        Ok(v) => v
+        Err(e) => { panic(f"nvi effective_pack failed for {p.name}: {e}") }
+    }
+    let lm = match codegen.legalize_module(m, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"nvi legalize failed for {p.name}: {e}") }
+    }
+    let sel_mod = match codegen.select_module(lm, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"nvi select failed for {p.name}: {e}") }
+    }
+    let alloc_mod = match codegen.allocate_module(sel_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"nvi allocate failed for {p.name}: {e}") }
+    }
+    let em = match pipeline.emit_mir_module_for_pack(alloc_mod, eff_p) {
+        Ok(v) => v
+        Err(e) => { panic(f"nvi emit failed for {p.name}: {e}") }
+    }
+    (m, alloc_mod, em)
+}
+
+pure fn nvi_eval_oracle(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 2000000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => { panic(f"nvi oracle @{fn_name} trapped: {msg}") }
+    }
+}
+
+fn nvi_diff_a64(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    let want = nvi_eval_oracle(m, fn_name, args)
+    let got_rets = match pipeline.jit_exec_aarch64(m, fn_name, args) {
+        Ok(vs) => vs
+        Err(e) => { panic(f"nvi MAP_JIT @{fn_name} failed: {e}") }
+    }
+    assert got_rets.len() >= 1
+    let got = got_rets[0]
+    if got != want {
+        panic(f"nvi diff mismatch @{fn_name}: got={got}, want={want}")
+    }
+    got
+}
+
+pure fn nvi_count_op(f ir.KirFunc, want_op Int) Int {
+    var c = 0
+    var i = 0
+    while i < f.insts.len() {
+        if f.insts[i].op() == want_op { c += 1 }
+        i += 1
+    }
+    c
+}
+
+pure fn nvi_count_intrin(f ir.KirFunc, want_iid Int) Int {
+    var c = 0
+    var i = 0
+    while i < f.insts.len() {
+        let ins = f.insts[i]
+        if ins.op() == ir.OP_INTRIN && ins.extra() == want_iid { c += 1 }
+        i += 1
+    }
+    c
+}
+
+pure fn nvi_bytes_contains(hay Bytes, needle List[Int]) Bool {
+    if needle.len() == 0 || hay.len() < needle.len() {
+        return false
+    }
+    var i = 0
+    while i + needle.len() <= hay.len() {
+        var ok = true
+        var j = 0
+        while j < needle.len() {
+            if (hay[i + j].as(Int)) != needle[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+// =========================================================================
+// 1. Pinned Formal Predicates & Exhaustive Temp-Plan Verification
+// =========================================================================
+@test
+fn test_neon_vec_ipc_formal_predicates_and_neg_controls() {
+    // `vec_outer_affine_range_disjoint`
+    assert ir.vec_outer_affine_range_disjoint(0, 64, 64, 1088)
+    assert ir.vec_outer_affine_range_disjoint(256, 320, 0, 256)
+    assert !ir.vec_outer_affine_range_disjoint(0, 64, 60, 128)   // overlap -> REJECT
+    assert !ir.vec_outer_affine_range_disjoint(64, 0, 100, 200)  // dst wrapped -> REJECT
+    assert !ir.vec_outer_affine_range_disjoint(0, 64, 200, 100)  // src wrapped -> REJECT
+
+    // `vec_multi_accum_count_valid`: strict IEEE-754 non-reassociation lock!
+    assert ir.vec_multi_accum_count_valid(4, false, ir.FLAG_NONE)
+    assert ir.vec_multi_accum_count_valid(2, false, ir.FLAG_NONE)
+    assert ir.vec_multi_accum_count_valid(1, true, ir.FLAG_NONE)
+    assert ir.vec_multi_accum_count_valid(4, true, ir.FLAG_FAST_FP)
+    assert !ir.vec_multi_accum_count_valid(2, true, ir.FLAG_NONE)      // strict FP -> REJECT
+    assert !ir.vec_multi_accum_count_valid(4, true, ir.FLAG_CONTRACT)  // .contract alone -> REJECT
+    assert !ir.vec_multi_accum_count_valid(0, false, ir.FLAG_NONE)     // out of range
+    assert !ir.vec_multi_accum_count_valid(5, false, ir.FLAG_NONE)     // out of range
+
+    // `vec_slp4_lanes_contiguous`
+    assert ir.vec_slp4_lanes_contiguous(0, 4, 8, 12)
+    assert ir.vec_slp4_lanes_contiguous(16, 20, 24, 28)
+    assert !ir.vec_slp4_lanes_contiguous(0, 4, 8, 16)
+    assert !ir.vec_slp4_lanes_contiguous(0, 4, 4, 12)
+    assert !ir.vec_slp4_lanes_contiguous(0, 8, 16, 24)
+
+    // Exhaustive `x64_fp_select_temps` across ALL `16^3 = 4,096` triples (DEF-302)
+    var rd = 0
+    while rd < 16 {
+        var rn = 0
+        while rn < 16 {
+            var rm = 0
+            while rm < 16 {
+                let (t1, t2) = codegen.x64_fp_select_temps(rd, rn, rm)
+                assert t1 != t2
+                assert t1 != rd && t1 != rn && t1 != rm
+                assert t2 != rd && t2 != rn && t2 != rm
+                assert t1.match(14 | 15 | 0 | 1)
+                assert t2.match(14 | 15 | 0 | 1 | 2)
+                if rd != 14 && rn != 14 && rm != 14 && rd != 15 && rn != 15 && rm != 15 {
+                    assert t1 == 14 && t2 == 15
+                }
+                rm += 1
+            }
+            rn += 1
+        }
+        rd += 1
+    }
+
+    // Exhaustive `a64_v128_select_temp` across ALL `32^3 = 32,768` triples (DEF-302)
+    var ard = 0
+    while ard < 32 {
+        var arn = 0
+        while arn < 32 {
+            var arm = 0
+            while arm < 32 {
+                let (vm, sv) = codegen.a64_v128_select_temp(ard, arn, arm)
+                assert vm != arn && vm != arm
+                if sv {
+                    assert vm != ard && (vm == 18 || vm == 19)
+                } else {
+                    assert vm == 16 || vm == 17
+                }
+                arm += 1
+            }
+            arn += 1
+        }
+        ard += 1
+    }
+}
+
+// =========================================================================
+// 2. Outer-Loop Runtime-Alias Hoisting & Multi-Slot `v128` RMW Promotion
+//    (Disjoint fast path + aliased/overlapping/empty negative controls!)
+// =========================================================================
+@test
+fn test_outer_loop_v128_alias_hoist_disjoint_and_aliased_parity() {
+    let src = """
+module "vah_rmw_test"
+
+fn @gemv_accum16(ptr<as0>, ptr<as0>, ptr<as0>, i64) -> () {
+bb0(ptr<as0> %dst, ptr<as0> %x, ptr<as0> %w, i64 %nc):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c4 = const.i64 4
+  %c16 = const.i64 16
+  jmp outer(%c0)
+outer(i64 %c):
+  %oc = icmp.slt.i1 %c, %nc
+  br %oc, obody(), odone()
+obody():
+  %xoff = shl.wrap.i64 %c, %c2
+  %xp = ptr_add.ptr<as0> %x, %xoff
+  %xv = load.f32 %xp, align 4
+  %row = shl.wrap.i64 %c, %c4
+  jmp inner(%c0)
+inner(i64 %o):
+  %ic = icmp.slt.i1 %o, %c16
+  br %ic, ibody(), ilatch()
+ibody():
+  %doff = shl.wrap.i64 %o, %c2
+  %dp = ptr_add.ptr<as0> %dst, %doff
+  %dv = load.f32 %dp, align 4
+  %wi = add.wrap.i64 %row, %o
+  %woff = shl.wrap.i64 %wi, %c2
+  %wp = ptr_add.ptr<as0> %w, %woff
+  %wv = load.f32 %wp, align 4
+  %prod = fmul.f32 %wv, %xv
+  %nv = fadd.f32 %dv, %prod
+  store %dp, %nv, align 4
+  %o1 = add.wrap.i64 %o, %c1
+  jmp inner(%o1)
+ilatch():
+  %c_next = add.wrap.i64 %c, %c1
+  jmp outer(%c_next)
+odone():
+  ret
+}
+
+// Driver testing mode:
+//   0 = disjoint (`nc=16`), 1 = exact alias `dst == w` (`nc=4`),
+//   2 = partial overlap `dst == w + 16` (`nc=4`), 3 = `dst == x` (`nc=4`), 4 = empty (`nc=0`)
+fn @run_vah_case(i64) -> i64 {
+bb0(i64 %mode):
+  %dst_s = stack_slot.ptr<as0> 64, align 16
+  %x_s = stack_slot.ptr<as0> 64, align 16
+  %w_s = stack_slot.ptr<as0> 1024, align 16
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c3 = const.i64 3
+  %c4 = const.i64 4
+  %c16 = const.i64 16
+  %c256 = const.i64 256
+  %cf_one = const.f32 0.25
+  %cf_step = const.f32 0.125
+  jmp init_dx(%c0)
+init_dx(i64 %i):
+  %ic = icmp.slt.i1 %i, %c16
+  br %ic, init_dx_b(), init_w_pre()
+init_dx_b():
+  %ioff = shl.wrap.i64 %i, %c2
+  %dp = ptr_add.ptr<as0> %dst_s, %ioff
+  %xp = ptr_add.ptr<as0> %x_s, %ioff
+  %fi = sitofp.f32 %i
+  %dv = fmul.f32 %fi, %cf_one
+  %xv = fadd.f32 %cf_one, %dv
+  store %dp, %dv, align 4
+  store %xp, %xv, align 4
+  %i1 = add.wrap.i64 %i, %c1
+  jmp init_dx(%i1)
+init_w_pre():
+  jmp init_w(%c0)
+init_w(i64 %j):
+  %jc = icmp.slt.i1 %j, %c256
+  br %jc, init_w_b(), dispatch()
+init_w_b():
+  %joff = shl.wrap.i64 %j, %c2
+  %wp = ptr_add.ptr<as0> %w_s, %joff
+  %jm = and.i64 %j, %c16
+  %fj = sitofp.f32 %jm
+  %wv = fmul.f32 %fj, %cf_step
+  store %wp, %wv, align 4
+  %j1 = add.wrap.i64 %j, %c1
+  jmp init_w(%j1)
+dispatch():
+  %m0 = icmp.eq.i1 %mode, %c0
+  br %m0, run0(), chk1()
+run0():
+  call.void @gemv_accum16(%dst_s, %x_s, %w_s, %c16)
+  jmp sum_pre(%dst_s)
+chk1():
+  %m1 = icmp.eq.i1 %mode, %c1
+  br %m1, run1(), chk2()
+run1():
+  call.void @gemv_accum16(%w_s, %x_s, %w_s, %c4)
+  jmp sum_pre(%w_s)
+chk2():
+  %m2 = icmp.eq.i1 %mode, %c2
+  br %m2, run2(), chk3()
+run2():
+  %w16 = ptr_add.ptr<as0> %w_s, %c16
+  call.void @gemv_accum16(%w16, %x_s, %w_s, %c4)
+  jmp sum_pre(%w16)
+chk3():
+  %m3 = icmp.eq.i1 %mode, %c3
+  br %m3, run3(), run4()
+run3():
+  call.void @gemv_accum16(%x_s, %x_s, %w_s, %c4)
+  jmp sum_pre(%x_s)
+run4():
+  call.void @gemv_accum16(%dst_s, %x_s, %w_s, %c0)
+  jmp sum_pre(%dst_s)
+sum_pre(ptr<as0> %res_p):
+  jmp sum_h(%c0, %c0)
+sum_h(i64 %k, i64 %acc):
+  %kc = icmp.slt.i1 %k, %c16
+  br %kc, sum_b(), sum_done()
+sum_b():
+  %koff = shl.wrap.i64 %k, %c2
+  %kp = ptr_add.ptr<as0> %res_p, %koff
+  %kv = load.i32 %kp, align 4
+  %kz = zext.i64 %kv
+  %sh = shl.wrap.i64 %acc, %c1
+  %na = xor.i64 %sh, %kz
+  %k1 = add.wrap.i64 %k, %c1
+  jmp sum_h(%k1, %na)
+sum_done():
+  ret %acc
+}
+"""
+    let m0 = nvi_parse_and_verify(src)
+    let p_a64 = aarch64.build_aarch64_pack()
+    let (m_opt, _, _) = nvi_compile_opt(m0, p_a64, true)
+    let f_gemv = m_opt.funcs[m_opt.find_func("gemv_accum16")]
+    assert nvi_count_op(f_gemv, ir.OP_V128_ADD_F32) >= 4
+    // Verify promoted fast-path loop carries 4 live `v128` accumulators in block params!
+    var found_promoted_rot = false
+    var bi = 0
+    while bi < f_gemv.blocks.len() {
+        let blk = f_gemv.blocks[bi]
+        let st = blk.inst_start.as(Int)
+        let pc = blk.param_count.as(Int)
+        var v128_params = 0
+        var pi = 0
+        while pi < pc {
+            if f_gemv.insts[st + pi].ty() == ir.TY_V128 {
+                v128_params += 1
+            }
+            pi += 1
+        }
+        if v128_params == 4 {
+            found_promoted_rot = true
+        }
+        bi += 1
+    }
+    assert found_promoted_rot
+
+    // Bit-exact differential parity across ALL 5 modes (disjoint + 3 aliased negative controls + empty)!
+    var mode = 0
+    while mode <= 4 {
+        discard nvi_diff_a64(m_opt, "run_vah_case", [mode])
+        mode += 1
+    }
+}
+
+// =========================================================================
+// 3. Multi-Accumulator `autovec_store_red` & `autovec_reduce` (1x`v128` Cleanup)
+//    + Strict IEEE-754 Non-Reassociation Negative Control across All Tail Lengths
+// =========================================================================
+@test
+fn test_multi_accum_store_red_and_strict_ieee754_lock_all_tails() {
+    let src = """
+module "multi_accum_sr_test"
+
+fn @sr_i32(ptr<as0>, ptr<as0>, i64) -> i32 {
+bb0(ptr<as0> %dst, ptr<as0> %src, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %z32 = const.i32 0
+  %k3 = const.i32 3
+  jmp lh(%c0, %z32)
+lh(i64 %i, i32 %acc):
+  %c = icmp.slt.i1 %i, %n
+  br %c, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c2
+  %ps = ptr_add.ptr<as0> %src, %off
+  %pd = ptr_add.ptr<as0> %dst, %off
+  %v = load.i32 %ps, align 4
+  %w = mul.wrap.i32 %v, %v
+  store %pd, %w, align 4
+  %nacc = add.wrap.i32 %acc, %w
+  %ni = add.wrap.i64 %i, %c1
+  jmp lh(%ni, %nacc)
+done():
+  ret %acc
+}
+
+fn @sr_f32_strict(ptr<as0>, ptr<as0>, i64) -> f32 {
+bb0(ptr<as0> %dst, ptr<as0> %src, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %zf = const.f32 0.0
+  %one = const.f32 1.0
+  jmp lh(%c0, %zf)
+lh(i64 %i, f32 %acc):
+  %c = icmp.slt.i1 %i, %n
+  br %c, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c2
+  %ps = ptr_add.ptr<as0> %src, %off
+  %pd = ptr_add.ptr<as0> %dst, %off
+  %v = load.f32 %ps, align 4
+  %w = fmul.f32 %v, %one
+  store %pd, %w, align 4
+  %nacc = fadd.f32 %acc, %w
+  %ni = add.wrap.i64 %i, %c1
+  jmp lh(%ni, %nacc)
+done():
+  ret %acc
+}
+
+fn @sr_f32_fast(ptr<as0>, ptr<as0>, i64) -> f32 {
+bb0(ptr<as0> %dst, ptr<as0> %src, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %zf = const.f32 0.0
+  %one = const.f32 1.0
+  jmp lh(%c0, %zf)
+lh(i64 %i, f32 %acc):
+  %c = icmp.slt.i1 %i, %n
+  br %c, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c2
+  %ps = ptr_add.ptr<as0> %src, %off
+  %pd = ptr_add.ptr<as0> %dst, %off
+  %v = load.f32 %ps, align 4
+  %w = fmul.fast.f32 %v, %one
+  store %pd, %w, align 4
+  %nacc = fadd.fast.f32 %acc, %w
+  %ni = add.wrap.i64 %i, %c1
+  jmp lh(%ni, %nacc)
+done():
+  ret %acc
+}
+
+fn @red_i32_sum(ptr<as0>, i64) -> i32 {
+bb0(ptr<as0> %src, i64 %n):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %z32 = const.i32 0
+  jmp lh(%c0, %z32)
+lh(i64 %i, i32 %acc):
+  %c = icmp.slt.i1 %i, %n
+  br %c, lb(), done()
+lb():
+  %off = shl.wrap.i64 %i, %c2
+  %ps = ptr_add.ptr<as0> %src, %off
+  %v = load.i32 %ps, align 4
+  %nacc = add.wrap.i32 %acc, %v
+  %ni = add.wrap.i64 %i, %c1
+  jmp lh(%ni, %nacc)
+done():
+  ret %acc
+}
+
+fn @driver_i32(i64) -> i64 {
+bb0(i64 %n):
+  %src_s = stack_slot.ptr<as0> 256, align 16
+  %dst_s = stack_slot.ptr<as0> 256, align 16
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c7 = const.i32 7
+  jmp ih(%c0)
+ih(i64 %i):
+  %ic = icmp.slt.i1 %i, %n
+  br %ic, ib(), id()
+ib():
+  %off = shl.wrap.i64 %i, %c2
+  %ps = ptr_add.ptr<as0> %src_s, %off
+  %t32 = trunc.i32 %i
+  %v = sub.wrap.i32 %t32, %c7
+  store %ps, %v, align 4
+  %i1 = add.wrap.i64 %i, %c1
+  jmp ih(%i1)
+id():
+  %r1 = call.i32 @sr_i32(%dst_s, %src_s, %n)
+  %r2 = call.i32 @red_i32_sum(%dst_s, %n)
+  %z1 = sext.i64 %r1
+  %z2 = sext.i64 %r2
+  %out = xor.i64 %z1, %z2
+  %ans = add.wrap.i64 %z1, %out
+  ret %ans
+}
+
+// Adversarial strict IEEE-754 non-associativity test:
+// `[16777216.0, 1.0, 1.0, -16777216.0]` repeated 4 times (`n=16`):
+//   Sequential IEEE-754 sum: `(((2^24 + 1) + 1) - 2^24) == 0.0` (exact 0x00000000)!
+//   Illegally reassociated 2-acc/4-acc sum: `(2^24 - 2^24) + (1 + 1) == 8.0` (WRONG)!
+fn @driver_strict_fp_neg_ctrl() -> i64 {
+bb0():
+  %src_s = stack_slot.ptr<as0> 64, align 16
+  %dst_s = stack_slot.ptr<as0> 64, align 16
+  %c0 = const.i64 0
+  %c4 = const.i64 4
+  %c16 = const.i64 16
+  %big = const.f32 16777216.0
+  %nbig = const.f32 -16777216.0
+  %one = const.f32 1.0
+  jmp fill(%c0)
+fill(i64 %i):
+  %ic = icmp.slt.i1 %i, %c16
+  br %ic, fb(), fd()
+fb():
+  %o0 = mul.wrap.i64 %i, %c4
+  %p0 = ptr_add.ptr<as0> %src_s, %o0
+  %p1 = ptr_add.ptr<as0> %p0, %c4
+  %c8 = const.i64 8
+  %c12 = const.i64 12
+  %p2 = ptr_add.ptr<as0> %p0, %c8
+  %p3 = ptr_add.ptr<as0> %p0, %c12
+  store %p0, %big, align 4
+  store %p1, %one, align 4
+  store %p2, %one, align 4
+  store %p3, %nbig, align 4
+  %ni = add.wrap.i64 %i, %c4
+  jmp fill(%ni)
+fd():
+  %s = call.f32 @sr_f32_strict(%dst_s, %src_s, %c16)
+  %bits = bitcast.i32 %s
+  %res = zext.i64 %bits
+  ret %res
+}
+"""
+    let m0 = nvi_parse_and_verify(src)
+    let p_a64 = aarch64.build_aarch64_pack()
+    let (m_opt, _, _) = nvi_compile_opt(m0, p_a64, true)
+
+    // Verify `sr_i32` & `sr_f32_fast` promoted to multi-accumulator `v128` loop params (0 in-loop reduce!),
+    // while `sr_f32_strict` NEVER carries multiple `v128` accumulators!
+    let f_sri = m_opt.funcs[m_opt.find_func("sr_i32")]
+    let f_srf_fast = m_opt.funcs[m_opt.find_func("sr_f32_fast")]
+    let f_srf_strict = m_opt.funcs[m_opt.find_func("sr_f32_strict")]
+    assert nvi_count_op(f_sri, ir.OP_V128_ADD_I32) >= 3
+    assert nvi_count_op(f_srf_fast, ir.OP_V128_ADD_F32) >= 3
+    var fast_has_multi_v128 = false
+    var bfi = 0
+    while bfi < f_srf_fast.blocks.len() {
+        let blk = f_srf_fast.blocks[bfi]
+        let st = blk.inst_start.as(Int)
+        var vp = 0
+        var pi = 0
+        while pi < (blk.param_count.as(Int)) {
+            if f_srf_fast.insts[st + pi].ty() == ir.TY_V128 { vp += 1 }
+            pi += 1
+        }
+        if vp >= 2 { fast_has_multi_v128 = true }
+        bfi += 1
+    }
+    assert fast_has_multi_v128
+    var strict_has_multi_v128 = false
+    var bi = 0
+    while bi < f_srf_strict.blocks.len() {
+        let blk = f_srf_strict.blocks[bi]
+        let st = blk.inst_start.as(Int)
+        var vp = 0
+        var pi = 0
+        while pi < (blk.param_count.as(Int)) {
+            if f_srf_strict.insts[st + pi].ty() == ir.TY_V128 { vp += 1 }
+            pi += 1
+        }
+        if vp >= 2 { strict_has_multi_v128 = true }
+        bi += 1
+    }
+    assert !strict_has_multi_v128
+
+    // Exact differential parity across arbitrary lengths `{0, 1, 3, 4, 5, 7, 8, 15, 16, 17, 31, 33, 64}`!
+    let lens = [0, 1, 3, 4, 5, 7, 8, 15, 16, 17, 31, 33, 64]
+    var li = 0
+    while li < lens.len() {
+        discard nvi_diff_a64(m_opt, "driver_i32", [lens[li]])
+        li += 1
+    }
+
+    // Adversarial strict IEEE-754 negative control MUST return exact `0.0f32` (`0x00000000`)!
+    let strict_bits = nvi_diff_a64(m_opt, "driver_strict_fp_neg_ctrl", [])
+    assert strict_bits == 0
+}
+
+// =========================================================================
+// 4. Strict IEEE-754 4-Lane `f32` SLP (`lm_head` GEMV Pattern)
+// =========================================================================
+@test
+fn test_strict_ieee754_4lane_f32_slp_lm_head() {
+    let fixed_src = """
+module "slp4_lm_head_test"
+
+fn @lm_head_strip4(ptr<as0>, ptr<as0>, ptr<as0>) -> () {
+bb0(ptr<as0> %x, ptr<as0> %w, ptr<as0> %out):
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c3 = const.i64 3
+  %c16 = const.i64 16
+  %x0 = load.f32 %x, align 4
+  %w0 = load.f32 %w, align 4
+  %o1 = shl.wrap.i64 %c1, %c2
+  %wp1 = ptr_add.ptr<as0> %w, %o1
+  %w1 = load.f32 %wp1, align 4
+  %o2 = shl.wrap.i64 %c2, %c2
+  %wp2 = ptr_add.ptr<as0> %w, %o2
+  %w2 = load.f32 %wp2, align 4
+  %o3 = shl.wrap.i64 %c3, %c2
+  %wp3 = ptr_add.ptr<as0> %w, %o3
+  %w3 = load.f32 %wp3, align 4
+  %a0_0 = fmul.f32 %w0, %x0
+  %a1_0 = fmul.f32 %w1, %x0
+  %a2_0 = fmul.f32 %w2, %x0
+  %a3_0 = fmul.f32 %w3, %x0
+  jmp lh(%c1, %a0_0, %a1_0, %a2_0, %a3_0)
+lh(i64 %i, f32 %a0, f32 %a1, f32 %a2, f32 %a3):
+  %ic = icmp.slt.i1 %i, %c16
+  br %ic, lb(), done()
+lb():
+  %xoff = shl.wrap.i64 %i, %c2
+  %xp = ptr_add.ptr<as0> %x, %xoff
+  %xi = load.f32 %xp, align 4
+  %base = shl.wrap.i64 %i, %c2
+  %b0 = shl.wrap.i64 %base, %c2
+  %q0 = ptr_add.ptr<as0> %w, %b0
+  %v0 = load.f32 %q0, align 4
+  %b1i = add.wrap.i64 %base, %c1
+  %b1 = shl.wrap.i64 %b1i, %c2
+  %q1 = ptr_add.ptr<as0> %w, %b1
+  %v1 = load.f32 %q1, align 4
+  %b2i = add.wrap.i64 %base, %c2
+  %b2 = shl.wrap.i64 %b2i, %c2
+  %q2 = ptr_add.ptr<as0> %w, %b2
+  %v2 = load.f32 %q2, align 4
+  %b3i = add.wrap.i64 %base, %c3
+  %b3 = shl.wrap.i64 %b3i, %c2
+  %q3 = ptr_add.ptr<as0> %w, %b3
+  %v3 = load.f32 %q3, align 4
+  %m0 = fmul.f32 %v0, %xi
+  %na0 = fadd.f32 %a0, %m0
+  %m1 = fmul.f32 %v1, %xi
+  %na1 = fadd.f32 %a1, %m1
+  %m2 = fmul.f32 %v2, %xi
+  %na2 = fadd.f32 %a2, %m2
+  %m3 = fmul.f32 %v3, %xi
+  %na3 = fadd.f32 %a3, %m3
+  %ni = add.wrap.i64 %i, %c1
+  jmp lh(%ni, %na0, %na1, %na2, %na3)
+done():
+  %oo1 = const.i64 4
+  %oo2 = const.i64 8
+  %oo3 = const.i64 12
+  store %out, %a0, align 4
+  %op1 = ptr_add.ptr<as0> %out, %oo1
+  store %op1, %a1, align 4
+  %op2 = ptr_add.ptr<as0> %out, %oo2
+  store %op2, %a2, align 4
+  %op3 = ptr_add.ptr<as0> %out, %oo3
+  store %op3, %a3, align 4
+  ret
+}
+
+fn @run_slp4() -> i64 {
+bb0():
+  %x_s = stack_slot.ptr<as0> 64, align 16
+  %w_s = stack_slot.ptr<as0> 256, align 16
+  %o_s = stack_slot.ptr<as0> 16, align 16
+  %c0 = const.i64 0
+  %c1 = const.i64 1
+  %c2 = const.i64 2
+  %c4 = const.i64 4
+  %c8 = const.i64 8
+  %c12 = const.i64 12
+  %c16 = const.i64 16
+  %c64 = const.i64 64
+  %s1 = const.f32 0.3125
+  %s2 = const.f32 -0.1875
+  jmp ix(%c0)
+ix(i64 %i):
+  %ic = icmp.slt.i1 %i, %c16
+  br %ic, ixb(), iw_pre()
+ixb():
+  %off = shl.wrap.i64 %i, %c2
+  %xp = ptr_add.ptr<as0> %x_s, %off
+  %fi = sitofp.f32 %i
+  %xv = fmul.f32 %fi, %s1
+  store %xp, %xv, align 4
+  %i1 = add.wrap.i64 %i, %c1
+  jmp ix(%i1)
+iw_pre():
+  jmp iw(%c0)
+iw(i64 %j):
+  %jc = icmp.slt.i1 %j, %c64
+  br %jc, iwb(), go()
+iwb():
+  %joff = shl.wrap.i64 %j, %c2
+  %wp = ptr_add.ptr<as0> %w_s, %joff
+  %fj = sitofp.f32 %j
+  %wv = fmul.f32 %fj, %s2
+  store %wp, %wv, align 4
+  %j1 = add.wrap.i64 %j, %c1
+  jmp iw(%j1)
+go():
+  call.void @lm_head_strip4(%x_s, %w_s, %o_s)
+  %op1 = ptr_add.ptr<as0> %o_s, %c4
+  %op2 = ptr_add.ptr<as0> %o_s, %c8
+  %op3 = ptr_add.ptr<as0> %o_s, %c12
+  %r0 = load.i32 %o_s, align 4
+  %r1 = load.i32 %op1, align 4
+  %r2 = load.i32 %op2, align 4
+  %r3 = load.i32 %op3, align 4
+  %z0 = zext.i64 %r0
+  %z1 = zext.i64 %r1
+  %z2 = zext.i64 %r2
+  %z3 = zext.i64 %r3
+  %t01 = xor.i64 %z0, %z1
+  %t23 = xor.i64 %z2, %z3
+  %res = xor.i64 %t01, %t23
+  ret %res
+}
+"""
+    let m0 = nvi_parse_and_verify(fixed_src)
+    let p_a64 = aarch64.build_aarch64_pack()
+    let (m_opt, _, _) = nvi_compile_opt(m0, p_a64, true)
+    let f_slp = m_opt.funcs[m_opt.find_func("lm_head_strip4")]
+    assert nvi_count_intrin(f_slp, ir.INTRIN_V128_LOAD) >= 1
+    assert nvi_count_op(f_slp, ir.OP_V128_ADD_F32) >= 1
+    // Strict IEEE-754 guarantee: ZERO FMA contraction without `FLAG_FAST_FP` / `FLAG_CONTRACT`!
+    assert nvi_count_intrin(f_slp, ir.INTRIN_V128_FMA_F32) == 0
+    discard nvi_diff_a64(m_opt, "run_slp4", [])
+}
+
+// =========================================================================
+// 5. AVX2 `2×v256` Dual-Accumulator `INTRIN_VLOOP_SUM_I32` Verification
+// =========================================================================
+@test
+fn test_avx2_dual_accum_vloop_sum_i32_encoding_and_trackc() {
+    let src = """
+module "avx2_2acc_test"
+
+fn @sum_i32_vloop(ptr<as0>, i64) -> i32 {
+bb0(ptr<as0> %p, i64 %n):
+  %s = intrin.vloop_sum_i32.i32 %p, %n
+  ret %s
+}
+"""
+    let m0 = nvi_parse_and_verify(src)
+    let p_base = x86_64.build_x86_64_sysv_pack()
+    let ov = target.TargetOverlay.feat("avx2", target.ARCH_X86_64, target.FEAT_AVX2, [], [])
+    let p_avx2 = match p_base.apply_overlay(ov) {
+        Ok(p) => p
+        Err(e) => { panic(f"avx2 overlay err: {e}") }
+    }
+    let (_, _, em) = nvi_compile_opt(m0, p_avx2, true)
+    // Verify BOTH dual-accumulator AVX2 instructions were emitted & passed Track-C GPR+VEC!
+    //   `vpaddd ymm14, ymm14, [rdi]`      = `C5 0D FE 37`
+    //   `vpaddd ymm15, ymm15, [rdi + 32]` = `C5 05 FE 7F 20`
+    assert nvi_bytes_contains(em.code, [0xc5, 0x0d, 0xfe, 0x37])
+    assert nvi_bytes_contains(em.code, [0xc5, 0x05, 0xfe, 0x7f, 0x20])
+}
+
+// =========================================================================
+// 6. `DEF-302` Exhaustive `x86_64-windows` + `x86_64-linux` + `aarch64-macos`
+//    Branchless Alias-Proof `M_SELECT` Regression (covering `xmm0..xmm15`, `xmm8`!)
+// =========================================================================
+@test
+fn test_def302_x64_win64_and_a64_fp_vec_select_all_aliases() {
+    // Part A: High-pressure Win64 `-O2` & `-O3` KIR forcing `xmm8..xmm15` live across `select.f64`
+    // and `select.f32` (reproduces the exact `stdlib_float_ext` `xmm8` = `0x100` `op=31` hazard!)
+    let src = """
+module "def302_win64_select_test"
+
+fn @high_xmm_select_f64(
+    i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64
+) -> f64 {
+bb0(
+    i64 %c1, i64 %c2,
+    f64 %a0, f64 %a1, f64 %a2, f64 %a3, f64 %a4, f64 %a5,
+    f64 %a6, f64 %a7, f64 %a8, f64 %a9, f64 %a10, f64 %a11
+):
+  %cz = const.i64 0
+  %b1 = icmp.ne.i1 %c1, %cz
+  %b2 = icmp.ne.i1 %c2, %cz
+  %s0 = select.f64 %b1, %a0, %a1
+  %s1 = select.f64 %b2, %a2, %a3
+  %s2 = select.f64 %b1, %a4, %a5
+  %s3 = select.f64 %b2, %a6, %a7
+  %s4 = select.f64 %b1, %a8, %a9
+  %s5 = select.f64 %b2, %a10, %a11
+  %s6 = select.f64 %b1, %a8, %s4
+  %s7 = select.f64 %b2, %s5, %a8
+  %t0 = fadd.f64 %s0, %s1
+  %t1 = fadd.f64 %s2, %s3
+  %t2 = fadd.f64 %s4, %s5
+  %t3 = fadd.f64 %s6, %s7
+  %u0 = fadd.f64 %t0, %t1
+  %u1 = fadd.f64 %t2, %t3
+  %r = fadd.f64 %u0, %u1
+  ret %r
+}
+
+fn @v128_select_test(i64, i32, i32) -> i32 {
+bb0(i64 %cond, i32 %a, i32 %b):
+  %cz = const.i64 0
+  %bc = icmp.ne.i1 %cond, %cz
+  %va = v128.splat.i32 %a
+  %vb = v128.splat.i32 %b
+  %vs = select.v128 %bc, %va, %vb
+  %r0 = v128.extract.i32 %vs, 0
+  %r3 = v128.extract.i32 %vs, 3
+  %sum = add.wrap.i32 %r0, %r3
+  ret %sum
+}
+"""
+    let m0 = nvi_parse_and_verify(src)
+    let p_win64 = x86_64.build_x86_64_win64_pack()
+    let p_sysv = x86_64.build_x86_64_sysv_pack()
+    let p_a64 = aarch64.build_aarch64_pack()
+
+    // MUST pass BOTH `-O2` and `-O3` on Win64 (Track-C GPR+VEC + VF-13 Win64 XMM save audit!) & SysV!
+    discard nvi_compile_opt(m0, p_win64, false)
+    discard nvi_compile_opt(m0, p_win64, true)
+    discard nvi_compile_opt(m0, p_sysv, false)
+    discard nvi_compile_opt(m0, p_sysv, true)
+
+    // AArch64 MAP_JIT bit-exact differential execution on `v128` `select` (`rc=0`, `rc=1`, `rc=-1`)!
+    let (m_a64, _, _) = nvi_compile_opt(m0, p_a64, true)
+    assert nvi_diff_a64(m_a64, "v128_select_test", [0, 111, 222]) == 444
+    assert nvi_diff_a64(m_a64, "v128_select_test", [1, 111, 222]) == 222
+    assert (nvi_diff_a64(m_a64, "v128_select_test", [-1, -7, 99]) & 0xffffffff) == ((-14) & 0xffffffff)
+
+    // Part B: Direct Post-RA MIR emission + Track-C GPR+VEC + Win64 VF-13 audit across EVERY critical
+    // aliasing case on `x86_64-windows` (`xmm8` `rd==rm`, `xmm8` `rd==rn`, `rd==rn==rm`, `xmm14`/`xmm15`,
+    // `rc==r10`, `rc==r11`, `rc==rdx(a0=2)`)!
+    let x64_cases = [
+        // (rd_xmm, rn_xmm, rm_xmm, rc_gpr)
+        (8, 0, 8, 2),     // exact DEF-302 repro: rd==rm==xmm8, rc==rdx(2)
+        (8, 8, 0, 2),     // rd==rn==xmm8, rc==rdx(2)
+        (8, 8, 8, 2),     // rd==rn==rm==xmm8
+        (0, 8, 9, 2),     // disjoint xmm8/xmm9
+        (14, 14, 15, 10), // spilled scratches + rc==r10
+        (15, 14, 15, 11), // spilled scratches + rc==r11
+        (0, 14, 15, 2),   // forces 2 stack-saved volatile temps `{1, 2}`!
+        (1, 14, 15, 0),   // forces 2 stack-saved volatile temps `{0, 2}`!
+        (2, 14, 15, 1),   // forces 2 stack-saved volatile temps `{0, 1}`!
+    ]
+    var ci = 0
+    while ci < x64_cases.len() {
+        let (rx, rnx, rmx, rcx) = x64_cases[ci]
+        var mf = mir.MirFunc.new(f"def302_x64_c{ci}", 0, 0, 0)
+        mf.is_allocated = true
+        mf.used_callee_regs = [
+            mir.PhysReg.from_int(target.FPR_REG_BASE + 8),
+            mir.PhysReg.from_int(target.FPR_REG_BASE + 9),
+            mir.PhysReg.from_int(target.FPR_REG_BASE + 14),
+            mir.PhysReg.from_int(target.FPR_REG_BASE + 15),
+        ]
+        discard mf.add_block()
+        mf.emit(
+            mir.MirInst.new(
+                target.M_SELECT,
+                target.FPR_REG_BASE + rx,
+                target.FPR_REG_BASE + rnx,
+                target.FPR_REG_BASE + rmx,
+                rcx,
+                64
+            )
+        )
+        mf.emit(mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0))
+        var mm = mir.MirModule.new("def302_mir_x64")
+        mm.funcs.push(mf)
+        match pipeline.emit_mir_module_for_pack(mm, p_win64) {
+            Ok(_) => {}
+            Err(e) => { panic(f"DEF-302 Win64 emit/Track-C failed for case {ci}: {e}") }
+        }
+        ci += 1
+    }
+
+    // Part C: Direct Post-RA MIR emission + Track-C GPR+VEC audit on `aarch64` `v128` `M_SELECT`
+    // covering `rd==rm`, `rd==rn`, `rd==rn==rm`, `{rn,rm}=={v16,v17}`, `rd==v18`, `rc==x16`/`x17`!
+    let a64_cases = [
+        (8, 0, 8, 2),
+        (8, 8, 0, 2),
+        (8, 8, 8, 2),
+        (16, 16, 17, 16),
+        (17, 16, 17, 17),
+        (18, 16, 17, 0),
+        (19, 16, 17, 1),
+    ]
+    var ai = 0
+    while ai < a64_cases.len() {
+        let (rv, rnv, rmv, rcv) = a64_cases[ai]
+        var mf = mir.MirFunc.new(f"def302_a64_c{ai}", 0, 0, 0)
+        mf.is_allocated = true
+        discard mf.add_block()
+        mf.emit(
+            mir.MirInst.new(
+                target.M_SELECT,
+                target.FPR_REG_BASE + rv,
+                target.FPR_REG_BASE + rnv,
+                target.FPR_REG_BASE + rmv,
+                rcv,
+                128
+            )
+        )
+        mf.emit(mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0))
+        var mm = mir.MirModule.new("def302_mir_a64")
+        mm.funcs.push(mf)
+        match pipeline.emit_mir_module_for_pack(mm, p_a64) {
+            Ok(_) => {}
+            Err(e) => { panic(f"DEF-302 AArch64 v128 emit/Track-C failed for case {ai}: {e}") }
+        }
+        ai += 1
+    }
+}

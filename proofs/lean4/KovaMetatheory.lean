@@ -7441,4 +7441,225 @@ theorem cross_target_stack_budget_target_only_sound :
   intro archId osAbi ptrBytes hHost
   simp [mirTargetRecursiveFrameLimit, hHost]
 
+-- =========================================================================
+-- NEON / AVX2 Multi-Accumulator Vector Reduction, Outer-Loop Alias Hoisting
+-- & Strict IEEE-754 4-Lane `f32` SLP Soundness Theorems
+-- =========================================================================
+
+/-- Exact model of `ir/opt_caps.taut::vec_outer_affine_range_disjoint`. -/
+def vecOuterAffineRangeDisjoint (dstLo dstHi srcLo srcHi : Int) : Bool :=
+  decide (dstLo ≤ dstHi ∧ srcLo ≤ srcHi ∧ (dstHi ≤ srcLo ∨ srcHi ≤ dstLo))
+
+/-- Exact 64-bit unsigned machine-address range disjointness model (matching emitted
+    `icmp.ule` non-wrap + disjointness guards in `opt/loop_v128_alias_hoist.taut`). -/
+def vecOuterRangeDisjointU64 (dstLo dstHi srcLo srcHi : BitVec 64) : Bool :=
+  decide (dstLo ≤ dstHi ∧ srcLo ≤ srcHi ∧ (dstHi ≤ srcLo ∨ srcHi ≤ dstLo))
+
+/-- Exact model of `ir/opt_caps.taut::vec_multi_accum_count_valid`. -/
+def vecMultiAccumCountValid (nAcc : Int) (isFp : Bool) (instFlags : Nat) : Bool :=
+  decide (1 ≤ nAcc ∧ nAcc ≤ 4) && (decide (nAcc = 1) || a11VecFpReduceReassocAllowed isFp instFlags)
+
+/-- Exact model of `ir/opt_caps.taut::vec_slp4_lanes_contiguous`. -/
+def vecSlp4LanesContiguous (o0 o1 o2 o3 : Int) : Bool :=
+  decide (o1 = o0 + 4 ∧ o2 = o0 + 8 ∧ o3 = o0 + 12)
+
+/-- Theorem (Outer-Loop Affine Alias Hoisting & 64-Bit Unsigned Non-Wrap Disjointness):
+    1. Any address `x` inside `[dstLo, dstHi)` is disjoint from `[srcLo, srcHi)`.
+    2. Outer-to-Inner Implication: if an inner iteration accesses sub-interval
+       `[iterLo, iterHi) ⊆ [srcLo, srcHi)`, the hoisted outer guard implies EVERY inner
+       diamond alias check is tautologically satisfied (so hoisting + `v128` register
+       promotion is 100% semantics-preserving!).
+    3. Exact 64-bit unsigned `BitVec 64` machine-address disjointness under non-wrap guards.
+    4. Fail-Closed Negative Controls: wrapped intervals (`srcHi < srcLo` or `dstHi < dstLo`)
+       and overlapping byte addresses are strictly rejected (`= false`). -/
+theorem vec_outer_affine_range_disjoint_sound
+    (dstLo dstHi srcLo srcHi iterLo iterHi x p : Int)
+    (dLo dHi sLo sHi a : BitVec 64) :
+    (vecOuterAffineRangeDisjoint dstLo dstHi srcLo srcHi = true →
+      dstLo ≤ x → x < dstHi → ¬(srcLo ≤ x ∧ x < srcHi)) ∧
+    (vecOuterAffineRangeDisjoint dstLo dstHi srcLo srcHi = true →
+      srcLo ≤ iterLo → iterLo ≤ iterHi → iterHi ≤ srcHi →
+      vecOuterAffineRangeDisjoint dstLo dstHi iterLo iterHi = true) ∧
+    (vecOuterRangeDisjointU64 dLo dHi sLo sHi = true →
+      dLo ≤ a → a < dHi → ¬(sLo ≤ a ∧ a < sHi)) ∧
+    (srcHi < srcLo → vecOuterAffineRangeDisjoint dstLo dstHi srcLo srcHi = false) ∧
+    (dstHi < dstLo → vecOuterAffineRangeDisjoint dstLo dstHi srcLo srcHi = false) ∧
+    (dstLo ≤ p → p < dstHi → srcLo ≤ p → p < srcHi →
+      vecOuterAffineRangeDisjoint dstLo dstHi srcLo srcHi = false) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro hOk hLx hHx ⟨hSL, hSH⟩
+    simp only [vecOuterAffineRangeDisjoint, decide_eq_true_eq] at hOk
+    omega
+  · intro hOk h1 h2 h3
+    simp only [vecOuterAffineRangeDisjoint, decide_eq_true_eq] at hOk ⊢
+    omega
+  · intro hOk hLa hHa ⟨hSL, hSH⟩
+    simp only [vecOuterRangeDisjointU64, decide_eq_true_eq] at hOk
+    have hDLo : dLo.toNat ≤ dHi.toNat := hOk.1
+    have hSLo : sLo.toNat ≤ sHi.toNat := hOk.2.1
+    have hLaN : dLo.toNat ≤ a.toNat := hLa
+    have hHaN : a.toNat < dHi.toNat := hHa
+    have hSLN : sLo.toNat ≤ a.toNat := hSL
+    have hSHN : a.toNat < sHi.toNat := hSH
+    rcases hOk.2.2 with hLeft | hRight
+    · have hLN : dHi.toNat ≤ sLo.toNat := hLeft
+      omega
+    · have hRN : sHi.toNat ≤ dLo.toNat := hRight
+      omega
+  · intro hWrap
+    simp only [vecOuterAffineRangeDisjoint, decide_eq_false_iff_not]
+    omega
+  · intro hWrap
+    simp only [vecOuterAffineRangeDisjoint, decide_eq_false_iff_not]
+    omega
+  · intro h1 h2 h3 h4
+    simp only [vecOuterAffineRangeDisjoint, decide_eq_false_iff_not]
+    omega
+
+/-- Theorem (Multi-Accumulator Vector Reduction Exactness & Strict IEEE-754 Lock):
+    1. 4-accumulator tree-combine (`(a0 + a1) + (a2 + a3)`) and 2-accumulator interleaved
+       AVX2/NEON 8-element reduction are 100% bit-exact equivalent to sequential order for
+       both `BitVec 32` (`i32`) and `BitVec 64` (`i64`) modular arithmetic!
+    2. Strict IEEE-754 Fail-Closed Lock (Negative Control): whenever `isFp = true` and
+       `FLAG_FAST_FP` (`4096`) is NOT set (including default `0` AND `.contract`-only `2048`),
+       `vec_multi_accum_count_valid` forces `nAcc = 1` and strictly rejects `nAcc ∈ {2, 3, 4}`.
+    3. Out-of-range accumulator counts (`nAcc ≤ 0` or `nAcc ≥ 5`) are strictly rejected. -/
+theorem vec_multi_accum_count_valid_sound
+    (nAcc : Int) (instFlags : Nat)
+    (init32 a0 a1 a2 a3 x0 x1 x2 x3 x4 x5 x6 x7 : BitVec 32)
+    (init64 b0 b1 b2 b3 : BitVec 64) :
+    (init32 + ((a0 + a1) + (a2 + a3)) = (((init32 + a0) + a1) + a2) + a3) ∧
+    (init32 + (((x0 + x4) + (x1 + x5)) + ((x2 + x6) + (x3 + x7))) =
+      (((((((init32 + x0) + x1) + x2) + x3) + x4) + x5) + x6) + x7) ∧
+    (init64 + ((b0 + b1) + (b2 + b3)) = (((init64 + b0) + b1) + b2) + b3) ∧
+    ((instFlags &&& 4096) = 0 → vecMultiAccumCountValid nAcc true instFlags = true → nAcc = 1) ∧
+    (vecMultiAccumCountValid 2 true 0 = false) ∧
+    (vecMultiAccumCountValid 4 true 2048 = false) ∧
+    (vecMultiAccumCountValid 4 true 4096 = true) ∧
+    (vecMultiAccumCountValid 4 false 0 = true) ∧
+    (vecMultiAccumCountValid 0 false 0 = false) ∧
+    (vecMultiAccumCountValid 5 false 0 = false) := by
+  refine ⟨?_, ?_, ?_, ?_, by decide, by decide, by decide, by decide, by decide, by decide⟩
+  · bv_omega
+  · bv_omega
+  · bv_omega
+  · intro hNoFast hOk
+    simp only [vecMultiAccumCountValid, a11VecFpReduceReassocAllowed, Bool.not_true,
+      Bool.false_or, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hOk
+    rcases hOk.2 with hOne | hFast
+    · exact hOne
+    · exact absurd hNoFast hFast
+
+/-- Theorem (Strict IEEE-754 4-Lane `f32` SLP Contiguity & 3-Tier Arbitrary-Length Partition):
+    1. When `vec_slp4_lanes_contiguous o0 o1 o2 o3 = true`, the 4 scalar 4-byte loads
+       `[o0, o0+4)`, `[o1, o1+4)`, `[o2, o2+4)`, `[o3, o3+4)` partition `[o0, o0+16)`
+       exactly with zero gaps and zero overlaps (so one 16-byte `v128_load` reads the exact
+       same 16 bytes, and independent lane accumulation performs zero cross-lane FP
+       reassociation).
+    2. Arbitrary-length 3-tier vector partition (`4*vl` unrolled main + `1*vl` vector cleanup +
+       `< vl` scalar tail) covers ALL `n : Nat` (including `0, 1, 3, 4, 5, 7, 15, 16, 17`)
+       with exact coverage `q4 * (4 * vl) + q1 * vl + tail = n`, `q1 < 4`, `tail < vl`,
+       and zero out-of-bounds overread!
+    3. Negative Controls: non-contiguous/strided/duplicate offsets are strictly rejected. -/
+theorem vec_slp4_lanes_contiguous_sound
+    (o0 o1 o2 o3 off : Int) (n vl : Nat) (hVl : 1 ≤ vl) :
+    (vecSlp4LanesContiguous o0 o1 o2 o3 = true →
+      ((o0 ≤ off ∧ off < o0 + 16) ↔
+        (o0 ≤ off ∧ off < o0 + 4) ∨ (o1 ≤ off ∧ off < o1 + 4) ∨
+        (o2 ≤ off ∧ off < o2 + 4) ∨ (o3 ≤ off ∧ off < o3 + 4))) ∧
+    ((n / (4 * vl)) * (4 * vl) + ((n % (4 * vl)) / vl) * vl + ((n % (4 * vl)) % vl) = n ∧
+      (n % (4 * vl)) / vl < 4 ∧
+      (n % (4 * vl)) % vl < vl) ∧
+    (vecSlp4LanesContiguous 0 4 8 16 = false) ∧
+    (vecSlp4LanesContiguous 0 4 4 12 = false) ∧
+    (vecSlp4LanesContiguous 0 8 16 24 = false) := by
+  refine ⟨?_, ?_, by decide, by decide, by decide⟩
+  · intro hCont
+    simp only [vecSlp4LanesContiguous, decide_eq_true_eq] at hCont
+    omega
+  · have hPos4 : 0 < 4 * vl := by omega
+    have hPos1 : 0 < vl := by omega
+    have hDiv4 : 4 * vl * (n / (4 * vl)) + n % (4 * vl) = n := Nat.div_add_mod n (4 * vl)
+    have hMod4 : n % (4 * vl) < 4 * vl := Nat.mod_lt n hPos4
+    have hDiv1 : vl * ((n % (4 * vl)) / vl) + (n % (4 * vl)) % vl = n % (4 * vl) :=
+      Nat.div_add_mod (n % (4 * vl)) vl
+    have hMod1 : (n % (4 * vl)) % vl < vl := Nat.mod_lt (n % (4 * vl)) hPos1
+    have hQ1 : (n % (4 * vl)) / vl < 4 := by
+      have hMul : vl * ((n % (4 * vl)) / vl) < vl * 4 := by omega
+      exact (Nat.mul_lt_mul_left hPos1).mp hMul
+    refine ⟨?_, hQ1, hMod1⟩
+    have hC4 : (n / (4 * vl)) * (4 * vl) = 4 * vl * (n / (4 * vl)) := Nat.mul_comm _ _
+    have hC1 : ((n % (4 * vl)) / vl) * vl = vl * ((n % (4 * vl)) / vl) := Nat.mul_comm _ _
+    omega
+
+/-- Exact model of `backend/codegen/emit_clobber_vec.taut::{x64_fp_select_temps, a64_v128_select_temp}` (`DEF-302`). -/
+def x64FpSelectTemps (rd rn rm : Nat) : Nat × Nat :=
+  let t1 :=
+    if rd ≠ 14 ∧ rn ≠ 14 ∧ rm ≠ 14 then 14
+    else if rd ≠ 15 ∧ rn ≠ 15 ∧ rm ≠ 15 then 15
+    else if rd ≠ 0 ∧ rn ≠ 0 ∧ rm ≠ 0 then 0
+    else 1
+  let t2 :=
+    if t1 ≠ 14 ∧ rd ≠ 14 ∧ rn ≠ 14 ∧ rm ≠ 14 then 14
+    else if t1 ≠ 15 ∧ rd ≠ 15 ∧ rn ≠ 15 ∧ rm ≠ 15 then 15
+    else if t1 ≠ 0 ∧ rd ≠ 0 ∧ rn ≠ 0 ∧ rm ≠ 0 then 0
+    else if t1 ≠ 1 ∧ rd ≠ 1 ∧ rn ≠ 1 ∧ rm ≠ 1 then 1
+    else 2
+  (t1, t2)
+
+def a64V128SelectTemp (rd rn rm : Nat) : Nat × Bool :=
+  if rn ≠ 16 ∧ rm ≠ 16 then (16, false)
+  else if rn ≠ 17 ∧ rm ≠ 17 then (17, false)
+  else if rd ≠ 18 then (18, true)
+  else (19, true)
+
+/-- Theorem (`DEF-302` Branchless Alias-Proof FP/VEC Select Soundness):
+    1. For ALL `rd, rn, rm < 16`, `x64FpSelectTemps rd rn rm = (t1, t2)` satisfies
+       `t1 ≠ t2`, `t1 ∉ {rd, rn, rm}`, `t2 ∉ {rd, rn, rm}`, and `t1, t2 ∈ {0, 1, 2, 14, 15}`
+       (zero RAW clobbers & zero Win64 nonvolatile clobbers outside `{xmm14, xmm15}`!).
+    2. For ALL `rd, rn, rm < 32`, `a64V128SelectTemp rd rn rm = (vm, save)` satisfies
+       `vm ∉ {rn, rm}` and `save = true → vm ≠ rd ∧ (vm = 18 ∨ vm = 19)`.
+    3. Exact 128-bit bitwise equivalence: for ANY `rc : BitVec 64` and `rn, rm : BitVec 128`,
+       broadcasting `m64 := -(if rc ≠ 0 then 1 else 0)` to 128 bits and computing
+       `(mask &&& rn) ||| ((~~~mask) &&& rm)` equals `if rc ≠ 0 then rn else rm` bit-for-bit! -/
+theorem def302_branchless_fp_select_sound
+    (rd rn rm : Nat) (rc : BitVec 64) (vn vm : BitVec 128) :
+    ((x64FpSelectTemps rd rn rm).1 ≠ (x64FpSelectTemps rd rn rm).2 ∧
+      (x64FpSelectTemps rd rn rm).1 ≠ rd ∧ (x64FpSelectTemps rd rn rm).1 ≠ rn ∧
+      (x64FpSelectTemps rd rn rm).1 ≠ rm ∧ (x64FpSelectTemps rd rn rm).2 ≠ rd ∧
+      (x64FpSelectTemps rd rn rm).2 ≠ rn ∧ (x64FpSelectTemps rd rn rm).2 ≠ rm ∧
+      ((x64FpSelectTemps rd rn rm).1 = 14 ∨ (x64FpSelectTemps rd rn rm).1 = 15 ∨
+       (x64FpSelectTemps rd rn rm).1 = 0 ∨ (x64FpSelectTemps rd rn rm).1 = 1) ∧
+      ((x64FpSelectTemps rd rn rm).2 = 14 ∨ (x64FpSelectTemps rd rn rm).2 = 15 ∨
+       (x64FpSelectTemps rd rn rm).2 = 0 ∨ (x64FpSelectTemps rd rn rm).2 = 1 ∨
+       (x64FpSelectTemps rd rn rm).2 = 2)) ∧
+    ((a64V128SelectTemp rd rn rm).1 ≠ rn ∧ (a64V128SelectTemp rd rn rm).1 ≠ rm ∧
+      ((a64V128SelectTemp rd rn rm).2 = false ∨
+        ((a64V128SelectTemp rd rn rm).1 ≠ rd ∧
+         ((a64V128SelectTemp rd rn rm).1 = 18 ∨ (a64V128SelectTemp rd rn rm).1 = 19)))) ∧
+    ((((if rc ≠ 0#64 then BitVec.allOnes 128 else 0#128) &&& vn) |||
+      ((~~~(if rc ≠ 0#64 then BitVec.allOnes 128 else 0#128)) &&& vm)) =
+      if rc ≠ 0#64 then vn else vm) := by
+  refine ⟨?_, ?_, ?_⟩
+  · by_cases h14 : rd ≠ 14 ∧ rn ≠ 14 ∧ rm ≠ 14 <;>
+      by_cases h15 : rd ≠ 15 ∧ rn ≠ 15 ∧ rm ≠ 15 <;>
+      by_cases h0 : rd ≠ 0 ∧ rn ≠ 0 ∧ rm ≠ 0 <;>
+      by_cases h1 : rd ≠ 1 ∧ rn ≠ 1 ∧ rm ≠ 1 <;>
+      simp [x64FpSelectTemps, h14, h15, h0, h1] <;>
+      omega
+  · by_cases h16 : rn ≠ 16 ∧ rm ≠ 16 <;>
+      by_cases h17 : rn ≠ 17 ∧ rm ≠ 17 <;>
+      by_cases h18 : rd ≠ 18 <;>
+      simp [a64V128SelectTemp, h16, h17, h18] <;>
+      omega
+  · by_cases h : rc ≠ 0#64
+    · simp only [eq_true h, ite_true]
+      ext i hi
+      simp only [BitVec.getElem_or, BitVec.getElem_and, BitVec.getElem_not,
+        BitVec.getElem_allOnes, Bool.true_and, Bool.not_true, Bool.false_and, Bool.or_false]
+    · simp only [eq_false h, ite_false]
+      ext i hi
+      simp only [BitVec.getElem_or, BitVec.getElem_and, BitVec.getElem_not,
+        BitVec.getElem_zero, Bool.false_and, Bool.not_false, Bool.true_and, Bool.false_or]
+
 end KovaMetatheory

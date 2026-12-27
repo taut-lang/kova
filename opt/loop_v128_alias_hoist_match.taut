@@ -1,0 +1,862 @@
+// opt/loop_v128_alias_hoist.taut — Layer 2: Outer-Loop Runtime-Alias Hoisting & Multi-Slot `v128` RMW Promotion
+// Hoists inner-loop runtime pointer-alias checks out of counted outer loops wrapping straight-line `v128`
+// read-modify-write accumulator blocks (`fc1`/`fc2`/`wo`/GEMM/conv2d/stencil kernels), promoting up to
+// `caps.v128_rmw_max_slots()` (16 on 32-FPR AArch64 NEON, 8 on 16-XMM x86-64) non-overlapping `v128`
+// accumulators into live SSA vector registers for the entire outer loop!
+// Eliminates:
+//   1. Per-outer-iteration runtime alias checks & branch misprediction overhead,
+//   2. Back-to-back `stp q,q -> ldp q,q` store-to-load forwarding (STLF) hazards on Apple Silicon / OoO cores,
+//   3. All inner-loop accumulator memory traffic and affine address shifts/multiplies (via running pointer IVs
+//      + countdown IV).
+// Formal soundness:
+//   - Proved in `KovaMetatheory.vec_outer_affine_range_disjoint_sound` & `scripts/verify_peepholes_z3.py`.
+//   - Every conjunct of the inner diamond alias guard is statically verified to be logically implied by the
+//     hoisted outer range guard (fail-closed: never hoists data-dependent user branches!).
+//   - On any aliased / wrapped / empty execution, branches directly to the 100% unmodified original outer loop.
+//   - Strictly target-independent (`0` `opt -> target` imports; queries ONLY `ir.TargetOptCaps`).
+
+import ir
+
+record VahReadStream {
+    root_v    Int
+    stride    Int
+    min_delta Int
+    max_end   Int
+    pty       Int
+    needs_chk Bool
+    is_lsr    Bool
+}
+
+record VahCand {
+    ok          Bool
+    pre_bb      Int
+    pre_is_br   Bool
+    pre_br_true Bool
+    hdr_bb      Int
+    body_bb     Int
+    vf_bb       Int
+    vf_edge_st  Int
+    vf_edge_cn  Int
+    latch_bb    Int
+    exit_bb     Int
+    is_diamond  Bool
+    iv_ty       Int
+    init_v      Int
+    lim_v       Int
+    next_iv     Int
+    inv_base    Int
+    offs        List[Int]
+    dst_lo_off  Int
+    dst_hi_off  Int
+    streams     List[VahReadStream]
+}
+
+pure fn vah_empty_cand() VahCand {
+    VahCand {
+        ok = false, pre_bb = -1, pre_is_br = false, pre_br_true = false,
+        hdr_bb = -1, body_bb = -1, vf_bb = -1, vf_edge_st = 0, vf_edge_cn = 0,
+        latch_bb = -1, exit_bb = -1, is_diamond = false,
+        iv_ty = ir.TY_I64, init_v = -1, lim_v = -1, next_iv = -1,
+        inv_base = -1, offs = [], dst_lo_off = 0, dst_hi_off = 0, streams = [],
+    }
+}
+
+// Fast O(ni) pre-filter so functions without `v128_store` pay virtually zero cost.
+pure fn vah_func_has_v128_store(f ir.KirFunc) Bool {
+    var i = 0
+    while i < f.insts.len() {
+        let ins = f.insts[i]
+        if ins.op() == ir.OP_INTRIN && ins.extra() == ir.INTRIN_V128_STORE {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Map single-predecessor `vec_fast` block param `v` back to its incoming value from `body_bb`.
+pure fn vah_unalias_vf(f ir.KirFunc, v Int, vf_st Int, vf_pc Int, vf_edge_st Int, vf_edge_cn Int) Int {
+    if vf_pc > 0 && v >= vf_st && v < vf_st + vf_pc {
+        let pi = v - vf_st
+        if pi >= 0 && pi < vf_edge_cn && vf_edge_st + pi >= 0 && vf_edge_st + pi < f.arg_pool.len() {
+            return f.arg_pool[vf_edge_st + pi].as(Int)
+        }
+    }
+    v
+}
+
+// Resolve `ptr_add(...ptr_add(base, const_off)...)` across `vf_bb` and `body_bb` to invariant `base < h_st`.
+pure fn vah_resolve_inv_ptr(
+    f ir.KirFunc,
+    p_in Int,
+    h_st Int,
+    vf_st Int,
+    vf_pc Int,
+    vf_edge_st Int,
+    vf_edge_cn Int
+) (Bool, Int, Int) {
+    var cur = p_in
+    var off = 0
+    var hops = 0
+    while hops < 8 && cur >= 0 && cur < f.insts.len() {
+        cur = vah_unalias_vf(f, cur, vf_st, vf_pc, vf_edge_st, vf_edge_cn)
+        let ins = f.insts[cur]
+        if ins.op() == ir.OP_PTR_ADD {
+            let (ck, cv) = ir_const_signed_offset(f, ins.arg1.as(Int))
+            if ck && cv >= -1048576 && cv <= 1048576 && off + cv >= -1048576 && off + cv <= 1048576 {
+                off += cv
+                cur = ins.arg0.as(Int)
+                hops += 1
+                continue
+            }
+        }
+        break
+    }
+    cur = vah_unalias_vf(f, cur, vf_st, vf_pc, vf_edge_st, vf_edge_cn)
+    if cur >= 0 && cur < h_st && ir.is_ptr_type(f.insts[cur].ty())
+        && f.insts[cur].ty() != ir.TY_PTR_MMIO
+    {
+        return (true, cur, off)
+    }
+    (false, -1, 0)
+}
+
+// Match an exact linear `i64` byte-offset expression `E(iv) = E(init) + (iv - init) * stride` (mod 2^64)
+// inside `[body_st, body_end - 1)` with `0 <= stride <= 1048576`. Fails closed on any wrap/nonlinear op.
+pure fn vah_match_linear_i64(
+    f ir.KirFunc,
+    v Int,
+    iv_v Int,
+    iv_ty Int,
+    init_v Int,
+    h_st Int,
+    body_st Int,
+    body_end Int,
+    depth Int
+) (Bool, Int) {
+    if depth > 8 || v < 0 || v >= f.insts.len() {
+        return (false, 0)
+    }
+    if v < h_st {
+        return (true, 0)
+    }
+    if v == iv_v {
+        return if iv_ty == ir.TY_I64 { (true, 1) } else { (false, 0) }
+    }
+    if v < body_st || v >= body_end - 1 {
+        return (false, 0)
+    }
+    let ins = f.insts[v]
+    let op = ins.op()
+    if op == ir.OP_CONST_INT {
+        return (true, 0)
+    }
+    if op == ir.OP_SEXT && ins.ty() == ir.TY_I64 && iv_ty == ir.TY_I32 && (ins.arg0.as(Int)) == iv_v {
+        return (true, 1)
+    }
+    if op == ir.OP_ZEXT && ins.ty() == ir.TY_I64 && iv_ty == ir.TY_I32 && (ins.arg0.as(Int)) == iv_v {
+        let (ik, iv0) = ir_const_int(f, init_v)
+        if ik && iv0 >= 0 {
+            return (true, 1)
+        }
+        return (false, 0)
+    }
+    if op == ir.OP_SHL && ins.ty() == ir.TY_I64 {
+        let (sk, sh) = ir_const_int(f, ins.arg1.as(Int))
+        if !sk || sh < 0 || sh > 20 {
+            return (false, 0)
+        }
+        let (ok0, s0) = vah_match_linear_i64(f, ins.arg0.as(Int), iv_v, iv_ty, init_v, h_st, body_st, body_end, depth + 1)
+        if ok0 && s0 >= 0 && (s0 << sh) <= 1048576 {
+            return (true, s0 << sh)
+        }
+        return (false, 0)
+    }
+    if op == ir.OP_MUL && ins.ty() == ir.TY_I64 && (ins.flags() & ir.FLAG_OVF) == 0 {
+        let a0 = ins.arg0.as(Int)
+        let a1 = ins.arg1.as(Int)
+        let (k0, c0) = ir_const_int(f, a0)
+        let (k1, c1) = ir_const_int(f, a1)
+        if k1 && c1 >= 0 && c1 <= 1048576 {
+            let (ok0, s0) = vah_match_linear_i64(f, a0, iv_v, iv_ty, init_v, h_st, body_st, body_end, depth + 1)
+            if ok0 && s0 >= 0 && s0 * c1 <= 1048576 {
+                return (true, s0 * c1)
+            }
+        } else if k0 && c0 >= 0 && c0 <= 1048576 {
+            let (ok1, s1) = vah_match_linear_i64(f, a1, iv_v, iv_ty, init_v, h_st, body_st, body_end, depth + 1)
+            if ok1 && s1 >= 0 && s1 * c0 <= 1048576 {
+                return (true, s1 * c0)
+            }
+        }
+        return (false, 0)
+    }
+    if op == ir.OP_ADD && ins.ty() == ir.TY_I64 && (ins.flags() & ir.FLAG_OVF) == 0 {
+        let (ok0, s0) = vah_match_linear_i64(f, ins.arg0.as(Int), iv_v, iv_ty, init_v, h_st, body_st, body_end, depth + 1)
+        let (ok1, s1) = vah_match_linear_i64(f, ins.arg1.as(Int), iv_v, iv_ty, init_v, h_st, body_st, body_end, depth + 1)
+        if ok0 && ok1 && s0 >= 0 && s1 >= 0 && s0 + s1 <= 1048576 {
+            return (true, s0 + s1)
+        }
+        return (false, 0)
+    }
+    if op == ir.OP_SUB && ins.ty() == ir.TY_I64 && (ins.flags() & ir.FLAG_OVF) == 0 {
+        let (ok0, s0) = vah_match_linear_i64(f, ins.arg0.as(Int), iv_v, iv_ty, init_v, h_st, body_st, body_end, depth + 1)
+        let (ok1, s1) = vah_match_linear_i64(f, ins.arg1.as(Int), iv_v, iv_ty, init_v, h_st, body_st, body_end, depth + 1)
+        if ok0 && ok1 && s1 == 0 && s0 >= 0 {
+            return (true, s0)
+        }
+        return (false, 0)
+    }
+    (false, 0)
+}
+
+// Verify pure address DAG rooted at `v` inside `[body_st, body_end - 1)` only depends on `< h_st` or `iv_v`
+// (so cloning it into `outer_pre` with `iv_v -> init_v` is 100% SSA-valid and trap-free!).
+pure fn vah_pure_dag_dom_pre(f ir.KirFunc, v Int, iv_v Int, h_st Int, body_st Int, body_end Int, depth Int) Bool {
+    if depth > 10 || v < 0 || v >= f.insts.len() {
+        return false
+    }
+    if v < h_st || v == iv_v {
+        return true
+    }
+    if v < body_st || v >= body_end - 1 {
+        return false
+    }
+    let ins = f.insts[v]
+    let op = ins.op()
+    if op.match(ir.OP_CONST_INT | ir.OP_CONST_FLOAT | ir.OP_SYM_ADDR) {
+        return true
+    }
+    if op.match(ir.OP_PTR_ADD | ir.OP_ADD | ir.OP_SUB | ir.OP_MUL | ir.OP_SHL) && (ins.flags() & ir.FLAG_OVF) == 0 {
+        return vah_pure_dag_dom_pre(f, ins.arg0.as(Int), iv_v, h_st, body_st, body_end, depth + 1)
+            && vah_pure_dag_dom_pre(f, ins.arg1.as(Int), iv_v, h_st, body_st, body_end, depth + 1)
+    }
+    if op.match(ir.OP_SEXT | ir.OP_ZEXT | ir.OP_BITCAST) {
+        return vah_pure_dag_dom_pre(f, ins.arg0.as(Int), iv_v, h_st, body_st, body_end, depth + 1)
+    }
+    false
+}
+
+// Resolve a non-promoted pointer `p_in` to `(ok, root_v, stride, delta, base_for_alias)` where:
+//   - `root_v` is either `< h_st` (`stride == 0`) or a pure affine `OP_PTR_ADD` in `body_bb` (`stride > 0`),
+//   - `p_in == root_v + delta` (constant byte offset `delta`),
+//   - `base_for_alias` is the invariant base pointer `< h_st` for `av_ptrs_disjoint` queries.
+pure fn vah_resolve_outer_ptr(
+    f ir.KirFunc,
+    p_in Int,
+    iv_v Int,
+    iv_ty Int,
+    init_v Int,
+    h_st Int,
+    body_st Int,
+    body_end Int,
+    vf_st Int,
+    vf_pc Int,
+    vf_edge_st Int,
+    vf_edge_cn Int
+) (Bool, Int, Int, Int, Int) {
+    var cur = p_in
+    var delta = 0
+    var hops = 0
+    while hops < 8 && cur >= 0 && cur < f.insts.len() {
+        cur = vah_unalias_vf(f, cur, vf_st, vf_pc, vf_edge_st, vf_edge_cn)
+        let ins = f.insts[cur]
+        if ins.op() == ir.OP_PTR_ADD {
+            let (ck, cv) = ir_const_signed_offset(f, ins.arg1.as(Int))
+            if ck && cv >= -1048576 && cv <= 1048576 && delta + cv >= -1048576 && delta + cv <= 1048576 {
+                delta += cv
+                cur = ins.arg0.as(Int)
+                hops += 1
+                continue
+            }
+        }
+        break
+    }
+    cur = vah_unalias_vf(f, cur, vf_st, vf_pc, vf_edge_st, vf_edge_cn)
+    if cur < 0 || cur >= f.insts.len() {
+        return (false, -1, 0, 0, -1)
+    }
+    if cur < h_st && ir.is_ptr_type(f.insts[cur].ty()) && f.insts[cur].ty() != ir.TY_PTR_MMIO {
+        return (true, cur, 0, delta, cur)
+    }
+    if cur >= body_st && cur < body_end - 1 && f.insts[cur].op() == ir.OP_PTR_ADD {
+        let base_p = f.insts[cur].arg0.as(Int)
+        let off_v = f.insts[cur].arg1.as(Int)
+        if base_p >= 0 && base_p < h_st && ir.is_ptr_type(f.insts[base_p].ty())
+            && f.insts[base_p].ty() != ir.TY_PTR_MMIO
+        {
+            let (lok, stride) = vah_match_linear_i64(f, off_v, iv_v, iv_ty, init_v, h_st, body_st, body_end, 0)
+            if lok && stride >= 0 && vah_pure_dag_dom_pre(f, cur, iv_v, h_st, body_st, body_end, 0) {
+                return (true, cur, stride, delta, base_p)
+            }
+        }
+    }
+    (false, -1, 0, 0, -1)
+}
+
+pure fn vah_record_read_stream(
+    f ir.KirFunc,
+    p_v Int,
+    access_bytes Int,
+    inv_base Int,
+    iv_v Int,
+    iv_ty Int,
+    init_v Int,
+    h_st Int,
+    body_st Int,
+    body_end Int,
+    vf_st Int,
+    vf_pc Int,
+    vf_edge_st Int,
+    vf_edge_cn Int,
+    inout streams List[VahReadStream]
+) Bool {
+    let (rok, root_v, stride, delta, base_alias) = vah_resolve_outer_ptr(
+        f, p_v, iv_v, iv_ty, init_v, h_st, body_st, body_end, vf_st, vf_pc, vf_edge_st, vf_edge_cn
+    )
+    if !rok || root_v < 0 || root_v >= f.insts.len() || access_bytes <= 0 {
+        return false
+    }
+    let needs_chk = !av_ptrs_disjoint(f, inv_base, base_alias)
+    let end_d = delta + access_bytes
+    var si = 0
+    while si < streams.len() {
+        if streams[si].root_v == root_v && streams[si].stride == stride {
+            var st = streams[si]
+            if delta < st.min_delta { st.min_delta = delta }
+            if end_d > st.max_end { st.max_end = end_d }
+            if needs_chk { st.needs_chk = true }
+            if st.max_end - st.min_delta > 1048576 {
+                return false
+            }
+            streams[si] = st
+            return true
+        }
+        si += 1
+    }
+    if streams.len() >= 6 {
+        return false
+    }
+    let raw_pty = f.insts[root_v].ty() & 65535
+    let pty = if ir.is_ptr_type(raw_pty) { raw_pty } else { ir.TY_PTR_AS0 }
+    streams.push(VahReadStream {
+            root_v = root_v,
+            stride = stride,
+            min_delta = delta,
+            max_end = end_d,
+            pty = pty,
+            needs_chk = needs_chk,
+            is_lsr = stride > 0 && root_v >= body_st && root_v < body_end - 1,
+    })
+    true
+}
+
+// Resolve pointer `v` inside an alias-check `icmp.ule` to either `(1, dst_off)` or `(2, stream_idx, delta)`.
+pure fn vah_classify_alias_ptr(
+    f ir.KirFunc,
+    v Int,
+    inv_base Int,
+    h_st Int,
+    body_st Int,
+    body_end Int,
+    streams List[VahReadStream]
+) (Int, Int, Int) {
+    let (dok, db, doff) = vah_resolve_inv_ptr(f, v, h_st, 0, 0, 0, 0)
+    if dok && db == inv_base {
+        return (1, 0, doff)
+    }
+    var cur = v
+    var off = 0
+    var hops = 0
+    while hops < 6 && cur >= 0 && cur < f.insts.len() {
+        var si = 0
+        while si < streams.len() {
+            if streams[si].root_v == cur {
+                return (2, si, off)
+            }
+            si += 1
+        }
+        let ins = f.insts[cur]
+        if ins.op() == ir.OP_PTR_ADD {
+            let (ck, cv) = ir_const_signed_offset(f, ins.arg1.as(Int))
+            if ck && cv >= -1048576 && cv <= 1048576 && off + cv >= -1048576 && off + cv <= 1048576 {
+                off += cv
+                cur = ins.arg0.as(Int)
+                hops += 1
+                continue
+            }
+        }
+        break
+    }
+    let _b = body_st + body_end
+    (0, -1, 0)
+}
+
+// Formally verify that EVERY conjunct of the inner diamond branch condition `cond_v` is logically implied
+// by our hoisted outer range guard (`dst_lo <=u dst_hi`, `src_lo_s <=u src_hi_s`, and `dst_hi <=u src_lo_s
+// || src_hi_s <=u dst_lo`). Fails closed on ANY data-dependent or unrecognized condition!
+pure fn vah_verify_alias_cond_implied(
+    f ir.KirFunc,
+    cond_v Int,
+    inv_base Int,
+    dst_lo_off Int,
+    dst_hi_off Int,
+    h_st Int,
+    body_st Int,
+    body_end Int,
+    streams List[VahReadStream],
+    depth Int
+) Bool {
+    if depth > 10 || cond_v < 0 || cond_v >= f.insts.len() {
+        return false
+    }
+    let in_scope = cond_v < h_st || (cond_v >= body_st && cond_v < body_end - 1)
+    if !in_scope {
+        return false
+    }
+    let ins = f.insts[cond_v]
+    let op = ins.op()
+    if op == ir.OP_CONST_INT {
+        let (ck, cv) = ir_const_int(f, cond_v)
+        return ck && cv != 0
+    }
+    if op == ir.OP_AND {
+        return vah_verify_alias_cond_implied(
+            f, ins.arg0.as(Int), inv_base, dst_lo_off, dst_hi_off, h_st, body_st, body_end, streams, depth + 1
+        ) && vah_verify_alias_cond_implied(
+            f, ins.arg1.as(Int), inv_base, dst_lo_off, dst_hi_off, h_st, body_st, body_end, streams, depth + 1
+        )
+    }
+    if op == ir.OP_ICMP && ins.extra() == ir.ICMP_ULE {
+        let a0 = ins.arg0.as(Int)
+        let a1 = ins.arg1.as(Int)
+        let (k0, c0) = ir_const_int(f, a0)
+        let (k1, c1) = ir_const_int(f, a1)
+        if k0 && k1 && c0 >= 0 && c1 >= c0 {
+            return true
+        }
+        let (t0, s0, o0) = vah_classify_alias_ptr(f, a0, inv_base, h_st, body_st, body_end, streams)
+        let (t1, s1, o1) = vah_classify_alias_ptr(f, a1, inv_base, h_st, body_st, body_end, streams)
+        if t0 == 1 && t1 == 1 {
+            return dst_lo_off <= o0 && o0 <= o1 && o1 <= dst_hi_off
+        }
+        if t0 == 2 && t1 == 2 && s0 == s1 && s0 >= 0 && s0 < streams.len() && streams[s0].needs_chk {
+            let st = streams[s0]
+            return st.min_delta <= o0 && o0 <= o1 && o1 <= st.max_end
+        }
+        return false
+    }
+    if op == ir.OP_OR {
+        let l_v = ins.arg0.as(Int)
+        let r_v = ins.arg1.as(Int)
+        if l_v < 0 || l_v >= f.insts.len() || r_v < 0 || r_v >= f.insts.len() {
+            return false
+        }
+        let li = f.insts[l_v]
+        let ri = f.insts[r_v]
+        if li.op() != ir.OP_ICMP || li.extra() != ir.ICMP_ULE || ri.op() != ir.OP_ICMP || ri.extra() != ir.ICMP_ULE {
+            return false
+        }
+        let (lt0, ls0, lo0) = vah_classify_alias_ptr(f, li.arg0.as(Int), inv_base, h_st, body_st, body_end, streams)
+        let (lt1, ls1, lo1) = vah_classify_alias_ptr(f, li.arg1.as(Int), inv_base, h_st, body_st, body_end, streams)
+        let (rt0, rs0, ro0) = vah_classify_alias_ptr(f, ri.arg0.as(Int), inv_base, h_st, body_st, body_end, streams)
+        let (rt1, rs1, ro1) = vah_classify_alias_ptr(f, ri.arg1.as(Int), inv_base, h_st, body_st, body_end, streams)
+        // `dst_b <=u s_a || s_b <=u dst_a` (in either OR order!)
+        if lt0 == 1 && lt1 == 2 && rt0 == 2 && rt1 == 1 && ls1 == rs0 && ls1 >= 0 && ls1 < streams.len()
+            && streams[ls1].needs_chk
+        {
+            let st = streams[ls1]
+            return dst_lo_off <= ro1 && lo0 <= dst_hi_off && st.min_delta <= lo1 && ro0 <= st.max_end
+        }
+        if lt0 == 2 && lt1 == 1 && rt0 == 1 && rt1 == 2 && ls0 == rs1 && ls0 >= 0 && ls0 < streams.len()
+            && streams[ls0].needs_chk
+        {
+            let st = streams[ls0]
+            return dst_lo_off <= lo1 && ro0 <= dst_hi_off && st.min_delta <= ro1 && lo0 <= st.max_end
+        }
+    }
+    false
+}
+
+// True iff `pre_bb` is ALREADY the outer guard branching to a promoted `pre_ld_bb -> rot_bb` sibling.
+pure fn vah_hdr_already_promoted(f ir.KirFunc, pre_bb Int, hdr_bb Int) Bool {
+    if pre_bb < 0 || pre_bb >= f.blocks.len() {
+        return false
+    }
+    let pblk = f.blocks[pre_bb]
+    let pic = pblk.inst_count.as(Int)
+    if pic <= 0 {
+        return false
+    }
+    let pterm = f.insts[(pblk.inst_start.as(Int)) + pic - 1]
+    if pterm.op() != ir.OP_BR {
+        return false
+    }
+    let bp = pterm.arg1.as(Int)
+    if bp < 0 || bp + 5 >= f.arg_pool.len() {
+        return false
+    }
+    let tb = f.arg_pool[bp].as(Int)
+    let fb = f.arg_pool[bp + 3].as(Int)
+    let sib = if tb == hdr_bb { fb } else if fb == hdr_bb { tb } else { -1 }
+    if sib < 0 || sib >= f.blocks.len() {
+        return false
+    }
+    av_block_has_v128(f, sib)
+}
+
+pure fn vah_scan_vf_and_body(
+    f ir.KirFunc,
+    h_st Int,
+    iv_ty Int,
+    init_v Int,
+    body_bb Int,
+    vf_bb Int,
+    vf_edge_st Int,
+    vf_edge_cn Int,
+    is_diamond Bool,
+    max_slots Int
+) (Bool, Int, List[Int], Int, Int, List[VahReadStream]) {
+    let bblk = f.blocks[body_bb]
+    let b_st = bblk.inst_start.as(Int)
+    let b_ic = bblk.inst_count.as(Int)
+    let b_end = b_st + b_ic
+    let vblk = f.blocks[vf_bb]
+    let v_st = vblk.inst_start.as(Int)
+    let v_ic = vblk.inst_count.as(Int)
+    let v_pc = vblk.param_count.as(Int)
+    if v_ic < v_pc + 4 || v_ic > 260 {
+        return (false, -1, [], 0, 0, [])
+    }
+    // Pass 1: Collect `1..=max_slots` non-overlapping loop-invariant `v128_store`s in `vf_bb`.
+    var inv_base = -1
+    var offs List[Int] = []
+    var k = v_pc
+    while k < v_ic - 1 {
+        let ins = f.insts[v_st + k]
+        let op = ins.op()
+        if op == ir.OP_STORE
+            || (op == ir.OP_LOAD && (ins.flags() & ir.FLAG_VOLATILE) != 0)
+            || op.match(
+            ir.OP_CALL | ir.OP_CALL_INDIRECT | ir.OP_TAILCALL | ir.OP_TAILCALL_INDIRECT
+            | ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT | ir.OP_TRAP | ir.OP_BARRIER
+            | ir.OP_TARGET_OP | ir.OP_ASSERT | ir.OP_ASSUME | ir.OP_STACK_SLOT
+        ) || ir.is_atomic_op(op)
+        {
+            return (false, -1, [], 0, 0, [])
+        }
+        if op == ir.OP_INTRIN {
+            let ex = ins.extra()
+            if ex == ir.INTRIN_V128_STORE {
+                let ap = ins.arg0.as(Int)
+                if ap < 0 || ap + 1 >= f.arg_pool.len() {
+                    return (false, -1, [], 0, 0, [])
+                }
+                let p_v = f.arg_pool[ap].as(Int)
+                let (pok, pb, boff) = vah_resolve_inv_ptr(f, p_v, h_st, v_st, v_pc, vf_edge_st, vf_edge_cn)
+                if !pok || offs.len() >= max_slots {
+                    return (false, -1, [], 0, 0, [])
+                }
+                if inv_base < 0 {
+                    inv_base = pb
+                    offs.push(boff)
+                } else if inv_base != pb {
+                    return (false, -1, [], 0, 0, [])
+                } else {
+                    var oi = 0
+                    while oi < offs.len() {
+                        let d = boff - offs[oi]
+                        if d > -16 && d < 16 {
+                            return (false, -1, [], 0, 0, [])
+                        }
+                        oi += 1
+                    }
+                    offs.push(boff)
+                }
+            } else if ex != ir.INTRIN_V128_LOAD && !ir.intrin_is_pure(ex) {
+                return (false, -1, [], 0, 0, [])
+            }
+        }
+        k += 1
+    }
+    if inv_base < 0 || offs.len() == 0 {
+        return (false, -1, [], 0, 0, [])
+    }
+    var dst_lo_off = offs[0]
+    var dst_hi_off = offs[0] + 16
+    var oi_m = 1
+    while oi_m < offs.len() {
+        if offs[oi_m] < dst_lo_off { dst_lo_off = offs[oi_m] }
+        if offs[oi_m] + 16 > dst_hi_off { dst_hi_off = offs[oi_m] + 16 }
+        oi_m += 1
+    }
+    if dst_hi_off - dst_lo_off > 1048576 {
+        return (false, -1, [], 0, 0, [])
+    }
+
+    // Pass 2: Verify `body_bb` (when diamond) is strictly read-only/pure and record all read streams.
+    var streams List[VahReadStream] = []
+    if is_diamond {
+        var bk = 0
+        while bk < b_ic - 1 {
+            let bins = f.insts[b_st + bk]
+            let bop = bins.op()
+            if bop == ir.OP_STORE
+                || (bop == ir.OP_LOAD && (bins.flags() & ir.FLAG_VOLATILE) != 0)
+                || bop.match(
+                ir.OP_CALL | ir.OP_CALL_INDIRECT | ir.OP_TAILCALL | ir.OP_TAILCALL_INDIRECT
+                | ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT | ir.OP_TRAP | ir.OP_BARRIER
+                | ir.OP_TARGET_OP | ir.OP_ASSERT | ir.OP_ASSUME | ir.OP_STACK_SLOT
+            ) || ir.is_atomic_op(bop)
+            {
+                return (false, -1, [], 0, 0, [])
+            }
+            if bop == ir.OP_LOAD {
+                let ab = ir.type_byte_size(bins.ty())
+                if ab <= 0 || !vah_record_read_stream(
+                    f, bins.arg0.as(Int), ab, inv_base, h_st, iv_ty, init_v, h_st, b_st, b_end, 0, 0, 0, 0, streams
+                ) {
+                    return (false, -1, [], 0, 0, [])
+                }
+            } else if bop == ir.OP_INTRIN {
+                let bex = bins.extra()
+                if bex == ir.INTRIN_V128_LOAD {
+                    let bap = bins.arg0.as(Int)
+                    if bap < 0 || bap >= f.arg_pool.len() || !vah_record_read_stream(
+                        f, f.arg_pool[bap].as(Int), 16, inv_base, h_st, iv_ty, init_v, h_st, b_st, b_end,
+                        0, 0, 0, 0, streams
+                    ) {
+                        return (false, -1, [], 0, 0, [])
+                    }
+                } else if !ir.intrin_is_pure(bex) {
+                    return (false, -1, [], 0, 0, [])
+                }
+            }
+            bk += 1
+        }
+    }
+
+    // Pass 3: Verify every load in `vf_bb` is either an exact promoted RMW slot or a checked outer-affine stream.
+    var matched_loads = 0
+    k = v_pc
+    while k < v_ic - 1 {
+        let ins = f.insts[v_st + k]
+        let op = ins.op()
+        if op == ir.OP_LOAD {
+            let ab = ir.type_byte_size(ins.ty())
+            if ab <= 0 || !vah_record_read_stream(
+                f, ins.arg0.as(Int), ab, inv_base, h_st, iv_ty, init_v, h_st, b_st, b_end,
+                v_st, v_pc, vf_edge_st, vf_edge_cn, streams
+            ) {
+                return (false, -1, [], 0, 0, [])
+            }
+        } else if op == ir.OP_INTRIN && ins.extra() == ir.INTRIN_V128_LOAD {
+            let ap = ins.arg0.as(Int)
+            if ap < 0 || ap >= f.arg_pool.len() {
+                return (false, -1, [], 0, 0, [])
+            }
+            let q_v = f.arg_pool[ap].as(Int)
+            let (qok, qb, qoff) = vah_resolve_inv_ptr(f, q_v, h_st, v_st, v_pc, vf_edge_st, vf_edge_cn)
+            var slot_hit = -1
+            if qok && qb == inv_base {
+                var oi = 0
+                while oi < offs.len() {
+                    if offs[oi] == qoff {
+                        slot_hit = oi
+                        break
+                    }
+                    oi += 1
+                }
+            }
+            if slot_hit >= 0 {
+                matched_loads += 1
+            } else if !vah_record_read_stream(
+                f, q_v, 16, inv_base, h_st, iv_ty, init_v, h_st, b_st, b_end,
+                v_st, v_pc, vf_edge_st, vf_edge_cn, streams
+            ) {
+                return (false, -1, [], 0, 0, [])
+            }
+        }
+        k += 1
+    }
+    if matched_loads == 0 {
+        return (false, -1, [], 0, 0, [])
+    }
+    (true, inv_base, offs, dst_lo_off, dst_hi_off, streams)
+}
+
+pure fn vah_check_latch_block(f ir.KirFunc, latch_bb Int, hdr_bb Int, iv_v Int) (Bool, Int) {
+    if latch_bb < 0 || latch_bb >= f.blocks.len() {
+        return (false, -1)
+    }
+    let lblk = f.blocks[latch_bb]
+    let l_st = lblk.inst_start.as(Int)
+    let l_ic = lblk.inst_count.as(Int)
+    if (lblk.param_count.as(Int)) != 0 || l_ic < 2 || l_ic > 8 {
+        return (false, -1)
+    }
+    let lterm = f.insts[l_st + l_ic - 1]
+    if lterm.op() != ir.OP_JMP || lterm.extra() != hdr_bb || (lterm.arg1.as(Int)) != 1 {
+        return (false, -1)
+    }
+    let next_iv = f.arg_pool[lterm.arg0.as(Int)].as(Int)
+    if next_iv < l_st || next_iv >= l_st + l_ic - 1 || !iv_is_step1(f, next_iv, iv_v) {
+        return (false, -1)
+    }
+    var lk = 0
+    while lk < l_ic - 1 {
+        let lins = f.insts[l_st + lk]
+        let lop = lins.op()
+        if !lop.match(ir.OP_ADD | ir.OP_CONST_INT) || (lins.flags() & ir.FLAG_OVF) != 0 {
+            return (false, -1)
+        }
+        lk += 1
+    }
+    (true, next_iv)
+}
+
+pure fn vah_find_candidate(
+    f ir.KirFunc,
+    caps ir.TargetOptCaps,
+    pcnt List[Int32],
+    p0 List[Int32],
+    p1 List[Int32]
+) VahCand {
+    let nb = f.blocks.len()
+    let max_slots = caps.v128_rmw_max_slots()
+    if max_slots <= 0 {
+        return vah_empty_cand()
+    }
+    var h = 1
+    while h < nb {
+        let hblk = f.blocks[h]
+        let h_st = hblk.inst_start.as(Int)
+        let h_ic = hblk.inst_count.as(Int)
+        if (pcnt[h].as(Int)) == 2 && (hblk.param_count.as(Int)) == 1 && h_ic >= 3 && h_ic <= 6 {
+            let h_term = f.insts[h_st + h_ic - 1]
+            let iv_ty = f.insts[h_st].ty()
+            if h_term.op() == ir.OP_BR && iv_ty.match(ir.TY_I32 | ir.TY_I64) {
+                let cmp_v = h_term.arg0.as(Int)
+                let cmp_ok = cmp_v > h_st && cmp_v < h_st + h_ic - 1
+                    && f.insts[cmp_v].op() == ir.OP_ICMP && f.insts[cmp_v].extra() == ir.ICMP_SLT
+                    && (f.insts[cmp_v].arg0.as(Int)) == h_st
+                var hdr_pure = cmp_ok
+                var hk = 1
+                while hk < h_ic - 1 && hdr_pure {
+                    if h_st + hk != cmp_v && f.insts[h_st + hk].op() != ir.OP_CONST_INT {
+                        hdr_pure = false
+                    }
+                    hk += 1
+                }
+                if hdr_pure {
+                    let lim_v = f.insts[cmp_v].arg1.as(Int)
+                    let lim_ok = (lim_v >= 0 && lim_v < h_st)
+                        || (lim_v > h_st && lim_v < h_st + h_ic - 1 && f.insts[lim_v].op() == ir.OP_CONST_INT)
+                    let bp = h_term.arg1.as(Int)
+                    let body_bb = f.arg_pool[bp].as(Int)
+                    let t_cn = f.arg_pool[bp + 2].as(Int)
+                    let exit_bb = f.arg_pool[bp + 3].as(Int)
+                    let f_cn = f.arg_pool[bp + 5].as(Int)
+                    if lim_ok && t_cn == 0 && f_cn == 0
+                        && body_bb > h && body_bb < nb && exit_bb >= 0 && exit_bb < nb && exit_bb <= 65535
+                        && body_bb != exit_bb && (pcnt[body_bb].as(Int)) == 1
+                        && (f.blocks[body_bb].param_count.as(Int)) == 0
+                        && (f.blocks[exit_bb].param_count.as(Int)) == 0
+                    {
+                        let pa = p0[h].as(Int)
+                        let pb = p1[h].as(Int)
+                        let pre_bb = if pa < h && pb >= h { pa } else if pb < h && pa >= h { pb } else { -1 }
+                        let latch_bb = if pre_bb == pa { pb } else if pre_bb == pb { pa } else { -1 }
+                        if pre_bb >= 0 && latch_bb >= h && !vah_hdr_already_promoted(f, pre_bb, h) {
+                            let (pre_ok, pre_is_br, pre_br_true, pre_ast) = av_match_pre_edge(f, pre_bb, h, 1)
+                            if pre_ok && pre_ast >= 0 {
+                                let init_v = f.arg_pool[pre_ast].as(Int)
+                                if init_v >= 0 && init_v < h_st {
+                                    let bblk = f.blocks[body_bb]
+                                    let b_st = bblk.inst_start.as(Int)
+                                    let b_ic = bblk.inst_count.as(Int)
+                                    let b_term = f.insts[b_st + b_ic - 1]
+                                    // Topology A: `body_bb -> br alias_cond, vf_bb, scalar_hdr -> ... -> latch_bb -> h`
+                                    if b_term.op() == ir.OP_BR && latch_bb != body_bb {
+                                        let (lok, next_iv) = vah_check_latch_block(f, latch_bb, h, h_st)
+                                        let bbp = b_term.arg1.as(Int)
+                                        let vf_bb = if bbp >= 0 && bbp + 5 < f.arg_pool.len() {
+                                            f.arg_pool[bbp].as(Int)
+                                        } else {
+                                            -1
+                                        }
+                                        let vf_est = if bbp >= 0 && bbp + 5 < f.arg_pool.len() {
+                                            f.arg_pool[bbp + 1].as(Int)
+                                        } else {
+                                            0
+                                        }
+                                        let vf_ecn = if bbp >= 0 && bbp + 5 < f.arg_pool.len() {
+                                            f.arg_pool[bbp + 2].as(Int)
+                                        } else {
+                                            0
+                                        }
+                                        if lok && vf_bb > h && vf_bb < nb && vf_bb != body_bb && vf_bb != latch_bb
+                                            && (pcnt[vf_bb].as(Int)) == 1
+                                        {
+                                            let vblk = f.blocks[vf_bb]
+                                            let v_st = vblk.inst_start.as(Int)
+                                            let v_ic = vblk.inst_count.as(Int)
+                                            let v_term = f.insts[v_st + v_ic - 1]
+                                            if v_term.op() == ir.OP_JMP && v_term.extra() == latch_bb
+                                                && (v_term.arg1.as(Int)) == 0
+                                            {
+                                                let (sok, inv_base, offs, dlo, dhi, streams) = vah_scan_vf_and_body(
+                                                    f, h_st, iv_ty, init_v, body_bb, vf_bb,
+                                                    vf_est, vf_ecn, true, max_slots
+                                                )
+                                                if sok && vah_verify_alias_cond_implied(
+                                                    f, b_term.arg0.as(Int), inv_base, dlo, dhi,
+                                                    h_st, b_st, b_st + b_ic, streams, 0
+                                                ) {
+                                                    return VahCand {
+                                                        ok = true, pre_bb = pre_bb, pre_is_br = pre_is_br,
+                                                        pre_br_true = pre_br_true, hdr_bb = h, body_bb = body_bb,
+                                                        vf_bb = vf_bb, vf_edge_st = vf_est, vf_edge_cn = vf_ecn,
+                                                        latch_bb = latch_bb, exit_bb = exit_bb, is_diamond = true,
+                                                        iv_ty = iv_ty, init_v = init_v, lim_v = lim_v,
+                                                        next_iv = next_iv, inv_base = inv_base, offs = offs,
+                                                        dst_lo_off = dlo, dst_hi_off = dhi, streams = streams,
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Topology B: direct `body_bb` jumping directly to `h` (e.g. >8 slots or nb > 64)
+                                    if b_term.op() == ir.OP_JMP && latch_bb == body_bb
+                                        && b_term.extra() == h && (b_term.arg1.as(Int)) == 1
+                                    {
+                                        let next_iv = f.arg_pool[b_term.arg0.as(Int)].as(Int)
+                                        if next_iv >= b_st && next_iv < b_st + b_ic - 1
+                                            && iv_is_step1(f, next_iv, h_st)
+                                        {
+                                            let (sok, inv_base, offs, dlo, dhi, streams) = vah_scan_vf_and_body(
+                                                f, h_st, iv_ty, init_v, body_bb, body_bb, 0, 0, false, max_slots
+                                            )
+                                            if sok {
+                                                return VahCand {
+                                                    ok = true, pre_bb = pre_bb, pre_is_br = pre_is_br,
+                                                    pre_br_true = pre_br_true, hdr_bb = h, body_bb = body_bb,
+                                                    vf_bb = body_bb, vf_edge_st = 0, vf_edge_cn = 0,
+                                                    latch_bb = body_bb, exit_bb = exit_bb, is_diamond = false,
+                                                    iv_ty = iv_ty, init_v = init_v, lim_v = lim_v,
+                                                    next_iv = next_iv, inv_base = inv_base, offs = offs,
+                                                    dst_lo_off = dlo, dst_hi_off = dhi, streams = streams,
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        h += 1
+    }
+    vah_empty_cand()
+}
