@@ -7,6 +7,86 @@
 import ir
 import target
 
+// Compact stack-slot & spill-slot coloring telemetry carried on `MirFunc` and `FuncStackSummary`.
+pub record StackColorStats {
+    pub local_slots_before   Int
+    pub local_slots_after    Int
+    pub local_bytes_before   Int
+    pub local_bytes_after    Int
+    pub local_bytes_saved    Int
+    pub spill_slots_before   Int
+    pub spill_slots_after    Int
+    pub spill_bytes_before   Int
+    pub spill_bytes_after    Int
+    pub spill_bytes_saved    Int
+    pub used_linear_fallback Bool
+}
+
+impl StackColorStats {
+    pub pure fn empty() StackColorStats {
+        StackColorStats {
+            local_slots_before = 0,
+            local_slots_after = 0,
+            local_bytes_before = 0,
+            local_bytes_after = 0,
+            local_bytes_saved = 0,
+            spill_slots_before = 0,
+            spill_slots_after = 0,
+            spill_bytes_before = 0,
+            spill_bytes_after = 0,
+            spill_bytes_saved = 0,
+            used_linear_fallback = false,
+        }
+    }
+
+    pub pure fn total_bytes_saved(self) Int {
+        self.local_bytes_saved + self.spill_bytes_saved
+    }
+
+    pub pure fn bit_equals(self, other StackColorStats) Bool {
+        self.local_slots_before == other.local_slots_before
+            && self.local_slots_after == other.local_slots_after
+            && self.local_bytes_before == other.local_bytes_before
+            && self.local_bytes_after == other.local_bytes_after
+            && self.local_bytes_saved == other.local_bytes_saved
+            && self.spill_slots_before == other.spill_slots_before
+            && self.spill_slots_after == other.spill_slots_after
+            && self.spill_bytes_before == other.spill_bytes_before
+            && self.spill_bytes_after == other.spill_bytes_after
+            && self.spill_bytes_saved == other.spill_bytes_saved
+            && self.used_linear_fallback == other.used_linear_fallback
+    }
+}
+
+// Target-only static stack-frame limits shared across CLI, direct-exe, and `libkova` (`DEF-301`).
+pub const STACK_HOST64_MAX_FRAME           Int = 8192
+pub const STACK_HOST64_MAX_RECURSIVE_FRAME Int = 2048
+pub const STACK_HOST64_MAX_CORO_FRAME      Int = 4096
+pub const STACK_MCU32_MAX_FRAME            Int = 512
+
+// Pinned pure target-profile classifier (Lean 4 verified: `KovaMetatheory.cross_target_stack_budget_target_only_sound`):
+// Depends strictly on target `(arch_id, os_abi, ptr_bytes)` — NEVER host OS or host arch!
+pub pure fn mir_target_is_mcu32(arch_id Int, os_abi Int, ptr_bytes Int) Bool {
+    arch_id.match(target.ARCH_RISCV32 | target.ARCH_ARM32 | target.ARCH_XTENSA | target.ARCH_X86_32)
+        || (os_abi == target.OS_ABI_NONE && ptr_bytes <= 4)
+}
+
+// Pinned pure target-only recursive-SCC frame limit (`2048B` Host64, `512B` MCU32).
+pub pure fn mir_target_recursive_frame_limit(arch_id Int, os_abi Int, ptr_bytes Int) Int {
+    if mir_target_is_mcu32(arch_id, os_abi, ptr_bytes) {
+        STACK_MCU32_MAX_FRAME
+    } else {
+        STACK_HOST64_MAX_RECURSIVE_FRAME
+    }
+}
+
+pub pure fn mir_is_coro_poll_name(name Text) Bool {
+    name.ends_with("__poll")
+        || name.contains("__coro_")
+        || name.ends_with("_poll_frame")
+        || name.ends_with("__resume")
+}
+
 // Compact per-function summary indexed 1:1 with `MirModule.funcs[0..nf)` (both defined and extern).
 pub record FuncStackSummary {
     pub fn_name            Text
@@ -22,6 +102,7 @@ pub record FuncStackSummary {
     pub direct_callees     List[Int32] // `M_CALL` / `M_INVOKE` target `MirModule.funcs` indices
     pub tail_callees       List[Int32] // O(1)-stack `M_TAILCALL` target `MirModule.funcs` indices
     pub has_indirect_call  Bool        // true on `M_CALL_INDIRECT` or `M_TAILCALL_INDIRECT`
+    pub color_stats        StackColorStats
 }
 
 impl FuncStackSummary {
@@ -40,6 +121,7 @@ impl FuncStackSummary {
             direct_callees = [],
             tail_callees = [],
             has_indirect_call = false,
+            color_stats = StackColorStats.empty(),
         }
     }
 }
@@ -137,6 +219,7 @@ impl MirFunc {
             direct_callees = direct,
             tail_callees = tail,
             has_indirect_call = has_indirect,
+            color_stats = self.color_stats,
         }
     }
 }
@@ -152,4 +235,211 @@ impl MirModule {
         }
         out
     }
+}
+
+// Pure, zero-recursion O(V + E) target-driven static stack-frame & growing recursive-SCC verifier
+// (`DEF-301`). Shared by `libkova`, `backend.link` (`direct_exe`), and cross-target pipelines so
+// cross-compiling `--target x86_64-linux` on macOS ARM64 enforces the exact same `2048B` Host64
+// `E_RECURSIVE_STACK_FRAME_LIMIT` and `512B` MCU32 limits as native builds!
+pub pure fn check_target_stack_frame_limits(
+    summaries List[FuncStackSummary],
+    p target.TargetPack
+) Result[Bool, Text] {
+    let n = summaries.len()
+    if n == 0 {
+        return Ok(true)
+    }
+    let aid = p.arch_id.as(Int)
+    let os_abi = p.os_abi.as(Int)
+    let ptr_b = p.caps.ptr_bytes.as(Int)
+    let is_mcu = mir_target_is_mcu32(aid, os_abi, ptr_b)
+    let prof_lbl = if is_mcu { "mcu32" } else { "host64" }
+    let norm_lim = if is_mcu { STACK_MCU32_MAX_FRAME } else { STACK_HOST64_MAX_FRAME }
+    let rec_lim = mir_target_recursive_frame_limit(aid, os_abi, ptr_b)
+    let coro_lim = if is_mcu { STACK_MCU32_MAX_FRAME } else { STACK_HOST64_MAX_CORO_FRAME }
+
+    // 1. Build flat CSR call graph over `E_call U E_tail` (normal calls dominate tailcalls).
+    var row_off = List.filled(n + 1, 0i32)
+    var dst List[Int32] = []
+    var is_call List[Bool] = []
+    var seen_call = List.filled(n, -1i32)
+    var seen_tail = List.filled(n, -1i32)
+    var u = 0
+    while u < n {
+        row_off[u] = dst.len().as!(Int32)
+        let s = summaries[u]
+        if !s.is_extern {
+            let u32 = u.as!(Int32)
+            var ci = 0
+            while ci < s.direct_callees.len() {
+                let v = s.direct_callees[ci].as(Int)
+                if v >= 0 && v < n && !summaries[v].is_extern && seen_call[v] != u32 {
+                    seen_call[v] = u32
+                    dst.push(v.as!(Int32))
+                    is_call.push(true)
+                }
+                ci += 1
+            }
+            var ti = 0
+            while ti < s.tail_callees.len() {
+                let v = s.tail_callees[ti].as(Int)
+                if v >= 0 && v < n && !summaries[v].is_extern && seen_call[v] != u32 && seen_tail[v] != u32 {
+                    seen_tail[v] = u32
+                    dst.push(v.as!(Int32))
+                    is_call.push(false)
+                }
+                ti += 1
+            }
+        }
+        u += 1
+    }
+    row_off[n] = dst.len().as!(Int32)
+
+    // 2. Iterative O(V + E) Tarjan SCC decomposition.
+    var disc = List.filled(n, -1i32)
+    var low = List.filled(n, 0i32)
+    var on_stack = List.filled(n, false)
+    var scc_id = List.filled(n, -1i32)
+    var members_off List[Int32] = [0i32]
+    var members List[Int32] = []
+    var tarjan_stk List[Int32] = []
+    var dfs_node List[Int32] = []
+    var dfs_edge List[Int32] = []
+    var timer = 0
+    var num_sccs = 0
+
+    var start = 0
+    while start < n {
+        if summaries[start].is_extern || (disc[start].as(Int)) != -1 {
+            start += 1
+            continue
+        }
+        disc[start] = timer.as!(Int32)
+        low[start] = timer.as!(Int32)
+        timer += 1
+        on_stack[start] = true
+        tarjan_stk.push(start.as!(Int32))
+        dfs_node.push(start.as!(Int32))
+        dfs_edge.push(row_off[start])
+
+        while dfs_node.len() > 0 {
+            let top = dfs_node.len() - 1
+            let cur = dfs_node[top].as(Int)
+            let ei = dfs_edge[top].as(Int)
+            let end_e = row_off[cur + 1].as(Int)
+            if ei < end_e {
+                dfs_edge[top] = (ei + 1).as!(Int32)
+                let nxt = dst[ei].as(Int)
+                if nxt >= 0 && nxt < n {
+                    let dv = disc[nxt].as(Int)
+                    if dv == -1 {
+                        disc[nxt] = timer.as!(Int32)
+                        low[nxt] = timer.as!(Int32)
+                        timer += 1
+                        on_stack[nxt] = true
+                        tarjan_stk.push(nxt.as!(Int32))
+                        dfs_node.push(nxt.as!(Int32))
+                        dfs_edge.push(row_off[nxt])
+                    } else if on_stack[nxt] && dv < (low[cur].as(Int)) {
+                        low[cur] = dv.as!(Int32)
+                    }
+                }
+            } else {
+                discard dfs_node.pop()
+                discard dfs_edge.pop()
+                let lu = low[cur].as(Int)
+                if dfs_node.len() > 0 {
+                    let par = dfs_node[dfs_node.len() - 1].as(Int)
+                    if lu < (low[par].as(Int)) {
+                        low[par] = lu.as!(Int32)
+                    }
+                }
+                if lu == (disc[cur].as(Int)) {
+                    let cid = num_sccs
+                    num_sccs += 1
+                    while tarjan_stk.len() > 0 {
+                        let w = tarjan_stk[tarjan_stk.len() - 1].as(Int)
+                        discard tarjan_stk.pop()
+                        on_stack[w] = false
+                        scc_id[w] = cid.as!(Int32)
+                        members.push(w.as!(Int32))
+                        if w == cur {
+                            break
+                        }
+                    }
+                    members_off.push(members.len().as!(Int32))
+                }
+            }
+        }
+        start += 1
+    }
+
+    // 3. Mark functions in growing recursive SCCs (at least one internal non-tail call edge).
+    var in_growing = List.filled(n, false)
+    var cid = 0
+    while cid < num_sccs {
+        let m_lo = members_off[cid].as(Int)
+        let m_hi = members_off[cid + 1].as(Int)
+        var has_internal_call = false
+        var mi = m_lo
+        while mi < m_hi && !has_internal_call {
+            let mu = members[mi].as(Int)
+            var ei = row_off[mu].as(Int)
+            let ee = row_off[mu + 1].as(Int)
+            while ei < ee {
+                let mv = dst[ei].as(Int)
+                if mv >= 0 && mv < n && (scc_id[mv].as(Int)) == cid && is_call[ei] {
+                    has_internal_call = true
+                    break
+                }
+                ei += 1
+            }
+            mi += 1
+        }
+        if has_internal_call {
+            mi = m_lo
+            while mi < m_hi {
+                let mu = members[mi].as(Int)
+                if mu >= 0 && mu < n {
+                    in_growing[mu] = true
+                }
+                mi += 1
+            }
+        }
+        cid += 1
+    }
+
+    // 4. Enforce per-function static stack frame limits strictly from target profile `p`.
+    u = 0
+    while u < n {
+        let s = summaries[u]
+        if !s.is_extern {
+            let sf = if s.static_stack_bytes >= 0 { s.static_stack_bytes } else { 0 }
+            let is_rec = in_growing[u]
+            let is_coro = !is_rec && mir_is_coro_poll_name(s.fn_name)
+            let lim = if is_rec { rec_lim } else if is_coro { coro_lim } else { norm_lim }
+            if sf > lim {
+                let code = if is_rec {
+                    "E_RECURSIVE_STACK_FRAME_LIMIT"
+                } else if is_coro {
+                    "E_CORO_STACK_FRAME_LIMIT"
+                } else {
+                    "E_STACK_FRAME_LIMIT"
+                }
+                let role_lbl = if is_rec {
+                    "recursive_scc"
+                } else if is_coro {
+                    "coro_poll"
+                } else {
+                    "normal"
+                }
+                let align_note = if s.max_slot_align > 16 { f", align={s.max_slot_align}B" } else { "" }
+                return Err(
+                    f"[{code}] @{s.fn_name}: {role_lbl} static stack frame {sf}B exceeds {prof_lbl} limit {lim}B on target `{p.name}` (frame={s.frame_size}B, local={s.local_stack_bytes}B, spill={s.spill_bytes}B, out={s.out_arg_bytes}B{align_note})"
+                )
+            }
+        }
+        u += 1
+    }
+    Ok(true)
 }

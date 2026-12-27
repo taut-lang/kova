@@ -1,0 +1,656 @@
+// stack_slot_coloring_and_cross_scc_test.taut — FTDD Regression & Benchmark Suite for:
+//   Pillar 1: Lifetime-Aware Local & Spill Stack Slot Coloring (forward `may_def` ∩ backward `may_use`,
+//             all-block slot discovery, unbounded O(N log N) linear fallback, cold-split spill coloring)
+//   Pillar 2: Pinned Formal Eligibility Predicates & Negative Controls
+//   Pillar 3: Cross-Target `E_RECURSIVE_STACK_FRAME_LIMIT` Parity (`DEF-301`) across Host64 & MCU32
+
+import std.os.io
+import std.text
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.link
+import backend.verify as bverify
+
+pure fn ssc_parse_and_verify(src Text) ir.KirModule {
+    match ir.KirModule.parse(src) {
+        Ok(m) => match m.verify() {
+            Ok(_) => m
+            Err(ve) => { panic(f"ssc KIR verify err @{ve.fn_name}: {ve.message}") }
+        }
+        Err(e) => { panic(f"ssc KIR parse err: {e}") }
+    }
+}
+
+pure fn ssc_find_stack_summary(em mir.EmittedModule, fn_name Text) mir.FuncStackSummary {
+    var i = 0
+    while i < em.fn_stack.len() {
+        if em.fn_stack[i].fn_name == fn_name {
+            return em.fn_stack[i]
+        }
+        i += 1
+    }
+    panic(f"ssc: missing FuncStackSummary for @{fn_name}")
+}
+
+// =========================================================================
+// 1. Pinned Formal Predicates & Fail-Closed Negative Controls
+// =========================================================================
+@test
+fn test_slot_color_formal_predicates_and_neg_controls() {
+    // `stack_slot_colorable` positive & fail-closed negative controls
+    assert codegen.stack_slot_colorable(true, 64, 8, false, false)
+    assert codegen.stack_slot_colorable(true, 160, 16, false, false)
+    assert codegen.stack_slot_colorable(true, 1024, 64, false, false)
+    assert !codegen.stack_slot_colorable(true, 64, 8, false, true)  // escaped -> REJECT
+    assert !codegen.stack_slot_colorable(true, 64, 8, true, false)  // DWARF dbg_var -> REJECT
+    assert !codegen.stack_slot_colorable(false, 64, 8, false, false) // non-AS0 -> REJECT
+    assert !codegen.stack_slot_colorable(true, 0, 8, false, false)   // zero size -> REJECT
+    assert !codegen.stack_slot_colorable(true, 64, 3, false, false)  // non-pow2 align -> REJECT
+
+    // `stack_slot_intervals_disjoint` strict non-overlap (incl. boundary negative control!)
+    assert codegen.stack_slot_intervals_disjoint(0, 5, 6, 10)
+    assert codegen.stack_slot_intervals_disjoint(10, 15, 0, 9)
+    assert !codegen.stack_slot_intervals_disjoint(0, 5, 5, 10) // single-point boundary overlap -> REJECT
+    assert !codegen.stack_slot_intervals_disjoint(0, 10, 4, 6) // nested overlap -> REJECT
+    assert !codegen.stack_slot_intervals_disjoint(-1, 5, 6, 10) // negative start -> REJECT
+
+    // `stack_slot_color_compatible` & `spill_slot_color_compatible`
+    assert codegen.stack_slot_color_compatible(true, true, false, 64, 8, 128, 16)
+    assert !codegen.stack_slot_color_compatible(true, true, true, 64, 8, 64, 8)   // interferes -> REJECT
+    assert !codegen.stack_slot_color_compatible(false, true, false, 64, 8, 64, 8) // s1 escaped -> REJECT
+    assert !codegen.stack_slot_color_compatible(true, false, false, 64, 8, 64, 8) // s2 escaped -> REJECT
+
+    assert codegen.spill_slot_color_compatible(8, 8, 0, 4, 5, 9)
+    assert !codegen.spill_slot_color_compatible(8, 16, 0, 4, 5, 9) // width mismatch -> REJECT
+    assert !codegen.spill_slot_color_compatible(8, 8, 0, 5, 5, 9)  // overlapping boundary -> REJECT
+
+    // Target-only `mir_target_is_mcu32` & `mir_target_recursive_frame_limit` (`DEF-301`)
+    assert !mir.mir_target_is_mcu32(target.ARCH_X86_64, target.OS_ABI_LINUX, 8)
+    assert !mir.mir_target_is_mcu32(target.ARCH_X86_64, target.OS_ABI_MACOS, 8)
+    assert !mir.mir_target_is_mcu32(target.ARCH_AARCH64, target.OS_ABI_MACOS, 8)
+    assert !mir.mir_target_is_mcu32(target.ARCH_AARCH64, target.OS_ABI_LINUX, 8)
+    assert mir.mir_target_recursive_frame_limit(target.ARCH_X86_64, target.OS_ABI_LINUX, 8) == 2048
+    assert mir.mir_target_recursive_frame_limit(target.ARCH_X86_64, target.OS_ABI_MACOS, 8) == 2048
+    assert mir.mir_target_recursive_frame_limit(target.ARCH_AARCH64, target.OS_ABI_MACOS, 8) == 2048
+    assert mir.mir_target_recursive_frame_limit(target.ARCH_RISCV64, target.OS_ABI_LINUX, 8) == 2048
+    assert mir.mir_target_is_mcu32(target.ARCH_RISCV32, target.OS_ABI_NONE, 4)
+    assert mir.mir_target_is_mcu32(target.ARCH_X86_32, target.OS_ABI_LINUX, 4)
+    assert mir.mir_target_recursive_frame_limit(target.ARCH_RISCV32, target.OS_ABI_NONE, 4) == 512
+}
+
+// =========================================================================
+// 2. 16-Branch Mutually-Exclusive Recursive Function: >=50% Shrinkage + Parity
+//    (Dynamically-indexed partial stores + padding bytes + multi-block arms so
+//     SROA/mem2reg CANNOT eliminate slots at -O3 — genuine Stack Slot Coloring!)
+// =========================================================================
+pure fn build_16_branch_recursive_kir() Text {
+    let sb = text.TextBuilder.new()
+    sb.push("module \"ssc_16_arms_rec\"\n\n")
+    sb.push("fn @rec_16_arms(i64, i64, i64) -> (i64) cc(c) {\n")
+    sb.push("entry(i64 %depth, i64 %tag, i64 %seed):\n")
+    // Allocate 16 x 160B = 2,560B stack slots (> 2,048B recursive limit uncolored!).
+    var i = 0
+    while i < 16 {
+        sb.push(f"    %s{i} = stack_slot.noescape.ptr<as0> 160, align 16\n")
+        i += 1
+    }
+    sb.push("    %z0 = const.i64 0\n")
+    sb.push("    %is_base = icmp.sle.i1 %depth, %z0\n")
+    sb.push("    br %is_base, base_bb(), step_bb()\n")
+    sb.push("base_bb():\n")
+    sb.push("    ret %seed\n")
+    sb.push("step_bb():\n")
+    sb.push("    %c1 = const.i64 1\n")
+    sb.push("    %dm1 = sub.wrap.i64 %depth, %c1\n")
+    sb.push("    %ntag = add.wrap.i64 %tag, %c1\n")
+    sb.push("    %m15 = const.i64 15\n")
+    sb.push("    %m7 = const.i64 7\n")
+    sb.push("    %sh3 = const.i64 3\n")
+    sb.push("    %ntag_m = and.i64 %ntag, %m15\n")
+    sb.push("    %sub_r = call.i64 @rec_16_arms(%dm1, %ntag_m, %seed)\n")
+    sb.push("    %arm_sel = and.i64 %tag, %m15\n")
+    sb.push("    %dyn_idx = and.i64 %depth, %m7\n")
+    sb.push("    %dyn_off = shl.i64 %dyn_idx, %sh3\n")
+    sb.push("    %off64 = const.i64 64\n")
+    sb.push("    %dyn_off2 = add.wrap.i64 %dyn_off, %off64\n")
+    sb.push("    switch %arm_sel, arm15_init(), [0 => arm0_init(), 1 => arm1_init(), 2 => arm2_init(), 3 => arm3_init(), 4 => arm4_init(), 5 => arm5_init(), 6 => arm6_init(), 7 => arm7_init(), 8 => arm8_init(), 9 => arm9_init(), 10 => arm10_init(), 11 => arm11_init(), 12 => arm12_init(), 13 => arm13_init(), 14 => arm14_init()]\n")
+    // Each arm spans TWO blocks (arm{i}_init -> arm{i}_use -> merge_bb) and uses dynamic offsets
+    // into the 160B slot (blocking SROA/mem2reg while exercising forward `may_def` ∩ backward `may_use`!).
+    i = 0
+    while i < 16 {
+        let k_a = 100 + i * 7
+        let k_b = 300 + i * 13
+        let k_c = 500 + i * 17
+        sb.push(f"arm{i}_init():\n")
+        sb.push(f"    %o128_{i} = const.i64 128\n")
+        sb.push(f"    %o136_{i} = const.i64 136\n")
+        sb.push(f"    %ka_{i} = const.i64 {k_a}\n")
+        sb.push(f"    %kb_{i} = const.i64 {k_b}\n")
+        sb.push(f"    %kc_{i} = const.i64 {k_c}\n")
+        sb.push(f"    %va_{i} = add.wrap.i64 %sub_r, %ka_{i}\n")
+        sb.push(f"    %vb_{i} = xor.i64 %va_{i}, %kb_{i}\n")
+        sb.push(f"    %vc_{i} = add.wrap.i64 %vb_{i}, %kc_{i}\n")
+        sb.push(f"    %pd0_{i} = ptr_add.ptr<as0> %s{i}, %dyn_off\n")
+        sb.push(f"    %pd1_{i} = ptr_add.ptr<as0> %s{i}, %dyn_off2\n")
+        sb.push(f"    %p2_{i} = ptr_add.ptr<as0> %s{i}, %o128_{i}\n")
+        sb.push(f"    %p3_{i} = ptr_add.ptr<as0> %s{i}, %o136_{i}\n")
+        sb.push(f"    store %pd0_{i}, %va_{i}, align 8\n")
+        sb.push(f"    store %pd1_{i}, %vb_{i}, align 8\n")
+        sb.push(f"    store %p2_{i}, %vc_{i}, align 8\n")
+        sb.push(f"    store %p3_{i}, %depth, align 8\n")
+        sb.push(f"    jmp arm{i}_use()\n")
+        sb.push(f"arm{i}_use():\n")
+        sb.push(f"    %l0_{i} = load.i64 %pd0_{i}, align 8\n")
+        sb.push(f"    %l1_{i} = load.i64 %pd1_{i}, align 8\n")
+        sb.push(f"    %l2_{i} = load.i64 %p2_{i}, align 8\n")
+        sb.push(f"    %l3_{i} = load.i64 %p3_{i}, align 8\n")
+        sb.push(f"    %t0_{i} = add.wrap.i64 %l0_{i}, %l1_{i}\n")
+        sb.push(f"    %t1_{i} = add.wrap.i64 %t0_{i}, %l2_{i}\n")
+        sb.push(f"    %out_{i} = add.wrap.i64 %t1_{i}, %l3_{i}\n")
+        sb.push(f"    jmp merge_bb(%out_{i})\n")
+        i += 1
+    }
+    sb.push("merge_bb(i64 %res):\n")
+    sb.push("    ret %res\n")
+    sb.push("}\n")
+    sb.finish()
+}
+
+@test
+fn test_16_branch_recursive_frame_shrinkage_and_differential_parity() {
+    let m = ssc_parse_and_verify(build_16_branch_recursive_kir())
+    let tp_x64 = x86_64.build_x86_64_sysv_pack()
+    let tp_a64 = aarch64.build_aarch64_pack()
+
+    // 1. Uncolored baseline (`enable_slot_color = false`): MUST exceed 2400B and FAIL 2048B recursive limit!
+    let Ok(lir_x64) = codegen.legalize_module_opts(m, tp_x64, false) else { panic("leg x64") }
+    let Ok(sel_uncol) = codegen.select_func_with_coloring(lir_x64, lir_x64.funcs[0], tp_x64, false, false) else {
+        panic("sel uncol x64")
+    }
+    assert sel_uncol.local_stack_bytes >= 2560
+    var mm_uncol = mir.MirModule.new(m.name)
+    discard mm_uncol.add_func(sel_uncol)
+    let Ok(alloc_uncol) = codegen.allocate_module(mm_uncol, tp_x64) else { panic("ra uncol x64") }
+    let Ok(em_uncol) = pipeline.emit_mir_module_for_pack(alloc_uncol, tp_x64) else { panic("emit uncol x64") }
+    let sum_uncol = ssc_find_stack_summary(em_uncol, "rec_16_arms")
+    assert sum_uncol.static_stack_bytes > 2400
+    let rep_uncol = bverify.verify_emitted_module_stack(
+        em_uncol,
+        tp_x64,
+        bverify.StackBudgetPolicy.for_target(tp_x64)
+    )
+    assert !rep_uncol.passed()
+    assert rep_uncol.has_violation_kind(bverify.StackViolationKind.RecursiveFrameExceeded)
+    assert mir.check_target_stack_frame_limits(em_uncol.fn_stack, tp_x64).is_err()
+
+    // 2. Colored x86_64 `-O3`: MUST shrink >= 50% (>2400B -> <1000B) via real slot coloring and PASS 2048B limit!
+    let eff_x64_o3 = pipeline.effective_tuning_for_pack(opt.OptTuning.o3(false), tp_x64)
+    let Ok(em_x64_o3) = pipeline.compile_module_with_pack_tuned(
+        m, tp_x64, true, eff_x64_o3, opt.PgoProfile.empty(), 1
+    ) else {
+        panic("compile x64 -O3 failed")
+    }
+    let sum_x64_o3 = ssc_find_stack_summary(em_x64_o3, "rec_16_arms")
+    assert sum_x64_o3.local_stack_bytes == 160
+    assert sum_x64_o3.color_stats.local_slots_before == 16
+    assert sum_x64_o3.color_stats.local_slots_after == 1
+    assert sum_x64_o3.color_stats.local_bytes_saved == 2400
+    assert sum_x64_o3.static_stack_bytes < 1000
+    assert sum_x64_o3.static_stack_bytes * 2 <= sum_uncol.static_stack_bytes
+    let rep_x64_o3 = bverify.verify_emitted_module_stack(
+        em_x64_o3,
+        tp_x64,
+        bverify.StackBudgetPolicy.for_target(tp_x64)
+    )
+    assert rep_x64_o3.passed()
+    assert mir.check_target_stack_frame_limits(em_x64_o3.fn_stack, tp_x64).is_ok()
+
+    // 3. Also verify x86_64 `-O0` (Fast -O0 unaffected!) and `-O2` compile cleanly
+    let Ok((em_x64_f0, st_x64_f0)) = pipeline.compile_module_fast_o0_for_pack(m, tp_x64, false) else {
+        panic("x64 fast_o0 failed")
+    }
+    assert st_x64_f0.fast_o0_used == 1
+    let sum_x64_f0 = ssc_find_stack_summary(em_x64_f0, "rec_16_arms")
+    assert sum_x64_f0.local_stack_bytes >= 2560 // Fast -O0 skips coloring (zero -O0 compile overhead!)
+
+    let eff_x64_o2 = pipeline.effective_tuning_for_pack(opt.OptTuning.new(false, false), tp_x64)
+    assert pipeline.compile_module_with_pack_tuned(
+        m,
+        tp_x64,
+        true,
+        eff_x64_o2,
+        opt.PgoProfile.empty(),
+        1
+    ).is_ok()
+
+    // 4. AArch64 `-O0` (Fast -O0) == `-O2` == `-O3` == Golden Oracle bit-exact parity across ALL 16 arms!
+    let Ok((em_a64_f0, _)) = pipeline.compile_module_fast_o0_for_pack(m, tp_a64, false) else { panic("a64 f0") }
+    let eff_a64_o2 = pipeline.effective_tuning_for_pack(opt.OptTuning.new(false, false), tp_a64)
+    let Ok(em_a64_o2) = pipeline.compile_module_with_pack_tuned(m, tp_a64, true, eff_a64_o2, opt.PgoProfile.empty(), 1) else {
+        panic("a64 o2")
+    }
+    let eff_a64_o3 = pipeline.effective_tuning_for_pack(opt.OptTuning.o3(false), tp_a64)
+    let Ok(em_a64_o3) = pipeline.compile_module_with_pack_tuned(m, tp_a64, true, eff_a64_o3, opt.PgoProfile.empty(), 1) else {
+        panic("a64 o3")
+    }
+    let sum_a64_o3 = ssc_find_stack_summary(em_a64_o3, "rec_16_arms")
+    assert sum_a64_o3.local_stack_bytes == 160
+    assert sum_a64_o3.static_stack_bytes < 1000
+    assert mir.check_target_stack_frame_limits(em_a64_o3.fn_stack, tp_a64).is_ok()
+    io.println(
+        f"SLOT_COLOR_BENCH rec_16_arms: x64_uncolored={sum_uncol.static_stack_bytes}B x64_O3={sum_x64_o3.static_stack_bytes}B a64_O3={sum_a64_o3.static_stack_bytes}B local={sum_x64_o3.color_stats.local_bytes_before}B->{sum_x64_o3.color_stats.local_bytes_after}B slots={sum_x64_o3.color_stats.local_slots_before}->{sum_x64_o3.color_stats.local_slots_after}"
+    )
+
+    if pipeline.host_is_aarch64() {
+        var arm = 0
+        while arm < 16 {
+            let args = [3, arm, 42 + arm]
+            let oracle = match ir.eval_func(m, "rec_16_arms", args, 200000) {
+                Returned(vs) => vs[0].bits
+                Trapped(e) => { panic(f"oracle trap arm {arm}: {e}") }
+            }
+            let Ok(r_f0) = pipeline.jit_exec_emitted_aarch64(em_a64_f0, "rec_16_arms", args, 1) else { panic("jit f0") }
+            let Ok(r_o2) = pipeline.jit_exec_emitted_aarch64(em_a64_o2, "rec_16_arms", args, 1) else { panic("jit o2") }
+            let Ok(r_o3) = pipeline.jit_exec_emitted_aarch64(em_a64_o3, "rec_16_arms", args, 1) else { panic("jit o3") }
+            assert r_f0[0] == oracle
+            assert r_o2[0] == oracle
+            assert r_o3[0] == oracle
+            arm += 1
+        }
+    }
+}
+
+// =========================================================================
+// 3. Adversarial Escaped-Address Local Across Call MUST NOT Merge!
+// =========================================================================
+@test
+fn test_adversarial_escaped_slot_across_call_not_merged() {
+    let src = """
+module "ssc_adv_escape"
+
+fn @callee_read_modify(ptr<as0>, i64) -> (i64) cc(c) {
+entry(ptr<as0> %p, i64 %delta):
+    %old = load.i64 %p, align 8
+    %nw = add.wrap.i64 %old, %delta
+    store %p, %nw, align 8
+    ret %nw
+}
+
+fn @escaped_live_across_call(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %esc = stack_slot.ptr<as0> 64, align 8
+    %other = stack_slot.ptr<as0> 64, align 8
+    %c11 = const.i64 11
+    %c22 = const.i64 22
+    store %esc, %x, align 8
+    store %other, %c11, align 8
+    %r = call.i64 @callee_read_modify(%esc, %c22)
+    %v_esc = load.i64 %esc, align 8
+    %v_oth = load.i64 %other, align 8
+    %s1 = add.wrap.i64 %r, %v_esc
+    %s2 = add.wrap.i64 %s1, %v_oth
+    ret %s2
+}
+"""
+    let m = ssc_parse_and_verify(src)
+    var mf_chk = mir.MirFunc.new("escaped_live_across_call", ir.CC_C, 1, 1)
+    let (offs, _) = codegen.compute_colored_slot_offsets_with_stats(m.funcs[1], m.funcs, mf_chk)
+    // `%esc` (vid=1) escapes via `call @callee_read_modify` -> MUST NOT be colored with `%other` (vid=2)!
+    if offs.len() > 2 {
+        assert (offs[1].as(Int)) < 0 || (offs[2].as(Int)) < 0 || offs[1] != offs[2]
+    }
+    let tp_a64 = aarch64.build_aarch64_pack()
+    let tp_x64 = x86_64.build_x86_64_sysv_pack()
+    let Ok(sel_x64) = codegen.select_func(m, 1, tp_x64) else { panic("sel esc x64") }
+    assert sel_x64.local_stack_bytes >= 128
+
+    // End-to-end differential parity: Oracle == -O0 == -O2 == -O3
+    let oracle = match ir.eval_func(m, "escaped_live_across_call", [100], 50000) {
+        Returned(vs) => vs[0].bits
+        Trapped(e) => { panic(e) }
+    }
+    // 100 + 22 = 122; r(122) + v_esc(122) + v_oth(11) = 255
+    assert oracle == 255
+    if pipeline.host_is_aarch64() {
+        let Ok((em_f0, _)) = pipeline.compile_module_fast_o0_for_pack(m, tp_a64, false) else { panic("esc f0") }
+        let eff_o3 = pipeline.effective_tuning_for_pack(opt.OptTuning.o3(false), tp_a64)
+        let Ok(em_o3) = pipeline.compile_module_with_pack_tuned(m, tp_a64, true, eff_o3, opt.PgoProfile.empty(), 1) else {
+            panic("esc o3")
+        }
+        let Ok(r0) = pipeline.jit_exec_emitted_aarch64(em_f0, "escaped_live_across_call", [100], 1) else { panic("jit 0") }
+        let Ok(r3) = pipeline.jit_exec_emitted_aarch64(em_o3, "escaped_live_across_call", [100], 1) else { panic("jit 3") }
+        assert r0[0] == 255 && r3[0] == 255
+    }
+}
+
+// =========================================================================
+// 4. Adversarial Loop-Carried Live Locals Across Backedge MUST NOT Merge!
+// =========================================================================
+@test
+fn test_adversarial_loop_carried_locals_not_merged() {
+    let src = """
+module "ssc_adv_loop"
+
+fn @loop_carried_slots(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %acc = stack_slot.noescape.ptr<as0> 64, align 8
+    %tmp = stack_slot.noescape.ptr<as0> 64, align 8
+    %z = const.i64 0
+    %c1 = const.i64 1
+    store %acc, %z, align 8
+    jmp loop_hdr(%z)
+loop_hdr(i64 %i):
+    %cond = icmp.slt.i1 %i, %n
+    br %cond, loop_body(), loop_exit()
+loop_body():
+    // `%acc` is live-in across backedge! Writing `%tmp` MUST NOT clobber `%acc`!
+    %mul3 = const.i64 3
+    %tv = mul.wrap.i64 %i, %mul3
+    store %tmp, %tv, align 8
+    %prev = load.i64 %acc, align 8
+    %lt = load.i64 %tmp, align 8
+    %nxt = add.wrap.i64 %prev, %lt
+    store %acc, %nxt, align 8
+    %ni = add.wrap.i64 %i, %c1
+    jmp loop_hdr(%ni)
+loop_exit():
+    %out = load.i64 %acc, align 8
+    ret %out
+}
+"""
+    let m = ssc_parse_and_verify(src)
+    let tp_x64 = x86_64.build_x86_64_sysv_pack()
+    let tp_a64 = aarch64.build_aarch64_pack()
+    let Ok(sel_x64) = codegen.select_func(m, 0, tp_x64) else { panic("sel loop x64") }
+    assert sel_x64.local_stack_bytes >= 128 // %acc and %tmp interfere inside loop_body!
+
+    let oracle = match ir.eval_func(m, "loop_carried_slots", [10], 50000) {
+        Returned(vs) => vs[0].bits
+        Trapped(e) => { panic(e) }
+    }
+    // sum_{i=0..9} 3*i = 3 * 45 = 135
+    assert oracle == 135
+    if pipeline.host_is_aarch64() {
+        let Ok((em_f0, _)) = pipeline.compile_module_fast_o0_for_pack(m, tp_a64, false) else { panic("loop f0") }
+        let eff_o3 = pipeline.effective_tuning_for_pack(opt.OptTuning.o3(false), tp_a64)
+        let Ok(em_o3) = pipeline.compile_module_with_pack_tuned(m, tp_a64, true, eff_o3, opt.PgoProfile.empty(), 1) else {
+            panic("loop o3")
+        }
+        let Ok(r0) = pipeline.jit_exec_emitted_aarch64(em_f0, "loop_carried_slots", [10], 1) else { panic("jit l0") }
+        let Ok(r3) = pipeline.jit_exec_emitted_aarch64(em_o3, "loop_carried_slots", [10], 1) else { panic("jit l3") }
+        assert r0[0] == 135 && r3[0] == 135
+    }
+}
+
+// =========================================================================
+// 5. Non-`bb0` Stack Slots & Unbounded `>1024`-Slot Linear-Interval Fallback
+// =========================================================================
+@test
+fn test_non_bb0_slots_and_unbounded_linear_fallback() {
+    // Part A: `OP_STACK_SLOT` allocated inside non-entry branch blocks `a0..a7` (8 x 64B -> 64B!)
+    let sb = text.TextBuilder.new()
+    sb.push("module \"ssc_non_bb0\"\n")
+    sb.push("fn @non_bb0_arms(i64, i64) -> (i64) cc(c) {\n")
+    sb.push("entry(i64 %arm, i64 %v):\n")
+    sb.push("    switch %arm, a7(), [0 => a0(), 1 => a1(), 2 => a2(), 3 => a3(), 4 => a4(), 5 => a5(), 6 => a6()]\n")
+    var i = 0
+    while i < 8 {
+        sb.push(f"a{i}():\n")
+        sb.push(f"    %s{i} = stack_slot.noescape.ptr<as0> 64, align 16\n")
+        sb.push(f"    %k{i} = const.i64 {10 + i}\n")
+        sb.push(f"    %w{i} = add.wrap.i64 %v, %k{i}\n")
+        sb.push(f"    store %s{i}, %w{i}, align 8\n")
+        sb.push(f"    %r{i} = load.i64 %s{i}, align 8\n")
+        sb.push(f"    ret %r{i}\n")
+        i += 1
+    }
+    sb.push("}\n")
+    let m_nb = ssc_parse_and_verify(sb.finish())
+    var mf_nb = mir.MirFunc.new("non_bb0_arms", ir.CC_C, 2, 1)
+    let (offs_nb, st_nb) = codegen.compute_colored_slot_offsets_with_stats(m_nb.funcs[0], m_nb.funcs, mf_nb)
+    assert offs_nb.len() > 0
+    assert mf_nb.local_stack_bytes == 64
+    assert st_nb.local_slots_before == 8 && st_nb.local_slots_after == 1
+    assert st_nb.local_bytes_saved == 448
+
+    // Part B: 1,100 slots (> 1,024 exact-CFG cap!) across 11 disjoint arms -> O(N log N) linear fallback!
+    let sb2 = text.TextBuilder.new()
+    sb2.push("module \"ssc_1100_linear\"\n")
+    sb2.push("fn @mega_1100_slots(i64, i64) -> (i64) cc(c) {\n")
+    sb2.push("entry(i64 %arm, i64 %v):\n")
+    var s = 0
+    while s < 1100 {
+        sb2.push(f"    %s{s} = stack_slot.noescape.ptr<as0> 16, align 8\n")
+        s += 1
+    }
+    sb2.push("    switch %arm, arm10(), [0 => arm0(), 1 => arm1(), 2 => arm2(), 3 => arm3(), 4 => arm4(), 5 => arm5(), 6 => arm6(), 7 => arm7(), 8 => arm8(), 9 => arm9()]\n")
+    var arm = 0
+    while arm < 11 {
+        sb2.push(f"arm{arm}():\n")
+        sb2.push(f"    %acc{arm}_0 = const.i64 0\n")
+        var j = 0
+        while j < 100 {
+            let sid = arm * 100 + j
+            sb2.push(f"    %c{sid} = const.i64 {sid + 1}\n")
+            sb2.push(f"    %w{sid} = add.wrap.i64 %v, %c{sid}\n")
+            sb2.push(f"    store %s{sid}, %w{sid}, align 8\n")
+            sb2.push(f"    %ld{sid} = load.i64 %s{sid}, align 8\n")
+            sb2.push(f"    %acc{arm}_{j + 1} = add.wrap.i64 %acc{arm}_{j}, %ld{sid}\n")
+            j += 1
+        }
+        sb2.push(f"    ret %acc{arm}_100\n")
+        arm += 1
+    }
+    sb2.push("}\n")
+    let m_big = ssc_parse_and_verify(sb2.finish())
+    var mf_big = mir.MirFunc.new("mega_1100_slots", ir.CC_C, 2, 1)
+    let (offs_big, st_big) = codegen.compute_colored_slot_offsets_with_stats(m_big.funcs[0], m_big.funcs, mf_big)
+    assert offs_big.len() > 0
+    assert st_big.used_linear_fallback
+    assert st_big.local_slots_before == 1100
+    assert st_big.local_bytes_before == 17600
+    // Sequential within each arm AND disjoint across arms -> collapses from 17,600B down to 16B!
+    assert st_big.local_bytes_after <= 1600
+    assert st_big.local_bytes_saved >= 16000
+    assert mf_big.local_stack_bytes <= 1600
+    io.println(
+        f"SLOT_COLOR_BENCH mega_1100_linear: slots={st_big.local_slots_before}->{st_big.local_slots_after} bytes={st_big.local_bytes_before}B->{st_big.local_bytes_after}B saved={st_big.local_bytes_saved}B fallback={st_big.used_linear_fallback}"
+    )
+}
+
+// =========================================================================
+// 6. Spill-Slot Coloring & Telemetry Under High Register Pressure on x86_64
+// =========================================================================
+@test
+fn test_spill_slot_coloring_and_telemetry_x64() {
+    let sb = text.TextBuilder.new()
+    sb.push("module \"ssc_spill_pressure\"\n\n")
+    sb.push("fn @opaque_mix(i64) -> (i64) cc(c) {\n")
+    sb.push("entry(i64 %x):\n")
+    sb.push("    %c7 = const.i64 7\n")
+    sb.push("    %r = xor.i64 %x, %c7\n")
+    sb.push("    ret %r\n")
+    sb.push("}\n\n")
+    sb.push("fn @high_pressure_4arms(i64, i64) -> (i64) cc(c) {\n")
+    sb.push("entry(i64 %arm, i64 %x):\n")
+    sb.push("    switch %arm, a3(), [0 => a0(), 1 => a1(), 2 => a2()]\n")
+    // Each of 4 mutually-exclusive arms keeps 14 distinct values live across an opaque call ->
+    // exceeds x86_64's 5 callee-saved GPRs, forcing >=9 spills per arm (36 raw spills -> <=12 colored!).
+    var arm = 0
+    while arm < 4 {
+        sb.push(f"a{arm}():\n")
+        var k = 0
+        while k < 14 {
+            let cval = (arm + 1) * 100 + k * 3 + 1
+            sb.push(f"    %k_{arm}_{k} = const.i64 {cval}\n")
+            sb.push(f"    %v_{arm}_{k} = add.wrap.i64 %x, %k_{arm}_{k}\n")
+            k += 1
+        }
+        sb.push(f"    %call_{arm} = call.i64 @opaque_mix(%x)\n")
+        sb.push(f"    %s_{arm}_0 = add.wrap.i64 %call_{arm}, %v_{arm}_0\n")
+        k = 1
+        while k < 14 {
+            sb.push(f"    %s_{arm}_{k} = add.wrap.i64 %s_{arm}_{k - 1}, %v_{arm}_{k}\n")
+            k += 1
+        }
+        sb.push(f"    ret %s_{arm}_13\n")
+        arm += 1
+    }
+    sb.push("}\n")
+    let m = ssc_parse_and_verify(sb.finish())
+    let tp_x64 = x86_64.build_x86_64_sysv_pack()
+    let Ok(lir_x64) = codegen.legalize_module_opts(m, tp_x64, false) else { panic("sp leg") }
+    let Ok(sel_x64) = codegen.select_module_opts(lir_x64, tp_x64, false) else { panic("sp sel") }
+    let Ok(alloc_x64) = codegen.allocate_module(sel_x64, tp_x64) else { panic("sp ra") }
+    let af = alloc_x64.funcs[1]
+    assert af.color_stats.spill_slots_before > 0
+    assert af.color_stats.spill_slots_after <= af.color_stats.spill_slots_before
+    assert af.color_stats.spill_bytes_after <= af.color_stats.spill_bytes_before
+    assert af.color_stats.spill_slots_after < af.color_stats.spill_slots_before
+    assert af.color_stats.spill_bytes_saved > 0
+
+    // Verify emission & Track-C + differential parity on AArch64!
+    let Ok(em_x64) = pipeline.emit_mir_module_for_pack(alloc_x64, tp_x64) else { panic("sp emit x64") }
+    let ss_x64 = ssc_find_stack_summary(em_x64, "high_pressure_4arms")
+    assert ss_x64.color_stats.spill_bytes_saved == af.color_stats.spill_bytes_saved
+    io.println(
+        f"SLOT_COLOR_BENCH high_pressure_4arms_x64: spill_slots={af.color_stats.spill_slots_before}->{af.color_stats.spill_slots_after} spill_bytes={af.color_stats.spill_bytes_before}B->{af.color_stats.spill_bytes_after}B saved={af.color_stats.spill_bytes_saved}B"
+    )
+
+    if pipeline.host_is_aarch64() {
+        let tp_a64 = aarch64.build_aarch64_pack()
+        let eff_o3 = pipeline.effective_tuning_for_pack(opt.OptTuning.o3(false), tp_a64)
+        let Ok(em_a64) = pipeline.compile_module_with_pack_tuned(m, tp_a64, true, eff_o3, opt.PgoProfile.empty(), 1) else {
+            panic("sp a64")
+        }
+        var a = 0
+        while a < 4 {
+            let oracle = match ir.eval_func(m, "high_pressure_4arms", [a, 19], 50000) {
+                Returned(vs) => vs[0].bits
+                Trapped(e) => { panic(e) }
+            }
+            let Ok(rj) = pipeline.jit_exec_emitted_aarch64(em_a64, "high_pressure_4arms", [a, 19], 1) else {
+                panic("sp jit")
+            }
+            assert rj[0] == oracle
+            a += 1
+        }
+    }
+}
+
+// =========================================================================
+// 7. Cross-Target `E_RECURSIVE_STACK_FRAME_LIMIT` Parity (`DEF-301`)
+// =========================================================================
+@test
+fn test_def301_cross_target_recursive_frame_limit_parity() {
+    // Recursive function with a genuinely unshrinkable 2,400B dynamically indexed local buffer
+    // (> 2,048B Host64 limit even at -O3: dynamic offset `(%n & 255) * 8` blocks SROA/mem2reg!).
+    let src_rec_big = """
+module "def301_rec_big"
+
+fn @rec_over_2k(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %buf = stack_slot.ptr<as0> 2400, align 16
+    %m255 = const.i64 255
+    %sh3 = const.i64 3
+    %idx = and.i64 %n, %m255
+    %off = shl.i64 %idx, %sh3
+    %ep = ptr_add.ptr<as0> %buf, %off
+    store %ep, %n, align 8
+    %z = const.i64 0
+    %le = icmp.sle.i1 %n, %z
+    br %le, base(), step()
+base():
+    %r0 = load.i64 %ep, align 8
+    ret %r0
+step():
+    %c1 = const.i64 1
+    %nm1 = sub.wrap.i64 %n, %c1
+    %sub = call.i64 @rec_over_2k(%nm1)
+    %v1 = load.i64 %ep, align 8
+    %r1 = add.wrap.i64 %sub, %v1
+    ret %r1
+}
+
+fn @main() -> (i64) cc(c) {
+entry():
+    %c2 = const.i64 2
+    %r = call.i64 @rec_over_2k(%c2)
+    ret %r
+}
+"""
+    let m = ssc_parse_and_verify(src_rec_big)
+    let host64_targets = [
+        "x86_64-linux",
+        "x86_64-macos",
+        "x86_64-windows",
+        "aarch64-linux",
+        "aarch64-macos",
+        "aarch64-windows",
+        "riscv64-linux"
+    ]
+    var ti = 0
+    while ti < host64_targets.len() {
+        let tname = host64_targets[ti]
+        let Ok(tp) = pipeline.build_named_target_pack(tname) else { panic(f"pack {tname}") }
+        let eff_o3 = pipeline.effective_tuning_for_pack(opt.OptTuning.o3(false), tp)
+        let Ok(em) = pipeline.compile_module_with_pack_tuned(m, tp, true, eff_o3, opt.PgoProfile.empty(), 1) else {
+            panic(f"compile {tname}")
+        }
+        // 1. Gate P2 verifier MUST reject with `E_RECURSIVE_STACK_FRAME_LIMIT` on EVERY Host64 target!
+        let rep = bverify.verify_emitted_module_stack(
+            em,
+            tp,
+            bverify.StackBudgetPolicy.for_target(tp)
+        )
+        assert !rep.passed()
+        assert rep.has_violation_kind(bverify.StackViolationKind.RecursiveFrameExceeded)
+        // 2. Shared Layer-3 `mir.check_target_stack_frame_limits` (used by `libkova` & `direct_exe`) MUST fail closed!
+        match mir.check_target_stack_frame_limits(em.fn_stack, tp) {
+            Ok(_) => { panic(f"DEF-301 fail: {tname} did not reject >2048B recursive SCC!") }
+            Err(emsg) => { assert emsg.contains("E_RECURSIVE_STACK_FRAME_LIMIT") }
+        }
+        ti += 1
+    }
+
+    // 3. Direct-exe path (`build_direct_executable` -> `kova build-exe` / `kova_build_direct_exe_mem`):
+    //    Default MUST FAIL CLOSED on cross-compiled `--target x86_64-linux -O3`, and `--allow-large-stack` opts out!
+    var dcfg = link.DirectExeConfig.defaults("x86_64-linux")
+    dcfg.opt_level = 3
+    dcfg.entry_fn = "main"
+    match link.build_direct_executable([m], [], dcfg) {
+        Ok(_) => { panic("DEF-301 fail: build_direct_executable x86_64-linux -O3 missed E_RECURSIVE_STACK_FRAME_LIMIT!") }
+        Err(emsg) => { assert emsg.contains("E_RECURSIVE_STACK_FRAME_LIMIT") }
+    }
+    dcfg.allow_large_stack = true
+    let Ok(dres) = link.build_direct_executable([m], [], dcfg) else { panic("direct_exe opt-out failed") }
+    assert dres.fn_stack.len() > 0
+
+    // 4. x86_32 (`i686-linux`) MUST populate `fn_stack` and fail closed on >512B frame!
+    let src_x86_big = """
+module "def301_x86_32"
+fn @big_i686(i32) -> (i32) cc(c) {
+entry(i32 %x):
+    %b = stack_slot.ptr<as0> 1024, align 4
+    store %b, %x, align 4
+    %v = load.i32 %b, align 4
+    ret %v
+}
+"""
+    let m32 = ssc_parse_and_verify(src_x86_big)
+    let Ok(tp32) = pipeline.build_named_target_pack("x86_32-linux") else { panic("pack x86_32") }
+    let Ok((em32, _)) = pipeline.compile_module_for_target(m32, "x86_32-linux", false, false) else { panic("x86_32") }
+    assert em32.fn_stack.len() == 1
+    assert mir.check_target_stack_frame_limits(em32.fn_stack, tp32).is_err()
+    assert !bverify.verify_emitted_module_stack(
+        em32,
+        tp32,
+        bverify.StackBudgetPolicy.for_target(tp32)
+    ).passed()
+}

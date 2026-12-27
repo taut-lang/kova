@@ -6570,6 +6570,136 @@ def build_a11_step4_and_v2_direct_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_stack_slot_coloring_obligations() -> List[Tuple[str, str, bool]]:
+    """Z3 QF_ABV / QF_BV obligations for Lifetime-Aware Stack Slot Coloring & DEF-301."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. Positive (unsat): Disjoint non-escaping slots mapped to aligned shared offset preserve
+    #    both power-of-2 alignments, size coverage, and 64-bit byte-array load-after-store memory.
+    obs.append(("slot_color_disjoint_align_and_mem_sound", f"""(set-logic QF_ABV)
+(declare-const off (_ BitVec 64))
+(declare-const s1 (_ BitVec 64))
+(declare-const s2 (_ BitVec 64))
+(declare-const a1 (_ BitVec 64))
+(declare-const a2 (_ BitVec 64))
+(declare-const l1 (_ BitVec 64))
+(declare-const r1 (_ BitVec 64))
+(declare-const l2 (_ BitVec 64))
+(declare-const r2 (_ BitVec 64))
+(declare-const t (_ BitVec 64))
+(declare-const m0 {MEM8})
+(declare-const v1 (_ BitVec 64))
+(declare-const v2 (_ BitVec 64))
+(assert (bvuge s1 (_ bv1 64)))
+(assert (bvule s1 (_ bv65536 64)))
+(assert (bvuge s2 (_ bv1 64)))
+(assert (bvule s2 (_ bv65536 64)))
+(assert (or (= a1 (_ bv1 64)) (= a1 (_ bv2 64)) (= a1 (_ bv4 64)) (= a1 (_ bv8 64))
+            (= a1 (_ bv16 64)) (= a1 (_ bv32 64)) (= a1 (_ bv64 64))))
+(assert (or (= a2 (_ bv1 64)) (= a2 (_ bv2 64)) (= a2 (_ bv4 64)) (= a2 (_ bv8 64))
+            (= a2 (_ bv16 64)) (= a2 (_ bv32 64)) (= a2 (_ bv64 64))))
+(define-fun ms () (_ BitVec 64) (ite (bvuge s1 s2) s1 s2))
+(define-fun ma () (_ BitVec 64) (ite (bvuge a1 a2) a1 a2))
+(assert (= (bvurem off ma) (_ bv0 64)))
+(assert (bvule l1 r1))
+(assert (bvule l2 r2))
+(assert (or (bvult r1 l2) (bvult r2 l1)))
+(define-fun m1 () {MEM8} {store_le("m0", "off", "v1", 8)})
+(define-fun m2 () {MEM8} {store_le("m1", "off", "v2", 8)})
+(assert (or
+    (distinct (bvurem off a1) (_ bv0 64))
+    (distinct (bvurem off a2) (_ bv0 64))
+    (bvult ms s1)
+    (bvult ms s2)
+    (and (bvule l1 t) (bvule t r1) (bvule l2 t) (bvule t r2))
+    (distinct {load_le("m1", "off", 8)} v1)
+    (distinct {load_le("m2", "off", 8)} v2)))
+(check-sat)
+""", False))
+
+    # 2. Positive (unsat): Aligned frame-bound monotonicity:
+    #    align_up(max(s1, s2), max(a1, a2)) <= align_up(s1, a1) + align_up(s2, a2).
+    obs.append(("slot_color_frame_bound_monotonic", """(set-logic QF_BV)
+(declare-const s1 (_ BitVec 64))
+(declare-const s2 (_ BitVec 64))
+(declare-const a1 (_ BitVec 64))
+(declare-const a2 (_ BitVec 64))
+(assert (bvuge s1 (_ bv1 64)))
+(assert (bvule s1 (_ bv65536 64)))
+(assert (bvuge s2 (_ bv1 64)))
+(assert (bvule s2 (_ bv65536 64)))
+(assert (or (= a1 (_ bv1 64)) (= a1 (_ bv2 64)) (= a1 (_ bv4 64)) (= a1 (_ bv8 64))
+            (= a1 (_ bv16 64)) (= a1 (_ bv32 64)) (= a1 (_ bv64 64))))
+(assert (or (= a2 (_ bv1 64)) (= a2 (_ bv2 64)) (= a2 (_ bv4 64)) (= a2 (_ bv8 64))
+            (= a2 (_ bv16 64)) (= a2 (_ bv32 64)) (= a2 (_ bv64 64))))
+(define-fun align_up ((v (_ BitVec 64)) (a (_ BitVec 64))) (_ BitVec 64)
+  (let ((r (bvurem v a)))
+    (ite (= r (_ bv0 64)) v (bvadd v (bvsub a r)))))
+(define-fun ms () (_ BitVec 64) (ite (bvuge s1 s2) s1 s2))
+(define-fun ma () (_ BitVec 64) (ite (bvuge a1 a2) a1 a2))
+(assert (bvugt (align_up ms ma) (bvadd (align_up s1 a1) (align_up s2 a2))))
+(check-sat)
+""", False))
+
+    # 3. Positive (unsat): Cross-target DEF-301 recursive frame budget depends strictly on target
+    #    `(arch_id, os_abi, ptr_bytes)`: all Host64 targets enforce 2048B identically!
+    obs.append(("def301_cross_target_host64_2048_parity", """(set-logic QF_BV)
+(declare-const arch (_ BitVec 8))
+(declare-const os_abi (_ BitVec 8))
+(declare-const ptr_b (_ BitVec 8))
+(declare-const frame (_ BitVec 32))
+(assert (or (= arch (_ bv1 8)) (= arch (_ bv4 8)) (= arch (_ bv6 8))))
+(assert (or (= os_abi (_ bv1 8)) (= os_abi (_ bv2 8)) (= os_abi (_ bv3 8))))
+(assert (= ptr_b (_ bv8 8)))
+(define-fun is_mcu () Bool
+  (or (= arch (_ bv2 8)) (= arch (_ bv3 8)) (= arch (_ bv7 8)) (= arch (_ bv8 8))
+      (and (= os_abi (_ bv0 8)) (bvule ptr_b (_ bv4 8)))))
+(define-fun rec_lim () (_ BitVec 32) (ite is_mcu (_ bv512 32) (_ bv2048 32)))
+(assert (bvugt frame (_ bv2048 32)))
+(assert (not (bvugt frame rec_lim)))
+(check-sat)
+""", False))
+
+    # 4. Negative control (sat): Overlapping intervals sharing an offset clobber live slot `s1`!
+    obs.append(("slot_color_neg_ctrl_overlap_clobber", f"""(set-logic QF_ABV)
+(declare-const off (_ BitVec 64))
+(declare-const l1 (_ BitVec 64))
+(declare-const r1 (_ BitVec 64))
+(declare-const l2 (_ BitVec 64))
+(declare-const r2 (_ BitVec 64))
+(declare-const t (_ BitVec 64))
+(declare-const m0 {MEM8})
+(declare-const v1 (_ BitVec 64))
+(declare-const v2 (_ BitVec 64))
+(assert (= l1 (_ bv0 64)))
+(assert (= r1 (_ bv2 64)))
+(assert (= l2 (_ bv1 64)))
+(assert (= r2 (_ bv1 64)))
+(assert (and (bvule l1 t) (bvule t r1) (bvule l2 t) (bvule t r2)))
+(assert (= v1 (_ bv65 64)))
+(assert (= v2 (_ bv66 64)))
+(define-fun m1 () {MEM8} {store_le("m0", "off", "v1", 8)})
+(define-fun m2 () {MEM8} {store_le("m1", "off", "v2", 8)})
+(assert (distinct {load_le("m2", "off", 8)} v1))
+(check-sat)
+""", True))
+
+    # 5. Negative control (sat): Escaped slot merged while live across a callee violates safety!
+    obs.append(("slot_color_neg_ctrl_escaped_slot_clobber", f"""(set-logic QF_ABV)
+(declare-const off (_ BitVec 64))
+(declare-const m0 {MEM8})
+(declare-const callee_val (_ BitVec 64))
+(declare-const s2_val (_ BitVec 64))
+(assert (distinct callee_val s2_val))
+(define-fun m_after_callee () {MEM8} {store_le("m0", "off", "callee_val", 8)})
+(define-fun m_after_s2 () {MEM8} {store_le("m_after_callee", "off", "s2_val", 8)})
+(assert (distinct {load_le("m_after_s2", "off", 8)} callee_val))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -6600,6 +6730,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("PVM-OPT ", build_perf_vec_multiarch_obligations()),
         ("A11-S23 ", build_a11_step2_step3_obligations()),
         ("A11-S4V2", build_a11_step4_and_v2_direct_obligations()),
+        ("SLOT-COL", build_stack_slot_coloring_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []
