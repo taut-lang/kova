@@ -2218,9 +2218,14 @@ X64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
     ),
     "sse_avx_xmm_ymm_only": (
         "x64_emit_phaddd", "x64_emit_pmaddwd", "x64_emit_pmovsxbw", "x64_emit_pshufb",
-        "x64_emit_vbroadcastss", "x64_emit_vfmadd231pd", "x64_emit_vfmadd231ps",
-        "x64_emit_vfmadd231ps_ymm_mem", "x64_emit_vmovddup", "x64_emit_vmovdqu_ymm_load",
-        "x64_emit_vmovdqu_ymm_store", "x64_emit_vzeroupper",
+        "x64_emit_vaddps_xmm", "x64_emit_vaddps_ymm",
+        "x64_emit_vbroadcastss", "x64_emit_vbroadcastss_ymm",
+        "x64_emit_vextractf128", "x64_emit_vextracti128",
+        "x64_emit_vfmadd231pd", "x64_emit_vfmadd231ps", "x64_emit_vfmadd231ps_ymm_mem",
+        "x64_emit_vmovddup", "x64_emit_vmovdqu_ymm_load", "x64_emit_vmovdqu_ymm_store",
+        "x64_emit_vmovups_ymm_load", "x64_emit_vmovups_ymm_store", "x64_emit_vmulps_ymm",
+        "x64_emit_vpaddd_xmm", "x64_emit_vpaddd_ymm", "x64_emit_vpxor_ymm",
+        "x64_emit_vxorps_ymm", "x64_emit_vzeroupper",
     ),
     "x64_privileged_os_sys_ops": (
         "x64_emit_cli", "x64_emit_cpuid", "x64_emit_hlt", "x64_emit_in_dx",
@@ -2428,7 +2433,14 @@ RV_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "riscv64.rv64_fcvt_d_s", "riscv64.rv64_fcvt_s_d", "riscv64.rv64_fld", "riscv64.rv64_flw",
         "riscv64.rv64_fmv_d", "riscv64.rv64_fmv_d_x", "riscv64.rv64_fmv_w_x",
         "riscv64.rv64_fmv_x_d", "riscv64.rv64_fmv_x_w", "riscv64.rv64_fneg_d",
-        "riscv64.rv64_fsd", "riscv64.rv64_fsw", "riscv64.rv64_vsetvli",
+        "riscv64.rv64_fsd", "riscv64.rv64_fsw",
+        "riscv64.rv64_vfadd_vv", "riscv64.rv64_vfmacc_vf", "riscv64.rv64_vfmacc_vv",
+        "riscv64.rv64_vfmul_vf", "riscv64.rv64_vfmul_vv", "riscv64.rv64_vfmul_vv_masked",
+        "riscv64.rv64_vfmv_f_s", "riscv64.rv64_vfmv_s_f", "riscv64.rv64_vfmv_v_f",
+        "riscv64.rv64_vfredosum_vs", "riscv64.rv64_vfredusum_vs", "riscv64.rv64_vle32_v",
+        "riscv64.rv64_vmfgt_vf", "riscv64.rv64_vmv_s_x", "riscv64.rv64_vmv_x_s",
+        "riscv64.rv64_vredsum_vs", "riscv64.rv64_vse32_v", "riscv64.rv64_vsetivli",
+        "riscv64.rv64_vsetvli",
     ),
     "rvc_compressed_16b": (
         "riscv64.rvc_add", "riscv64.rvc_addi", "riscv64.rvc_jr", "riscv64.rvc_ldsp",
@@ -6476,6 +6488,88 @@ def build_a11_step2_step3_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_a11_step4_and_v2_direct_obligations() -> List[Tuple[str, str, bool]]:
+    """64-bit QF_BV proofs for A-11 v2 Step 4 (v256 AVX2 + scalable RVV tail non-overread,
+    runtime non-overlap alias check, strict FP reduction gate) and kova#99 Direct-Exe / Lazy-Libs."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. Fixed-width v256 (VL=8) vector main loop (`iv <= n - 8`, i.e., `rcx >= 8`) has ZERO overread.
+    obs.append(("a11_s4_v256_main_plus_tail_zero_overread", """(set-logic QF_BV)
+(declare-const n (_ BitVec 64))
+(declare-const iv (_ BitVec 64))
+(declare-const lane (_ BitVec 64))
+(assert (bvuge n (_ bv8 64)))
+(assert (bvule n (_ bv1073741824 64)))
+(assert (bvule iv (bvsub n (_ bv8 64))))
+(assert (bvult lane (_ bv8 64)))
+(assert (not (bvult (bvadd iv lane) n)))
+(check-sat)
+""", False))
+
+    # 2. Scalable RVV vsetvli step `vl = min(rem, vlmax)` guarantees `1 <= vl <= rem`, `vl <= vlmax`,
+    #    and strict termination `rem - vl < rem` for all positive 64-bit `rem` and `vlmax >= 1`.
+    obs.append(("a11_s4_rvv_vsetvli_step_non_overread_term", """(set-logic QF_BV)
+(declare-const rem (_ BitVec 64))
+(declare-const vlmax (_ BitVec 64))
+(assert (bvugt rem (_ bv0 64)))
+(assert (bvugt vlmax (_ bv0 64)))
+(assert (bvule vlmax (_ bv2048 64)))
+(define-fun vl () (_ BitVec 64) (ite (bvult rem vlmax) rem vlmax))
+(assert (not (and (bvugt vl (_ bv0 64))
+                  (bvule vl rem)
+                  (bvule vl vlmax)
+                  (bvult (bvsub rem vl) rem))))
+(check-sat)
+""", False))
+
+    # 3. Runtime non-overlap alias check for SAXPY/ReLU^2:
+    #    If `no_ovf && no_wrap && (d_hi <= s_lo || s_hi <= d_lo)` then for ANY `i, j < n`,
+    #    `dst[i]` and `src[j]` occupy disjoint 4-byte memory ranges (no cross-lane alias hazard!).
+    obs.append(("a11_s4_runtime_alias_disjoint_4b_sound", """(set-logic QF_BV)
+(declare-const d_lo (_ BitVec 64))
+(declare-const s_lo (_ BitVec 64))
+(declare-const n (_ BitVec 64))
+(declare-const i (_ BitVec 64))
+(declare-const j (_ BitVec 64))
+(assert (bvule n (_ bv536870911 64)))
+(define-fun nbytes () (_ BitVec 64) (bvshl n (_ bv2 64)))
+(define-fun d_hi () (_ BitVec 64) (bvadd d_lo nbytes))
+(define-fun s_hi () (_ BitVec 64) (bvadd s_lo nbytes))
+(assert (bvule d_lo d_hi))
+(assert (bvule s_lo s_hi))
+(assert (or (bvule d_hi s_lo) (bvule s_hi d_lo)))
+(assert (bvult i n))
+(assert (bvult j n))
+(define-fun di () (_ BitVec 64) (bvadd d_lo (bvshl i (_ bv2 64))))
+(define-fun sj () (_ BitVec 64) (bvadd s_lo (bvshl j (_ bv2 64))))
+(assert (not (or (bvule (bvadd di (_ bv4 64)) sj) (bvule (bvadd sj (_ bv4 64)) di))))
+(check-sat)
+""", False))
+
+    # 4. Strict FP reduction gate: FLAG_CONTRACT (2048) alone NEVER satisfies FLAG_FAST_FP (4096).
+    obs.append(("a11_s4_strict_fp_contract_forbids_reassoc", """(set-logic QF_BV)
+(declare-const fl (_ BitVec 64))
+(assert (= (bvand fl (_ bv4096 64)) (_ bv0 64)))
+(assert (= (bvand (bvor fl (_ bv2048 64)) (_ bv4096 64)) (_ bv4096 64)))
+(check-sat)
+""", False))
+
+    # 5. Negative control: an unguarded 8-wide v256 load at `iv < n` (forgetting `iv + 8 <= n`)
+    #    MUST be refuted with a concrete sub-vector tail counterexample (e.g. n=7, iv=0, lane=7).
+    obs.append(("a11_s4_neg_ctrl_unguarded_v256_overread_refuted", """(set-logic QF_BV)
+(declare-const n (_ BitVec 64))
+(declare-const iv (_ BitVec 64))
+(declare-const lane (_ BitVec 64))
+(assert (= n (_ bv7 64)))
+(assert (bvult iv n))
+(assert (bvult lane (_ bv8 64)))
+(assert (bvuge (bvadd iv lane) n))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -6505,6 +6599,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("SOFT64  ", build_mcu32_soft64_obligations()),
         ("PVM-OPT ", build_perf_vec_multiarch_obligations()),
         ("A11-S23 ", build_a11_step2_step3_obligations()),
+        ("A11-S4V2", build_a11_step4_and_v2_direct_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

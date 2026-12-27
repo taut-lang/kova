@@ -7020,4 +7020,139 @@ theorem a11_rule_ingest_and_aegraph_discipline_sound
   · cases certValid <;> cases premiseOk <;> cases codeBound <;>
       cases decodeCovered <;> cases nonVacuous <;> simp [a11CompileTimeVerifyGate]
 
+-- =========================================================================
+-- v2 Direct-Exe (`kova#99`), Lazy-Libs (`.klib`), & A-11 v2 Step 4 (v256 + RVV)
+-- =========================================================================
+
+/-- Exact models of `backend/link/direct_exe.taut::{direct_exe_select_mode,
+    direct_exe_entry_safe_after_icf}`. -/
+def v2DirectExeSelectMode (hasExtObjs useDynamic : Bool) : Nat :=
+  if useDynamic then 2 else if hasExtObjs then 1 else 0
+
+def v2DirectExeEntrySafeAfterIcf
+    (entryBefore entryAfter : Bool) (entryOff codeLen : Int) : Bool :=
+  entryBefore && entryAfter && decide (0 ≤ entryOff ∧ entryOff < codeLen)
+
+/-- Theorem (`kova#99` Direct Executable Emission):
+    1. Pure in-process direct executable emission (`0`) is selected iff neither external `.o`/`.a`
+       objects nor dynamic linking were requested; dynamic (`2`) and external-object (`1`)
+       fallbacks are strictly preserved and mutually disjoint.
+    2. Entry preservation after Safe Object ICF holds iff the entry existed before & after ICF
+       and maps strictly inside `[0, codeLen)` (zero out-of-bounds entry point). -/
+theorem v2_direct_exe_mode_and_entry_icf_sound
+    (hasExtObjs useDynamic entryBefore entryAfter : Bool)
+    (entryOff codeLen : Int) :
+    (v2DirectExeSelectMode hasExtObjs useDynamic = 0 ↔
+      hasExtObjs = false ∧ useDynamic = false) ∧
+    (v2DirectExeSelectMode true false = 1) ∧
+    (v2DirectExeSelectMode hasExtObjs true = 2) ∧
+    (v2DirectExeEntrySafeAfterIcf entryBefore entryAfter entryOff codeLen = true ↔
+      entryBefore = true ∧ entryAfter = true ∧ 0 ≤ entryOff ∧ entryOff < codeLen) ∧
+    (v2DirectExeEntrySafeAfterIcf true false entryOff codeLen = false) ∧
+    (v2DirectExeEntrySafeAfterIcf true true codeLen codeLen = false) := by
+  refine ⟨?_, by rfl, by cases hasExtObjs <;> rfl, ?_, by simp [v2DirectExeEntrySafeAfterIcf], ?_⟩
+  · cases hasExtObjs <;> cases useDynamic <;> simp [v2DirectExeSelectMode]
+  · cases entryBefore <;> cases entryAfter <;> simp [v2DirectExeEntrySafeAfterIcf]
+  · simp [v2DirectExeEntrySafeAfterIcf]
+
+/-- Exact models of `ir/klib.taut::klib_header_valid` and
+    `backend/link/lazy_lib.taut::lazy_kir_dedup_fn_foldable`. -/
+def v2KlibHeaderValid (magic version memberCount symCount : Int) (sealOk : Bool) : Bool :=
+  decide (magic = 0x42494C4B) &&
+  decide (version = 1) &&
+  decide (0 ≤ memberCount ∧ memberCount ≤ 4096) &&
+  decide (0 ≤ symCount ∧ symCount ≤ 262144) &&
+  sealOk
+
+def v2LazyKirDedupFnFoldable
+    (isExtern isRoot isAddrTaken hasSpecialSym exactBodyEq : Bool) : Bool :=
+  !isExtern && !isRoot && !isAddrTaken && !hasSpecialSym && exactBodyEq
+
+/-- Theorem (`kova#99` Lazy-Libs `.klib` Integrity & Pre-Codegen Generic Dedup):
+    1. `.klib` header decoding fails closed on tampered SHA-256 seal, wrong magic/version, or
+       out-of-bounds member/symbol counts.
+    2. Pre-codegen KIR generic dedup NEVER folds externs, entry roots, address-taken functions
+       (preserving pointer-identity semantics!), special-linkage functions, or unequal bodies. -/
+theorem v2_klib_seal_and_lazy_kir_dedup_sound
+    (magic version memberCount symCount : Int)
+    (sealOk isExtern isRoot isAddrTaken hasSpecialSym exactBodyEq : Bool) :
+    (v2KlibHeaderValid magic version memberCount symCount false = false) ∧
+    (v2KlibHeaderValid magic version memberCount symCount sealOk = true ↔
+      magic = 0x42494C4B ∧ version = 1 ∧ 0 ≤ memberCount ∧ memberCount ≤ 4096 ∧
+      0 ≤ symCount ∧ symCount ≤ 262144 ∧ sealOk = true) ∧
+    (v2LazyKirDedupFnFoldable isExtern isRoot true hasSpecialSym exactBodyEq = false) ∧
+    (v2LazyKirDedupFnFoldable isExtern true isAddrTaken hasSpecialSym exactBodyEq = false) ∧
+    (v2LazyKirDedupFnFoldable true isRoot isAddrTaken hasSpecialSym exactBodyEq = false) ∧
+    (v2LazyKirDedupFnFoldable isExtern isRoot isAddrTaken hasSpecialSym false = false) ∧
+    (v2LazyKirDedupFnFoldable isExtern isRoot isAddrTaken hasSpecialSym exactBodyEq = true ↔
+      isExtern = false ∧ isRoot = false ∧ isAddrTaken = false ∧
+      hasSpecialSym = false ∧ exactBodyEq = true) := by
+  refine ⟨by simp [v2KlibHeaderValid], ?_, by simp [v2LazyKirDedupFnFoldable],
+    by simp [v2LazyKirDedupFnFoldable], by simp [v2LazyKirDedupFnFoldable],
+    by simp [v2LazyKirDedupFnFoldable], ?_⟩
+  · cases sealOk <;> simp [v2KlibHeaderValid, and_assoc]
+  · cases isExtern <;> cases isRoot <;> cases isAddrTaken <;>
+      cases hasSpecialSym <;> cases exactBodyEq <;> simp [v2LazyKirDedupFnFoldable]
+
+/-- Exact models of `ir/opt_caps.taut::{vec_fixed_access_in_bounds,
+    vec_scalable_vl_step, vec_fp_reduce_reassoc_allowed}`. -/
+def a11VecFixedAccessInBounds (iv vl n : Int) : Bool :=
+  decide (0 ≤ iv ∧ 1 ≤ vl ∧ iv ≤ n - vl)
+
+def a11VecScalableVlStep (rem vlmax : Int) : Int :=
+  if rem ≤ 0 then 0 else if rem < vlmax then rem else vlmax
+
+def a11VecFpReduceReassocAllowed (isFp : Bool) (instFlags : Nat) : Bool :=
+  !isFp || decide ((instFlags &&& 4096) ≠ 0)
+
+/-- Theorem (`A-11 v2` Step 4 — Fixed `v128`/`v256` & Scalable RVV Tail Non-Overread + FP Order):
+    1. Fixed-width access `[iv, iv + vl)` passes `vec_fixed_access_in_bounds` iff every accessed
+       lane `j ∈ [iv, iv + vl)` satisfies `0 ≤ j < n` (zero out-of-bounds read/write).
+    2. Scalable RVV `vsetvli` step `vl = min(rem, vlmax)` satisfies `0 ≤ vl ≤ vlmax`,
+       `rem ≤ 0 → vl = 0`, and `rem > 0 → 1 ≤ vl ≤ rem` (zero overread AND strict loop
+       termination `rem - vl < rem` for every arbitrary length `0, 1, 3, 7, 15, 16, 17, 31, 33`!).
+    3. Parallel FP reduction reassociation is STRICTLY forbidden under default (`0`) and
+       `.contract`-only (`2048`) flags, permitted ONLY when `FLAG_FAST_FP` (`4096`) is set,
+       while modular integer reductions are always associatively safe. -/
+theorem a11_step4_fixed_and_scalable_vec_tail_sound
+    (iv vl n j rem vlmax : Int)
+    (hVlmax : 1 ≤ vlmax)
+    (isFp : Bool) (instFlags : Nat) :
+    (a11VecFixedAccessInBounds iv vl n = true →
+      iv ≤ j → j < iv + vl → 0 ≤ j ∧ j < n) ∧
+    (0 ≤ a11VecScalableVlStep rem vlmax ∧ a11VecScalableVlStep rem vlmax ≤ vlmax) ∧
+    (rem ≤ 0 → a11VecScalableVlStep rem vlmax = 0) ∧
+    (0 < rem →
+      1 ≤ a11VecScalableVlStep rem vlmax ∧
+      a11VecScalableVlStep rem vlmax ≤ rem ∧
+      rem - a11VecScalableVlStep rem vlmax < rem) ∧
+    (a11VecFpReduceReassocAllowed true 0 = false) ∧
+    (a11VecFpReduceReassocAllowed true 2048 = false) ∧
+    (a11VecFpReduceReassocAllowed true 4096 = true) ∧
+    (a11VecFpReduceReassocAllowed false instFlags = true) ∧
+    (a11VecFpReduceReassocAllowed isFp instFlags = true ↔
+      isFp = false ∨ (instFlags &&& 4096) ≠ 0) := by
+  refine ⟨?_, ?_, ?_, ?_, by decide, by decide, by decide,
+    by simp [a11VecFpReduceReassocAllowed], ?_⟩
+  · intro hIn hLo hHi
+    simp only [a11VecFixedAccessInBounds, decide_eq_true_eq] at hIn
+    omega
+  · unfold a11VecScalableVlStep
+    by_cases h1 : rem ≤ 0
+    · simp only [h1, ↓reduceIte]; omega
+    · by_cases h2 : rem < vlmax
+      · simp only [h1, h2, ↓reduceIte]; omega
+      · simp only [h1, h2, ↓reduceIte]; omega
+  · intro hLe
+    unfold a11VecScalableVlStep
+    simp [hLe]
+  · intro hPos
+    unfold a11VecScalableVlStep
+    have hNotLe : ¬ (rem ≤ 0) := by omega
+    simp only [hNotLe, ↓reduceIte]
+    by_cases h2 : rem < vlmax
+    · simp only [h2, ↓reduceIte]; omega
+    · simp only [h2, ↓reduceIte]; omega
+  · cases isFp <;> simp [a11VecFpReduceReassocAllowed]
+
 end KovaMetatheory
