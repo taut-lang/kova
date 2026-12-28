@@ -5049,19 +5049,25 @@ def build_rev1a_rv32_fp_track_d_obligations() -> List[Tuple[str, str, bool]]:
     fp_src = open(os.path.join(repo_root, "backend/emit/rv/emit_rv_fp.taut"), encoding="utf-8").read()
 
     m_u2f = re.search(
-        r"fn\s+rv_fcvt_s_wu\b.*?enc_r\(\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*(\d+)\s*,\s*rs1\s*,\s*(\d+)\s*,\s*fd\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*\)",
+        r"fn\s+rv_fcvt_s_wu\b.*?(?:"
+        r"enc_r\(\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*(\d+)\s*,\s*rs1\s*,\s*(\d+)\s*,\s*fd\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*\)"
+        r"|pack_bits\[UInt32\]\(\s*31\.\.25:\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*24\.\.20:\s*(\d+)\s*,\s*19\.\.15:\s*rs1\s*,\s*14\.\.12:\s*(\d+)\s*,\s*11\.\.7:\s*fd\s*,\s*6\.\.0:\s*(0x[0-9a-fA-F]+|\d+)\s*\))",
         rv32_src,
         re.DOTALL,
     )
     m_f2u = re.search(
-        r"fn\s+rv_fcvt_wu_s\b.*?enc_r\(\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*(\d+)\s*,\s*fs1\s*,\s*(\d+)\s*,\s*rd\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*\)",
+        r"fn\s+rv_fcvt_wu_s\b.*?(?:"
+        r"enc_r\(\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*(\d+)\s*,\s*fs1\s*,\s*(\d+)\s*,\s*rd\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*\)"
+        r"|pack_bits\[UInt32\]\(\s*31\.\.25:\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*24\.\.20:\s*(\d+)\s*,\s*19\.\.15:\s*fs1\s*,\s*14\.\.12:\s*(\d+)\s*,\s*11\.\.7:\s*rd\s*,\s*6\.\.0:\s*(0x[0-9a-fA-F]+|\d+)\s*\))",
         rv32_src,
         re.DOTALL,
     )
     if not m_u2f or not m_f2u:
         raise RuntimeError("REV1A-RV32-FP FAIL-CLOSED: failed to extract rv_fcvt_s_wu / rv_fcvt_wu_s from riscv32.taut")
-    u2f_f7, u2f_rs2, u2f_rm, u2f_opc = (int(x, 0) for x in m_u2f.groups())
-    f2u_f7, f2u_rs2, f2u_rm, f2u_opc = (int(x, 0) for x in m_f2u.groups())
+    u2f_g = [g for g in m_u2f.groups() if g is not None]
+    f2u_g = [g for g in m_f2u.groups() if g is not None]
+    u2f_f7, u2f_rs2, u2f_rm, u2f_opc = (int(x, 0) for x in u2f_g)
+    f2u_f7, f2u_rs2, f2u_rm, f2u_opc = (int(x, 0) for x in f2u_g)
 
     m_uitofp_arm = re.search(r"\n\s+target\.M_UITOFP\s*=>\s*\{(.*?)target\.M_FPTOSI\s*=>", fp_src, re.DOTALL)
     if (

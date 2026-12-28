@@ -358,9 +358,17 @@ def _parse_mov_banks_fn(body: str) -> Tuple[FrozenSet[int], FrozenSet[int], bool
 
 
 def _parse_bank_helper(expr: str) -> str:
-    if expr == "a64_bank_is_gpr_or_sp" or expr == "a64_bank_is_gpr_or_sp(dst_bank)":
+    if expr in (
+        "a64_bank_is_gpr_or_sp",
+        "a64_bank_is_gpr_or_sp(dst_bank)",
+        "(rn_bank == REG_BANK_GPR || rn_bank == REG_BANK_SP)",
+    ):
         return "gpr_or_sp"
-    if expr == "a64_bank_is_gpr_or_zr" or expr == "a64_bank_is_gpr_or_zr(dst_bank)":
+    if expr in (
+        "a64_bank_is_gpr_or_zr",
+        "a64_bank_is_gpr_or_zr(dst_bank)",
+        "(rn_bank == REG_BANK_GPR || rn_bank == REG_BANK_ZR)",
+    ):
         return "gpr_or_zr"
     if expr == "false":
         return "false"
@@ -374,15 +382,18 @@ def _parse_a64_bank_fn(body: str, fn_name: str) -> Tuple[str, str, str]:
         raise RuntimeError(f"[PROD_EXTRACT FAIL] malformed body in `{fn_name}`")
     norm = " ".join(clean[1:-1].strip().split())
     m = re.fullmatch(
-        r"if !(?P<rn_fn>a64_bank_is_gpr_or_(?:sp|zr))\(rn_bank\) \{ return false \} "
+        r"if !(?P<rn_fn>a64_bank_is_gpr_or_(?:sp|zr)\(rn_bank\)|\(rn_bank == REG_BANK_GPR \|\| rn_bank == REG_BANK_(?:SP|ZR)\)) \{ return false \} "
         r"if is_flag \{ (?P<f_dst>a64_bank_is_gpr_or_(?:sp|zr)\(dst_bank\)|false) \} "
         r"else \{ (?P<nf_dst>a64_bank_is_gpr_or_(?:sp|zr)\(dst_bank\)|false) \}",
         norm,
     )
     if not m:
         raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected body in `{fn_name}`: {norm!r}")
+    rn_expr = m.group("rn_fn")
+    if rn_expr.endswith("(rn_bank)"):
+        rn_expr = rn_expr[: -len("(rn_bank)")]
     return (
-        _parse_bank_helper(m.group("rn_fn")),
+        _parse_bank_helper(rn_expr),
         _parse_bank_helper(m.group("f_dst")),
         _parse_bank_helper(m.group("nf_dst")),
     )
