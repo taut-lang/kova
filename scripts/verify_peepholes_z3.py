@@ -1941,7 +1941,7 @@ A64_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "enc_fdiv_2d", "enc_fdiv_4s", "enc_fdiv_fp",
         "enc_fmadd_d", "enc_fmadd_s", "enc_fmax_fp", "enc_fmaxnm_fp", "enc_fmin_fp",
         "enc_fminnm_fp", "enc_fmla_2d", "enc_fmla_2d_elem0", "enc_fmla_4s", "enc_fmla_4s_elem", "enc_fmla_4s_elem0",
-        "enc_fmov_d_d", "enc_fmov_d_x", "enc_fmov_s_s", "enc_fmov_s_w",
+        "enc_fmov_4s_imm", "enc_fmov_d_d", "enc_fmov_d_x", "enc_fmov_s_imm", "enc_fmov_s_s", "enc_fmov_s_w",
         "enc_fmul_2d", "enc_fmul_4s", "enc_fmul_4s_elem", "enc_fmul_fp", "enc_fneg_fp", "enc_fnmul_fp", "enc_frint_fp",
         "enc_fsqrt_fp", "enc_fsub_2d", "enc_fsub_4s", "enc_fsub_fp", "enc_ins_d_x", "enc_movi_zero_16b", "enc_mul_4s",
         "enc_orr_16b", "enc_pmull_1q", "enc_scvtf_w_fp", "enc_scvtf_x_fp", "enc_sdot_4s",
@@ -7109,6 +7109,101 @@ def build_opt13_wave4_neon_simd_obligations() -> List[Tuple[str, str, bool]]:
   (distinct (bvshl (bvadd iv k) (_ bv2 64)) (bvadd (bvshl iv (_ bv2 64)) (bvshl k (_ bv2 64))))
   (not (bvslt (bvadd cur (_ bv1 64)) lim))
   (not (bvsle (bvadd cur (_ bv2 64)) lim))))
+(check-sat)
+""", False))
+
+    # 13. Positive (unsat): Wave 4b 2-inst AArch64 `V128_FMAX_F32` `fcmgt + bif` (`rd == rn`) and
+    #     `fcmgt + bit` (`rd == rm`) bit-exactness across ALL `2^32 x 2^32` Float32 bit pairs
+    #     (including NaN, -0.0, +0.0, ±Inf, and subnormals)!
+    obs.append(("opt13_w4b_a64_fmax_bif_bit_exact_all_2p32", """(set-logic QF_FPBV)
+(declare-const a_bits (_ BitVec 32))
+(declare-const b_bits (_ BitVec 32))
+(define-fun fa () Float32 ((_ to_fp 8 24) a_bits))
+(define-fun fb () Float32 ((_ to_fp 8 24) b_bits))
+(define-fun vm () (_ BitVec 32) (ite (fp.gt fa fb) #xffffffff #x00000000))
+; BIF rd(=a), b, vm: insert b where vm==0 -> (a & vm) | (b & ~vm)
+(define-fun bif_res () (_ BitVec 32) (bvor (bvand a_bits vm) (bvand b_bits (bvnot vm))))
+; BIT rd(=b), a, vm: insert a where vm==1 -> (a & vm) | (b & ~vm)
+(define-fun bit_res () (_ BitVec 32) (bvor (bvand a_bits vm) (bvand b_bits (bvnot vm))))
+(define-fun spec () (_ BitVec 32) (ite (fp.gt fa fb) a_bits b_bits))
+(assert (or (distinct bif_res spec) (distinct bit_res spec)))
+(check-sat)
+""", False))
+
+    # 14. Negative control (sat): Swapping `bif` and `bit` polarity (`(b & vm) | (a & ~vm)`) breaks FMAX!
+    obs.append(("opt13_w4b_neg_ctrl_fmax_bif_bit_swapped", """(set-logic QF_FPBV)
+(declare-const a_bits (_ BitVec 32))
+(declare-const b_bits (_ BitVec 32))
+(define-fun fa () Float32 ((_ to_fp 8 24) a_bits))
+(define-fun fb () Float32 ((_ to_fp 8 24) b_bits))
+(define-fun vm () (_ BitVec 32) (ite (fp.gt fa fb) #xffffffff #x00000000))
+(define-fun wrong_res () (_ BitVec 32) (bvor (bvand b_bits vm) (bvand a_bits (bvnot vm))))
+(define-fun spec () (_ BitVec 32) (ite (fp.gt fa fb) a_bits b_bits))
+(assert (distinct wrong_res spec))
+(check-sat)
+""", True))
+
+    # 15. Positive (unsat): Wave 4b `a64_encode_fmov_f32_imm8` round-trip bit-exactness against
+    #     ARMv8 `AdvSIMDExpandImm` across ALL `2^32` 32-bit float bit patterns!
+    obs.append(("opt13_w4b_a64_fmov_fp8_roundtrip_exact", """(set-logic QF_BV)
+(declare-const b32 (_ BitVec 32))
+(define-fun sign () (_ BitVec 1) ((_ extract 31 31) b32))
+(define-fun exp () (_ BitVec 8) ((_ extract 30 23) b32))
+(define-fun mant4 () (_ BitVec 4) ((_ extract 22 19) b32))
+(define-fun low19 () (_ BitVec 19) ((_ extract 18 0) b32))
+(assert (= low19 (_ bv0 19)))
+(assert (bvuge exp (_ bv124 8)))
+(assert (bvule exp (_ bv131 8)))
+(define-fun exp_off () (_ BitVec 3) ((_ extract 2 0) (bvsub exp (_ bv124 8))))
+(define-fun enc_e () (_ BitVec 3) (bvxor exp_off (_ bv4 3)))
+(define-fun imm8 () (_ BitVec 8) (concat sign enc_e mant4))
+; ARMv8 AdvSIMDExpandImm(imm8): a:B:bbbbbb:cdefgh -> a : NOT(b) : rep5(b) : cd : efgh : 0^19
+(define-fun b_bit () (_ BitVec 1) ((_ extract 6 6) imm8))
+(define-fun not_b () (_ BitVec 1) (bvnot b_bit))
+(define-fun rep5_b () (_ BitVec 5) (ite (= b_bit (_ bv1 1)) #b11111 #b00000))
+(define-fun decoded () (_ BitVec 32)
+  (concat ((_ extract 7 7) imm8) not_b rep5_b ((_ extract 5 4) imm8) ((_ extract 3 0) imm8) (_ bv0 19)))
+(assert (distinct decoded b32))
+(check-sat)
+""", False))
+
+    # 16. Negative control (sat): Omitting `^ 4` in `a64_encode_fmov_f32_imm8` corrupts exponent!
+    obs.append(("opt13_w4b_neg_ctrl_fmov_fp8_no_xor4", """(set-logic QF_BV)
+(declare-const b32 (_ BitVec 32))
+(define-fun sign () (_ BitVec 1) ((_ extract 31 31) b32))
+(define-fun exp () (_ BitVec 8) ((_ extract 30 23) b32))
+(define-fun mant4 () (_ BitVec 4) ((_ extract 22 19) b32))
+(define-fun low19 () (_ BitVec 19) ((_ extract 18 0) b32))
+(assert (= low19 (_ bv0 19)))
+(assert (bvuge exp (_ bv124 8)))
+(assert (bvule exp (_ bv131 8)))
+(define-fun exp_off () (_ BitVec 3) ((_ extract 2 0) (bvsub exp (_ bv124 8))))
+(define-fun imm8_bad () (_ BitVec 8) (concat sign exp_off mant4))
+(define-fun b_bit () (_ BitVec 1) ((_ extract 6 6) imm8_bad))
+(define-fun not_b () (_ BitVec 1) (bvnot b_bit))
+(define-fun rep5_b () (_ BitVec 5) (ite (= b_bit (_ bv1 1)) #b11111 #b00000))
+(define-fun decoded () (_ BitVec 32)
+  (concat ((_ extract 7 7) imm8_bad) not_b rep5_b ((_ extract 5 4) imm8_bad) ((_ extract 3 0) imm8_bad) (_ bv0 19)))
+(assert (distinct decoded b32))
+(check-sat)
+""", True))
+
+    # 17. Positive (unsat): `enc_fmov_4s_imm(rd, imm8)` bit-field split & non-overlap across all `rd, imm8`!
+    obs.append(("opt13_w4b_a64_fmov_4s_imm_bit_split", """(set-logic QF_BV)
+(declare-const rd (_ BitVec 5))
+(declare-const imm8 (_ BitVec 8))
+(define-fun abc () (_ BitVec 3) ((_ extract 7 5) imm8))
+(define-fun defgh () (_ BitVec 5) ((_ extract 4 0) imm8))
+(define-fun w () (_ BitVec 32)
+  (bvor #x4f00f400
+    (bvor (bvshl ((_ zero_extend 29) abc) (_ bv16 32))
+      (bvor (bvshl ((_ zero_extend 27) defgh) (_ bv5 32))
+        ((_ zero_extend 27) rd)))))
+(assert (or
+  (distinct ((_ extract 4 0) w) rd)
+  (distinct (concat ((_ extract 18 16) w) ((_ extract 9 5) w)) imm8)
+  (distinct ((_ extract 31 19) w) #b0100111100000)
+  (distinct ((_ extract 15 10) w) #b111101)))
 (check-sat)
 """, False))
 
