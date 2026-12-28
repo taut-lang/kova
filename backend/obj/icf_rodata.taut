@@ -1,0 +1,470 @@
+// backend/obj/icf_rodata.taut — Phase 1 Safe Read-Only Constant Folding (`.rodata` ICF)
+// Preserves pointer-identity (`&a != &b`) for ALL address-significant `.rodata` globals
+// (such as C/C++ `const` objects and Windows EH RTTI descriptors `@__carve_wti_i`/`@__carve_wti_d`,
+// fixing `carve#38`), while deduplicating explicitly `SYM_LINK_LOCAL | SYM_UNNAMED_ADDR` blobs and
+// 0-reloc compiler-synthesized string/constant literal pools!
+
+import std.crypto
+import ir
+import backend.mir
+
+// Pure formal predicate: true iff `name` is a compiler-synthesized anonymous read-only
+// string/constant literal pool symbol whose language semantics allow identical payloads
+// to share storage (C11 6.4.5p7, C++ [lex.string], Taut Text/c""/b"", Go immutable string).
+pub pure fn icf_rodata_name_is_mergeable_pool(name Text) Bool
+    ensures !result || name.len() >= 3
+{
+    if name.len() < 3 {
+        return false
+    }
+    name.starts_with(".str.")
+        || name.starts_with(".L.str")
+        || name.starts_with("l_.str")
+        || name.starts_with(".LC")
+        || name.starts_with("__gantry_str_")
+        || name.starts_with("__const.")
+}
+
+// Pure formal safety predicate (pinned & Lean 4 verified): returns `true` iff a `.rodata`
+// blob is eligible for Safe ICF merging without violating pointer-identity (`&a != &b`) or
+// dropping externally-visible object symbols.
+// Ordinary named `.rodata` globals (e.g. C/C++ `const` objects or RTTI descriptors like
+// `@__carve_wti_i` / `@__carve_wti_d`) are address-significant by default and MUST NOT fold!
+pub pure fn icf_rodata_blob_eligible(
+    is_local Bool,
+    is_unnamed_addr Bool,
+    is_lit_pool Bool,
+    has_relocs Bool,
+    has_custom_sec Bool,
+    has_special Bool,
+    byte_len Int
+) Bool
+    ensures !result || (!has_custom_sec && !has_special && byte_len > 0)
+    ensures !result || (is_local && is_unnamed_addr) || (is_lit_pool && !has_relocs)
+    ensures ((is_local && is_unnamed_addr) || is_lit_pool) || !result
+{
+    if has_custom_sec || has_special || byte_len <= 0 {
+        return false
+    }
+    (is_local && is_unnamed_addr) || (is_lit_pool && !has_relocs)
+}
+
+// Pure formal safety predicate (pinned & Lean 4 verified): returns `true` iff two `.rodata`
+// blobs may soundly fold under Safe ICF without breaking pointer identity or relocations.
+pub pure fn icf_rodata_pair_foldable(
+    eligible_a Bool,
+    eligible_b Bool,
+    bytes_eq Bool,
+    relocs_eq Bool
+) Bool
+    ensures !result || (eligible_a && eligible_b && bytes_eq && relocs_eq)
+    ensures eligible_a || !result
+    ensures eligible_b || !result
+{
+    eligible_a && eligible_b && bytes_eq && relocs_eq
+}
+
+pure fn icf_rodata_has_reloc_in_range(relocs List[ir.DataReloc], s_off Int, e_off Int) Bool
+    ensures !result || relocs.len() > 0
+{
+    let nr = relocs.len()
+    var i = 0
+    while i < nr
+        invariant 0 <= i && i <= nr
+    {
+        let off = relocs[i].offset.as_int()
+        if off >= s_off && off < e_off {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn icf_rodata_remap_code_relocs(
+    data_relocs List[mir.CodeReloc],
+    old_to_new List[Int],
+    n_ro Int
+) List[mir.CodeReloc]
+    requires n_ro >= 0 && old_to_new.len() == n_ro
+    ensures result.len() == data_relocs.len()
+{
+    var out List[mir.CodeReloc] = []
+    let nd = data_relocs.len()
+    var di = 0
+    while di < nd
+        invariant 0 <= di && di <= nd
+        invariant out.len() == di
+    {
+        let dr = data_relocs[di]
+        let dk = mir.reloc_kind_base(dr.kind.as(Int))
+        if dk.match(mir.RELOC_DATA_PC | mir.RELOC_DATA_PAGE21 | mir.RELOC_DATA_PAGEOFF12) {
+            let oi = dr.sym_idx.as_int()
+            let ni = if oi >= 0 && oi < n_ro && old_to_new[oi] >= 0 { old_to_new[oi] } else { oi }
+            out.push(mir.CodeReloc {
+                    byte_off = dr.byte_off,
+                    sym_idx = ir.SymId.from_int(ni),
+                    kind = dr.kind,
+            })
+        } else {
+            out.push(dr)
+        }
+        di += 1
+    }
+    out
+}
+
+pure fn icf_rodata_rewrite_sym_name(
+    sym Text,
+    rodata_names List[Text],
+    canon List[Int]
+) Text
+    requires rodata_names.len() == canon.len()
+    ensures sym.len() == 0 => result.len() == 0
+{
+    if sym.len() == 0 {
+        return sym
+    }
+    let n_ro = rodata_names.len()
+    var out = sym
+    var fi = 0
+    while fi < n_ro
+        invariant 0 <= fi && fi <= n_ro
+    {
+        let c = canon[fi]
+        if c != fi && c >= 0 && c < n_ro && out == rodata_names[fi] {
+            out = rodata_names[c]
+            break
+        }
+        fi += 1
+    }
+    out
+}
+
+pure fn icf_rodata_remap_ro_relocs(
+    em mir.EmittedModule,
+    starts List[Int],
+    ends List[Int],
+    canon List[Int],
+    old_to_new List[Int],
+    new_offs List[Int32]
+) List[ir.DataReloc]
+    requires starts.len() == em.rodata_names.len()
+    requires ends.len() == em.rodata_names.len()
+    requires canon.len() == em.rodata_names.len()
+    requires old_to_new.len() == em.rodata_names.len()
+    ensures result.len() <= em.rodata_relocs.len()
+{
+    let n_ro = em.rodata_names.len()
+    let n_rel = em.rodata_relocs.len()
+    let n_new = new_offs.len()
+    var out List[ir.DataReloc] = []
+    var ri = 0
+    while ri < n_rel
+        invariant 0 <= ri && ri <= n_rel
+        invariant out.len() <= ri
+    {
+        let dr = em.rodata_relocs[ri]
+        let off = dr.offset.as_int()
+        var owner = -1
+        var oi = 0
+        while oi < n_ro
+            invariant 0 <= oi && oi <= n_ro
+            invariant owner >= -1 && owner < n_ro
+        {
+            if off >= starts[oi] && off < ends[oi] {
+                owner = oi
+                break
+            }
+            oi += 1
+        }
+        if owner >= 0 && canon[owner] == owner {
+            let nowner = old_to_new[owner]
+            if nowner >= 0 && nowner < n_new {
+                let base_no = new_offs[nowner].as(Int)
+                let delta = off - starts[owner]
+                let new_off = if base_no >= 0 && delta >= 0 && base_no <= 1073741824 - delta {
+                    base_no + delta
+                } else {
+                    0
+                }
+                let tsym = icf_rodata_rewrite_sym_name(dr.target_sym, em.rodata_names, canon)
+                let bsym = icf_rodata_rewrite_sym_name(dr.base_sym, em.rodata_names, canon)
+                out.push(ir.DataReloc {
+                        offset = ir.RelocOff.from_int(new_off),
+                        target_sym = tsym,
+                        addend = dr.addend,
+                        kind = dr.kind,
+                        base_sym = bsym,
+                })
+            }
+        }
+        ri += 1
+    }
+    out
+}
+
+pure fn icf_rodata_remap_rw_relocs(
+    rw_relocs List[ir.DataReloc],
+    rodata_names List[Text],
+    canon List[Int]
+) List[ir.DataReloc]
+    requires rodata_names.len() == canon.len()
+    ensures result.len() == rw_relocs.len()
+{
+    let nr = rw_relocs.len()
+    var out List[ir.DataReloc] = []
+    var ri = 0
+    while ri < nr
+        invariant 0 <= ri && ri <= nr
+        invariant out.len() == ri
+    {
+        let dr = rw_relocs[ri]
+        let tsym = icf_rodata_rewrite_sym_name(dr.target_sym, rodata_names, canon)
+        let bsym = icf_rodata_rewrite_sym_name(dr.base_sym, rodata_names, canon)
+        out.push(ir.DataReloc {
+                offset = dr.offset,
+                target_sym = tsym,
+                addend = dr.addend,
+                kind = dr.kind,
+                base_sym = bsym,
+        })
+        ri += 1
+    }
+    out
+}
+
+pure fn icf_rodata_blob_relocs_sig(
+    em mir.EmittedModule,
+    blob_idx Int,
+    s_off Int,
+    e_off Int
+) Bytes
+    requires blob_idx >= 0 && blob_idx < em.rodata_names.len()
+    requires s_off >= 0 && e_off >= s_off
+    ensures result.len() >= 4
+{
+    let self_name = em.rodata_names[blob_idx]
+    var sig = Bytes.new(0)
+    var cnt = 0
+    let nr = em.rodata_relocs.len()
+    var i = 0
+    while i < nr
+        invariant 0 <= i && i <= nr
+        invariant 0 <= cnt && cnt <= i
+    {
+        let dr = em.rodata_relocs[i]
+        let off = dr.offset.as_int()
+        if off >= s_off && off < e_off {
+            cnt += 1
+            icf_push_i32(sig, off - s_off)
+            icf_push_i32(sig, dr.kind.as(Int))
+            icf_push_text(sig, dr.target_sym)
+            icf_push_i32(sig, dr.addend & 0xffffffff)
+            icf_push_i32(sig, (dr.addend >> 32) & 0xffffffff)
+            let bnorm = if dr.base_sym == self_name { "<SELF>" } else { dr.base_sym }
+            icf_push_text(sig, bnorm)
+        }
+        i += 1
+    }
+    let cap = if sig.len() <= 1073741820 { 4 + sig.len() } else { 4 }
+    var out = Bytes.new(cap)
+    out.push((cnt & 255).as(UInt8))
+    out.push(((cnt >> 8) & 255).as(UInt8))
+    out.push(((cnt >> 16) & 255).as(UInt8))
+    out.push(((cnt >> 24) & 255).as(UInt8))
+    out.append(sig)
+    out
+}
+
+pure fn icf_fold_rodata(
+    em mir.EmittedModule,
+    inout stats ObjIcfStats
+) mir.EmittedModule
+    ensures result.rodata_names.len() <= em.rodata_names.len()
+{
+    let n_ro = em.rodata_names.len()
+    let ro_len = em.rodata.len()
+    if n_ro < 2 || em.rodata_offsets.len() != n_ro || ro_len == 0 {
+        return em
+    }
+    var starts List[Int] = []
+    var ends List[Int] = []
+    var eligible List[Bool] = []
+    var aligns List[Int] = []
+    var i = 0
+    while i < n_ro
+        invariant 0 <= i && i <= n_ro
+        invariant starts.len() == i && ends.len() == i && eligible.len() == i && aligns.len() == i
+    {
+        let s = em.rodata_offsets[i].as(Int)
+        let e = if i + 1 < n_ro { em.rodata_offsets[i + 1].as(Int) } else { ro_len }
+        if s < 0 || e < s || e > ro_len {
+            return em
+        }
+        starts.push(s)
+        ends.push(e)
+        let fl = mir.em_data_sym_flag(em.rodata_sym_flags, i)
+        let has_csec = mir.em_section_at(em.rodata_sections, i).len() > 0
+        let special = (fl & (ir.SYM_LINK_WEAK | ir.SYM_LINK_COMMON | ir.SYM_VIS_HIDDEN | ir.SYM_USED)) != 0
+        let is_local = (fl & ir.SYM_LINK_LOCAL) != 0
+        let is_unnamed = (fl & ir.SYM_UNNAMED_ADDR) != 0
+        let is_pool = icf_rodata_name_is_mergeable_pool(em.rodata_names[i])
+        let has_rel = icf_rodata_has_reloc_in_range(em.rodata_relocs, s, e)
+        eligible.push(icf_rodata_blob_eligible(is_local, is_unnamed, is_pool, has_rel, has_csec, special, e - s))
+        let al = if i < em.rodata_aligns.len() && (em.rodata_aligns[i].as(Int)) > 0 {
+            em.rodata_aligns[i].as(Int)
+        } else {
+            1
+        }
+        aligns.push(al)
+        i += 1
+    }
+
+    var slices List[Bytes] = []
+    var r_sigs List[Bytes] = []
+    var hashes List[Text] = []
+    i = 0
+    while i < n_ro
+        invariant 0 <= i && i <= n_ro
+        invariant slices.len() == i && r_sigs.len() == i && hashes.len() == i
+    {
+        let s_i = starts[i]
+        let e_i = ends[i]
+        if eligible[i] && s_i >= 0 && e_i >= s_i {
+            let sl = icf_slice_bytes(em.rodata, s_i, e_i)
+            let rs = icf_rodata_blob_relocs_sig(em, i, s_i, e_i)
+            let cap_h = if sl.len() <= 1073741800 && rs.len() <= 1073741800 - sl.len() {
+                16 + sl.len() + rs.len()
+            } else {
+                0
+            }
+            var hbuf = Bytes.new(cap_h)
+            icf_push_text(hbuf, "KOVA-ICF-RO-V1")
+            icf_push_i32(hbuf, sl.len())
+            hbuf.append(sl)
+            hbuf.append(rs)
+            let hx = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(hbuf))
+            slices.push(sl)
+            r_sigs.push(rs)
+            hashes.push(hx)
+        } else {
+            slices.push(Bytes.new(0))
+            r_sigs.push(Bytes.new(0))
+            hashes.push("")
+        }
+        i += 1
+    }
+
+    var canon List[Int] = []
+    var folded_any = false
+    i = 0
+    while i < n_ro
+        invariant 0 <= i && i <= n_ro
+        invariant canon.len() == i
+    {
+        canon.push(i)
+        if eligible[i] {
+            var j = 0
+            while j < i
+                invariant 0 <= j && j <= i
+            {
+                if canon[j] == j && hashes[j] == hashes[i] {
+                    let b_eq = icf_bytes_eq(slices[j], slices[i])
+                    let r_eq = icf_bytes_eq(r_sigs[j], r_sigs[i])
+                    if icf_rodata_pair_foldable(eligible[j], eligible[i], b_eq, r_eq) {
+                        canon[i] = j
+                        if aligns[i] > aligns[j] {
+                            aligns[j] = aligns[i]
+                        }
+                        folded_any = true
+                        break
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    if !folded_any {
+        return em
+    }
+
+    var new_ro = Bytes.new(0)
+    var new_names List[Text] = []
+    var new_offs List[Int32] = []
+    var new_flags List[Int32] = []
+    var new_secs List[Text] = []
+    var new_aligns List[Int32] = []
+    var old_to_new = List.filled(n_ro, -1)
+    var n_folded = 0
+
+    i = 0
+    while i < n_ro
+        invariant 0 <= i && i <= n_ro
+        invariant new_names.len() <= i && new_offs.len() == new_names.len()
+        invariant old_to_new.len() == n_ro
+        invariant 0 <= n_folded && n_folded <= i
+    {
+        if canon[i] == i {
+            let al = aligns[i]
+            if al > 1 && al <= 4096 {
+                let rem = new_ro.len() % al
+                let pad = if rem == 0 { 0 } else { al - rem }
+                var pk = 0
+                while pk < pad
+                    invariant 0 <= pk && pk <= pad
+                {
+                    new_ro.push(0u8)
+                    pk += 1
+                }
+            }
+            let nidx = new_names.len()
+            old_to_new[i] = nidx
+            new_names.push(em.rodata_names[i])
+            new_offs.push(new_ro.len().as!(Int32))
+            new_flags.push(mir.em_data_sym_flag(em.rodata_sym_flags, i).as!(Int32))
+            new_secs.push(mir.em_section_at(em.rodata_sections, i))
+            new_aligns.push(al.as!(Int32))
+            new_ro.append(icf_slice_bytes(em.rodata, starts[i], ends[i]))
+        } else {
+            n_folded += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < n_ro
+        invariant 0 <= i && i <= n_ro
+        invariant old_to_new.len() == n_ro
+    {
+        let ci = canon[i]
+        if ci != i && ci >= 0 && ci < n_ro {
+            old_to_new[i] = old_to_new[ci]
+        }
+        i += 1
+    }
+
+    let new_data_relocs = icf_rodata_remap_code_relocs(em.data_relocs, old_to_new, n_ro)
+    let new_ro_relocs = icf_rodata_remap_ro_relocs(em, starts, ends, canon, old_to_new, new_offs)
+    let new_rw_relocs = icf_rodata_remap_rw_relocs(em.rwdata_relocs, em.rodata_names, canon)
+
+    let saved = if ro_len > new_ro.len() { ro_len - new_ro.len() } else { 0 }
+    if stats.rodata_folded >= 0 && stats.rodata_folded <= 1073741824 - n_folded {
+        stats.rodata_folded += n_folded
+    }
+    if stats.rodata_bytes_saved >= 0 && saved <= 1073741824 && stats.rodata_bytes_saved <= 1073741824 - saved {
+        stats.rodata_bytes_saved += saved
+    }
+
+    var out = em
+    out.rodata = new_ro
+    out.rodata_names = new_names
+    out.rodata_offsets = new_offs
+    out.rodata_sym_flags = new_flags
+    out.rodata_sections = new_secs
+    out.rodata_aligns = new_aligns
+    out.rodata_relocs = new_ro_relocs
+    out.data_relocs = new_data_relocs
+    out.rwdata_relocs = new_rw_relocs
+    out
+}

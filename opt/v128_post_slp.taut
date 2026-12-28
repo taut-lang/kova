@@ -1,0 +1,940 @@
+// opt/v128_post_slp.taut — OPT-13 Wave 4 General 4-Lane In-Place ReLU/ReLU2 SLP
+// & Preheader Dead `v128_store` Elimination Before Disjoint Rotated RMW Loops.
+// Strictly target-neutral (reads only `ir.TargetOptCaps`, zero `opt -> target` imports).
+
+import ir
+import guard
+
+// Resolve a 64-bit affine `f32` element pointer `p_v` into `(ok, base, iv, elem_off)` where:
+//   - `ptr_add(base, shl(iv + k, 2))` -> `(true, base, iv, k)` (exact mod 2^64 for all i64!)
+//   - `ptr_add(base, 4*k)`            -> `(true, base, -1, k)`
+//   - `base`                          -> `(true, base, -1, 0)`
+pure fn vps_decompose_i64_add(f ir.KirFunc, v Int, depth Int) (Int, Int) {
+    let ni = f.insts.len()
+    if v < 0 || v >= ni || depth > 8 { return (v, 0) }
+    let ins = f.insts[v]
+    if ins.op() == ir.OP_ADD && ins.ty() == ir.TY_I64 && (ins.flags() & ir.FLAG_OVF) == 0 {
+        let a0 = ins.arg0.as(Int)
+        let a1 = ins.arg1.as(Int)
+        let (ok1, c1) = ir_const_int(f, a1)
+        if ok1 && c1 >= -1024 && c1 <= 1024 {
+            let (r, c) = vps_decompose_i64_add(f, a0, depth + 1)
+            return (r, c + c1)
+        }
+        let (ok0, c0) = ir_const_int(f, a0)
+        if ok0 && c0 >= -1024 && c0 <= 1024 {
+            let (r, c) = vps_decompose_i64_add(f, a1, depth + 1)
+            return (r, c + c0)
+        }
+    }
+    (v, 0)
+}
+
+pure fn vps_resolve_f32_elem_ptr(f ir.KirFunc, p_v Int) (Bool, Int, Int, Int) {
+    let ni = f.insts.len()
+    if p_v < 0 || p_v >= ni || f.insts[p_v].ty() == ir.TY_PTR_MMIO {
+        return (false, -1, -1, 0)
+    }
+    let ins = f.insts[p_v]
+    if ins.op() == ir.OP_PTR_ADD {
+        let b0 = ins.arg0.as(Int)
+        let o0 = ins.arg1.as(Int)
+        if b0 >= 0 && b0 < ni && o0 >= 0 && o0 < ni && f.insts[o0].op() == ir.OP_SHL
+            && f.insts[o0].ty() == ir.TY_I64
+        {
+            let (ok_s, sv) = ir_const_int(f, f.insts[o0].arg1.as(Int))
+            if ok_s && sv == 2 {
+                let (iv, k) = vps_decompose_i64_add(f, f.insts[o0].arg0.as(Int), 0)
+                if iv >= 0 && iv < ni {
+                    return (true, b0, iv, k)
+                }
+            }
+        }
+    }
+    let (rb, boff) = resolve_mem_loc_fwd(f, p_v, [])
+    if rb >= 0 && boff >= 0 && (boff % 4) == 0 {
+        return (true, rb, -1, boff / 4)
+    }
+    (false, -1, -1, 0)
+}
+
+// Match a single lane `st_val` as exact IEEE-754 ReLU (`kind=1`) or ReLU2 (`kind=2`):
+//   - `select.f32(fcmp.ogt(x, +0.0f), x, +0.0f)`            -> `kind = 1` (`v128_fmax_f32(v, 0)`)
+//   - `select.f32(fcmp.ogt(x, +0.0f), fmul.f32(x, x), +0.0f)` -> `kind = 2` (`m = fmax(v, 0); m*m`)
+// Bit-exact across ALL 2^32 IEEE-754 binary32 values (including NaN, -0.0, +0.0, ±Inf)!
+pure fn vps_match_relu_store_val(f ir.KirFunc, val_v Int) (Int, Int, Int) {
+    let ni = f.insts.len()
+    if val_v < 0 || val_v >= ni { return (0, -1, -1) }
+    let ins = f.insts[val_v]
+    if ins.op() != ir.OP_SELECT || ins.ty() != ir.TY_F32 || (ins.arg1.as(Int)) != 3 {
+        return (0, -1, -1)
+    }
+    let ap = ins.arg0.as(Int)
+    if ap < 0 || ap + 2 >= f.arg_pool.len() { return (0, -1, -1) }
+    let vc = f.arg_pool[ap].as(Int)
+    let vt = f.arg_pool[ap + 1].as(Int)
+    let vf = f.arg_pool[ap + 2].as(Int)
+    if vc < 0 || vc >= ni || vt < 0 || vt >= ni || vf < 0 || vf >= ni { return (0, -1, -1) }
+    let fins = f.insts[vf]
+    if fins.op() != ir.OP_CONST_FLOAT || fins.ty() != ir.TY_F32 { return (0, -1, -1) }
+    let zc = fins.arg0.as(Int)
+    if zc < 0 || zc >= f.consts.len() || f.consts[zc] != 0 { return (0, -1, -1) }
+    let cins = f.insts[vc]
+    if cins.op() != ir.OP_FCMP { return (0, -1, -1) }
+    let pred = cins.extra()
+    let x_v = if pred == ir.FCMP_OGT && (cins.arg1.as(Int)) == vf {
+        cins.arg0.as(Int)
+    } else if pred == ir.FCMP_OLT && (cins.arg0.as(Int)) == vf {
+        cins.arg1.as(Int)
+    } else {
+        -1
+    }
+    if x_v < 0 || x_v >= ni || f.insts[x_v].op() != ir.OP_LOAD || f.insts[x_v].ty() != ir.TY_F32
+        || (f.insts[x_v].flags() & ir.FLAG_VOLATILE) != 0
+    {
+        return (0, -1, -1)
+    }
+    if vt == x_v {
+        return (1, x_v, vf)
+    }
+    let tins = f.insts[vt]
+    if tins.op() == ir.OP_FMUL && tins.ty() == ir.TY_F32
+        && (tins.arg0.as(Int)) == x_v && (tins.arg1.as(Int)) == x_v
+    {
+        return (2, x_v, vf)
+    }
+    (0, -1, -1)
+}
+
+// General 4-lane in-place ReLU / ReLU2 SLP (`bb6` of MLP & arbitrary 4x-unrolled activation loops):
+// Transforms 4 contiguous `load.f32 -> relu/relu2 -> store.f32` into `v128_load -> v128_fmax_f32
+// [-> v128_mul_f32] -> v128_store` when the 4 stores are contiguous in-place with zero intervening
+// aliasing writes, traps, or calls!
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn v128_relu_slp_func(f ir.KirFunc, caps ir.TargetOptCaps) ir.KirFunc {
+    let ni = f.insts.len()
+    let nb = f.blocks.len()
+    if f.is_extern || !caps.has_v128_f32x4 || ni < 12 || nb == 0 {
+        return f
+    }
+    var skip_st = List.filled(ni, false)
+    var emit_kind = List.filled(ni, 0i32) // 1=relu, 2=relu2 at the 4th store's site
+    var emit_ptr0 = List.filled(ni, -1i32)
+    var emit_zero = List.filled(ni, -1i32)
+    var any_hit = false
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        // Collect consecutive ReLU/ReLU2 in-place store runs broken by any other store/barrier/call/trap!
+        var r_st List[Int32] = []
+        var r_ld List[Int32] = []
+        var r_kind List[Int32] = []
+        var r_base List[Int32] = []
+        var r_iv List[Int32] = []
+        var r_off List[Int32] = []
+        var r_ptr List[Int32] = []
+        var r_zero List[Int32] = []
+
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            let op = ins.op()
+            var is_relu_st = false
+            if op == ir.OP_STORE && (ins.flags() & ir.FLAG_VOLATILE) == 0 {
+                let sp = ins.arg0.as(Int)
+                let sv = ins.arg1.as(Int)
+                let (rk, x_ld, zv) = vps_match_relu_store_val(f, sv)
+                if rk > 0 && x_ld >= st + pc && x_ld < idx && (f.insts[x_ld].arg0.as(Int)) == sp {
+                    let (pok, pb, piv, poff) = vps_resolve_f32_elem_ptr(f, sp)
+                    if pok {
+                        is_relu_st = true
+                        r_st.push(idx.as!(Int32))
+                        r_ld.push(x_ld.as!(Int32))
+                        r_kind.push(rk.as!(Int32))
+                        r_base.push(pb.as!(Int32))
+                        r_iv.push(piv.as!(Int32))
+                        r_off.push(poff.as!(Int32))
+                        r_ptr.push(sp.as!(Int32))
+                        r_zero.push(zv.as!(Int32))
+                    }
+                }
+            }
+            let breaks = !is_relu_st && (vph_inst_breaks_load_segment(ins) || k == ic - 1)
+            if (breaks || (is_relu_st && k == ic - 1)) && r_st.len() >= 4 {
+                let nr = r_st.len()
+                var ri = 0
+                while ri + 3 < nr {
+                    let kd = r_kind[ri].as(Int)
+                    let bs = r_base[ri].as(Int)
+                    let iv = r_iv[ri].as(Int)
+                    let o0 = r_off[ri].as(Int)
+                    if (r_kind[ri + 1].as(Int)) == kd && (r_kind[ri + 2].as(Int)) == kd
+                        && (r_kind[ri + 3].as(Int)) == kd
+                        && (r_base[ri + 1].as(Int)) == bs && (r_base[ri + 2].as(Int)) == bs
+                        && (r_base[ri + 3].as(Int)) == bs
+                        && (r_iv[ri + 1].as(Int)) == iv && (r_iv[ri + 2].as(Int)) == iv
+                        && (r_iv[ri + 3].as(Int)) == iv
+                        && (r_off[ri + 1].as(Int)) == o0 + 1
+                        && (r_off[ri + 2].as(Int)) == o0 + 2
+                        && (r_off[ri + 3].as(Int)) == o0 + 3
+                    {
+                        let s0 = r_st[ri].as(Int)
+                        let s1 = r_st[ri + 1].as(Int)
+                        let s2 = r_st[ri + 2].as(Int)
+                        let s3 = r_st[ri + 3].as(Int)
+                        let l0 = r_ld[ri].as(Int)
+                        let l1 = r_ld[ri + 1].as(Int)
+                        let l2 = r_ld[ri + 2].as(Int)
+                        let l3 = r_ld[ri + 3].as(Int)
+                        // Soundness guard: forbid ANY unrelated load/v128_load between `s0` and `s3`!
+                        var no_other_ld = true
+                        var scan = s0 + 1
+                        while scan < s3 {
+                            let sop = f.insts[scan].op()
+                            let is_mem_ld = sop == ir.OP_LOAD
+                                || (sop == ir.OP_INTRIN && f.insts[scan].extra() == ir.INTRIN_V128_LOAD)
+                            if is_mem_ld && scan != l0 && scan != l1 && scan != l2 && scan != l3 {
+                                no_other_ld = false
+                                break
+                            }
+                            scan += 1
+                        }
+                        if no_other_ld {
+                            skip_st[s0] = true
+                            skip_st[s1] = true
+                            skip_st[s2] = true
+                            emit_kind[s3] = kd.as!(Int32)
+                            emit_ptr0[s3] = r_ptr[ri]
+                            emit_zero[s3] = r_zero[ri]
+                            any_hit = true
+                            ri += 4
+                        } else {
+                            ri += 1
+                        }
+                    } else {
+                        ri += 1
+                    }
+                }
+                r_st.clear(); r_ld.clear(); r_kind.clear(); r_base.clear(); r_iv.clear(); r_off.clear()
+                r_ptr.clear(); r_zero.clear()
+            } else if breaks {
+                r_st.clear(); r_ld.clear(); r_kind.clear(); r_base.clear(); r_iv.clear(); r_off.clear()
+                r_ptr.clear(); r_zero.clear()
+            }
+            k += 1
+        }
+        b += 1
+    }
+    if !any_hit {
+        return f
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(ni, -1i32)
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, true)
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            if skip_st[idx] {
+                k += 1
+                continue
+            }
+            let ek = emit_kind[idx].as(Int)
+            if ek > 0 {
+                let rp = ir_remap_val(remap, emit_ptr0[idx].as(Int))
+                let rz = ir_remap_val(remap, emit_zero[idx].as(Int))
+                let vld = out.emit_with_args(ir.OP_INTRIN, 0, ir.TY_V128, ir.INTRIN_V128_LOAD, [rp.as!(Int32)])
+                let vz = out.emit_with_args(ir.OP_INTRIN, 0, ir.TY_V128, ir.INTRIN_V128_SPLAT_F32, [rz.as!(Int32)])
+                let vm = out.emit_with_args(
+                    ir.OP_INTRIN, 0, ir.TY_V128, ir.INTRIN_V128_FMAX_F32, [vld.as!(Int32), vz.as!(Int32)]
+                )
+                let vres = if ek == 2 {
+                    out.emit_with_args(
+                        ir.OP_INTRIN, 0, ir.TY_V128, ir.INTRIN_V128_MUL_F32, [vm.as!(Int32), vm.as!(Int32)]
+                    )
+                } else {
+                    vm
+                }
+                let vst = out.emit_with_args(
+                    ir.OP_INTRIN, 0, ir.TY_VOID, ir.INTRIN_V128_STORE, [rp.as!(Int32), vres.as!(Int32)]
+                )
+                remap[idx] = guard.checked_i32(vst)
+            } else {
+                remap[idx] = guard.checked_i32(opt_clone_inst(f, out, idx, remap, []))
+            }
+            k += 1
+        }
+        b += 1
+    }
+    match out.verify_ssa_cfg() {
+        Ok(_) => out
+        Err(_) => f
+    }
+}
+
+// General preheader dead `v128_store` elimination before guaranteed-terminating disjoint
+// rotated `v128` RMW loops whose exit block unconditionally overwrites the exact same `(base, off)`.
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn v128_elim_dead_preheader_stores_func(f ir.KirFunc, caps ir.TargetOptCaps) ir.KirFunc {
+    let ni = f.insts.len()
+    let nb = f.blocks.len()
+    if f.is_extern || !caps.has_v128_f32x4 || nb < 3 || ni < 12 {
+        return f
+    }
+    let (pcnt, p0, p1) = ir_count_preds_with_p01(f)
+    var kill_st = List.filled(ni, false)
+    var any_kill = false
+
+    var lb = 1
+    while lb < nb {
+        if (pcnt[lb].as(Int)) != 2 {
+            lb += 1
+            continue
+        }
+        let pa = p0[lb].as(Int)
+        let pb = p1[lb].as(Int)
+        let pre_bb = if pa == lb { pb } else if pb == lb { pa } else { -1 }
+        if pre_bb < 0 || pre_bb >= lb {
+            lb += 1
+            continue
+        }
+        let pblk = f.blocks[pre_bb]
+        let pst = pblk.inst_start.as(Int)
+        let pic = pblk.inst_count.as(Int)
+        let ppc = pblk.param_count.as(Int)
+        let pterm = f.insts[pst + pic - 1]
+        if pterm.op() != ir.OP_JMP || pterm.extra() != lb {
+            lb += 1
+            continue
+        }
+
+        let lblk = f.blocks[lb]
+        let lst = lblk.inst_start.as(Int)
+        let lic = lblk.inst_count.as(Int)
+        let lpc = lblk.param_count.as(Int)
+        let lterm = f.insts[lst + lic - 1]
+        if lterm.op() != ir.OP_BR {
+            lb += 1
+            continue
+        }
+        let bp = lterm.arg1.as(Int)
+        let tb = f.arg_pool[bp].as(Int)
+        let fb = f.arg_pool[bp + 3].as(Int)
+        if (tb == lb) == (fb == lb) {
+            lb += 1
+            continue
+        }
+        let exit_bb = if tb == lb { fb } else { tb }
+        if exit_bb < 0 || exit_bb >= nb || exit_bb == pre_bb || exit_bb == lb {
+            lb += 1
+            continue
+        }
+
+        // Require guaranteed-terminating constant-trip step-1 counted loop (no traps/calls/atomics).
+        let cv = lterm.arg0.as(Int)
+        if cv < lst + lpc || cv >= lst + lic - 1 || f.insts[cv].op() != ir.OP_ICMP {
+            lb += 1
+            continue
+        }
+        let cins = f.insts[cv]
+        let cpr = cins.extra()
+        let next_iv = if tb == lb && cpr == ir.ICMP_SLT { cins.arg0.as(Int) }
+        else if fb == lb && cpr == ir.ICMP_SGE { cins.arg0.as(Int) }
+        else { -1 }
+        let lim_v = if next_iv >= 0 { cins.arg1.as(Int) } else { -1 }
+        if next_iv < lst + lpc || next_iv >= lst + lic - 1 || lim_v < 0 || lim_v >= lst {
+            lb += 1
+            continue
+        }
+        let back_st = f.arg_pool[if tb == lb { bp + 1 } else { bp + 4 }].as(Int)
+        let back_cn = f.arg_pool[if tb == lb { bp + 2 } else { bp + 5 }].as(Int)
+        let pre_ast = pterm.arg0.as(Int)
+        let pre_acn = pterm.arg1.as(Int)
+        if back_cn != lpc || pre_acn != lpc {
+            lb += 1
+            continue
+        }
+        var iv_ok = false
+        var pi = 0
+        while pi < lpc {
+            if (f.arg_pool[back_st + pi].as(Int)) == next_iv {
+                let iv0 = f.arg_pool[pre_ast + pi].as(Int)
+                let (ok0, c0) = ir_const_int(f, iv0)
+                let (ok1, c1) = ir_const_int(f, lim_v)
+                if ok0 && ok1 && c0 < c1 && c1 - c0 <= 1048576 && iv_is_step1(f, next_iv, lst + pi) {
+                    iv_ok = true
+                }
+                break
+            }
+            pi += 1
+        }
+        if !iv_ok {
+            lb += 1
+            continue
+        }
+
+        // Collect overwriting `v128_store` prefix at start of `exit_bb`.
+        let eblk = f.blocks[exit_bb]
+        let est = eblk.inst_start.as(Int)
+        let eic = eblk.inst_count.as(Int)
+        let epc = eblk.param_count.as(Int)
+        var ov_base List[Int32] = []
+        var ov_off List[Int32] = []
+        var ek = epc
+        while ek < eic - 1 {
+            let eins = f.insts[est + ek]
+            let eop = eins.op()
+            if eop == ir.OP_INTRIN && eins.extra() == ir.INTRIN_V128_STORE && (eins.arg1.as(Int)) == 2 {
+                let (eb, eo) = resolve_mem_loc_fwd(f, f.arg_pool[eins.arg0.as(Int)].as(Int), [])
+                if eb >= 0 && eb < lst && eo >= 0 && ov_base.len() < 32 {
+                    ov_base.push(eb.as!(Int32))
+                    ov_off.push(eo.as!(Int32))
+                }
+            } else if !eop.match(ir.OP_PTR_ADD | ir.OP_CONST_INT) {
+                break
+            }
+            ek += 1
+        }
+        if ov_base.len() == 0 {
+            lb += 1
+            continue
+        }
+        let dst_b = ov_base[0].as(Int)
+
+        // Verify `lb` has zero calls/traps/atomics/barriers and every memory op in `lb` is disjoint from `dst_b`!
+        var loop_clean = true
+        var lk = lpc
+        while lk < lic - 1 && loop_clean {
+            let lins = f.insts[lst + lk]
+            let lop = lins.op()
+            if lop == ir.OP_LOAD {
+                if (lins.flags() & ir.FLAG_VOLATILE) != 0 || !av_ptrs_disjoint(f, dst_b, lins.arg0.as(Int)) {
+                    loop_clean = false
+                }
+            } else if lop == ir.OP_INTRIN && lins.extra() == ir.INTRIN_V128_LOAD && (lins.arg1.as(Int)) == 1 {
+                if !av_ptrs_disjoint(f, dst_b, f.arg_pool[lins.arg0.as(Int)].as(Int)) {
+                    loop_clean = false
+                }
+            } else if lop.match(
+                ir.OP_STORE | ir.OP_CALL | ir.OP_CALL_INDIRECT | ir.OP_TAILCALL | ir.OP_TAILCALL_INDIRECT
+                | ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT | ir.OP_BARRIER | ir.OP_TRAP | ir.OP_TARGET_OP
+                | ir.OP_SDIV | ir.OP_UDIV | ir.OP_SREM | ir.OP_UREM | ir.OP_RESUME
+            ) || ir.is_atomic_op(lop)
+                || (lop == ir.OP_INTRIN && !ir.intrin_is_readonly(lins.extra()))
+            {
+                loop_clean = false
+            }
+            lk += 1
+        }
+        if !loop_clean {
+            lb += 1
+            continue
+        }
+
+        // Walk `pre_bb` backwards from `jmp lb`: kill any `v128_store(dst_b + off)` covered by `ov_off`
+        // until hitting any aliasing load, call, barrier, atomic, or trap.
+        var pk = pic - 2
+        while pk >= ppc {
+            let pidx = pst + pk
+            let pins = f.insts[pidx]
+            let pop = pins.op()
+            if pop == ir.OP_INTRIN && pins.extra() == ir.INTRIN_V128_STORE && (pins.arg1.as(Int)) == 2 {
+                let (sb, so) = resolve_mem_loc_fwd(f, f.arg_pool[pins.arg0.as(Int)].as(Int), [])
+                if sb == dst_b {
+                    var oi = 0
+                    while oi < ov_base.len() {
+                        if (ov_base[oi].as(Int)) == sb && (ov_off[oi].as(Int)) == so {
+                            kill_st[pidx] = true
+                            any_kill = true
+                            break
+                        }
+                        oi += 1
+                    }
+                }
+            } else if pop == ir.OP_LOAD {
+                if (pins.flags() & ir.FLAG_VOLATILE) != 0 || !av_ptrs_disjoint(f, dst_b, pins.arg0.as(Int)) {
+                    break
+                }
+            } else if pop == ir.OP_INTRIN && pins.extra() == ir.INTRIN_V128_LOAD && (pins.arg1.as(Int)) == 1 {
+                if !av_ptrs_disjoint(f, dst_b, f.arg_pool[pins.arg0.as(Int)].as(Int)) {
+                    break
+                }
+            } else if pop.match(
+                ir.OP_CALL | ir.OP_CALL_INDIRECT | ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT
+                | ir.OP_BARRIER | ir.OP_TRAP | ir.OP_TARGET_OP
+            ) || ir.is_atomic_op(pop) {
+                break
+            }
+            pk -= 1
+        }
+        lb += 1
+    }
+    if !any_kill {
+        return f
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(ni, -1i32)
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, true)
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            if !kill_st[idx] {
+                remap[idx] = guard.checked_i32(opt_clone_inst(f, out, idx, remap, []))
+            }
+            k += 1
+        }
+        b += 1
+    }
+    match out.verify_ssa_cfg() {
+        Ok(_) => out
+        Err(_) => f
+    }
+}
+
+// =========================================================================
+// 3. Strict-FP 2x Strip Interleaver for Hoisted Counted Vector Loops
+//    Doubles ILP across long serial `v128.add.f32` chains (e.g. `lm_head` strips)
+//    with ZERO FP reassociation (iter `iv` and iter `iv + 1` compute identical
+//    left-to-right FP chains, update scalar loop-carried accumulators strictly in
+//    order `iter iv` then `iter iv + 1`, and finish odd trip counts in `fast1_bb`).
+// =========================================================================
+
+pure fn vps_mark_acc_dep_insts(
+    f ir.KirFunc,
+    lst Int,
+    lic Int,
+    lpc Int,
+    iv_slot Int,
+    next_iv Int,
+    cond_v Int
+) (Bool, List[Bool]) {
+    var acc_dep = List.filled(lic, false)
+    var pi = 0
+    while pi < lpc {
+        if pi != iv_slot {
+            acc_dep[pi] = true
+        }
+        pi += 1
+    }
+    var uops List[Int32] = []
+    var lk = lpc
+    while lk < lic - 1 {
+        let idx = lst + lk
+        if idx != next_iv && idx != cond_v {
+            uops.clear()
+            ir_push_inst_uses(f, idx, uops)
+            var dep = false
+            var ui = 0
+            while ui < uops.len() {
+                let uv = uops[ui].as(Int)
+                if uv >= lst && uv < idx && acc_dep[uv - lst] {
+                    dep = true
+                    break
+                }
+                ui += 1
+            }
+            if dep {
+                let op = f.insts[idx].op()
+                // Memory reads/writes must NOT depend on non-IV loop accumulators!
+                if op == ir.OP_LOAD || op == ir.OP_STORE
+                    || (op == ir.OP_INTRIN && (f.insts[idx].extra() == ir.INTRIN_V128_LOAD
+                        || f.insts[idx].extra() == ir.INTRIN_V128_STORE))
+                {
+                    return (false, acc_dep)
+                }
+                acc_dep[lk] = true
+            }
+        }
+        lk += 1
+    }
+    (true, acc_dep)
+}
+
+pure fn vps_interleave2_exit_compatible(
+    f ir.KirFunc,
+    loop_bb Int,
+    iv_slot Int,
+    back_is_true Bool
+) Bool {
+    let lblk = f.blocks[loop_bb]
+    let lst = lblk.inst_start.as(Int)
+    let lic = lblk.inst_count.as(Int)
+    let lpc = lblk.param_count.as(Int)
+    let term = f.insts[lst + lic - 1]
+    if term.op() != ir.OP_BR { return false }
+    let bp = term.arg1.as(Int)
+    let back_st = f.arg_pool[if back_is_true { bp + 1 } else { bp + 4 }].as(Int)
+    let back_cn = f.arg_pool[if back_is_true { bp + 2 } else { bp + 5 }].as(Int)
+    let exit_st = f.arg_pool[if back_is_true { bp + 4 } else { bp + 1 }].as(Int)
+    let exit_cn = f.arg_pool[if back_is_true { bp + 5 } else { bp + 2 }].as(Int)
+    if back_cn != lpc { return false }
+    var ei = 0
+    while ei < exit_cn {
+        let ev = f.arg_pool[exit_st + ei].as(Int)
+        if ev >= lst {
+            var matched = false
+            var pi = 0
+            while pi < lpc {
+                if pi != iv_slot && (f.arg_pool[back_st + pi].as(Int)) == ev {
+                    matched = true
+                    break
+                }
+                pi += 1
+            }
+            if !matched { return false }
+        }
+        ei += 1
+    }
+    true
+}
+
+pure fn vps_emit_interleaved2_fast_loop(
+    f ir.KirFunc,
+    inout out ir.KirFunc,
+    cand HoistLoopCand,
+    remap List[Int32],
+    ld_slot_map List[Int32],
+    hoisted List[Int32],
+    fast_init_args List[Int32],
+    fast2_bb Int
+) Bool {
+    let nb = f.blocks.len()
+    if fast2_bb + 3 > 65535 { return false }
+    let rem_chk_bb = fast2_bb + 1
+    let fast1_bb = fast2_bb + 2
+    let lblk = f.blocks[cand.loop_bb]
+    let lst = lblk.inst_start.as(Int)
+    let lic = lblk.inst_count.as(Int)
+    let lpc = lblk.param_count.as(Int)
+    let term = f.insts[lst + lic - 1]
+    let bp = term.arg1.as(Int)
+    let back_st = f.arg_pool[if cand.back_is_true { bp + 1 } else { bp + 4 }].as(Int)
+    let exit_st = f.arg_pool[if cand.back_is_true { bp + 4 } else { bp + 1 }].as(Int)
+    let exit_cn = f.arg_pool[if cand.back_is_true { bp + 5 } else { bp + 2 }].as(Int)
+
+    let (dep_ok, acc_dep) = vps_mark_acc_dep_insts(
+        f, lst, lic, lpc, cand.iv_slot, cand.next_iv, cand.cond_v
+    )
+    if !dep_ok { return false }
+
+    // Finish `hoist_pre_bb`: `lim_m1 = lim - 1; has2 = init < lim_m1; br has2, fast2_bb, fast1_bb`
+    let iv_ty = cand.iv_ty & 65535
+    let r_init = ir_remap_val(remap, cand.init_v)
+    let r_lim = av_remap_or_const(f, out, remap, cand.lim_v)
+    let c1_iv = out.emit_const_int(iv_ty, 1)
+    let c2_iv = out.emit_const_int(iv_ty, 2)
+    let lim_m1 = out.emit6(ir.OP_SUB, ir.FLAG_WRAP, iv_ty, 0, r_lim, c1_iv)
+    let has2 = out.emit6(ir.OP_ICMP, 0, ir.TY_I1, ir.ICMP_SLT, r_init, lim_m1)
+    discard ir_emit_br_with_args(out, 0, has2, fast2_bb, fast_init_args, fast1_bb, fast_init_args)
+
+    // Block `fast2_bb`: 2x interleaved lockstep execution of `iv` (A) and `iv + 1` (B)!
+    var map_a = remap
+    var map_b = remap
+    ir_copy_block_params(f, cand.loop_bb, out, map_a, true)
+    let f2_st = out.blocks[fast2_bb].inst_start.as(Int)
+    let iv_a = f2_st + cand.iv_slot
+    let iv_b = out.emit6(ir.OP_ADD, ir.FLAG_WRAP, iv_ty, 0, iv_a, c1_iv)
+    map_b[lst + cand.iv_slot] = guard.checked_i32(iv_b)
+    var li = 0
+    while li < cand.src_ld_idxs.len() {
+        let lidx = cand.src_ld_idxs[li].as(Int)
+        let hs = cand.src_ld_slot[li].as(Int)
+        map_a[lidx] = hoisted[hs]
+        map_b[lidx] = hoisted[hs]
+        li += 1
+    }
+
+    // Phase 1: Interleave all non-acc-dependent instructions 1:1 (A[k], B[k]) for 2x FP/load ILP!
+    var lk = lpc
+    while lk < lic - 1 {
+        let idx = lst + lk
+        if idx != cand.next_iv && idx != cand.cond_v && !acc_dep[lk] && (ld_slot_map[idx].as(Int)) < 0 {
+            map_a[idx] = guard.checked_i32(opt_clone_inst(f, out, idx, map_a, []))
+            map_b[idx] = guard.checked_i32(opt_clone_inst(f, out, idx, map_b, []))
+        }
+        lk += 1
+    }
+    // Phase 2: Emit accumulator-dependent chain strictly in sequential order (A first, then B)!
+    lk = lpc
+    while lk < lic - 1 {
+        let idx = lst + lk
+        if idx != cand.next_iv && idx != cand.cond_v && acc_dep[lk] {
+            map_a[idx] = guard.checked_i32(opt_clone_inst(f, out, idx, map_a, []))
+        }
+        lk += 1
+    }
+    var pi = 0
+    while pi < lpc {
+        if pi != cand.iv_slot {
+            let bv = f.arg_pool[back_st + pi].as(Int)
+            map_b[lst + pi] = map_a[bv]
+        }
+        pi += 1
+    }
+    lk = lpc
+    while lk < lic - 1 {
+        let idx = lst + lk
+        if idx != cand.next_iv && idx != cand.cond_v && acc_dep[lk] {
+            map_b[idx] = guard.checked_i32(opt_clone_inst(f, out, idx, map_b, []))
+        }
+        lk += 1
+    }
+    let iv_next = out.emit6(ir.OP_ADD, ir.FLAG_WRAP, iv_ty, 0, iv_a, c2_iv)
+    let go2 = out.emit6(ir.OP_ICMP, 0, ir.TY_I1, ir.ICMP_SLT, iv_next, lim_m1)
+    var next_args List[Int32] = []
+    pi = 0
+    while pi < lpc {
+        if pi == cand.iv_slot {
+            next_args.push(guard.checked_i32(iv_next))
+        } else {
+            let bv = f.arg_pool[back_st + pi].as(Int)
+            next_args.push(map_b[bv])
+        }
+        pi += 1
+    }
+    discard ir_emit_br_with_args(out, 0, go2, fast2_bb, next_args, rem_chk_bb, next_args)
+
+    // Block `rem_chk_bb`: check `rc_iv < r_lim` -> `fast1_bb` vs `exit_bb`!
+    var rc_dummy = remap
+    ir_copy_block_params(f, cand.loop_bb, out, rc_dummy, true)
+    let rc_st = out.blocks[rem_chk_bb].inst_start.as(Int)
+    let rc_iv = rc_st + cand.iv_slot
+    let has_rem = out.emit6(ir.OP_ICMP, 0, ir.TY_I1, ir.ICMP_SLT, rc_iv, r_lim)
+    var rc_loop_args List[Int32] = []
+    pi = 0
+    while pi < lpc {
+        rc_loop_args.push(guard.checked_i32(rc_st + pi))
+        pi += 1
+    }
+    var rc_exit_args List[Int32] = []
+    var ei = 0
+    while ei < exit_cn {
+        let ev = f.arg_pool[exit_st + ei].as(Int)
+        if ev < lst {
+            rc_exit_args.push(remap[ev])
+        } else {
+            var slot_hit = -1
+            var pj = 0
+            while pj < lpc {
+                if pj != cand.iv_slot && (f.arg_pool[back_st + pj].as(Int)) == ev {
+                    slot_hit = pj
+                    break
+                }
+                pj += 1
+            }
+            if slot_hit < 0 { return false }
+            rc_exit_args.push(guard.checked_i32(rc_st + slot_hit))
+        }
+        ei += 1
+    }
+    discard ir_emit_br_with_args(out, 0, has_rem, fast1_bb, rc_loop_args, cand.exit_bb, rc_exit_args)
+
+    // Block `fast1_bb`: exact 1-iteration cleanup clone for odd trip counts!
+    var fast1_remap = remap
+    var fast1_bb_map List[Int32] = []
+    var bi = 0
+    while bi < nb {
+        fast1_bb_map.push((if bi == cand.loop_bb { fast1_bb } else { bi }).as!(Int32))
+        bi += 1
+    }
+    ir_copy_block_params(f, cand.loop_bb, out, fast1_remap, true)
+    lk = lpc
+    while lk < lic {
+        let idx = lst + lk
+        let hs = ld_slot_map[idx].as(Int)
+        if hs >= 0 && hs < hoisted.len() {
+            fast1_remap[idx] = hoisted[hs]
+        } else {
+            fast1_remap[idx] = guard.checked_i32(opt_clone_inst(f, out, idx, fast1_remap, fast1_bb_map))
+        }
+        lk += 1
+    }
+    true
+}
+
+// General Contiguous 4-Lane `v128_extract_f32_{0..3}` + `store.f32` Store Coalescing -> `v128_store`:
+// Exact dual of `v128_coalesce_4xf32_loads_func`: within any load-free, call-free, trap-free
+// segment of a basic block, replaces 4 contiguous `store.f32(ptr + {0,4,8,12}, extract_f32_{0..3}(vx))`
+// with a single `intrin.v128_store(ptr, vx)` (exposing `stp q, q` pairing & killing dead extracts!).
+pure fn vps_inst_breaks_store_run(ins ir.InstData) Bool {
+    let op = ins.op()
+    let fl = ins.flags()
+    if (fl & (ir.FLAG_OVF | ir.FLAG_VOLATILE)) != 0 {
+        return true
+    }
+    if op.match(
+        ir.OP_LOAD | ir.OP_STORE | ir.OP_BARRIER | ir.OP_CALL | ir.OP_CALL_INDIRECT
+        | ir.OP_TAILCALL | ir.OP_TAILCALL_INDIRECT | ir.OP_INVOKE | ir.OP_INVOKE_INDIRECT
+        | ir.OP_TRAP | ir.OP_ASSERT | ir.OP_SDIV | ir.OP_UDIV | ir.OP_SREM | ir.OP_UREM
+        | ir.OP_TARGET_OP | ir.OP_RESUME
+    ) || ir.is_atomic_op(op) {
+        return true
+    }
+    if op == ir.OP_INTRIN {
+        let ex = ins.extra()
+        if !(ex >= ir.INTRIN_V128_EXTRACT_F32_0 && ex <= ir.INTRIN_V128_EXTRACT_F32_3) {
+            return true
+        }
+    }
+    false
+}
+
+@guard.ring0_pass
+@guard.opt_pass
+pub pure fn v128_coalesce_4xf32_stores_func(f ir.KirFunc, caps ir.TargetOptCaps) ir.KirFunc {
+    let ni = f.insts.len()
+    let nb = f.blocks.len()
+    if f.is_extern || !caps.has_v128_f32x4 || ni < 8 || nb == 0 {
+        return f
+    }
+    var skip_st = List.filled(ni, false)
+    var emit_ptr = List.filled(ni, -1i32)
+    var emit_vx = List.filled(ni, -1i32)
+    var any_hit = false
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        var r_st List[Int32] = []
+        var r_vx List[Int32] = []
+        var r_ln List[Int32] = []
+        var r_base List[Int32] = []
+        var r_iv List[Int32] = []
+        var r_off List[Int32] = []
+        var r_ptr List[Int32] = []
+
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            var matched = false
+            if ins.op() == ir.OP_STORE && (ins.flags() & ir.FLAG_VOLATILE) == 0 {
+                let sp = ins.arg0.as(Int)
+                let sv = ins.arg1.as(Int)
+                if sv >= 0 && sv < ni {
+                    let vins = f.insts[sv]
+                    let vex = vins.extra()
+                    if vins.op() == ir.OP_INTRIN
+                        && vex >= ir.INTRIN_V128_EXTRACT_F32_0 && vex <= ir.INTRIN_V128_EXTRACT_F32_3
+                        && (vins.arg1.as(Int)) == 1
+                        && (vins.arg0.as(Int)) >= 0 && (vins.arg0.as(Int)) < f.arg_pool.len()
+                    {
+                        let vx = f.arg_pool[vins.arg0.as(Int)].as(Int)
+                        let (pok, pb, piv, poff) = vps_resolve_f32_elem_ptr(f, sp)
+                        if pok && vx >= 0 && vx < ni {
+                            matched = true
+                            r_st.push(idx.as!(Int32))
+                            r_vx.push(vx.as!(Int32))
+                            r_ln.push((vex - ir.INTRIN_V128_EXTRACT_F32_0).as!(Int32))
+                            r_base.push(pb.as!(Int32))
+                            r_iv.push(piv.as!(Int32))
+                            r_off.push(poff.as!(Int32))
+                            r_ptr.push(sp.as!(Int32))
+                        }
+                    }
+                }
+            }
+            let breaks = !matched && (vps_inst_breaks_store_run(ins) || k == ic - 1)
+            if (breaks || (matched && k == ic - 1)) && r_st.len() >= 4 {
+                let nr = r_st.len()
+                var ri = 0
+                while ri + 3 < nr {
+                    let vx = r_vx[ri].as(Int)
+                    let bs = r_base[ri].as(Int)
+                    let iv = r_iv[ri].as(Int)
+                    let o0 = r_off[ri].as(Int)
+                    if (r_ln[ri].as(Int)) == 0 && (r_ln[ri + 1].as(Int)) == 1
+                        && (r_ln[ri + 2].as(Int)) == 2 && (r_ln[ri + 3].as(Int)) == 3
+                        && (r_vx[ri + 1].as(Int)) == vx && (r_vx[ri + 2].as(Int)) == vx
+                        && (r_vx[ri + 3].as(Int)) == vx
+                        && (r_base[ri + 1].as(Int)) == bs && (r_base[ri + 2].as(Int)) == bs
+                        && (r_base[ri + 3].as(Int)) == bs
+                        && (r_iv[ri + 1].as(Int)) == iv && (r_iv[ri + 2].as(Int)) == iv
+                        && (r_iv[ri + 3].as(Int)) == iv
+                        && (r_off[ri + 1].as(Int)) == o0 + 1
+                        && (r_off[ri + 2].as(Int)) == o0 + 2
+                        && (r_off[ri + 3].as(Int)) == o0 + 3
+                    {
+                        skip_st[r_st[ri].as(Int)] = true
+                        skip_st[r_st[ri + 1].as(Int)] = true
+                        skip_st[r_st[ri + 2].as(Int)] = true
+                        let s3 = r_st[ri + 3].as(Int)
+                        emit_ptr[s3] = r_ptr[ri]
+                        emit_vx[s3] = vx.as!(Int32)
+                        any_hit = true
+                        ri += 4
+                    } else {
+                        ri += 1
+                    }
+                }
+                r_st.clear(); r_vx.clear(); r_ln.clear(); r_base.clear(); r_iv.clear(); r_off.clear(); r_ptr.clear()
+            } else if breaks {
+                r_st.clear(); r_vx.clear(); r_ln.clear(); r_base.clear(); r_iv.clear(); r_off.clear(); r_ptr.clear()
+            }
+            k += 1
+        }
+        b += 1
+    }
+    if !any_hit {
+        return f
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    var remap = List.filled(ni, -1i32)
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, true)
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            if skip_st[idx] {
+                k += 1
+                continue
+            }
+            let ep = emit_ptr[idx].as(Int)
+            if ep >= 0 {
+                let rp = ir_remap_val(remap, ep)
+                let rv = ir_remap_val(remap, emit_vx[idx].as(Int))
+                let sid = out.emit_with_args(
+                    ir.OP_INTRIN, 0, ir.TY_VOID, ir.INTRIN_V128_STORE, [rp.as!(Int32), rv.as!(Int32)]
+                )
+                remap[idx] = guard.checked_i32(sid)
+            } else {
+                remap[idx] = guard.checked_i32(opt_clone_inst(f, out, idx, remap, []))
+            }
+            k += 1
+        }
+        b += 1
+    }
+    match out.verify_ssa_cfg() {
+        Ok(_) => out
+        Err(_) => f
+    }
+}
