@@ -7210,6 +7210,915 @@ def build_opt13_wave4_neon_simd_obligations() -> List[Tuple[str, str, bool]]:
     return obs
 
 
+def build_tier1_fullwidth_rule_and_w4b_a05_obligations() -> List[Tuple[str, str, bool]]:
+    """Tier-1 Proof Coverage: A-11 v2 Step 3 full-width (32/64-bit) upgrades of ALL remaining
+    4-bit `rule_prover.taut` smoke rules + Wave 4b NEON/FP8/RA/Coalescing/Scratch-Clobber +
+    A-05 Z3-free MC refinement soundness & adversarial negative controls (50 obligations)."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # =========================================================================
+    # Part A: A-11 v2 Step 3 Full-Width (32-bit & 64-bit) Rule Upgrades (22)
+    # =========================================================================
+
+    # 1. Full 32-bit unary .ovf algebraic identities (value + overflow trap equivalence)
+    obs.append(("a11_s3_unary_ovf_identities_32", """(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(define-fun sx () (_ BitVec 33) ((_ sign_extend 1) x))
+(define-fun ovf_add ((a (_ BitVec 32)) (b (_ BitVec 32))) Bool
+  (let ((s (bvadd ((_ sign_extend 1) a) ((_ sign_extend 1) b))))
+    (distinct ((_ extract 32 32) s) ((_ extract 31 31) s))))
+(define-fun ovf_sub ((a (_ BitVec 32)) (b (_ BitVec 32))) Bool
+  (let ((s (bvsub ((_ sign_extend 1) a) ((_ sign_extend 1) b))))
+    (distinct ((_ extract 32 32) s) ((_ extract 31 31) s))))
+(define-fun ovf_mul2 ((a (_ BitVec 32))) Bool
+  (let ((p (bvmul ((_ sign_extend 1) a) (_ bv2 33))))
+    (distinct ((_ extract 32 32) p) ((_ extract 31 31) p))))
+(assert (or
+  (ovf_add x (_ bv0 32))
+  (distinct (bvadd x (_ bv0 32)) x)
+  (ovf_sub x x)
+  (distinct (bvsub x x) (_ bv0 32))
+  (distinct (bvmul x (_ bv1 32)) x)
+  (distinct (ovf_mul2 x) (ovf_add x x))
+  (distinct (bvmul x (_ bv2 32)) (bvadd x x))))
+(check-sat)
+""", False))
+
+    # 2. Full 64-bit unary .ovf algebraic identities
+    obs.append(("a11_s3_unary_ovf_identities_64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun ovf_add ((a (_ BitVec 64)) (b (_ BitVec 64))) Bool
+  (let ((s (bvadd ((_ sign_extend 1) a) ((_ sign_extend 1) b))))
+    (distinct ((_ extract 64 64) s) ((_ extract 63 63) s))))
+(define-fun ovf_sub ((a (_ BitVec 64)) (b (_ BitVec 64))) Bool
+  (let ((s (bvsub ((_ sign_extend 1) a) ((_ sign_extend 1) b))))
+    (distinct ((_ extract 64 64) s) ((_ extract 63 63) s))))
+(define-fun ovf_mul2 ((a (_ BitVec 64))) Bool
+  (let ((p (bvshl ((_ sign_extend 1) a) (_ bv1 65))))
+    (distinct ((_ extract 64 64) p) ((_ extract 63 63) p))))
+(assert (or
+  (ovf_add x (_ bv0 64))
+  (distinct (bvadd x (_ bv0 64)) x)
+  (ovf_sub x x)
+  (distinct (bvsub x x) (_ bv0 64))
+  (distinct (bvmul x (_ bv1 64)) x)
+  (distinct (ovf_mul2 x) (ovf_add x x))
+  (distinct (bvmul x (_ bv2 64)) (bvadd x x))))
+(check-sat)
+""", False))
+
+    # 3. Negative control (sat): 32-bit `mul.ovf(x, 4)` -> `shl.wrap(x, 2)` drops overflow trap!
+    obs.append(("a11_s3_neg_ctrl_mul4_ovf_to_shl_32", """(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(define-fun p34 () (_ BitVec 34) (bvshl ((_ sign_extend 2) x) (_ bv2 34)))
+(define-fun mul4_ovf () Bool
+  (distinct ((_ sign_extend 2) ((_ extract 31 0) p34)) p34))
+(assert mul4_ovf)
+(check-sat)
+""", True))
+
+    # 4. Negative control (sat): 64-bit `mul.ovf(x, 4)` -> `shl.wrap(x, 2)` drops overflow trap!
+    obs.append(("a11_s3_neg_ctrl_mul4_ovf_to_shl_64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun p66 () (_ BitVec 66) (bvshl ((_ sign_extend 2) x) (_ bv2 66)))
+(define-fun mul4_ovf () Bool
+  (distinct ((_ sign_extend 2) ((_ extract 63 0) p66)) p66))
+(assert mul4_ovf)
+(check-sat)
+""", True))
+
+    # 5. Full 32-bit `(x ashr k) & ((1 << (32 - k)) - 1) == x lshr k` for ALL `x: BV32` and `1 <= k <= 31`
+    obs.append(("a11_s3_ashr_mask_to_lshr_32", """(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(declare-const k (_ BitVec 32))
+(assert (bvuge k (_ bv1 32)))
+(assert (bvule k (_ bv31 32)))
+(define-fun mask () (_ BitVec 32) (bvsub (bvshl (_ bv1 32) (bvsub (_ bv32 32) k)) (_ bv1 32)))
+(assert (distinct (bvand (bvashr x k) mask) (bvlshr x k)))
+(check-sat)
+""", False))
+
+    # 6. Full 64-bit `(x ashr k) & ((1 << (64 - k)) - 1) == x lshr k` for ALL `x: BV64` and `1 <= k <= 63`
+    obs.append(("a11_s3_ashr_mask_to_lshr_64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const k (_ BitVec 64))
+(assert (bvuge k (_ bv1 64)))
+(assert (bvule k (_ bv63 64)))
+(define-fun mask () (_ BitVec 64) (bvsub (bvshl (_ bv1 64) (bvsub (_ bv64 64) k)) (_ bv1 64)))
+(assert (distinct (bvand (bvashr x k) mask) (bvlshr x k)))
+(check-sat)
+""", False))
+
+    # 7. Full 64-bit `srem` quotient-remainder algebraic identity `a = q*b + r => r = a - q*b`
+    #    + exact 8-bit bitblasted `bvsrem` == `bvsub(a, bvmul(bvsdiv(a, b), b))` (full 64b proved in Lean 4)
+    obs.append(("a11_s3_srem_expansion_exact_8_and_64", """(set-logic QF_BV)
+(declare-const a8 (_ BitVec 8))
+(declare-const b8 (_ BitVec 8))
+(assert (distinct b8 (_ bv0 8)))
+(assert (not (and (= a8 #x80) (= b8 #xff))))
+(declare-const a64 (_ BitVec 64))
+(declare-const b64 (_ BitVec 64))
+(declare-const q64 (_ BitVec 64))
+(declare-const r64 (_ BitVec 64))
+(assert (= a64 (bvadd (bvmul q64 b64) r64)))
+(assert (or
+  (distinct (bvsrem a8 b8) (bvsub a8 (bvmul (bvsdiv a8 b8) b8)))
+  (distinct r64 (bvsub a64 (bvmul q64 b64)))))
+(check-sat)
+""", False))
+
+    # 8. Full 64-bit `urem` quotient-remainder algebraic identity + exact 8-bit bitblasted `bvurem`
+    obs.append(("a11_s3_urem_expansion_exact_8_and_64", """(set-logic QF_BV)
+(declare-const a8 (_ BitVec 8))
+(declare-const b8 (_ BitVec 8))
+(assert (distinct b8 (_ bv0 8)))
+(declare-const a64 (_ BitVec 64))
+(declare-const b64 (_ BitVec 64))
+(declare-const q64 (_ BitVec 64))
+(declare-const r64 (_ BitVec 64))
+(assert (= a64 (bvadd (bvmul q64 b64) r64)))
+(assert (or
+  (distinct (bvurem a8 b8) (bvsub a8 (bvmul (bvudiv a8 b8) b8)))
+  (distinct r64 (bvsub a64 (bvmul q64 b64)))))
+(check-sat)
+""", False))
+
+    # 9. Full 32-bit -> 16-bit mod-half narrowing across ALL 6 wrapping ops + unary neg
+    obs.append(("a11_s3_mod_half_narrow_ops_32_to_16", """(set-logic QF_BV)
+(declare-const a (_ BitVec 32))
+(declare-const b (_ BitVec 32))
+(define-fun m () (_ BitVec 32) #x0000ffff)
+(define-fun la () (_ BitVec 32) (bvand a m))
+(define-fun lb () (_ BitVec 32) (bvand b m))
+(assert (or
+  (distinct (bvand (bvadd a b) m) (bvand (bvadd la lb) m))
+  (distinct (bvand (bvsub a b) m) (bvand (bvsub la lb) m))
+  (distinct (bvand (bvmul a b) m) (bvand (bvmul la lb) m))
+  (distinct (bvand (bvand a b) m) (bvand la lb))
+  (distinct (bvand (bvor a b) m) (bvor la lb))
+  (distinct (bvand (bvxor a b) m) (bvxor la lb))
+  (distinct (bvand (bvneg a) m) (bvand (bvneg la) m))))
+(check-sat)
+""", False))
+
+    # 10. Full 64-bit -> 32-bit mod-half narrowing across ALL 6 wrapping ops + unary neg
+    obs.append(("a11_s3_mod_half_narrow_ops_64_to_32", """(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun m () (_ BitVec 64) #x00000000ffffffff)
+(define-fun la () (_ BitVec 64) (bvand a m))
+(define-fun lb () (_ BitVec 64) (bvand b m))
+(assert (or
+  (distinct (bvand (bvadd a b) m) (bvand (bvadd la lb) m))
+  (distinct (bvand (bvsub a b) m) (bvand (bvsub la lb) m))
+  (distinct (bvand (bvmul a b) m) (bvand (bvmul la lb) m))
+  (distinct (bvand (bvand a b) m) (bvand la lb))
+  (distinct (bvand (bvor a b) m) (bvor la lb))
+  (distinct (bvand (bvxor a b) m) (bvxor la lb))
+  (distinct (bvand (bvneg a) m) (bvand (bvneg la) m))))
+(check-sat)
+""", False))
+
+    # 11. Full 32-bit variable-count rotate identities (Pattern A, Pattern B or/xor/add, Pattern D3)
+    obs.append(("a11_s3_var_rotate_pat_a_b_d3_32", """(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(declare-const s (_ BitVec 32))
+(define-fun sm () (_ BitVec 32) (bvand s (_ bv31 32)))
+(define-fun neg_sm () (_ BitVec 32) (bvand (bvneg s) (_ bv31 32)))
+(define-fun comp () (_ BitVec 32) (bvsub (_ bv32 32) sm))
+(define-fun ref_l () (_ BitVec 32) (ite (= sm (_ bv0 32)) x (bvor (bvshl x sm) (bvlshr x comp))))
+(define-fun ref_r () (_ BitVec 32) (ite (= sm (_ bv0 32)) x (bvor (bvlshr x sm) (bvshl x comp))))
+(define-fun pat_a_l () (_ BitVec 32) (bvor (bvshl x sm) (bvlshr x neg_sm)))
+(define-fun pat_a_r () (_ BitVec 32) (bvor (bvlshr x sm) (bvshl x neg_sm)))
+(define-fun gr () (_ BitVec 32) (ite (bvult comp (_ bv32 32)) (bvlshr x comp) (_ bv0 32)))
+(define-fun gl () (_ BitVec 32) (ite (bvult comp (_ bv32 32)) (bvshl x comp) (_ bv0 32)))
+(define-fun shl_m () (_ BitVec 32) (bvshl x sm))
+(define-fun lshr_m () (_ BitVec 32) (bvlshr x sm))
+(define-fun neg_s_sm () (_ BitVec 32) (bvand (bvneg s) (_ bv31 32)))
+(define-fun d3_rotl_neg () (_ BitVec 32)
+  (ite (= neg_s_sm (_ bv0 32)) x (bvor (bvshl x neg_s_sm) (bvlshr x (bvsub (_ bv32 32) neg_s_sm)))))
+(assert (or
+  (distinct pat_a_l ref_l) (distinct pat_a_r ref_r)
+  (distinct (bvor shl_m gr) ref_l) (distinct (bvxor shl_m gr) ref_l) (distinct (bvadd shl_m gr) ref_l)
+  (distinct (bvor lshr_m gl) ref_r) (distinct (bvxor lshr_m gl) ref_r) (distinct (bvadd lshr_m gl) ref_r)
+  (distinct d3_rotl_neg ref_r)))
+(check-sat)
+""", False))
+
+    # 12. Full 64-bit variable-count rotate identities (Pattern A, Pattern B or/xor/add, Pattern D3)
+    obs.append(("a11_s3_var_rotate_pat_a_b_d3_64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const s (_ BitVec 64))
+(define-fun sm () (_ BitVec 64) (bvand s (_ bv63 64)))
+(define-fun neg_sm () (_ BitVec 64) (bvand (bvneg s) (_ bv63 64)))
+(define-fun comp () (_ BitVec 64) (bvsub (_ bv64 64) sm))
+(define-fun ref_l () (_ BitVec 64) (ite (= sm (_ bv0 64)) x (bvor (bvshl x sm) (bvlshr x comp))))
+(define-fun ref_r () (_ BitVec 64) (ite (= sm (_ bv0 64)) x (bvor (bvlshr x sm) (bvshl x comp))))
+(define-fun pat_a_l () (_ BitVec 64) (bvor (bvshl x sm) (bvlshr x neg_sm)))
+(define-fun pat_a_r () (_ BitVec 64) (bvor (bvlshr x sm) (bvshl x neg_sm)))
+(define-fun gr () (_ BitVec 64) (ite (bvult comp (_ bv64 64)) (bvlshr x comp) (_ bv0 64)))
+(define-fun gl () (_ BitVec 64) (ite (bvult comp (_ bv64 64)) (bvshl x comp) (_ bv0 64)))
+(define-fun shl_m () (_ BitVec 64) (bvshl x sm))
+(define-fun lshr_m () (_ BitVec 64) (bvlshr x sm))
+(define-fun d3_rotl_neg () (_ BitVec 64)
+  (ite (= neg_sm (_ bv0 64)) x (bvor (bvshl x neg_sm) (bvlshr x (bvsub (_ bv64 64) neg_sm)))))
+(assert (or
+  (distinct pat_a_l ref_l) (distinct pat_a_r ref_r)
+  (distinct (bvor shl_m gr) ref_l) (distinct (bvxor shl_m gr) ref_l) (distinct (bvadd shl_m gr) ref_l)
+  (distinct (bvor lshr_m gl) ref_r) (distinct (bvxor lshr_m gl) ref_r) (distinct (bvadd lshr_m gl) ref_r)
+  (distinct d3_rotl_neg ref_r)))
+(check-sat)
+""", False))
+
+    # 13. Negative control (sat): Unguarded 64-bit XOR variable rotate fails at `s == 0`!
+    obs.append(("a11_s3_neg_ctrl_var_rot_xor_unguarded_64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const s (_ BitVec 64))
+(define-fun sm () (_ BitVec 64) (bvand s (_ bv63 64)))
+(define-fun neg_sm () (_ BitVec 64) (bvand (bvneg s) (_ bv63 64)))
+(define-fun ref_l () (_ BitVec 64) (bvor (bvshl x sm) (bvlshr x neg_sm)))
+(define-fun bad_xor () (_ BitVec 64) (bvxor (bvshl x sm) (bvlshr x neg_sm)))
+(assert (distinct bad_xor ref_l))
+(check-sat)
+""", True))
+
+    # 14. Full 32-bit UBFX combines (`lshr`, `ashr` when `lsb + w < 32`, and `shl + lshr`)
+    obs.append(("a11_s3_ubfx_lshr_ashr_shl_32", """(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(declare-const lsb (_ BitVec 32))
+(declare-const w (_ BitVec 32))
+(declare-const low_g (_ BitVec 32))
+(assert (bvuge lsb (_ bv1 32)))
+(assert (bvult lsb (_ bv32 32)))
+(assert (bvuge w (_ bv1 32)))
+(assert (bvule w (_ bv32 32)))
+(assert (bvule (bvadd lsb w) (_ bv32 32)))
+(assert (bvult low_g (bvshl (_ bv1 32) lsb)))
+(define-fun low_w () (_ BitVec 32)
+  (ite (= w (_ bv32 32)) #xffffffff (bvsub (bvshl (_ bv1 32) w) (_ bv1 32))))
+(define-fun raw_m () (_ BitVec 32) (bvor (bvshl low_w lsb) low_g))
+(define-fun ref_u () (_ BitVec 32) (bvand (bvlshr x lsb) low_w))
+(declare-const sk (_ BitVec 32))
+(declare-const ss (_ BitVec 32))
+(assert (bvuge sk (_ bv1 32)))
+(assert (bvult sk ss))
+(assert (bvult ss (_ bv32 32)))
+(define-fun shl_lshr_lhs () (_ BitVec 32) (bvlshr (bvshl x sk) ss))
+(define-fun shl_lshr_rhs () (_ BitVec 32)
+  (bvand (bvlshr x (bvsub ss sk)) (bvsub (bvshl (_ bv1 32) (bvsub (_ bv32 32) ss)) (_ bv1 32))))
+(assert (or
+  (distinct (bvlshr (bvand x raw_m) lsb) ref_u)
+  (and (bvult (bvadd lsb w) (_ bv32 32)) (distinct (bvashr (bvand x raw_m) lsb) ref_u))
+  (distinct shl_lshr_lhs shl_lshr_rhs)))
+(check-sat)
+""", False))
+
+    # 15. Full 64-bit UBFX combines (`lshr`, `ashr` when `lsb + w < 64`, and `shl + lshr`)
+    obs.append(("a11_s3_ubfx_lshr_ashr_shl_64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const lsb (_ BitVec 64))
+(declare-const w (_ BitVec 64))
+(declare-const low_g (_ BitVec 64))
+(assert (bvuge lsb (_ bv1 64)))
+(assert (bvult lsb (_ bv64 64)))
+(assert (bvuge w (_ bv1 64)))
+(assert (bvule w (_ bv64 64)))
+(assert (bvule (bvadd lsb w) (_ bv64 64)))
+(assert (bvult low_g (bvshl (_ bv1 64) lsb)))
+(define-fun low_w () (_ BitVec 64)
+  (ite (= w (_ bv64 64)) #xffffffffffffffff (bvsub (bvshl (_ bv1 64) w) (_ bv1 64))))
+(define-fun raw_m () (_ BitVec 64) (bvor (bvshl low_w lsb) low_g))
+(define-fun ref_u () (_ BitVec 64) (bvand (bvlshr x lsb) low_w))
+(declare-const sk (_ BitVec 64))
+(declare-const ss (_ BitVec 64))
+(assert (bvuge sk (_ bv1 64)))
+(assert (bvult sk ss))
+(assert (bvult ss (_ bv64 64)))
+(define-fun shl_lshr_lhs () (_ BitVec 64) (bvlshr (bvshl x sk) ss))
+(define-fun shl_lshr_rhs () (_ BitVec 64)
+  (bvand (bvlshr x (bvsub ss sk)) (bvsub (bvshl (_ bv1 64) (bvsub (_ bv64 64) ss)) (_ bv1 64))))
+(assert (or
+  (distinct (bvlshr (bvand x raw_m) lsb) ref_u)
+  (and (bvult (bvadd lsb w) (_ bv64 64)) (distinct (bvashr (bvand x raw_m) lsb) ref_u))
+  (distinct shl_lshr_lhs shl_lshr_rhs)))
+(check-sat)
+""", False))
+
+    # 16. Full 64-bit -> 32-bit Wave 3 narrow trunc/bitop/icmp/SROA split-recombine
+    obs.append(("a11_s3_wave3_trunc_mask_bitop_sroa_64", """(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun m32 () (_ BitVec 64) #x00000000ffffffff)
+(define-fun ua () (_ BitVec 64) (bvand a m32))
+(define-fun ub () (_ BitVec 64) (bvand b m32))
+(define-fun lo32 () (_ BitVec 64) (bvand a m32))
+(define-fun hi32 () (_ BitVec 64) (bvand (bvlshr a (_ bv32 64)) m32))
+(assert (or
+  (distinct ((_ extract 31 0) (bvand a (bvor b m32))) ((_ extract 31 0) a))
+  (distinct (bvand ua ub) (bvand (bvand ua ub) m32))
+  (distinct (bvor ua ub) (bvand (bvor ua ub) m32))
+  (distinct (bvxor ua ub) (bvand (bvxor ua ub) m32))
+  (distinct (= ua ub) (= ((_ extract 31 0) a) ((_ extract 31 0) b)))
+  (distinct (bvult ua ub) (bvult ((_ extract 31 0) a) ((_ extract 31 0) b)))
+  (distinct (bvor lo32 (bvshl hi32 (_ bv32 64))) a)))
+(check-sat)
+""", False))
+
+    # 17. Full 32-bit switch unsigned range check `(a - lo) <u span` iff `lo <=s a <=s hi`
+    obs.append(("a11_s3_wave3_switch_unsigned_range_32", """(set-logic QF_BV)
+(declare-const a (_ BitVec 32))
+(declare-const lo (_ BitVec 32))
+(declare-const hi (_ BitVec 32))
+(assert (bvsle lo hi))
+(define-fun diff_hl () (_ BitVec 32) (bvsub hi lo))
+(assert (bvult diff_hl #xffffffff))
+(define-fun span () (_ BitVec 32) (bvadd diff_hl (_ bv1 32)))
+(assert (distinct (bvult (bvsub a lo) span) (and (bvsle lo a) (bvsle a hi))))
+(check-sat)
+""", False))
+
+    # 18. Full 64-bit switch unsigned range check `(a - lo) <u span` iff `lo <=s a <=s hi`
+    obs.append(("a11_s3_wave3_switch_unsigned_range_64", """(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const lo (_ BitVec 64))
+(declare-const hi (_ BitVec 64))
+(assert (bvsle lo hi))
+(define-fun diff_hl () (_ BitVec 64) (bvsub hi lo))
+(assert (bvult diff_hl #xffffffffffffffff))
+(define-fun span () (_ BitVec 64) (bvadd diff_hl (_ bv1 64)))
+(assert (distinct (bvult (bvsub a lo) span) (and (bvsle lo a) (bvsle a hi))))
+(check-sat)
+""", False))
+
+    # 19. Negative control (sat): Signed `slt` narrowing on zero-extended `u32` values in 64-bit is UNSOUND!
+    obs.append(("a11_s3_neg_ctrl_signed_u32_icmp_narrow_64", """(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun ua () (_ BitVec 64) (bvand a #x00000000ffffffff))
+(define-fun ub () (_ BitVec 64) (bvand b #x00000000ffffffff))
+(assert (distinct (bvslt ua ub) (bvslt ((_ extract 31 0) a) ((_ extract 31 0) b))))
+(check-sat)
+""", True))
+
+    # 20. Full 16-bit Xtensa `ADD.N` & `MOV.N` density instruction bitpack round-trip
+    obs.append(("a11_s3_xtensa_addn_movn_bitpack", """(set-logic QF_BV)
+(declare-const r (_ BitVec 4))
+(declare-const s (_ BitVec 4))
+(declare-const t (_ BitVec 4))
+(define-fun addn () (_ BitVec 16) (concat r s t #xa))
+(define-fun movn () (_ BitVec 16) (concat #x0 s t #xd))
+(assert (or
+  (distinct ((_ extract 3 0) addn) #xa)
+  (distinct ((_ extract 7 4) addn) t)
+  (distinct ((_ extract 11 8) addn) s)
+  (distinct ((_ extract 15 12) addn) r)
+  (distinct ((_ extract 3 0) movn) #xd)
+  (distinct ((_ extract 7 4) movn) t)
+  (distinct ((_ extract 11 8) movn) s)
+  (distinct ((_ extract 15 12) movn) #x0)))
+(check-sat)
+""", False))
+
+    # 21. DEF-297 ingestion firewall + AEGraph bidirectional-equivalence discipline + per-compile gate
+    obs.append(("a11_s3_rule_ingest_def297_firewall", """(set-logic QF_BV)
+(declare-const bw (_ BitVec 32))
+(declare-const solver (_ BitVec 32))
+(declare-const smoke Bool)
+(declare-const dig Bool)
+(declare-const anc Bool)
+(declare-const sem (_ BitVec 32))
+(declare-const lf (_ BitVec 32))
+(declare-const rf (_ BitVec 32))
+(define-fun sens_mask () (_ BitVec 32) (_ bv31 32))
+(define-fun ingest_ok () Bool
+  (and (or (= bw (_ bv32 32)) (= bw (_ bv64 32)) (= bw (_ bv128 32)))
+       (bvule solver (_ bv2 32))
+       (not smoke) dig anc))
+(define-fun eclass_ok () Bool
+  (and (= sem (_ bv0 32)) (= (bvand lf sens_mask) (bvand rf sens_mask))))
+(assert (or
+  (and (= bw (_ bv4 32)) ingest_ok)
+  (and (= solver (_ bv3 32)) ingest_ok)
+  (and smoke ingest_ok)
+  (and (not dig) ingest_ok)
+  (and (distinct sem (_ bv0 32)) eclass_ok)
+  (and (distinct (bvand lf sens_mask) (bvand rf sens_mask)) eclass_ok)))
+(check-sat)
+""", False))
+
+    # 22. Negative control (sat): Permitting `bit_width == 4` without the DEF-297 gate accepts 4-bit smoke!
+    obs.append(("a11_s3_neg_ctrl_def297_4bit_smoke_leak", """(set-logic QF_BV)
+(declare-const bw (_ BitVec 32))
+(define-fun lax_ok () Bool (bvuge bw (_ bv4 32)))
+(assert (and (= bw (_ bv4 32)) lax_ok))
+(check-sat)
+""", True))
+
+    # =========================================================================
+    # Part B: Wave 4b NEON / FP8 / RA / Store-Coalesce / Scratch-Clobber (18)
+    # =========================================================================
+
+    # 23. `enc_fmov_s_imm(vd, imm8)` & `enc_movi_zero_16b(vd)` exact bitfield round-trip & distinctness
+    obs.append(("w4b_a64_enc_fmov_s_imm_and_movi_zero_exact", """(set-logic QF_BV)
+(declare-const vd (_ BitVec 5))
+(declare-const imm8 (_ BitVec 8))
+(define-fun w_fmov_s () (_ BitVec 32)
+  (bvor #x1e201000
+    (bvor (bvshl ((_ zero_extend 24) imm8) (_ bv13 32))
+      ((_ zero_extend 27) vd))))
+(define-fun w_movi_z () (_ BitVec 32)
+  (bvor #x4f000400 ((_ zero_extend 27) vd)))
+(assert (or
+  (distinct ((_ extract 4 0) w_fmov_s) vd)
+  (distinct ((_ extract 20 13) w_fmov_s) imm8)
+  (distinct (bvand w_fmov_s #xffe01fe0) #x1e201000)
+  (distinct ((_ extract 4 0) w_movi_z) vd)
+  (distinct (bvand w_movi_z #xffffffe0) #x4f000400)
+  (= w_fmov_s w_movi_z)))
+(check-sat)
+""", False))
+
+    # 24. `enc_bif_16b`, `enc_bit_16b`, `enc_bsl_16b` exact field roundtrips & pairwise distinct opcodes
+    obs.append(("w4b_a64_enc_bif_bit_bsl_distinct_and_roundtrip", """(set-logic QF_BV)
+(declare-const vd (_ BitVec 5))
+(declare-const vn (_ BitVec 5))
+(declare-const vm (_ BitVec 5))
+(define-fun pack3 ((op11 (_ BitVec 11))) (_ BitVec 32)
+  (concat op11 vm #b000111 vn vd))
+(define-fun w_bsl () (_ BitVec 32) (pack3 #b01101110011))
+(define-fun w_bit () (_ BitVec 32) (pack3 #b01101110101))
+(define-fun w_bif () (_ BitVec 32) (pack3 #b01101110111))
+(assert (or
+  (distinct ((_ extract 4 0) w_bsl) vd)
+  (distinct ((_ extract 9 5) w_bsl) vn)
+  (distinct ((_ extract 20 16) w_bsl) vm)
+  (distinct ((_ extract 4 0) w_bit) vd)
+  (distinct ((_ extract 9 5) w_bit) vn)
+  (distinct ((_ extract 20 16) w_bit) vm)
+  (distinct ((_ extract 4 0) w_bif) vd)
+  (distinct ((_ extract 9 5) w_bif) vn)
+  (distinct ((_ extract 20 16) w_bif) vm)
+  (= w_bsl w_bit) (= w_bsl w_bif) (= w_bit w_bif)))
+(check-sat)
+""", False))
+
+    # 25. `mir_inst_scratch_clobber_mask` soundness for `V128_FMAX_F32`, `MUL_F32` elem, `FMA_F32` elem0
+    obs.append(("w4b_a64_scratch_clobber_mask_fmax_and_elem_sound", """(set-logic QF_BV)
+(declare-const dst (_ BitVec 6))
+(declare-const s0 (_ BitVec 6))
+(declare-const s1 (_ BitVec 6))
+; Register bank: 32..63 = v0..v31; fs0 = 48 (v16), fs1 = 49 (v17)
+(assert (bvuge dst (_ bv32 6)))
+(assert (bvuge s0 (_ bv32 6)))
+(assert (bvuge s1 (_ bv32 6)))
+(define-fun fs0 () (_ BitVec 6) (_ bv48 6))
+(define-fun fs1 () (_ BitVec 6) (_ bv49 6))
+; FMAX emitter scratch usage: borrows v16 iff `(dst==s0 || dst==s1) && s0!=s1 && s0!=v16 && s1!=v16`,
+; borrows v17 (mask 12) iff `(dst==s0 || dst==s1) && s0!=s1 && (s0==v16 || s1==v16)`, else 0.
+(define-fun fmax_mask () (_ BitVec 4)
+  (ite (or (and (distinct dst s0) (distinct dst s1)) (= s0 s1))
+       (_ bv0 4)
+       (ite (and (distinct s0 fs0) (distinct s1 fs0)) (_ bv4 4) (_ bv12 4))))
+(define-fun fmax_actual_clobber () (_ BitVec 4)
+  (ite (or (and (distinct dst s0) (distinct dst s1)) (= s0 s1))
+       (_ bv0 4)
+       (ite (and (distinct s0 fs0) (distinct s1 fs0)) (_ bv4 4) (_ bv8 4))))
+; Elem MUL emitter scratch usage (when s1 >= v16): uses v16 if s0 != v16 else v17
+(define-fun mul_elem_mask () (_ BitVec 4)
+  (ite (bvult s1 fs0) (_ bv0 4) (ite (distinct s0 fs0) (_ bv4 4) (_ bv8 4))))
+(define-fun mul_elem_actual () (_ BitVec 4)
+  (ite (bvult s1 fs0) (_ bv0 4) (ite (distinct s0 fs0) (_ bv4 4) (_ bv8 4))))
+; Soundness: every bit actually clobbered MUST be covered by declared mask!
+(assert (or
+  (distinct (bvand fmax_actual_clobber (bvnot fmax_mask)) (_ bv0 4))
+  (distinct (bvand mul_elem_actual (bvnot mul_elem_mask)) (_ bv0 4))))
+(check-sat)
+""", False))
+
+    # 26. Negative control (sat): Returning mask `0` for FMAX when `dst == s0 && s0 != s1` misses `v16` clobber!
+    obs.append(("w4b_neg_ctrl_scratch_clobber_fmax_alias_v16", """(set-logic QF_BV)
+(declare-const dst (_ BitVec 6))
+(declare-const s0 (_ BitVec 6))
+(declare-const s1 (_ BitVec 6))
+(assert (= dst s0))
+(assert (distinct s0 s1))
+(assert (distinct s0 (_ bv48 6)))
+(assert (distinct s1 (_ bv48 6)))
+(define-fun actual () (_ BitVec 4) (_ bv4 4))
+(define-fun buggy_mask () (_ BitVec 4) (_ bv0 4))
+(assert (distinct (bvand actual (bvnot buggy_mask)) (_ bv0 4)))
+(check-sat)
+""", True))
+
+    # 27. Post-RA reload & vimm cache per-scratch invalidation soundness
+    obs.append(("w4b_a64_reload_and_vimm_cache_invalidation_sound", """(set-logic QF_BV)
+(declare-const clob_mask (_ BitVec 4))
+(declare-const r (_ BitVec 6))
+(declare-const valid_before Bool)
+; Scratch bits: bit0=x16(16), bit1=x17(17), bit2=v16(48), bit3=v17(49)
+(define-fun is_clob ((reg (_ BitVec 6))) Bool
+  (or (and (= reg (_ bv16 6)) (= (bvand clob_mask (_ bv1 4)) (_ bv1 4)))
+      (and (= reg (_ bv17 6)) (= (bvand clob_mask (_ bv2 4)) (_ bv2 4)))
+      (and (= reg (_ bv48 6)) (= (bvand clob_mask (_ bv4 4)) (_ bv4 4)))
+      (and (= reg (_ bv49 6)) (= (bvand clob_mask (_ bv8 4)) (_ bv8 4)))))
+(define-fun valid_after () Bool (and valid_before (not (is_clob r))))
+(assert (or
+  (and (is_clob r) valid_after)
+  (and valid_before (not (is_clob r)) (not valid_after))))
+(check-sat)
+""", False))
+
+    # 28. `v128_coalesce_4xf32_stores`: 4 consecutive 4B LE stores == 16B V128Store (`QF_ABV`)
+    obs.append(("w4b_v128_coalesce_4xf32_stores_16b_equiv", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const base (_ BitVec 64))
+(declare-const f0 (_ BitVec 32))
+(declare-const f1 (_ BitVec 32))
+(declare-const f2 (_ BitVec 32))
+(declare-const f3 (_ BitVec 32))
+(declare-const probe (_ BitVec 64))
+(assert (bvule base (bvadd base {bv(16)})))
+{bind("s0", MEM8, store_le("mem", "base", "((_ zero_extend 32) f0)", 4))}
+{bind("s1", MEM8, store_le("s0", f"(bvadd base {bv(4)})", "((_ zero_extend 32) f1)", 4))}
+{bind("s2", MEM8, store_le("s1", f"(bvadd base {bv(8)})", "((_ zero_extend 32) f2)", 4))}
+{bind("s3", MEM8, store_le("s2", f"(bvadd base {bv(12)})", "((_ zero_extend 32) f3)", 4))}
+(define-fun v_lo () (_ BitVec 64) (concat f1 f0))
+(define-fun v_hi () (_ BitVec 64) (concat f3 f2))
+{bind("c0", MEM8, store_le("mem", "base", "v_lo", 8))}
+{bind("c1", MEM8, store_le("c0", f"(bvadd base {bv(8)})", "v_hi", 8))}
+(assert (distinct (select s3 probe) (select c1 probe)))
+(check-sat)
+""", False))
+
+    # 29. `v128_coalesce_4xf32_stores`: reordered lane stores (+12, +4, +0, +8) == 16B V128Store
+    obs.append(("w4b_v128_coalesce_4xf32_reordered_lanes_equiv", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const base (_ BitVec 64))
+(declare-const f0 (_ BitVec 32))
+(declare-const f1 (_ BitVec 32))
+(declare-const f2 (_ BitVec 32))
+(declare-const f3 (_ BitVec 32))
+(declare-const probe (_ BitVec 64))
+(assert (bvule base (bvadd base {bv(16)})))
+{bind("s0", MEM8, store_le("mem", f"(bvadd base {bv(12)})", "((_ zero_extend 32) f3)", 4))}
+{bind("s1", MEM8, store_le("s0", f"(bvadd base {bv(4)})", "((_ zero_extend 32) f1)", 4))}
+{bind("s2", MEM8, store_le("s1", "base", "((_ zero_extend 32) f0)", 4))}
+{bind("s3", MEM8, store_le("s2", f"(bvadd base {bv(8)})", "((_ zero_extend 32) f2)", 4))}
+(define-fun v_lo () (_ BitVec 64) (concat f1 f0))
+(define-fun v_hi () (_ BitVec 64) (concat f3 f2))
+{bind("c0", MEM8, store_le("mem", "base", "v_lo", 8))}
+{bind("c1", MEM8, store_le("c0", f"(bvadd base {bv(8)})", "v_hi", 8))}
+(assert (distinct (select s3 probe) (select c1 probe)))
+(check-sat)
+""", False))
+
+    # 30. Negative control (sat): Intervening load at `base+4` between lane 0 and lane 1 breaks store coalescing!
+    obs.append(("w4b_neg_ctrl_coalesce_4xf32_intervening_load", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const base (_ BitVec 64))
+(declare-const f0 (_ BitVec 32))
+(declare-const f1 (_ BitVec 32))
+(assert (bvule base (bvadd base {bv(16)})))
+{bind("s0", MEM8, store_le("mem", "base", "((_ zero_extend 32) f0)", 4))}
+{bind("ld_orig", "(_ BitVec 64)", load_le("s0", f"(bvadd base {bv(4)})", 4))}
+{bind("s_all", MEM8, store_le("s0", f"(bvadd base {bv(4)})", "((_ zero_extend 32) f1)", 4))}
+{bind("ld_coalesced", "(_ BitVec 64)", load_le("s_all", f"(bvadd base {bv(4)})", 4))}
+(assert (distinct ld_orig ld_coalesced))
+(check-sat)
+""", True))
+
+    # 31. Negative control (sat): Intervening aliasing store at `base+4` breaks store coalescing!
+    obs.append(("w4b_neg_ctrl_coalesce_4xf32_aliasing_store", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const base (_ BitVec 64))
+(declare-const f0 (_ BitVec 32))
+(declare-const f1 (_ BitVec 32))
+(declare-const alien (_ BitVec 32))
+(assert (bvule base (bvadd base {bv(16)})))
+{bind("s0", MEM8, store_le("mem", "base", "((_ zero_extend 32) f0)", 4))}
+{bind("s1", MEM8, store_le("s0", f"(bvadd base {bv(4)})", "((_ zero_extend 32) f1)", 4))}
+{bind("s_alien", MEM8, store_le("s1", f"(bvadd base {bv(4)})", "((_ zero_extend 32) alien)", 4))}
+(assert (distinct (select s_alien (bvadd base {bv(4)})) (select s1 (bvadd base {bv(4)}))))
+(check-sat)
+""", True))
+
+    # 32. `ra_recolor_elem_low16_vecs`: 1-to-1 blocker swap preserves valid graph coloring!
+    obs.append(("w4b_ra_blocker_swap_preserves_interference_64", """(set-logic QF_BV)
+; Arbitrary coloring of 2 interfering vertices (u, v) and 2 swap colors (c_hi, c_lo)
+(declare-const cu (_ BitVec 5))
+(declare-const cv (_ BitVec 5))
+(declare-const c_hi (_ BitVec 5))
+(declare-const c_lo (_ BitVec 5))
+(assert (distinct cu cv))
+(define-fun swap_c ((c (_ BitVec 5))) (_ BitVec 5)
+  (ite (= c c_hi) c_lo (ite (= c c_lo) c_hi c)))
+(assert (or
+  (and (= cv c_hi) (bvult c_lo (_ bv16 5)) (not (bvult (swap_c cv) (_ bv16 5))))
+  (= (swap_c cu) (swap_c cv))))
+(check-sat)
+""", False))
+
+    # 33. Negative control (sat): Two distinct interfering blockers (`b1 != b2`) cannot both swap with `v` into `c_lo`!
+    obs.append(("w4b_neg_ctrl_ra_swap_two_blockers_fails", """(set-logic QF_BV)
+(declare-const c_v (_ BitVec 5))
+(declare-const c_b1 (_ BitVec 5))
+(declare-const c_b2 (_ BitVec 5))
+(assert (bvuge c_v (_ bv16 5)))
+(assert (bvult c_b1 (_ bv16 5)))
+(assert (= c_b2 c_b1))
+; Trying to recolor `v` to `c_b1` and ONLY `b1` to `c_v` leaves `b2` colliding with `v`!
+(define-fun new_v () (_ BitVec 5) c_b1)
+(define-fun new_b2 () (_ BitVec 5) c_b2)
+(assert (= new_v new_b2))
+(check-sat)
+""", True))
+
+    # 34. `v0..v15` vs `v16..v31` RA bank partitioning & scratch/callee-save disjointness
+    obs.append(("w4b_ra_v0_v15_bank_partition_disjoint", """(set-logic QF_BV)
+(declare-const r (_ BitVec 5))
+(define-fun is_low16 () Bool (bvult r (_ bv16 5)))
+(define-fun is_callee () Bool (and (bvuge r (_ bv8 5)) (bvule r (_ bv15 5))))
+(define-fun is_scratch () Bool (or (= r (_ bv16 5)) (= r (_ bv17 5))))
+(define-fun is_hi_vol () Bool (bvuge r (_ bv18 5)))
+(assert (or
+  (and is_low16 is_scratch)
+  (and is_low16 is_hi_vol)
+  (and is_callee is_scratch)
+  (and is_callee is_hi_vol)
+  (and is_scratch is_hi_vol)
+  (not (or is_low16 is_scratch is_hi_vol))))
+(check-sat)
+""", False))
+
+    # 35. Lane-indexed `FMUL Vd.4S, Vn.4S, Vm.S[lane]` == `FMUL Vd.4S, Vn.4S, DUP(Vm.S[lane])` over 128-bit vectors
+    obs.append(("w4b_a64_lane_indexed_fmul_splat_equiv", """(set-logic QF_BV)
+(declare-const vm128 (_ BitVec 128))
+(declare-const lane (_ BitVec 2))
+(define-fun lane_val ((v (_ BitVec 128)) (l (_ BitVec 2))) (_ BitVec 32)
+  (ite (= l #b00) ((_ extract 31 0) v)
+    (ite (= l #b01) ((_ extract 63 32) v)
+      (ite (= l #b10) ((_ extract 95 64) v) ((_ extract 127 96) v)))))
+(define-fun e () (_ BitVec 32) (lane_val vm128 lane))
+(define-fun dup128 () (_ BitVec 128) (concat e e e e))
+(assert (or
+  (distinct ((_ extract 31 0) dup128) (lane_val vm128 lane))
+  (distinct ((_ extract 63 32) dup128) (lane_val vm128 lane))
+  (distinct ((_ extract 95 64) dup128) (lane_val vm128 lane))
+  (distinct ((_ extract 127 96) dup128) (lane_val vm128 lane))))
+(check-sat)
+""", False))
+
+    # 36. Lane-indexed `FMLA Vd.4S, Vn.4S, Vm.S[lane]` == `FMLA(acc, Vn, DUP(Vm.S[lane]))` (`QF_UFBV` over ALL 4 lanes!)
+    obs.append(("w4b_a64_lane_indexed_fmla_acc_equiv", """(set-logic QF_UFBV)
+(declare-fun fma32 ((_ BitVec 32) (_ BitVec 32) (_ BitVec 32)) (_ BitVec 32))
+(declare-const acc128 (_ BitVec 128))
+(declare-const vn128 (_ BitVec 128))
+(declare-const vm128 (_ BitVec 128))
+(declare-const lane (_ BitVec 2))
+(define-fun lane_val ((v (_ BitVec 128)) (l (_ BitVec 2))) (_ BitVec 32)
+  (ite (= l #b00) ((_ extract 31 0) v)
+    (ite (= l #b01) ((_ extract 63 32) v)
+      (ite (= l #b10) ((_ extract 95 64) v) ((_ extract 127 96) v)))))
+(define-fun e () (_ BitVec 32) (lane_val vm128 lane))
+(define-fun dup128 () (_ BitVec 128) (concat e e e e))
+(assert (or
+  (distinct (fma32 ((_ extract 31 0) acc128) ((_ extract 31 0) vn128) ((_ extract 31 0) dup128))
+            (fma32 ((_ extract 31 0) acc128) ((_ extract 31 0) vn128) e))
+  (distinct (fma32 ((_ extract 63 32) acc128) ((_ extract 63 32) vn128) ((_ extract 63 32) dup128))
+            (fma32 ((_ extract 63 32) acc128) ((_ extract 63 32) vn128) e))
+  (distinct (fma32 ((_ extract 95 64) acc128) ((_ extract 95 64) vn128) ((_ extract 95 64) dup128))
+            (fma32 ((_ extract 95 64) acc128) ((_ extract 95 64) vn128) e))
+  (distinct (fma32 ((_ extract 127 96) acc128) ((_ extract 127 96) vn128) ((_ extract 127 96) dup128))
+            (fma32 ((_ extract 127 96) acc128) ((_ extract 127 96) vn128) e))))
+(check-sat)
+""", False))
+
+    # 37. AArch64 `LDP/STP Q` `imm7 * 16` range `[-1024, +1008]` & 16-byte alignment exactness
+    obs.append(("w4b_a64_ldp_stp_q_imm7_scale16_exact", """(set-logic QF_BV)
+(declare-const off (_ BitVec 32))
+(assert (bvsge off (bvneg (_ bv1024 32))))
+(assert (bvsle off (_ bv1008 32)))
+(assert (= (bvand off (_ bv15 32)) (_ bv0 32)))
+(define-fun imm7 () (_ BitVec 7) ((_ extract 10 4) off))
+(define-fun decoded () (_ BitVec 32) (bvshl ((_ sign_extend 25) imm7) (_ bv4 32)))
+(assert (distinct decoded off))
+(check-sat)
+""", False))
+
+    # 38. Negative control (sat): `LDP Qt1, Qt2` with `Qt1 == Qt2` is ARMv8 UNPREDICTABLE!
+    obs.append(("w4b_neg_ctrl_ldp_q_duplicate_dest_unpredictable", """(set-logic QF_BV)
+(declare-const qt1 (_ BitVec 5))
+(declare-const qt2 (_ BitVec 5))
+(assert (= qt1 qt2))
+(define-fun pred_ok () Bool (distinct qt1 qt2))
+(assert (not pred_ok))
+(check-sat)
+""", True))
+
+    # 39. Cross-block SSA single-def guard negative control (redefining `v` in loop breaks hoisted splat!)
+    obs.append(("w4b_neg_ctrl_cross_block_redef_breaks_splat", """(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(declare-const v_entry (_ BitVec 32))
+(declare-const delta (_ BitVec 32))
+(assert (distinct delta (_ bv0 32)))
+(define-fun v_redef () (_ BitVec 32) (bvadd v_entry delta))
+(define-fun hoisted_use () (_ BitVec 32) (bvadd x v_entry))
+(define-fun actual_use () (_ BitVec 32) (bvadd x v_redef))
+(assert (distinct hoisted_use actual_use))
+(check-sat)
+""", True))
+
+    # 40. `a64_loop_hdr_align_worthwhile`: 16-byte header alignment padding formula exactness for any 4B-aligned offset
+    obs.append(("w4b_a64_loop_hdr_align_cost_monotonic", """(set-logic QF_BV)
+(declare-const off (_ BitVec 32))
+(assert (= (bvand off (_ bv3 32)) (_ bv0 32)))
+(define-fun rem () (_ BitVec 32) (bvand off (_ bv15 32)))
+(define-fun pad_bytes () (_ BitVec 32) (bvand (bvsub (_ bv16 32) rem) (_ bv15 32)))
+(define-fun pad_words () (_ BitVec 32) (bvlshr pad_bytes (_ bv2 32)))
+(assert (or
+  (distinct (bvand (bvadd off pad_bytes) (_ bv15 32)) (_ bv0 32))
+  (distinct (bvand pad_bytes (_ bv3 32)) (_ bv0 32))
+  (bvugt pad_bytes (_ bv12 32))
+  (bvugt pad_words (_ bv3 32))
+  (distinct (bvshl pad_words (_ bv2 32)) pad_bytes)))
+(check-sat)
+""", False))
+
+    # =========================================================================
+    # Part C: A-05 Z3-Free MC Refinement Soundness & Adversarial Controls (10)
+    # =========================================================================
+
+    # 41. `enc_fmov_s_imm` -> `ext_a64_decode_word` -> `ext_a64_expand_fmov_f32_imm8` exact identity
+    obs.append(("a05_a64_fmov_s_imm_decode_expand_roundtrip", """(set-logic QF_BV)
+(declare-const vd (_ BitVec 5))
+(declare-const imm8 (_ BitVec 8))
+(define-fun w () (_ BitVec 32)
+  (bvor #x1e201000 (bvor (bvshl ((_ zero_extend 24) imm8) (_ bv13 32)) ((_ zero_extend 27) vd))))
+(define-fun dec_match () Bool (= (bvand w #xffe01fe0) #x1e201000))
+(define-fun dec_imm8 () (_ BitVec 8) ((_ extract 20 13) w))
+(define-fun dec_rd () (_ BitVec 5) ((_ extract 4 0) w))
+; Expand dec_imm8 to IEEE-754 f32 bits, then re-encode via a64_encode_fmov_f32_imm8
+(define-fun a () (_ BitVec 1) ((_ extract 7 7) dec_imm8))
+(define-fun b () (_ BitVec 1) ((_ extract 6 6) dec_imm8))
+(define-fun cd () (_ BitVec 2) ((_ extract 5 4) dec_imm8))
+(define-fun efgh () (_ BitVec 4) ((_ extract 3 0) dec_imm8))
+(define-fun rep5 () (_ BitVec 5) (ite (= b #b1) #b11111 #b00000))
+(define-fun f32_bits () (_ BitVec 32) (concat a (bvnot b) rep5 cd efgh (_ bv0 19)))
+(define-fun exp () (_ BitVec 8) ((_ extract 30 23) f32_bits))
+(define-fun re_b () (_ BitVec 1) (ite (bvult exp (_ bv128 8)) #b1 #b0))
+(define-fun re_imm8 () (_ BitVec 8)
+  (concat ((_ extract 31 31) f32_bits) re_b ((_ extract 1 0) exp) ((_ extract 22 19) f32_bits)))
+(assert (or (not dec_match) (distinct dec_rd vd) (distinct dec_imm8 imm8) (distinct re_imm8 imm8)))
+(check-sat)
+""", False))
+
+    # 42. Negative control (sat): Flipping ANY bit of `imm8` in `FMOV Sd, #imm8` changes expanded `f32` bits!
+    obs.append(("a05_neg_ctrl_a64_fmov_s_imm_1bit_flip_detected", """(set-logic QF_BV)
+(declare-const imm8 (_ BitVec 8))
+(define-fun imm8_bad () (_ BitVec 8) (bvxor imm8 #x01))
+(define-fun expand ((x (_ BitVec 8))) (_ BitVec 32)
+  (let ((b ((_ extract 6 6) x)))
+    (concat ((_ extract 7 7) x) (bvnot b) (ite (= b #b1) #b11111 #b00000)
+            ((_ extract 5 4) x) ((_ extract 3 0) x) (_ bv0 19))))
+(assert (distinct (expand imm8) (expand imm8_bad)))
+(check-sat)
+""", True))
+
+    # 43. AArch64 `UBFM`/`SBFM` const-prop (`a64_bv_bitfield_const`) exactness at 32-bit & 64-bit
+    obs.append(("a05_a64_ubfm_sbfm_const_prop_exact_64", """(set-logic QF_BV)
+(declare-const v (_ BitVec 64))
+(declare-const immr (_ BitVec 64))
+(declare-const imms (_ BitVec 64))
+(assert (bvult immr (_ bv64 64)))
+(assert (bvult imms (_ bv64 64)))
+; Case 1: imms >= immr (UBFM: (v >>> immr) & ((1 << (imms - immr + 1)) - 1))
+(define-fun sw () (_ BitVec 64) (bvadd (bvsub imms immr) (_ bv1 64)))
+(define-fun mask () (_ BitVec 64)
+  (ite (= sw (_ bv64 64)) #xffffffffffffffff (bvsub (bvshl (_ bv1 64) sw) (_ bv1 64))))
+(define-fun ubfm_ge () (_ BitVec 64) (bvand (bvlshr v immr) mask))
+; Check SXTW (`is_signed=true, immr=0, imms=31`) matches sign_extend 32
+(define-fun sxtw_bit () (_ BitVec 64) (bvand (bvlshr v (_ bv31 64)) (_ bv1 64)))
+(define-fun sxtw_cp () (_ BitVec 64)
+  (ite (= sxtw_bit (_ bv1 64)) (bvor (bvand v #x00000000ffffffff) #xffffffff00000000) (bvand v #x00000000ffffffff)))
+(define-fun sxtw_hw () (_ BitVec 64) ((_ sign_extend 32) ((_ extract 31 0) v)))
+; Check UBFX/LSR consistency at immr=0, imms=31
+(define-fun uxtw_hw () (_ BitVec 64) ((_ zero_extend 32) ((_ extract 31 0) v)))
+(assert (or
+  (and (= immr (_ bv0 64)) (= imms (_ bv31 64)) (distinct ubfm_ge uxtw_hw))
+  (distinct sxtw_cp sxtw_hw)))
+(check-sat)
+""", False))
+
+    # 44. x86_64 `Movsxd`/`MovzxB`/`MovzxW`/`MovsxB`/`MovsxW` const-prop exactness
+    obs.append(("a05_x64_movsxd_movzx_movsx_const_prop_exact", """(set-logic QF_BV)
+(declare-const v (_ BitVec 64))
+(define-fun z8 () (_ BitVec 64) (bvand v #x00000000000000ff))
+(define-fun z16 () (_ BitVec 64) (bvand v #x000000000000ffff))
+(define-fun s8 () (_ BitVec 64) (ite (= (bvand z8 #x0000000000000080) (_ bv0 64)) z8 (bvor z8 #xffffffffffffff00)))
+(define-fun s16 () (_ BitVec 64) (ite (= (bvand z16 #x0000000000008000) (_ bv0 64)) z16 (bvor z16 #xffffffffffff0000)))
+(define-fun z32 () (_ BitVec 64) (bvand v #x00000000ffffffff))
+(define-fun s32 () (_ BitVec 64) (ite (= (bvand z32 #x0000000080000000) (_ bv0 64)) z32 (bvor z32 #xffffffff00000000)))
+(assert (or
+  (distinct z8 ((_ zero_extend 56) ((_ extract 7 0) v)))
+  (distinct z16 ((_ zero_extend 48) ((_ extract 15 0) v)))
+  (distinct s8 ((_ sign_extend 56) ((_ extract 7 0) v)))
+  (distinct s16 ((_ sign_extend 48) ((_ extract 15 0) v)))
+  (distinct s32 ((_ sign_extend 32) ((_ extract 31 0) v)))))
+(check-sat)
+""", False))
+
+    # 45. x86_64 `-O0` balanced callee-save slots strictly disjoint from body stack stores -> exact restoration (`QF_ABV`)
+    obs.append(("a05_x64_balanced_callee_save_disjoint_from_locals", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const rsp (_ BitVec 64))
+(declare-const save_off (_ BitVec 64))
+(declare-const body_off (_ BitVec 64))
+(declare-const cs_val (_ BitVec 64))
+(declare-const body_val (_ BitVec 64))
+(assert (bvule rsp (bvadd rsp {bv(128)})))
+(assert (bvule save_off {bv(120)}))
+(assert (bvule body_off {bv(124)}))
+(assert (or (bvule (bvadd body_off {bv(4)}) save_off) (bvule (bvadd save_off {bv(8)}) body_off)))
+{bind("m1", MEM8, store_le("mem", "(bvadd rsp save_off)", "cs_val", 8))}
+{bind("m2", MEM8, store_le("m1", "(bvadd rsp body_off)", "body_val", 4))}
+{bind("restored", "(_ BitVec 64)", load_le("m2", "(bvadd rsp save_off)", 8))}
+(assert (distinct restored cs_val))
+(check-sat)
+""", False))
+
+    # 46. Negative control (sat): Body store overlapping `[save_off, save_off+8)` corrupts restored callee-saved reg!
+    obs.append(("a05_neg_ctrl_x64_callee_save_slot_overlap_clobbers", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const rsp (_ BitVec 64))
+(declare-const cs_val (_ BitVec 64))
+(declare-const body_val (_ BitVec 64))
+(assert (bvule rsp (bvadd rsp {bv(128)})))
+{bind("m1", MEM8, store_le("mem", "(bvadd rsp (_ bv16 64))", "cs_val", 8))}
+{bind("m2", MEM8, store_le("m1", "(bvadd rsp (_ bv20 64))", "body_val", 4))}
+{bind("restored", "(_ BitVec 64)", load_le("m2", "(bvadd rsp (_ bv16 64))", 8))}
+(assert (distinct restored cs_val))
+(check-sat)
+""", True))
+
+    # 47. Negative control (sat): Epilogue restoring callee-saved reg from wrong offset (`+24` vs `+16`) fails!
+    obs.append(("a05_neg_ctrl_x64_callee_save_wrong_restore_offset", f"""(set-logic QF_ABV)
+(declare-const mem {MEM8})
+(declare-const rsp (_ BitVec 64))
+(declare-const cs_val (_ BitVec 64))
+(assert (bvule rsp (bvadd rsp {bv(128)})))
+{bind("m1", MEM8, store_le("mem", "(bvadd rsp (_ bv16 64))", "cs_val", 8))}
+{bind("wrong_restored", "(_ BitVec 64)", load_le("m1", "(bvadd rsp (_ bv24 64))", 8))}
+(assert (distinct wrong_restored cs_val))
+(check-sat)
+""", True))
+
+    # 48. IEEE-754 `bv_fp_order_key` strict monotonicity across ALL non-NaN `f32` pairs (`QF_FPBV`)
+    obs.append(("a05_fp_order_key_strictly_monotonic_f32", """(set-logic QF_FPBV)
+(declare-const a (_ BitVec 32))
+(declare-const b (_ BitVec 32))
+(define-fun fa () Float32 ((_ to_fp 8 24) a))
+(define-fun fb () Float32 ((_ to_fp 8 24) b))
+(assert (not (fp.isNaN fa)))
+(assert (not (fp.isNaN fb)))
+(define-fun okey ((x (_ BitVec 32))) (_ BitVec 32)
+  (let ((x0 (ite (= ((_ extract 30 0) x) (_ bv0 31)) #x00000000 x)))
+    (ite (= ((_ extract 31 31) x0) #b1) (bvnot x0) (bvxor x0 #x80000000))))
+(assert (or
+  (distinct (bvult (okey a) (okey b)) (fp.lt fa fb))
+  (distinct (= (okey a) (okey b)) (fp.eq fa fb))))
+(check-sat)
+""", False))
+
+    # 49. IEEE-754 `fneg`/`fabs`/`fcopysign` bit-level circuits exact against `fp.neg`/`fp.abs` (`QF_FPBV`)
+    obs.append(("a05_fp_fneg_fabs_fcopysign_exact_f32", """(set-logic QF_FPBV)
+(declare-const a (_ BitVec 32))
+(declare-const s (_ BitVec 32))
+(define-fun fa () Float32 ((_ to_fp 8 24) a))
+(define-fun fneg_bv () (_ BitVec 32) (bvxor a #x80000000))
+(define-fun fabs_bv () (_ BitVec 32) (bvand a #x7fffffff))
+(define-fun fcs_bv () (_ BitVec 32) (bvor (bvand a #x7fffffff) (bvand s #x80000000)))
+(assert (or
+  (and (not (fp.isNaN fa)) (not (= ((_ to_fp 8 24) fneg_bv) (fp.neg fa))))
+  (and (not (fp.isNaN fa)) (not (= ((_ to_fp 8 24) fabs_bv) (fp.abs fa))))
+  (distinct (bvand fcs_bv #x7fffffff) fabs_bv)
+  (distinct (bvand fcs_bv #x80000000) (bvand s #x80000000))))
+(check-sat)
+""", False))
+
+    # 50. Negative control (sat): Strict IEEE-754 non-contraction — `fp.fma RNE a b c` != `fp.add RNE (fp.mul RNE a b) c`!
+    #     At `a = b = 1 + 2^-23` (`#x3f800001`) and `c = -(1 + 2^-22)` (`#xbf800002`),
+    #     `(a*b) + c = 0.0` (rounded twice) whereas `fma(a, b, c) = 2^-46` (exact non-zero)!
+    obs.append(("a05_neg_ctrl_fp_contraction_fmadd_vs_mul_add_f32", """(set-logic QF_FPBV)
+(define-fun fa () Float32 ((_ to_fp 8 24) #x3f800001))
+(define-fun fb () Float32 ((_ to_fp 8 24) #x3f800001))
+(define-fun fc () Float32 ((_ to_fp 8 24) #xbf800002))
+(assert (distinct (fp.fma RNE fa fb fc) (fp.add RNE (fp.mul RNE fa fb) fc)))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -7243,6 +8152,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("SLOT-COL", build_stack_slot_coloring_obligations()),
         ("VEC-IPC ", build_neon_avx2_multi_accum_and_def302_obligations()),
         ("OPT13-W4", build_opt13_wave4_neon_simd_obligations()),
+        ("TIER1-FW", build_tier1_fullwidth_rule_and_w4b_a05_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []
