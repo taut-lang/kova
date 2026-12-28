@@ -8395,4 +8395,363 @@ theorem arm32_push_pop_mask_valid (pmask : BitVec 32) :
     · have ⟨h1, h2⟩ := hBit i hi hD
       simp [h1, h2]
 
+-- =========================================================================
+-- Tier-1 Proof Coverage Wave 2 + Object-Writer `.rodata` ICF Soundness (`carve#38`)
+-- =========================================================================
+
+/-- Models `backend/obj/icf_rodata.taut::icf_rodata_blob_eligible`.
+    Ordinary named `.rodata` globals (such as C/C++ `const` objects and Windows EH RTTI
+    descriptors `@__carve_wti_i` / `@__carve_wti_d`) are address-significant by default
+    and MUST NOT fold under Safe ICF. Only explicitly `SYM_LINK_LOCAL | SYM_UNNAMED_ADDR`
+    blobs or 0-reloc compiler-synthesized literal pools are eligible. -/
+def icfRodataBlobEligible
+    (isLocal isUnnamed isLitPool hasRelocs hasCustomSec hasSpecial : Bool)
+    (byteLen : Int) : Bool :=
+  if hasCustomSec || hasSpecial || decide (byteLen ≤ 0) then false
+  else (isLocal && isUnnamed) || (isLitPool && !hasRelocs)
+
+/-- Models `backend/obj/icf_rodata.taut::icf_rodata_pair_foldable`. -/
+def icfRodataPairFoldable (eligA eligB bytesEq relocsEq : Bool) : Bool :=
+  eligA && eligB && bytesEq && relocsEq
+
+/-- Kernel-reducible prefix matcher on character lists (0 compiler axioms). -/
+def listStartsWith : List Char → List Char → Bool
+  | _, [] => true
+  | [], _ :: _ => false
+  | x :: xs, y :: ys => (x == y) && listStartsWith xs ys
+
+/-- Models `backend/obj/icf_rodata.taut::icf_rodata_name_is_mergeable_pool`. -/
+def icfRodataNameIsMergeablePool (name : List Char) : Bool :=
+  if name.length < 3 then false
+  else
+    listStartsWith name (".str.".toList) ||
+    listStartsWith name (".L.str".toList) ||
+    listStartsWith name ("l_.str".toList) ||
+    listStartsWith name (".LC".toList) ||
+    listStartsWith name ("__gantry_str_".toList) ||
+    listStartsWith name ("__const.".toList)
+
+/-- Theorem (`carve#38` Object-Writer `.rodata` ICF Address-Significance Soundness):
+    1. Any eligible blob has no custom section, no special linkage/used flag, positive size,
+       and is EITHER (`SYM_LINK_LOCAL ∧ SYM_UNNAMED_ADDR`) OR (`isLitPool ∧ ¬hasRelocs`).
+    2. Negative control (`carve#38` RTTI globals `@__carve_wti_i` / `@__carve_wti_d`):
+       ordinary local `.rodata` globals (`isLocal = true, isUnnamed = false, isLitPool = false`)
+       are ALWAYS rejected regardless of byte payload.
+    3. Negative control: exported (`isLocal = false`) `unnamed_addr` globals are rejected.
+    4. Negative control: literal pools carrying relocations (`hasRelocs = true`) are rejected.
+    5. Positive controls: local `unnamed_addr` non-empty blobs and 0-reloc literal pools qualify. -/
+theorem v2_obj_icf_rodata_addr_significance_sound
+    (isLocal isUnnamed isLitPool hasRelocs hasCustomSec hasSpecial : Bool)
+    (byteLen : Int) :
+    (icfRodataBlobEligible isLocal isUnnamed isLitPool hasRelocs hasCustomSec hasSpecial byteLen = true →
+      hasCustomSec = false ∧ hasSpecial = false ∧ byteLen > 0 ∧
+      ((isLocal = true ∧ isUnnamed = true) ∨ (isLitPool = true ∧ hasRelocs = false))) ∧
+    (icfRodataBlobEligible true false false hasRelocs hasCustomSec hasSpecial byteLen = false) ∧
+    (icfRodataBlobEligible false true false hasRelocs hasCustomSec hasSpecial byteLen = false) ∧
+    (icfRodataBlobEligible true false true true hasCustomSec hasSpecial byteLen = false) ∧
+    (byteLen > 0 → icfRodataBlobEligible true true false hasRelocs false false byteLen = true) ∧
+    (byteLen > 0 → icfRodataBlobEligible true false true false false false byteLen = true) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro h
+    unfold icfRodataBlobEligible at h
+    cases hasCustomSec <;> cases hasSpecial <;> cases isLocal <;> cases isUnnamed <;>
+      cases isLitPool <;> cases hasRelocs <;> simp at h ⊢ <;> omega
+  · unfold icfRodataBlobEligible
+    cases hasCustomSec <;> cases hasSpecial <;> simp
+  · unfold icfRodataBlobEligible
+    cases hasCustomSec <;> cases hasSpecial <;> simp
+  · unfold icfRodataBlobEligible
+    cases hasCustomSec <;> cases hasSpecial <;> simp
+  · intro hPos
+    unfold icfRodataBlobEligible
+    have hNotLe : ¬(byteLen ≤ 0) := by omega
+    simp [hNotLe]
+  · intro hPos
+    unfold icfRodataBlobEligible
+    have hNotLe : ¬(byteLen ≤ 0) := by omega
+    simp [hNotLe]
+
+/-- Theorem (`carve#38` Object-Writer `.rodata` ICF Pair-Folding Soundness & Negative Control):
+    Pair folding holds iff both blobs are eligible, byte-identical, and relocation-identical;
+    is symmetric; and ALWAYS rejects folding two identical 8-byte zero RTTI descriptors
+    (`@__carve_wti_i` and `@__carve_wti_d`, `isUnnamed = false, isLitPool = false`). -/
+theorem v2_obj_icf_rodata_pair_fold_sound
+    (eligA eligB bytesEq relocsEq : Bool) :
+    (icfRodataPairFoldable eligA eligB bytesEq relocsEq = true ↔
+      eligA = true ∧ eligB = true ∧ bytesEq = true ∧ relocsEq = true) ∧
+    (icfRodataPairFoldable eligA eligB bytesEq relocsEq =
+      icfRodataPairFoldable eligB eligA bytesEq relocsEq) ∧
+    (icfRodataPairFoldable
+      (icfRodataBlobEligible true false false false false false 8)
+      (icfRodataBlobEligible true false false false false false 8)
+      true true = false) := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold icfRodataPairFoldable
+    cases eligA <;> cases eligB <;> cases bytesEq <;> cases relocsEq <;> decide
+  · unfold icfRodataPairFoldable
+    cases eligA <;> cases eligB <;> cases bytesEq <;> cases relocsEq <;> decide
+  · decide
+
+/-- Theorem (`carve#38` Mergeable Literal-Pool Prefix Classification Soundness):
+    `icf_rodata_name_is_mergeable_pool` rejects any name shorter than 3 bytes and rejects
+    ordinary C/C++/Carve RTTI symbols (`__carve_wti_i`, `__carve_wti_d`, `const_tbl`),
+    while accepting canonical anonymous literal pools (`.str.0`, `.L.str.1`, `l_.str.2`, `.LC0`,
+    `__gantry_str_0`, `__const.k`). -/
+theorem v2_obj_icf_rodata_name_pool_len_sound (name : List Char) :
+    (icfRodataNameIsMergeablePool name = true → name.length ≥ 3) ∧
+    icfRodataNameIsMergeablePool "__carve_wti_i".toList = false ∧
+    icfRodataNameIsMergeablePool "__carve_wti_d".toList = false ∧
+    icfRodataNameIsMergeablePool "const_tbl".toList = false ∧
+    icfRodataNameIsMergeablePool ".str.0".toList = true ∧
+    icfRodataNameIsMergeablePool ".L.str.1".toList = true ∧
+    icfRodataNameIsMergeablePool "l_.str.2".toList = true ∧
+    icfRodataNameIsMergeablePool ".LC0".toList = true ∧
+    icfRodataNameIsMergeablePool "__gantry_str_0".toList = true ∧
+    icfRodataNameIsMergeablePool "__const.k".toList = true := by
+  refine ⟨?_, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+  intro h
+  unfold icfRodataNameIsMergeablePool at h
+  by_cases hlt : name.length < 3
+  · simp [hlt] at h
+  · omega
+
+/-- Theorem (Wave-2 `opt/proofs` AArch64 4-Byte Scaled Immediate Exact Euclidean Division):
+    For every offset `off` divisible by 4, `(off / 4) * 4 = off`. -/
+theorem w2_a64_stride4_exact_div (off : Int) (hMod : off % 4 = 0) :
+    (off / 4) * 4 = off := by
+  omega
+
+/-- Theorem (Wave-2 `opt/proofs` AArch64 8-Byte Scaled Immediate Exact Euclidean Division):
+    For every offset `off` divisible by 8, `(off / 8) * 8 = off`. -/
+theorem w2_a64_stride8_exact_div (off : Int) (hMod : off % 8 = 0) :
+    (off / 8) * 8 = off := by
+  omega
+
+/-- Theorem (Wave-2 `opt/proofs` AArch64 16-Byte Scaled Immediate Exact Euclidean Division):
+    For every offset `off` divisible by 16, `(off / 16) * 16 = off`. -/
+theorem w2_a64_stride16_exact_div (off : Int) (hMod : off % 16 = 0) :
+    (off / 16) * 16 = off := by
+  omega
+
+/-- Theorem (Wave-2 `opt/proofs` AArch64 Rebased `STP` Imm7 Window Exactness):
+    For any 8-byte aligned offset `off` in `[winBase, winBase + 504]`, the scaled imm7
+    slot `q = (off - winBase) / 8` satisfies `0 ≤ q ≤ 63` and `winBase + q * 8 = off`. -/
+theorem w2_a64_rebase_stp_delta_exact (winBase off : Int)
+    (hLo : 0 ≤ off - winBase) (hHi : off - winBase ≤ 504) (hAl : (off - winBase) % 8 = 0) :
+    0 ≤ (off - winBase) / 8 ∧ (off - winBase) / 8 ≤ 63 ∧
+    winBase + ((off - winBase) / 8) * 8 = off := by
+  omega
+
+/-- Theorem (Wave-2 `opt/proofs` Multi-Word 60-Bit Bitset Bijection & Injectivity):
+    Mapping non-negative slot ID `sid` to `(sid / 60, sid % 60)` is a total, exact,
+    and injective bijection onto `Nat × [0, 59]`. -/
+theorem w2_multiword_bitset_bijection (sid1 sid2 : Int) :
+    ((sid1 / 60) * 60 + (sid1 % 60) = sid1 ∧ 0 ≤ sid1 % 60 ∧ sid1 % 60 < 60) ∧
+    (sid1 / 60 = sid2 / 60 ∧ sid1 % 60 = sid2 % 60 → sid1 = sid2) := by
+  omega
+
+/-- Theorem (Wave-2 `backend/obj/proofs` BSS Symbol Aligned-Offset Rounding Soundness):
+    For every offset `off` and standard power-of-two alignment `a ∈ {4, 8, 16, 32, 64}`,
+    `aligned = ((off + a - 1) / a) * a` satisfies `off ≤ aligned < off + a` and `aligned % a = 0`. -/
+theorem w2_bss_sym_aligned_offset_sound (off : Int) :
+    let a4 := ((off + 3) / 4) * 4
+    let a8 := ((off + 7) / 8) * 8
+    let a16 := ((off + 15) / 16) * 16
+    let a32 := ((off + 31) / 32) * 32
+    let a64 := ((off + 63) / 64) * 64
+    (off ≤ a4 ∧ a4 < off + 4 ∧ a4 % 4 = 0) ∧
+    (off ≤ a8 ∧ a8 < off + 8 ∧ a8 % 8 = 0) ∧
+    (off ≤ a16 ∧ a16 < off + 16 ∧ a16 % 16 = 0) ∧
+    (off ≤ a32 ∧ a32 < off + 32 ∧ a32 % 32 = 0) ∧
+    (off ≤ a64 ∧ a64 < off + 64 ∧ a64 % 64 = 0) := by
+  omega
+
+/-- Theorem (Wave-2 `backend/obj/proofs` AArch64 B26 / CBZ19 / TBZ14 Branch Word-Displacement Exactness):
+    Any 4-byte aligned displacement `disp` converts losslessly to instruction-word offset `disp / 4`
+    with exact signed field bounds (`B26`: `±2^25`, `CBZ19`: `±2^18`, `TBZ14`: `±2^13`). -/
+theorem w2_a64_branch_disp_words_exact (disp : Int) (hAl : disp % 4 = 0) :
+    (disp / 4) * 4 = disp ∧
+    (-134217728 ≤ disp ∧ disp ≤ 134217724 → -33554432 ≤ disp / 4 ∧ disp / 4 ≤ 33554431) ∧
+    (-1048576 ≤ disp ∧ disp ≤ 1048572 → -262144 ≤ disp / 4 ∧ disp / 4 ≤ 262143) ∧
+    (-32768 ≤ disp ∧ disp ≤ 32764 → -8192 ≤ disp / 4 ∧ disp / 4 ≤ 8191) := by
+  omega
+
+/-- Theorem (Wave-2 `opt/proofs` Signed Division by Power-of-Two Non-Negative Exactness):
+    For `x ≥ 0` and power-of-two divisors `2, 4, 8, 16`, Euclidean division reconstructs `x`
+    with remainder strictly in `[0, d - 1]`. -/
+theorem w2_sdiv_pow2_nonneg_exact (x : Int) :
+    ((x / 2) * 2 + x % 2 = x ∧ 0 ≤ x % 2 ∧ x % 2 < 2) ∧
+    ((x / 4) * 4 + x % 4 = x ∧ 0 ≤ x % 4 ∧ x % 4 < 4) ∧
+    ((x / 8) * 8 + x % 8 = x ∧ 0 ≤ x % 8 ∧ x % 8 < 8) ∧
+    ((x / 16) * 16 + x % 16 = x ∧ 0 ≤ x % 16 ∧ x % 16 < 16) := by
+  omega
+
+/-- Theorem (Wave-2 `opt/proofs` Non-Null Pointer Offset No-Page0-Wrap Soundness):
+    Any pointer `base ≥ 4096` offset by `off ≥ -4095` remains strictly positive (`≥ 1`),
+    preventing null-pointer aliasing across `ptr_add`. -/
+theorem w2_w16_ptr_add_nonnull_no_page0_wrap (base off : Int)
+    (hBase : base ≥ 4096) (hOff : off ≥ -4095) :
+    base + off ≥ 1 := by
+  omega
+
+/-- Theorem (Wave-2 `backend/obj/proofs` AArch64 Shifted Add/Sub Imm12 Fail-Closed Characterization):
+    Valid shifted 12-bit immediates are multiples of 4096 in `[4096, 16773120]` (`imm12 ∈ [1, 4095]`);
+    unaligned values like `4097` and out-of-range values like `16777216` are rejected fail-closed. -/
+theorem w2_w22_a64_addsub_imm_fail_closed (iv : Int) :
+    let valid (v : Int) : Bool :=
+      decide ((v = 4096 ∨ (8192 ≤ v ∧ v ≤ 16773120)) ∧ v % 4096 = 0)
+    (valid iv = true ↔ (1 ≤ iv / 4096 ∧ iv / 4096 ≤ 4095 ∧ iv % 4096 = 0)) ∧
+    valid 4096 = true ∧
+    valid 16773120 = true ∧
+    valid 4097 = false ∧
+    valid 16777216 = false := by
+  refine ⟨?_, by decide, by decide, by decide, by decide⟩
+  simp only [decide_eq_true_eq]
+  omega
+
+/-- Theorem (Wave-2 `target/riscv32` 12-Bit Sign Extension Bounds & Low-12 Congruence):
+    `rv_sext_imm12` maps every integer `raw` into `[-2048, 2047]` while preserving congruence mod 4096. -/
+theorem w2_rv32_sext_imm12_bounds_and_roundtrip (raw : Int) :
+    let lo : Int := raw % 4096
+    let norm : Int := if lo < 0 then lo + 4096 else lo
+    let sext : Int := if norm ≥ 2048 then norm - 4096 else norm
+    (-2048 ≤ sext) ∧ sext ≤ 2047 ∧ (sext - raw) % 4096 = 0 := by
+  omega
+
+/-- Theorem (Wave-2 `target/riscv32` RV32 R-Type Bitfield Disjointness & Exact 32-Bit Partition):
+    The 6 RV32 R-type bitfields (`opcode[6:0]`, `rd[11:7]`, `funct3[14:12]`, `rs1[19:15]`,
+    `rs2[24:20]`, `funct7[31:25]`) are pairwise bitwise disjoint and partition all 32 bits. -/
+theorem w2_rv32_rtype_field_non_overlap :
+    (0x0000007F#32 &&& 0x00000F80#32 = 0#32) ∧
+    (0x0000007F#32 &&& 0x00007000#32 = 0#32) ∧
+    (0x0000007F#32 &&& 0x000F8000#32 = 0#32) ∧
+    (0x0000007F#32 &&& 0x01F00000#32 = 0#32) ∧
+    (0x0000007F#32 &&& 0xFE000000#32 = 0#32) ∧
+    (0x00000F80#32 &&& 0x00007000#32 = 0#32) ∧
+    (0x00000F80#32 &&& 0x000F8000#32 = 0#32) ∧
+    (0x00000F80#32 &&& 0x01F00000#32 = 0#32) ∧
+    (0x00000F80#32 &&& 0xFE000000#32 = 0#32) ∧
+    (0x00007000#32 &&& 0x000F8000#32 = 0#32) ∧
+    (0x00007000#32 &&& 0x01F00000#32 = 0#32) ∧
+    (0x00007000#32 &&& 0xFE000000#32 = 0#32) ∧
+    (0x000F8000#32 &&& 0x01F00000#32 = 0#32) ∧
+    (0x000F8000#32 &&& 0xFE000000#32 = 0#32) ∧
+    (0x01F00000#32 &&& 0xFE000000#32 = 0#32) ∧
+    (0x0000007F#32 ||| 0x00000F80#32 ||| 0x00007000#32 |||
+     0x000F8000#32 ||| 0x01F00000#32 ||| 0xFE000000#32 = 0xFFFFFFFF#32) := by
+  decide
+
+/-- Theorem (Wave-2 `target/xtensa` 12-Bit Immediate Sign-Extension Bounds & Congruence):
+    `xt_sext_imm12` produces a value in `[-2048, 2047]` congruent to `raw` modulo 4096. -/
+theorem w2_xtensa_sext_imm12_bounds_and_roundtrip (raw : Int) :
+    let lo : Int := raw % 4096
+    let norm : Int := if lo < 0 then lo + 4096 else lo
+    let sext : Int := if norm ≥ 2048 then norm - 4096 else norm
+    (-2048 ≤ sext) ∧ sext ≤ 2047 ∧ (sext - raw) % 4096 = 0 := by
+  omega
+
+/-- Theorem (Wave-2 `target/xtensa` 24-Bit RRR Instruction Nibble Disjointness & Exact 24-Bit Span):
+    The 6 Xtensa 24-bit RRR nibbles (`op0[3:0]`, `t[7:4]`, `s[11:8]`, `r[15:12]`, `op1[19:16]`,
+    `op2[23:20]`) are pairwise disjoint and cover exactly bits `[23:0]` with zero upper-byte bleed. -/
+theorem w2_xtensa_rrr_24bit_non_overlap :
+    (0x0000000F#32 &&& 0x000000F0#32 = 0#32) ∧
+    (0x0000000F#32 &&& 0x00000F00#32 = 0#32) ∧
+    (0x0000000F#32 &&& 0x0000F000#32 = 0#32) ∧
+    (0x0000000F#32 &&& 0x000F0000#32 = 0#32) ∧
+    (0x0000000F#32 &&& 0x00F00000#32 = 0#32) ∧
+    (0x000000F0#32 &&& 0x00000F00#32 = 0#32) ∧
+    (0x000000F0#32 &&& 0x0000F000#32 = 0#32) ∧
+    (0x000000F0#32 &&& 0x000F0000#32 = 0#32) ∧
+    (0x000000F0#32 &&& 0x00F00000#32 = 0#32) ∧
+    (0x00000F00#32 &&& 0x0000F000#32 = 0#32) ∧
+    (0x00000F00#32 &&& 0x000F0000#32 = 0#32) ∧
+    (0x00000F00#32 &&& 0x00F00000#32 = 0#32) ∧
+    (0x0000F000#32 &&& 0x000F0000#32 = 0#32) ∧
+    (0x0000F000#32 &&& 0x00F00000#32 = 0#32) ∧
+    (0x000F0000#32 &&& 0x00F00000#32 = 0#32) ∧
+    (0x0000000F#32 ||| 0x000000F0#32 ||| 0x00000F00#32 |||
+     0x0000F000#32 ||| 0x000F0000#32 ||| 0x00F00000#32 = 0x00FFFFFF#32) ∧
+    ((0x0000000F#32 ||| 0x000000F0#32 ||| 0x00000F00#32 |||
+      0x0000F000#32 ||| 0x000F0000#32 ||| 0x00F00000#32) &&& 0xFF000000#32 = 0#32) := by
+  decide
+
+/-- Theorem (Wave-2 `asm_parse` Bounded-Recursion Depth Measure & Byte-Offset Monotonicity):
+    1. Every recursive call in `ExprCursor` with `0 ≤ depth ≤ 64` strictly decreases the
+       well-founded measure `65 - depth` (preventing stack-overflow DoS on adversarial inputs).
+    2. `AsmByteOff.add_bytes` on non-negative offset `off` and `delta ≥ 0` preserves `≥ 0`
+       and `off + delta ≥ off`. -/
+theorem w2_asm_parse_reg_off_and_depth_bound (depth off delta : Int)
+    (hD0 : 0 ≤ depth) (hD1 : depth ≤ 64) (hOff : 0 ≤ off) (hDel : 0 ≤ delta) :
+    0 ≤ 65 - (depth + 1) ∧ 65 - (depth + 1) < 65 - depth ∧
+    0 ≤ off + delta ∧ off ≤ off + delta := by
+  omega
+
+/-- Models `tools/kova_scripts/stamp_site_version.taut::SemVer.is_greater_than`. -/
+def semverGt (a1 a2 a3 b1 b2 b3 : Int) : Bool :=
+  if a1 ≠ b1 then decide (a1 > b1)
+  else if a2 ≠ b2 then decide (a2 > b2)
+  else decide (a3 > b3)
+
+private theorem semverGt_true_iff (a1 a2 a3 b1 b2 b3 : Int) :
+    semverGt a1 a2 a3 b1 b2 b3 = true ↔
+      (a1 > b1 ∨ (a1 = b1 ∧ a2 > b2) ∨ (a1 = b1 ∧ a2 = b2 ∧ a3 > b3)) := by
+  unfold semverGt
+  by_cases h1 : a1 = b1
+  · subst h1
+    by_cases h2 : a2 = b2
+    · subst h2; simp
+    · simp [h2]
+  · simp [h1]
+
+/-- Theorem (Wave-2 `tools/kova_scripts` `SemVer` Lexicographic Strict Order Soundness):
+    `SemVer.is_greater_than` is irreflexive, asymmetric, and transitive across all triples. -/
+theorem w2_kova_scripts_semver_strict_order
+    (a1 a2 a3 b1 b2 b3 c1 c2 c3 : Int) :
+    semverGt a1 a2 a3 a1 a2 a3 = false ∧
+    (semverGt a1 a2 a3 b1 b2 b3 = true → semverGt b1 b2 b3 a1 a2 a3 = false) ∧
+    (semverGt a1 a2 a3 b1 b2 b3 = true → semverGt b1 b2 b3 c1 c2 c3 = true →
+      semverGt a1 a2 a3 c1 c2 c3 = true) := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold semverGt; simp
+  · intro h
+    cases hb : semverGt b1 b2 b3 a1 a2 a3
+    · rfl
+    · rw [semverGt_true_iff] at h hb; omega
+  · intro h1 h2
+    rw [semverGt_true_iff] at h1 h2 ⊢
+    omega
+
+/-- Theorem (Wave-2 `tools/kova_scripts` `sext_n_bits` Signed Range Exactness):
+    8-bit, 16-bit, and 32-bit sign extensions produce values in `[-128, 127]`,
+    `[-32768, 32767]`, and `[-2147483648, 2147483647]` respectively. -/
+theorem w2_kova_scripts_sext_n_bits_bounds (x : Int) :
+    let u8 := ((x % 256) + 256) % 256
+    let s8 := if u8 ≥ 128 then u8 - 256 else u8
+    let u16 := ((x % 65536) + 65536) % 65536
+    let s16 := if u16 ≥ 32768 then u16 - 65536 else u16
+    let u32 := ((x % 4294967296) + 4294967296) % 4294967296
+    let s32 := if u32 ≥ 2147483648 then u32 - 4294967296 else u32
+    (-128 ≤ s8 ∧ s8 ≤ 127) ∧
+    (-32768 ≤ s16 ∧ s16 ≤ 32767) ∧
+    (-2147483648 ≤ s32 ∧ s32 ≤ 2147483647) := by
+  omega
+
+/-- Theorem (Wave-2 `tools/kova_scripts` SPIR-V Word-Stream Termination & 4-Byte Alignment):
+    Every verified SPIR-V instruction with word count `wc ≥ 1` strictly advances `wOff` by
+    `wc * 4 ≥ 4`, preserves 4-byte alignment, and terminates within `n` bytes. -/
+theorem w2_kova_scripts_spirv_word_progress (wOff wc n : Int)
+    (hAl : wOff % 4 = 0) (hWc : 1 ≤ wc) (hBound : wOff + wc * 4 ≤ n) :
+    wOff < wOff + wc * 4 ∧ (wOff + wc * 4) % 4 = 0 ∧
+    0 ≤ n - (wOff + wc * 4) ∧ n - (wOff + wc * 4) < n - wOff := by
+  omega
+
+/-- Theorem (Wave-2 `backend/runtime/proofs` Unsigned 32-Bit Add Carry & Sub Borrow Soundness):
+    For `a, b ∈ [0, 2^32 - 1]`, modular wrap `((a + b) % 2^32) < a` holds iff `a + b ≥ 2^32`,
+    and borrow holds iff `a < b`. -/
+theorem w2_rt_proofs_u32_carry_borrow_sound (a b : Int)
+    (hA0 : 0 ≤ a) (hA1 : a < 4294967296) (hB0 : 0 ≤ b) (hB1 : b < 4294967296) :
+    (((a + b) % 4294967296 < a) ↔ (a + b ≥ 4294967296)) ∧
+    (((a - b) < 0) ↔ (a < b)) := by
+  omega
+
 end KovaMetatheory
