@@ -1,0 +1,837 @@
+// opt/ret_sroa.taut — Closed-World Non-Escaping 2-Register Return-Tuple SROA (Tier-3 Speed)
+//
+// Eliminates hidden stack-frame `sret` spill/reload traffic on hot internal callees returning
+// 2-scalar aggregates (`<= 16 B`, e.g., `(Int, Int)`, `(Ptr, Int)`, `Option[Int]`, `Result[Int, Int]`):
+//   Before:
+//     caller: %slot = stack_slot 16; call.void @f(%slot, x); %a = load %slot+0; %b = load %slot+8
+//     local fn @f(ptr %out, i64 %x) -> () { store %out+0, v0; store %out+8, v1; ret }
+//   After:
+//     local fn @f(i64 %x) -> (T0, T1) { ...; ret (%v0, %v1) }     // direct 2-reg return (x0,x1 / rax,rdx / a0,a1)
+//     caller: %r0 = call.T0 @f(x); %r1 = ret_val.T1 %r0, 1; ...   // caller slot eliminated by SROA + mem2reg!
+//
+// Strict Closed-World & Non-Escape Safety Guarantees (Zero Cross-ABI / Extern Impact):
+//   1. Callee MUST pass `icc_analyze_closed_world`: `SYM_LINK_LOCAL`, non-extern, non-variadic,
+//      not `main`/`_main`/`_start`, 0 `OP_SYM_ADDR`, 0 `.data`/`.rodata`/`.tls` reloc refs,
+//      0 `OP_TAILCALL`/`OP_INVOKE`/EH, `ret_tys.len() == 0`, `param_tys[0] == TY_PTR_AS0`.
+//   2. Callee's `param 0` is strictly write-only and non-escaping: ONLY used as base of checked
+//      constant `OP_PTR_ADD` and address of non-volatile `OP_STORE` to EXACTLY 2 disjoint GPR
+//      scalar fields `(off0, sz0)` and `(off1, sz1)` with `0 <= off0`, `off0 + sz0 <= off1`,
+//      `off1 + sz1 <= 16`.
+//   3. Forward must-initialization fixed point proves BOTH fields are definitely written along
+//      ALL paths reaching every `OP_RET` in the callee.
+//   4. Every call site passes a fresh `bb0` `OP_STACK_SLOT` (`<= 16 B`, covering `[0..off1+sz1)`)
+//      that is NOT aliased with any other call argument and NEVER escapes in the caller.
+//   5. Fail-closed `KirModule.verify_func_with` gate before committing any rewrite.
+
+import std.verify
+import ir
+
+pub record RetSroaStats {
+    pub callees_promoted  Int
+    pub callsites_updated Int
+    pub callers_sroa_opt  Int
+}
+
+impl RetSroaStats {
+    pub pure fn empty() RetSroaStats {
+        RetSroaStats {
+            callees_promoted = 0,
+            callsites_updated = 0,
+            callers_sroa_opt = 0,
+        }
+    }
+}
+
+// Formal predicate (Lean 4 verified: `KovaTier3Proofs.t3_ret_sroa_field_pair_disjoint_and_fit`):
+// Two scalar fields fit cleanly in a `<= 16 B` non-escaping return tuple with zero byte overlap.
+@verify.lean("proofs/lean4/KovaTier3Proofs.lean#t3_ret_sroa_field_pair_disjoint_and_fit")
+pub pure fn ret_sroa_field_pair_valid(off0 Int, sz0 Int, off1 Int, sz1 Int) Bool {
+    off0 >= 0 && sz0 > 0 && sz1 > 0 && off0 + sz0 <= off1 && off1 + sz1 <= 16
+}
+
+// Formal predicate (Lean 4 verified: `KovaTier3Proofs.t3_ret_sroa_scalar_ty_gpr_safe`):
+// Eligible GPR scalar return types guaranteed to map into 2 integer return regs (`x0,x1` / `rax,rdx` / `a0,a1`).
+@verify.lean("proofs/lean4/KovaTier3Proofs.lean#t3_ret_sroa_scalar_ty_gpr_safe")
+pub pure fn ret_sroa_scalar_ty_valid(ty Int) Bool {
+    (ir.is_int_type(ty) && ty != ir.TY_VOID) || ty == ir.TY_PTR_AS0
+}
+
+// Formal predicate (Lean 4 verified: `KovaTier3Proofs.t3_ret_sroa_slot_covers_pair_sound`):
+// Caller's `OP_STACK_SLOT` size `<= 16 B` strictly covers both promoted return fields.
+@verify.lean("proofs/lean4/KovaTier3Proofs.lean#t3_ret_sroa_slot_covers_pair_sound")
+pub pure fn ret_sroa_slot_covers_pair(slot_size Int, off0 Int, sz0 Int, off1 Int, sz1 Int) Bool {
+    slot_size >= 2 && slot_size <= 16
+        && ret_sroa_field_pair_valid(off0, sz0, off1, sz1)
+        && off1 + sz1 <= slot_size
+}
+
+record RetSroaCandidate {
+    ok   Bool
+    off0 Int
+    ty0  Int
+    sz0  Int
+    off1 Int
+    ty1  Int
+    sz1  Int
+}
+
+impl RetSroaCandidate {
+    pure fn none() RetSroaCandidate {
+        RetSroaCandidate { ok = false, off0 = 0, ty0 = 0, sz0 = 0, off1 = 0, ty1 = 0, sz1 = 0 }
+    }
+}
+
+pure fn ret_sroa_const_int(f ir.KirFunc, v Int) (Bool, Int) {
+    if v >= 0 && v < f.insts.len() {
+        let ins = f.insts[v]
+        if ins.op() == ir.OP_CONST_INT {
+            let cid = ins.arg0.as(Int)
+            if cid >= 0 && cid < f.consts.len() {
+                return (true, f.consts[cid])
+            }
+        }
+    }
+    (false, 0)
+}
+
+pure fn ret_sroa_align_for(off Int, sz Int) Int
+    ensures result >= 1 && result <= 16
+{
+    if sz > 0 && sz <= 16 && off >= 0 && (off % sz) == 0 {
+        sz
+    } else {
+        1
+    }
+}
+
+// Analyze a single closed-world callee `f` for non-escaping write-only 2-scalar `param 0` return.
+// Returns `RetSroaCandidate` (`ok = true` iff all write-only, disjointness, and must-init checks pass).
+@verify.lean("proofs/lean4/KovaTier3Proofs.lean#t3_ret_sroa_must_init_sound")
+pure fn ret_sroa_analyze_callee(f ir.KirFunc) RetSroaCandidate {
+    if f.is_extern || f.blocks.len() == 0 || f.ret_tys.len() != 0 || f.param_tys.len() < 1 {
+        return RetSroaCandidate.none()
+    }
+    if (f.param_tys[0].as(Int)) != ir.TY_PTR_AS0 || f.dbg_vars.len() > 0 || func_has_eh(f) {
+        return RetSroaCandidate.none()
+    }
+    let pa0 = f.param_attr(0)
+    if ir.attr_is_byval(pa0) || ir.attr_is_cabi(pa0) || ir.attr_has_ctx(pa0) {
+        return RetSroaCandidate.none()
+    }
+    let b0 = f.blocks[0]
+    if (b0.inst_start.as(Int)) != 0 || (b0.param_count.as(Int)) != f.param_tys.len() {
+        return RetSroaCandidate.none()
+    }
+    let ni = f.insts.len()
+    let nb = f.blocks.len()
+    if ni <= 1 || nb > 256 {
+        return RetSroaCandidate.none()
+    }
+
+    // Step 1: Propagate exact constant offsets derived from `param 0` (`ValId 0`).
+    var ptr_off = List.filled(ni, -1i32)
+    ptr_off[0] = 0i32
+    var i = 1
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op() == ir.OP_PTR_ADD {
+            let base = ins.arg0.as(Int)
+            let off_v = ins.arg1.as(Int)
+            if base >= 0 && base < i && (ptr_off[base].as(Int)) >= 0 {
+                let (ok_c, k) = ret_sroa_const_int(f, off_v)
+                let noff = (ptr_off[base].as(Int)) + k
+                if ok_c && k >= 0 && noff >= 0 && noff <= 16 {
+                    ptr_off[i] = noff.as!(Int32)
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Step 2: Verify EVERY use of any `p0`-derived value is ONLY a checked `OP_PTR_ADD` base
+    // or a non-volatile `OP_STORE` address, and discover the exact 2 disjoint scalar fields!
+    var f0_set = false
+    var f0_off = 0
+    var f0_ty = 0
+    var f0_sz = 0
+    var f1_set = false
+    var f1_off = 0
+    var f1_ty = 0
+    var f1_sz = 0
+    var uses List[Int32] = []
+    var ret_count = 0
+
+    i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        let op = ins.op()
+        if op == ir.OP_RET {
+            ret_count += 1
+        }
+        uses.clear()
+        ir_push_inst_uses(f, i, uses)
+        var touches_p0 = false
+        var ui = 0
+        while ui < uses.len() {
+            let uv = uses[ui].as(Int)
+            if uv >= 0 && uv < ni && (ptr_off[uv].as(Int)) >= 0 {
+                touches_p0 = true
+                break
+            }
+            ui += 1
+        }
+        if touches_p0 {
+            if op == ir.OP_PTR_ADD {
+                if (ptr_off[i].as(Int)) < 0 {
+                    return RetSroaCandidate.none()
+                }
+                let off_v = ins.arg1.as(Int)
+                if off_v >= 0 && off_v < ni && (ptr_off[off_v].as(Int)) >= 0 {
+                    return RetSroaCandidate.none()
+                }
+            } else if op == ir.OP_STORE {
+                if (ins.flags() & ir.FLAG_VOLATILE) != 0 {
+                    return RetSroaCandidate.none()
+                }
+                let addr_v = ins.arg0.as(Int)
+                let val_v = ins.arg1.as(Int)
+                if addr_v < 0 || addr_v >= ni || (ptr_off[addr_v].as(Int)) < 0 {
+                    return RetSroaCandidate.none()
+                }
+                if val_v < 0 || val_v >= ni || (ptr_off[val_v].as(Int)) >= 0 {
+                    return RetSroaCandidate.none()
+                }
+                let vty = f.insts[val_v].ty()
+                if !ret_sroa_scalar_ty_valid(vty) {
+                    return RetSroaCandidate.none()
+                }
+                let vsz = ir.type_byte_size(vty)
+                let soff = ptr_off[addr_v].as(Int)
+                if vsz <= 0 || soff < 0 || soff + vsz > 16 {
+                    return RetSroaCandidate.none()
+                }
+                if !f0_set {
+                    f0_set = true
+                    f0_off = soff
+                    f0_ty = vty
+                    f0_sz = vsz
+                } else if soff == f0_off {
+                    if vty != f0_ty || vsz != f0_sz {
+                        return RetSroaCandidate.none()
+                    }
+                } else if !f1_set {
+                    f1_set = true
+                    f1_off = soff
+                    f1_ty = vty
+                    f1_sz = vsz
+                } else if soff == f1_off {
+                    if vty != f1_ty || vsz != f1_sz {
+                        return RetSroaCandidate.none()
+                    }
+                } else {
+                    return RetSroaCandidate.none()
+                }
+            } else {
+                // Load, call, branch arg, select, cast, or any other escape -> fail closed!
+                return RetSroaCandidate.none()
+            }
+        }
+        i += 1
+    }
+    if !f0_set || !f1_set || ret_count == 0 {
+        return RetSroaCandidate.none()
+    }
+
+    // Canonical ascending offset ordering (`off0 < off1`).
+    let off0 = if f0_off < f1_off { f0_off } else { f1_off }
+    let ty0 = if f0_off < f1_off { f0_ty } else { f1_ty }
+    let sz0 = if f0_off < f1_off { f0_sz } else { f1_sz }
+    let off1 = if f0_off < f1_off { f1_off } else { f0_off }
+    let ty1 = if f0_off < f1_off { f1_ty } else { f0_ty }
+    let sz1 = if f0_off < f1_off { f1_sz } else { f0_sz }
+    if !ret_sroa_field_pair_valid(off0, sz0, off1, sz1) {
+        return RetSroaCandidate.none()
+    }
+
+    // Step 3: Forward must-initialization fixed point over CFG blocks.
+    // Guarantees BOTH fields are definitely written on ALL paths reaching every reachable `OP_RET`.
+    var w0 = List.filled(nb, false)
+    var w1 = List.filled(nb, false)
+    var ends_ret = List.filled(nb, false)
+    var b = 0
+    while b < nb {
+        let st = f.blocks[b].inst_start.as(Int)
+        let ic = f.blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            let op = ins.op()
+            if op == ir.OP_STORE {
+                let av = ins.arg0.as(Int)
+                if av >= 0 && av < ni && (ptr_off[av].as(Int)) >= 0 {
+                    let soff = ptr_off[av].as(Int)
+                    if soff == off0 { w0[b] = true }
+                    if soff == off1 { w1[b] = true }
+                }
+            } else if op == ir.OP_RET {
+                ends_ret[b] = true
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    let idom = ir.compute_idoms(f)
+    var out0 = List.filled(nb, true)
+    var out1 = List.filled(nb, true)
+    out0[0] = w0[0]
+    out1[0] = w1[0]
+
+    // Build flat successor edges for forward must-meet propagation.
+    var s_off = List.filled(nb + 1, 0i32)
+    var succs List[Int32] = []
+    b = 0
+    while b < nb {
+        s_off[b] = succs.len().as!(Int32)
+        icc_push_succs(f, b, nb, succs)
+        b += 1
+    }
+    s_off[nb] = succs.len().as!(Int32)
+
+    var changed = true
+    var rounds = 0
+    while changed && rounds < nb + 2 {
+        changed = false
+        rounds += 1
+        var src = 0
+        while src < nb {
+            if src < idom.len() && idom[src].is_valid() {
+                let s0 = s_off[src].as(Int)
+                let s1 = s_off[src + 1].as(Int)
+                var si = s0
+                while si < s1 {
+                    let dst = succs[si].as(Int)
+                    if dst > 0 && dst < nb {
+                        if !out0[src] && out0[dst] && !w0[dst] {
+                            out0[dst] = false
+                            changed = true
+                        }
+                        if !out1[src] && out1[dst] && !w1[dst] {
+                            out1[dst] = false
+                            changed = true
+                        }
+                    }
+                    si += 1
+                }
+            }
+            src += 1
+        }
+    }
+
+    b = 0
+    while b < nb {
+        if ends_ret[b] && b < idom.len() && idom[b].is_valid() {
+            if !out0[b] || !out1[b] {
+                return RetSroaCandidate.none()
+            }
+        }
+        b += 1
+    }
+
+    RetSroaCandidate {
+        ok = true,
+        off0 = off0,
+        ty0 = ty0,
+        sz0 = sz0,
+        off1 = off1,
+        ty1 = ty1,
+        sz1 = sz1,
+    }
+}
+
+// Verify a caller `OP_STACK_SLOT` at `slot_v` (in `bb0`) is strictly non-escaping:
+// only used as arg 0 of `OP_CALL` to a candidate callee OR as base of constant `OP_PTR_ADD`
+// feeding non-volatile scalar `OP_LOAD`/`OP_STORE` inside `[0, slot_sz)`.
+@verify.lean("proofs/lean4/KovaTier3Proofs.lean#t3_ret_sroa_caller_slot_non_escaping")
+pure fn ret_sroa_caller_slot_non_escaping(
+    caller ir.KirFunc,
+    slot_v Int,
+    cands List[RetSroaCandidate]
+) Bool {
+    let ni = caller.insts.len()
+    if slot_v < 0 || slot_v >= ni || caller.blocks.len() == 0 {
+        return false
+    }
+    let b0_end = (caller.blocks[0].inst_start.as(Int)) + (caller.blocks[0].inst_count.as(Int))
+    if slot_v >= b0_end {
+        return false
+    }
+    let sins = caller.insts[slot_v]
+    if sins.op() != ir.OP_STACK_SLOT {
+        return false
+    }
+    let slot_sz = sins.arg0.as(Int)
+    if slot_sz < 2 || slot_sz > 16 {
+        return false
+    }
+    var derived = List.filled(ni, -1i32)
+    derived[slot_v] = 0i32
+    var i = slot_v + 1
+    while i < ni {
+        let ins = caller.insts[i]
+        if ins.op() == ir.OP_PTR_ADD {
+            let base = ins.arg0.as(Int)
+            let off_v = ins.arg1.as(Int)
+            if base >= 0 && base < i && (derived[base].as(Int)) >= 0 {
+                let (ok_c, k) = ret_sroa_const_int(caller, off_v)
+                let noff = (derived[base].as(Int)) + k
+                if ok_c && k >= 0 && noff >= 0 && noff <= slot_sz {
+                    derived[i] = noff.as!(Int32)
+                }
+            }
+        }
+        i += 1
+    }
+
+    var uses List[Int32] = []
+    i = 0
+    while i < ni {
+        let ins = caller.insts[i]
+        let op = ins.op()
+        uses.clear()
+        ir_push_inst_uses(caller, i, uses)
+        var touches = false
+        var ui = 0
+        while ui < uses.len() {
+            let uv = uses[ui].as(Int)
+            if uv >= 0 && uv < ni && (derived[uv].as(Int)) >= 0 {
+                touches = true
+                break
+            }
+            ui += 1
+        }
+        if touches {
+            if op == ir.OP_PTR_ADD {
+                if (derived[i].as(Int)) < 0 {
+                    return false
+                }
+                let off_v = ins.arg1.as(Int)
+                if off_v >= 0 && off_v < ni && (derived[off_v].as(Int)) >= 0 {
+                    return false
+                }
+            } else if op == ir.OP_LOAD {
+                if (ins.flags() & ir.FLAG_VOLATILE) != 0 {
+                    return false
+                }
+                let av = ins.arg0.as(Int)
+                if av < 0 || av >= ni || (derived[av].as(Int)) < 0 {
+                    return false
+                }
+            } else if op == ir.OP_STORE {
+                if (ins.flags() & ir.FLAG_VOLATILE) != 0 {
+                    return false
+                }
+                let av = ins.arg0.as(Int)
+                let vv = ins.arg1.as(Int)
+                if av < 0 || av >= ni || (derived[av].as(Int)) < 0 {
+                    return false
+                }
+                if vv >= 0 && vv < ni && (derived[vv].as(Int)) >= 0 {
+                    return false
+                }
+            } else if op == ir.OP_CALL {
+                let cid = ins.extra()
+                let a0 = ins.arg0.as(Int)
+                let a1 = ins.arg1.as(Int)
+                if cid < 0 || cid >= cands.len() || !cands[cid].ok || a1 < 1
+                    || a0 < 0 || a0 + a1 > caller.arg_pool.len()
+                {
+                    return false
+                }
+                if (caller.arg_pool[a0].as(Int)) != slot_v {
+                    return false
+                }
+                // Slot MUST NOT also appear in any other argument of the same call (strict non-alias!).
+                var ai = 1
+                while ai < a1 {
+                    let av = caller.arg_pool[a0 + ai].as(Int)
+                    if av >= 0 && av < ni && (derived[av].as(Int)) >= 0 {
+                        return false
+                    }
+                    ai += 1
+                }
+            } else {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+// Rewrite an approved callee `f` from `fn @f(ptr %out, args...) -> ()` to
+// `fn @f(args...) -> (ty0, ty1)` via local scalar slots + immediate `mem2reg` + `mem_opt`.
+@verify.lean("proofs/lean4/KovaTier3Proofs.lean#t3_ret_sroa_callee_value_preserved")
+pure fn ret_sroa_rewrite_callee(f ir.KirFunc, cand RetSroaCandidate, t OptTuning) ir.KirFunc {
+    let ni = f.insts.len()
+    let nb = f.blocks.len()
+    var ptr_off = List.filled(ni, -1i32)
+    ptr_off[0] = 0i32
+    var i = 1
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op() == ir.OP_PTR_ADD {
+            let base = ins.arg0.as(Int)
+            let off_v = ins.arg1.as(Int)
+            if base >= 0 && base < i && (ptr_off[base].as(Int)) >= 0 {
+                let (ok_c, k) = ret_sroa_const_int(f, off_v)
+                let noff = (ptr_off[base].as(Int)) + k
+                if ok_c && k >= 0 && noff >= 0 && noff <= 16 {
+                    ptr_off[i] = noff.as!(Int32)
+                }
+            }
+        }
+        i += 1
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    var n_ptys List[Int32] = []
+    var pi = 1
+    while pi < f.param_tys.len() {
+        n_ptys.push(f.param_tys[pi])
+        pi += 1
+    }
+    out.param_tys = n_ptys
+    if f.param_attrs.len() > 1 {
+        var n_pattrs List[Int32] = []
+        pi = 1
+        while pi < f.param_attrs.len() {
+            n_pattrs.push(f.param_attrs[pi])
+            pi += 1
+        }
+        out.param_attrs = n_pattrs
+    } else {
+        out.param_attrs = []
+    }
+    out.ret_tys = [cand.ty0.as!(Int32), cand.ty1.as!(Int32)]
+    out.ret_attrs = []
+
+    var remap = List.filled(ni, -1i32)
+    var slot0_v = -1
+    var slot1_v = -1
+
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        var b_ptys List[Int32] = []
+        let start_p = if b == 0 { 1 } else { 0 }
+        var p = start_p
+        while p < pc {
+            b_ptys.push(f.insts[st + p].ty_i32())
+            p += 1
+        }
+        let nbase = out.insts.len()
+        discard out.add_block(b_ptys)
+        p = start_p
+        while p < pc {
+            remap[st + p] = (nbase + (p - start_p)).as!(Int32)
+            p += 1
+        }
+        if b == 0 {
+            let a0 = if cand.sz0 > 0 { cand.sz0 } else { 1 }
+            let a1 = if cand.sz1 > 0 { cand.sz1 } else { 1 }
+            slot0_v = out.emit6(ir.OP_STACK_SLOT, ir.FLAG_NOESCAPE, ir.TY_PTR_AS0, 0, a0, a0)
+            slot1_v = out.emit6(ir.OP_STACK_SLOT, ir.FLAG_NOESCAPE, ir.TY_PTR_AS0, 0, a1, a1)
+        }
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let ins = f.insts[idx]
+            let op = ins.op()
+            if (ptr_off[idx].as(Int)) >= 0 {
+                // Dead `OP_PTR_ADD` on eliminated `param 0`
+                remap[idx] = -1i32
+            } else if op == ir.OP_STORE && (ins.arg0.as(Int)) >= 0 && (ins.arg0.as(Int)) < ni
+                && (ptr_off[ins.arg0.as(Int)].as(Int)) >= 0
+            {
+                let soff = ptr_off[ins.arg0.as(Int)].as(Int)
+                let old_v = ins.arg1.as(Int)
+                let nv = if old_v >= 0 && old_v < remap.len() { remap[old_v].as(Int) } else { old_v }
+                if soff == cand.off0 {
+                    let al0 = if cand.sz0 > 0 && cand.sz0 <= 16 { cand.sz0 } else { 1 }
+                    discard out.emit6(ir.OP_STORE, ir.FLAG_NONE, ir.TY_VOID, al0, slot0_v, nv)
+                } else {
+                    let al1 = if cand.sz1 > 0 && cand.sz1 <= 16 { cand.sz1 } else { 1 }
+                    discard out.emit6(ir.OP_STORE, ir.FLAG_NONE, ir.TY_VOID, al1, slot1_v, nv)
+                }
+                remap[idx] = -1i32
+            } else if op == ir.OP_RET {
+                let al0 = if cand.sz0 > 0 && cand.sz0 <= 16 { cand.sz0 } else { 1 }
+                let al1 = if cand.sz1 > 0 && cand.sz1 <= 16 { cand.sz1 } else { 1 }
+                let r0 = out.emit6(ir.OP_LOAD, ir.FLAG_NONE, cand.ty0 & 65535, al0, slot0_v, 0)
+                let r1 = out.emit6(ir.OP_LOAD, ir.FLAG_NONE, cand.ty1 & 65535, al1, slot1_v, 0)
+                let rp = out.push_args([r0.as!(Int32), r1.as!(Int32)])
+                remap[idx] = out.emit6(ir.OP_RET, ir.FLAG_NONE, ir.TY_VOID, 0, rp, 2).as!(Int32)
+            } else {
+                remap[idx] = opt_clone_inst(f, out, idx, remap, []).as!(Int32)
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Immediately promote the 2 temporary scalar slots into pure SSA register returns!
+    var m2r = Mem2RegStats { slots_promoted = 0, loads_removed = 0, stores_removed = 0, params_inserted = 0 }
+    var res = match promote_func_tuned(out, t.mem2reg_mut_cap_large, t.mem2reg_mut_cap_med, m2r) {
+        Ok(pf) => pf
+        Err(_) => out
+    }
+    res = optimize_mem_fixpoint(res, 4)
+    res
+}
+
+// Rewrite call sites inside `caller` to receive 2 scalar return registers and write them into the
+// caller's non-escaping `OP_STACK_SLOT`, then immediately run `sroa_func` + `mem2reg` + `mem_opt`
+// so the caller's stack slot evaporates completely into registers!
+@verify.lean("proofs/lean4/KovaTier3Proofs.lean#t3_ret_sroa_caller_slot_non_escaping")
+pure fn ret_sroa_rewrite_caller(
+    caller ir.KirFunc,
+    cands List[RetSroaCandidate],
+    t OptTuning,
+    inout sites_updated Int
+) ir.KirFunc {
+    let ni = caller.insts.len()
+    let nb = caller.blocks.len()
+    var out = ir.KirFunc.new_like(caller)
+    var remap = List.filled(ni, -1i32)
+
+    var b = 0
+    while b < nb {
+        let blk = caller.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        var b_ptys List[Int32] = []
+        var p = 0
+        while p < pc {
+            b_ptys.push(caller.insts[st + p].ty_i32())
+            p += 1
+        }
+        let nbase = out.insts.len()
+        discard out.add_block(b_ptys)
+        p = 0
+        while p < pc {
+            remap[st + p] = (nbase + p).as!(Int32)
+            p += 1
+        }
+        var k = pc
+        while k < ic {
+            let idx = st + k
+            let ins = caller.insts[idx]
+            if ins.op() == ir.OP_CALL {
+                let cid = ins.extra()
+                let a0 = ins.arg0.as(Int)
+                let a1 = ins.arg1.as(Int)
+                if cid >= 0 && cid < cands.len() && cands[cid].ok && a1 >= 1
+                    && a0 >= 0 && a0 + a1 <= caller.arg_pool.len()
+                {
+                    let cand = cands[cid]
+                    let old_slot = caller.arg_pool[a0].as(Int)
+                    let new_slot = if old_slot >= 0 && old_slot < remap.len() {
+                        remap[old_slot].as(Int)
+                    } else {
+                        old_slot
+                    }
+                    var new_args List[Int32] = []
+                    var ai = 1
+                    while ai < a1 {
+                        let old_a = caller.arg_pool[a0 + ai].as(Int)
+                        let na = if old_a >= 0 && old_a < remap.len() { remap[old_a] } else { old_a.as!(Int32) }
+                        new_args.push(na)
+                        ai += 1
+                    }
+                    let nst = out.push_args(new_args)
+                    let cflags = ins.flags() & (~ir.FLAG_CALL_SWIFTSELF)
+                    let r0 = out.emit6(ir.OP_CALL, cflags, cand.ty0 & 65535, cid, nst, new_args.len())
+                    let r1 = out.emit6(ir.OP_RET_VAL, ir.FLAG_NONE, cand.ty1 & 65535, 1, r0, 0)
+                    let p0 = if cand.off0 == 0 {
+                        new_slot
+                    } else {
+                        let c0 = out.emit_const_int(ir.TY_I64, cand.off0)
+                        out.emit6(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, new_slot, c0)
+                    }
+                    let al0 = ret_sroa_align_for(cand.off0, cand.sz0)
+                    discard out.emit6(ir.OP_STORE, ir.FLAG_NONE, ir.TY_VOID, al0, p0, r0)
+                    let p1 = if cand.off1 == 0 {
+                        new_slot
+                    } else {
+                        let c1 = out.emit_const_int(ir.TY_I64, cand.off1)
+                        out.emit6(ir.OP_PTR_ADD, ir.FLAG_NONE, ir.TY_PTR_AS0, 0, new_slot, c1)
+                    }
+                    let al1 = ret_sroa_align_for(cand.off1, cand.sz1)
+                    discard out.emit6(ir.OP_STORE, ir.FLAG_NONE, ir.TY_VOID, al1, p1, r1)
+                    remap[idx] = -1i32
+                    sites_updated += 1
+                    k += 1
+                    continue
+                }
+            }
+            remap[idx] = opt_clone_inst(caller, out, idx, remap, []).as!(Int32)
+            k += 1
+        }
+        b += 1
+    }
+
+    // Immediately scalar-replace and SSA-promote the caller's now-local return stack slot!
+    var cur = out
+    if t.enable_mem2reg {
+        let (sf, did_sroa) = sroa_func(cur)
+        var m2r = Mem2RegStats { slots_promoted = 0, loads_removed = 0, stores_removed = 0, params_inserted = 0 }
+        let target_f = if did_sroa { sf } else { cur }
+        if let Ok(pf) = promote_func_tuned(target_f, t.mem2reg_mut_cap_large, t.mem2reg_mut_cap_med, m2r) {
+            cur = pf
+        }
+    }
+    if t.enable_mem_opt {
+        cur = optimize_mem_fixpoint(cur, 4)
+    }
+    cur
+}
+
+// Module-wide Barrier-2 stage entrypoint: promotes eligible closed-world 2-scalar `sret` callees
+// to direct 2-register returns and eliminates caller stack slots fail-closed.
+@verify.lean("proofs/lean4/KovaTier3Proofs.lean#t3_ret_sroa_callee_value_preserved")
+pub pure fn run_ret_tuple_sroa_stage_inplace(
+    inout m ir.KirModule,
+    has_rt List[Bool],
+    t OptTuning
+) RetSroaStats {
+    if !t.enable_ret_tuple_sroa || t.debug_info || m.funcs.len() == 0 {
+        return RetSroaStats.empty()
+    }
+    let nf = m.funcs.len()
+    let cw = icc_analyze_closed_world(m, has_rt)
+    var cands List[RetSroaCandidate] = []
+    var any_cand = false
+    var fi = 0
+    while fi < nf {
+        let elig = fi < cw.eligible.len() && cw.eligible[fi]
+            && !cw.has_tailcall_target[fi]
+            && !cw.has_invoke_target[fi]
+            && !cw.has_invoke_or_top[fi]
+            && !cw.called_by_rt[fi]
+        let c = if elig { ret_sroa_analyze_callee(m.funcs[fi]) } else { RetSroaCandidate.none() }
+        if c.ok { any_cand = true }
+        cands.push(c)
+        fi += 1
+    }
+    if !any_cand {
+        return RetSroaStats.empty()
+    }
+
+    // Validate ALL call sites across the module against every candidate (fail-closed veto!).
+    var call_counts = List.filled(nf, 0i32)
+    var caller_touched = List.filled(nf, false)
+    var vetoed = List.filled(nf, false)
+    fi = 0
+    while fi < nf {
+        let caller = m.funcs[fi]
+        let caller_is_rt = fi < has_rt.len() && has_rt[fi]
+        if !caller.is_extern && caller.blocks.len() > 0 {
+            var ii = 0
+            while ii < caller.insts.len() {
+                let ins = caller.insts[ii]
+                if ins.op() == ir.OP_CALL {
+                    let cid = ins.extra()
+                    if cid >= 0 && cid < nf && cands[cid].ok {
+                        let a0 = ins.arg0.as(Int)
+                        let a1 = ins.arg1.as(Int)
+                        let c = cands[cid]
+                        var site_ok = !caller_is_rt && !cands[fi].ok
+                            && a1 == m.funcs[cid].param_tys.len()
+                            && a0 >= 0 && a0 + a1 <= caller.arg_pool.len()
+                        if site_ok {
+                            let sv = caller.arg_pool[a0].as(Int)
+                            if sv < 0 || sv >= caller.insts.len() || caller.insts[sv].op() != ir.OP_STACK_SLOT {
+                                site_ok = false
+                            } else {
+                                let ssz = caller.insts[sv].arg0.as(Int)
+                                if !ret_sroa_slot_covers_pair(ssz, c.off0, c.sz0, c.off1, c.sz1) {
+                                    site_ok = false
+                                } else if !ret_sroa_caller_slot_non_escaping(caller, sv, cands) {
+                                    site_ok = false
+                                }
+                            }
+                        }
+                        if !site_ok {
+                            vetoed[cid] = true
+                        } else {
+                            call_counts[cid] = ((call_counts[cid].as(Int)) + 1).as!(Int32)
+                            caller_touched[fi] = true
+                        }
+                    }
+                }
+                ii += 1
+            }
+        }
+        fi += 1
+    }
+
+    var promoted_cnt = 0
+    fi = 0
+    while fi < nf {
+        if cands[fi].ok && (vetoed[fi] || (call_counts[fi].as(Int)) == 0) {
+            cands[fi] = RetSroaCandidate.none()
+        } else if cands[fi].ok {
+            promoted_cnt += 1
+        }
+        fi += 1
+    }
+    if promoted_cnt == 0 {
+        return RetSroaStats.empty()
+    }
+
+    // Build candidate rewritten module and fail-closed verify every touched function before commit!
+    var work = m
+    fi = 0
+    while fi < nf {
+        if cands[fi].ok {
+            work.funcs[fi] = ret_sroa_rewrite_callee(work.funcs[fi], cands[fi], t)
+        }
+        fi += 1
+    }
+    var sites_updated = 0
+    var callers_opt = 0
+    fi = 0
+    while fi < nf {
+        if caller_touched[fi] && !cands[fi].ok {
+            let before_s = sites_updated
+            work.funcs[fi] = ret_sroa_rewrite_caller(work.funcs[fi], cands, t, sites_updated)
+            if sites_updated > before_s {
+                callers_opt += 1
+            }
+        }
+        fi += 1
+    }
+    // Fail-closed IR verification of every rewritten callee & caller.
+    fi = 0
+    while fi < nf {
+        if cands[fi].ok || caller_touched[fi] {
+            match work.verify_func_with(work.funcs[fi]) {
+                Ok(_) => {}
+                Err(_) => return RetSroaStats.empty()
+            }
+        }
+        fi += 1
+    }
+    m = work
+    RetSroaStats {
+        callees_promoted = promoted_cnt,
+        callsites_updated = sites_updated,
+        callers_sroa_opt = callers_opt,
+    }
+}

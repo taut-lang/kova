@@ -5831,7 +5831,7 @@ def parallelStageReqWorkers
     (jobs minExplicit minAuto minInstsAuto funcCount totalInsts hwThreads : Nat) : Nat :=
   if jobs == 0 then
     if funcCount < minAuto || totalInsts < minInstsAuto then 0
-    else if hwThreads > 2 then 2 else if hwThreads < 1 then 1 else hwThreads
+    else if hwThreads > 16 then 16 else if hwThreads < 1 then 1 else hwThreads
   else
     let minEx := if minExplicit < 2 then 2 else minExplicit
     if funcCount < minEx then 0 else jobs
