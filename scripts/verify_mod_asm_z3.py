@@ -221,6 +221,8 @@ PROD_FILES: Tuple[str, ...] = (
     "mod_asm/emit_rv64.taut",
     "mod_asm/obj_bridge.taut",
     "target/aarch64/aarch64.taut",
+    "target/aarch64/aarch64_isa.taut",
+    "target/aarch64/aarch64_isa_mem.taut",
     "target/aarch64/ext_tier1.taut",
     "target/x86_64/x86_64.taut",
     "target/riscv32/riscv32.taut",
@@ -382,16 +384,14 @@ def _parse_a64_bank_fn(body: str, fn_name: str) -> Tuple[str, str, str]:
         raise RuntimeError(f"[PROD_EXTRACT FAIL] malformed body in `{fn_name}`")
     norm = " ".join(clean[1:-1].strip().split())
     m = re.fullmatch(
-        r"if !(?P<rn_fn>a64_bank_is_gpr_or_(?:sp|zr)\(rn_bank\)|\(rn_bank == REG_BANK_GPR \|\| rn_bank == REG_BANK_(?:SP|ZR)\)) \{ return false \} "
+        r"if !(?:(?P<rn_fn>a64_bank_is_gpr_or_(?:sp|zr))\(rn_bank\)|(?P<rn_inline>\(rn_bank == REG_BANK_GPR \|\| rn_bank == REG_BANK_(?:SP|ZR)\))) \{ return false \} "
         r"if is_flag \{ (?P<f_dst>a64_bank_is_gpr_or_(?:sp|zr)\(dst_bank\)|false) \} "
         r"else \{ (?P<nf_dst>a64_bank_is_gpr_or_(?:sp|zr)\(dst_bank\)|false) \}",
         norm,
     )
     if not m:
         raise RuntimeError(f"[PROD_EXTRACT FAIL] unexpected body in `{fn_name}`: {norm!r}")
-    rn_expr = m.group("rn_fn")
-    if rn_expr.endswith("(rn_bank)"):
-        rn_expr = rn_expr[: -len("(rn_bank)")]
+    rn_expr = m.group("rn_fn") or m.group("rn_inline")
     return (
         _parse_bank_helper(rn_expr),
         _parse_bank_helper(m.group("f_dst")),
@@ -565,6 +565,8 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
     emit_rv64 = sources["mod_asm/emit_rv64.taut"]
     bridge_src = sources["mod_asm/obj_bridge.taut"]
     tgt_a64 = sources["target/aarch64/aarch64.taut"]
+    tgt_a64_isa = sources["target/aarch64/aarch64_isa.taut"]
+    tgt_a64_mem = sources["target/aarch64/aarch64_isa_mem.taut"]
     tgt_a64_ext = sources["target/aarch64/ext_tier1.taut"]
     tgt_x64 = sources["target/x86_64/x86_64.taut"]
     tgt_rv32 = sources["target/riscv32/riscv32.taut"]
@@ -588,13 +590,30 @@ def extract_production_spec_from_sources(sources: Dict[str, str]) -> ProdSpec:
     fn_casal = _extract_fn_body(tgt_a64, "enc_casal_x", "target/aarch64/aarch64.taut")
     fn_tbz = _extract_fn_body(tgt_a64_ext, "enc_tbz_x", "target/aarch64/ext_tier1.taut")
 
-    a64_orr_base = _extract_one(tgt_a64, r'\("enc_orr_x",\s*(0x[0-9a-fA-F]+)\)', "enc_orr_x") & 0x7FFFFFFF
-    a64_add_imm_w = _extract_one(tgt_a64, r'\("enc_add_imm_w",\s*(0x[0-9a-fA-F]+)\)', "enc_add_imm_w")
-    a64_movz_base = _extract_one(tgt_a64, r'\("enc_movz_x",\s*(0x[0-9a-fA-F]+)\)', "enc_movz_x") & 0x1FFFFFFF
-    a64_cbz_x = _extract_one(tgt_a64, r'\("enc_cbz_x",\s*(0x[0-9a-fA-F]+)\)', "enc_cbz_x")
-    a64_stp_x = _extract_one(tgt_a64, r'\("enc_stp_off_x",\s*(0x[0-9a-fA-F]+)\)', "enc_stp_off_x")
-    a64_ldr_x = _extract_one(tgt_a64, r'\("enc_ldr_x",\s*(0x[0-9a-fA-F]+)\)', "enc_ldr_x")
-    a64_stlxr_x = _extract_one(tgt_a64, r'\("enc_stlxr_x",\s*(0x[0-9a-fA-F]+)\)', "enc_stlxr_x")
+    def _pack_bits_const(body: str, label: str) -> int:
+        m = re.search(r"pack_bits\[UInt32\]\(([^)]+)\)", body)
+        if not m:
+            raise RuntimeError(f"[PROD_EXTRACT FAIL] missing pack_bits[UInt32] in {label}")
+        val = 0
+        for part in m.group(1).split(","):
+            part = part.strip()
+            fm = re.fullmatch(r"(\d+)(?:\.\.(\d+))?:\s*(.+)", part)
+            if not fm:
+                raise RuntimeError(f"[PROD_EXTRACT FAIL] malformed pack_bits field {part!r} in {label}")
+            hi = int(fm.group(1))
+            lo = int(fm.group(2)) if fm.group(2) is not None else hi
+            expr = fm.group(3).strip()
+            if re.fullmatch(r"0x[0-9a-fA-F]+|\d+", expr):
+                val |= int(expr, 0) << lo
+        return val
+
+    a64_orr_base = _pack_bits_const(_extract_fn_body(tgt_a64_isa, "enc_orr_x", "target/aarch64/aarch64_isa.taut"), "enc_orr_x") & 0x7FFFFFFF
+    a64_add_imm_w = _pack_bits_const(_extract_fn_body(tgt_a64_isa, "enc_add_imm_w", "target/aarch64/aarch64_isa.taut"), "enc_add_imm_w")
+    a64_movz_base = _pack_bits_const(_extract_fn_body(tgt_a64_isa, "enc_movz_x", "target/aarch64/aarch64_isa.taut"), "enc_movz_x") & 0x1FFFFFFF
+    a64_cbz_x = _pack_bits_const(_extract_fn_body(tgt_a64_isa, "enc_cbz_x", "target/aarch64/aarch64_isa.taut"), "enc_cbz_x")
+    a64_stp_x = _pack_bits_const(_extract_fn_body(tgt_a64_mem, "enc_stp_off_x", "target/aarch64/aarch64_isa_mem.taut"), "enc_stp_off_x")
+    a64_ldr_x = _pack_bits_const(_extract_fn_body(tgt_a64_isa, "enc_ldr_x", "target/aarch64/aarch64_isa.taut"), "enc_ldr_x")
+    a64_stlxr_x = _pack_bits_const(_extract_fn_body(tgt_a64_isa, "enc_stlxr_x", "target/aarch64/aarch64_isa.taut"), "enc_stlxr_x")
 
     a64_addsub_ext_base = _extract_one(fn_addsub_ext, r"\|\s*(0x[0-9a-fA-F]+)", "a64_enc_addsub_ext_reg base")
     a64_orn_base = _extract_one(fn_orn, r"\|\s*(0x[0-9a-fA-F]+)", "a64_enc_orn_shifted base")
