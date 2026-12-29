@@ -387,11 +387,11 @@ int main(int argc, char** argv) {
 
         // Wave 22: Canonical hardware targets JSON discovery via C-ABI (`kova_targets_json`)
         int64_t tgt_ptr = 0, tgt_len = 0;
-        // Negative controls: null slots & aliased `&slot, &slot` MUST fail closed without leaking!
+        // Negative controls: null slots & aliased `&slot, &slot` MUST fail closed BEFORE writes/allocations!
         assert(kova_targets_json(NULL, &tgt_len) == -1);
         assert(kova_targets_json(&tgt_ptr, NULL) == -1);
         int64_t alias_slot = 0x1234;
-        assert(kova_targets_json(&alias_slot, &alias_slot) == -1 && alias_slot == 0);
+        assert(kova_targets_json(&alias_slot, &alias_slot) == -1 && alias_slot == 0x1234);
         assert(kova_last_error() != NULL && strstr((const char*)kova_last_error(), "aliased") != NULL);
 
         rc = kova_targets_json(&tgt_ptr, &tgt_len);

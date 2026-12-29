@@ -434,4 +434,37 @@ theorem wasm_neg_ovf_exact (x : Int) :
   unfold wasmNegOverflows
   simp
 
+/-- Exact model of `mod_wasm/wasm_enc.taut::wasm_align_up_pow2` for all power-of-2 alignments
+    `al ∈ {1, 2, 4, 8, 16}` and non-negative offsets. -/
+def wasmAlignUpPow2 (off al : Nat) : Nat :=
+  if al == 16 then ((off + 15) / 16) * 16
+  else if al == 8 then ((off + 7) / 8) * 8
+  else if al == 4 then ((off + 3) / 4) * 4
+  else if al == 2 then ((off + 1) / 2) * 2
+  else off
+
+theorem wasm_align_up_pow2_sound (off al : Nat)
+    (hal : al = 1 ∨ al = 2 ∨ al = 4 ∨ al = 8 ∨ al = 16) :
+    let r := wasmAlignUpPow2 off al
+    off ≤ r ∧ r < off + al ∧ r % al = 0 := by
+  rcases hal with rfl | rfl | rfl | rfl | rfl <;>
+    simp [wasmAlignUpPow2] <;> omega
+
+/-- Exact 64-bit ULEB128 step termination: shifting any `u < 2^64` right by `7` bits
+    at most `10` times reaches `0` (`10 * 7 = 70 >= 64`), ruling out infinite loops on
+    negative signed `Int` inputs cast to unsigned `UInt64`. -/
+theorem wasm_uleb_64bit_terminates_in_10_steps (u : Nat) (hu : u < 2 ^ 64) :
+    u / (2 ^ 70) = 0 := by
+  have hlt : 2 ^ 64 < 2 ^ 70 := by decide
+  exact Nat.div_eq_of_lt (Nat.lt_trans hu hlt)
+
+/-- Exact model of `mod_wasm/wasm_enc.taut::wasm_uleb_1byte`: for every `v ∈ 0..127`,
+    encoding `v` as a single ULEB128 byte preserves `v` identically and clears continuation bit 7. -/
+theorem wasm_uleb_1byte_sound (v : Nat) (hv : v ≤ 127) :
+    (v % 256) = v ∧ (v &&& 128) = 0 := by
+  constructor
+  · exact Nat.mod_eq_of_lt (by omega)
+  · have hall : ∀ k : Fin 128, (k.val &&& 128) = 0 := by decide
+    exact hall ⟨v, by omega⟩
+
 end KovaWasmMetatheory

@@ -4,7 +4,11 @@
 // `VirtualAlloc`/`VirtualProtect`/`FlushInstructionCache`/`VirtualFree`) to Taut's shared
 // compile-time linear-typestate `std.os.vmem` (`WritableCodeMem` -> `ExecCodeMem`).
 
+import std.verify
 import std.os.vmem
+import ir
+import target.aarch64
+import backend.mir
 
 @target(arch = "aarch64")
 pub pure fn host_is_aarch64() Bool {
@@ -21,30 +25,208 @@ pub pure fn host_is_aarch64() Bool {
     false
 }
 
-fn jit_code_alloc(size Int) Result[vmem.WritableCodeMem, Text] {
+fn jit_code_alloc(size Int) Result[vmem.WritableCodeMem, Text]
+    ensures match result {
+    Ok(_) => size > 0
+    Err(_) => true
+}
+{
     if size <= 0 {
         return Err("jit_code_alloc: size must be > 0")
     }
-    match vmem.WritableCodeMem.alloc(size) {
-        Ok(mem) => Ok(mem)
-        Err(code) => Err(f"jit_code_alloc (std.os.vmem) failed (err={code})")
+    let sz = size
+    let mem = match vmem.WritableCodeMem.alloc(sz) {
+        Ok(m) => m
+        Err(code) => return Err(f"jit_code_alloc (std.os.vmem) failed (err={code})")
     }
+    Ok(mem)
 }
 
-fn jit_code_write_bytes(inout mem vmem.WritableCodeMem, offset Int, data Bytes) Bool {
+fn jit_code_write_bytes(inout mem vmem.WritableCodeMem, offset Int, data Bytes) Bool
+    ensures offset >= 0 || result == false
+{
     if offset < 0 {
         return false
     }
-    mem.write_bytes(offset, data)
+    let off0 = offset
+    mem.write_bytes(off0, data)
 }
 
-fn jit_code_seal(mem vmem.WritableCodeMem) Result[vmem.ExecCodeMem, Text] {
-    match mem.seal_exec() {
-        Ok(rx) => Ok(rx)
-        Err(code) => Err(f"jit_code_seal (std.os.vmem) failed (err={code})")
+pub pure fn find_emitted_fn_offset(em mir.EmittedModule, fn_name Text) Int
+    ensures result >= -1
+{
+    var i = 0
+    while i < em.fn_names.len() && i < em.fn_offsets.len()
+        invariant i >= 0
+    {
+        if em.fn_names[i] == fn_name {
+            let off = em.fn_offsets[i].as(Int)
+            if off >= 0 {
+                return off
+            }
+            return -1
+        }
+        i += 1
     }
+    -1
 }
 
-fn jit_code_free(mem vmem.ExecCodeMem) {
-    mem.release()
+// Execute a pre-compiled `EmittedModule` directly in Apple Silicon `MAP_JIT` via zero-copy
+// `std.os.vmem` (`WritableCodeMem -> ExecCodeMem`), returning `(ret0[, ret1])`.
+pub fn jit_exec_emitted_aarch64(
+    em mir.EmittedModule,
+    fn_name Text,
+    args List[Int],
+    n_rets Int
+) Result[List[Int], Text] {
+    if !host_is_aarch64() {
+        return Err("jit_exec_aarch64 requires an aarch64 host CPU")
+    }
+    if em.relocs.len() > 0 {
+        return Err("cannot MAP_JIT module with unresolved external symbol relocations; compile & link via `kova compile`")
+    }
+    let fn_off = find_emitted_fn_offset(em, fn_name)
+    if fn_off < 0 {
+        return Err(f"emitted symbol @{fn_name} not found")
+    }
+
+    let code_len = em.code.len()
+    let ro_len = em.rodata.len()
+    let rw_file_len = em.rwdata.len()
+    let rw_len = rw_file_len + em.bss_size
+    let page_align = 16384
+    let code_pages = if code_len <= page_align { page_align } else { ((code_len + page_align - 1) / page_align) * page_align }
+    let ro_pages = if ro_len == 0 { 0 } else { ((ro_len + page_align - 1) / page_align) * page_align }
+    let rw_pages = if rw_len == 0 { 0 } else { ((rw_len + page_align - 1) / page_align) * page_align }
+    let ro_base = code_pages
+    let rw_base = code_pages + ro_pages
+    let alloc_sz = code_pages + ro_pages + rw_pages
+
+    var patched_code = em.code
+    var di = 0
+    while di < em.data_relocs.len() {
+        let dr = em.data_relocs[di]
+        let bo = dr.byte_off.as_int()
+        let si = dr.sym_idx.as_int()
+        let rkind = dr.kind.as(Int)
+        var target_off = -1
+        if rkind == mir.RELOC_RWDATA_PC && si >= 0 && si < em.rwdata_offsets.len() {
+            target_off = rw_base + (em.rwdata_offsets[si].as(Int))
+        } else if rkind == mir.RELOC_DATA_PC && si >= 0 && si < em.rodata_offsets.len() {
+            target_off = ro_base + (em.rodata_offsets[si].as(Int))
+        }
+        if target_off >= 0 && bo >= 0 && bo + 8 <= patched_code.len() {
+            let rd = (patched_code.read_u32_le(bo).as(Int)) & 31
+            let delta_pages = (target_off / 4096) - (bo / 4096)
+            let page_off = target_off % 4096
+            if delta_pages >= -1048576 && delta_pages <= 1048575 && page_off >= 0 && page_off <= 4095 {
+                patched_code.write_u32_le(bo, aarch64.enc_adrp(rd, delta_pages))
+                let w1 = patched_code.read_u32_le(bo + 4).as(Int)
+                if (w1 & 0x3b000000) == 0x39000000 {
+                    let sz = (w1 >> 30) & 3
+                    let scaled = (page_off >> sz) & 4095
+                    patched_code.write_u32_le(bo + 4, (((w1 & 0xffc003ff) | (scaled << 10)) & 4294967295).as(UInt32))
+                } else {
+                    patched_code.write_u32_le(bo + 4, aarch64.enc_add_imm_x(rd, rd, page_off))
+                }
+            }
+        }
+        di += 1
+    }
+
+    var jit_w = jit_code_alloc(alloc_sz)?
+    if !jit_code_write_bytes(jit_w, 0, patched_code) {
+        jit_w.release()
+        return Err("jit_code_write_bytes (code) failed")
+    }
+    if ro_len > 0 && !jit_code_write_bytes(jit_w, ro_base, em.rodata) {
+        jit_w.release()
+        return Err("jit_code_write_bytes (rodata) failed")
+    }
+    if rw_file_len > 0 && !jit_code_write_bytes(jit_w, rw_base, em.rwdata) {
+        jit_w.release()
+        return Err("jit_code_write_bytes (rwdata) failed")
+    }
+    let jit_rx = match jit_w.seal_exec() {
+        Ok(rx) => rx
+        Err(code) => return Err(f"jit_code_seal (std.os.vmem) failed (err={code})")
+    }
+
+    let entry_ptr = jit_rx.addr() + fn_off
+    let na = args.len()
+    var out List[Int] = []
+    if n_rets == 2 {
+        let (r0, r1) = match na {
+            0 => unsafe { c_call_ptr_pair(entry_ptr) }
+            1 => unsafe { c_call_ptr_pair(entry_ptr, args[0]) }
+            2 => unsafe { c_call_ptr_pair(entry_ptr, args[0], args[1]) }
+            3 => unsafe { c_call_ptr_pair(entry_ptr, args[0], args[1], args[2]) }
+            4 => unsafe { c_call_ptr_pair(entry_ptr, args[0], args[1], args[2], args[3]) }
+            5 => unsafe { c_call_ptr_pair(entry_ptr, args[0], args[1], args[2], args[3], args[4]) }
+            6 => unsafe { c_call_ptr_pair(entry_ptr, args[0], args[1], args[2], args[3], args[4], args[5]) }
+            7 => unsafe { c_call_ptr_pair(entry_ptr, args[0], args[1], args[2], args[3], args[4], args[5], args[6]) }
+            8 => unsafe {
+                c_call_ptr_pair(entry_ptr, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7])
+            }
+            _ => {
+                jit_rx.release()
+                return Err(f"JIT direct call supports 0..8 args (got {na})")
+            }
+        }
+        out.push(r0)
+        out.push(r1)
+    } else {
+        let r0 = match na {
+            0 => unsafe { c_call_ptr(entry_ptr) }
+            1 => unsafe { c_call_ptr(entry_ptr, args[0]) }
+            2 => unsafe { c_call_ptr(entry_ptr, args[0], args[1]) }
+            3 => unsafe { c_call_ptr(entry_ptr, args[0], args[1], args[2]) }
+            4 => unsafe { c_call_ptr(entry_ptr, args[0], args[1], args[2], args[3]) }
+            5 => unsafe { c_call_ptr(entry_ptr, args[0], args[1], args[2], args[3], args[4]) }
+            6 => unsafe { c_call_ptr(entry_ptr, args[0], args[1], args[2], args[3], args[4], args[5]) }
+            7 => unsafe { c_call_ptr(entry_ptr, args[0], args[1], args[2], args[3], args[4], args[5], args[6]) }
+            8 => unsafe {
+                c_call_ptr(entry_ptr, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7])
+            }
+            _ => {
+                jit_rx.release()
+                return Err(f"JIT direct call supports 0..8 args (got {na})")
+            }
+        }
+        out.push(r0)
+    }
+
+    jit_rx.release()
+    Ok(out)
+}
+
+// Compile `m` to native AArch64 machine code, load into Apple Silicon `MAP_JIT` via zero-copy
+// `std.os.vmem` (`WritableCodeMem -> ExecCodeMem`), execute `fn_name(args...)`, release page, and return `(ret0, ret1_if_pair)`!
+pub fn jit_exec_aarch64(
+    m ir.KirModule,
+    fn_name Text,
+    args List[Int]
+) Result[List[Int], Text]
+    ensures match result {
+    Ok(_) => fn_name.len() > 0
+    Err(_) => true
+}
+{
+    if fn_name.len() == 0 {
+        return Err("jit_exec_aarch64: empty function name")
+    }
+    if !host_is_aarch64() {
+        return Err("jit_exec_aarch64 requires an aarch64 host CPU")
+    }
+    let fidx = m.find_func(fn_name)
+    if fidx < 0 || fidx >= m.funcs.len() {
+        return Err(f"function @{fn_name} not found")
+    }
+    if m.funcs[fidx].is_extern {
+        return Err(f"cannot JIT-execute extern declaration @{fn_name}")
+    }
+    let n_rets = m.funcs[fidx].ret_tys.len()
+    let em = compile_module_aarch64(m)?
+    let out = jit_exec_emitted_aarch64(em, fn_name, args, n_rets)?
+    Ok(out)
 }
