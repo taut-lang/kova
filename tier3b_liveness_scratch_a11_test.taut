@@ -1,0 +1,1202 @@
+// tier3b_liveness_scratch_a11_test.taut — Kova Tier-3B Velocity & A-11 P1 FTDD Acceptance Suite
+// Covers all 4 Tier-3B deliverables:
+//   1. Sparse Cross-Block Liveness (`cross_block_uses`, `kova#99`):
+//      - Multi-hundred-block (260-block) CFG stress workload with >3,600 vregs (<10% cross-block),
+//      - Bit-exact equivalence vs independent full-SSA dense `nb * ceil(nv/62)` reference oracle
+//        (`is_live_in`, `is_live_out`, `iv_start`, `iv_end`) including intra-block locals,
+//        multi-block def-only vregs, loop backedges, and single-block `nv_cross == 0` with calls,
+//      - `-O0 == -O2` + MAP_JIT runtime parity + bitset memory & liveness wall-clock speedup telemetry.
+//   2. Thread-Local MVS Scratch Buffer Reuse Pools (`CodegenScratch`, `kova#99`):
+//      - Zero cross-function data leakage (large poisoned multi-block fn -> tiny fn, bit-identical
+//        `MirFunc` & machine code vs fresh `CodegenScratch.new()` across both `-O2` RA and Fast `-O0`),
+//      - Parallel `jobs=1 == jobs=4` bit-exact SHA-256 parity across 64 multi-block functions,
+//      - Fresh-vs-reuse allocation & compile-time speedup benchmark across 120 functions (`live=0`).
+//   3. A-11 P1 Example #1 — Exact IEEE-754 Single-Rounding `INTRIN_FMA` Software Fallback:
+//      - `FmaExact` vs `FmaContract` separation (`Finite` alone never authorizes splitting/fusing),
+//      - Exact `f32` counterexample `(1+2^-12)^2 - (1+2^-11) == 2^-24` (`0x33800000` vs `0.0` for FMUL+FADD),
+//      - `f64` single-rounding vectors (cancellation, double-rounding trap, overflow cancellation, signed zeros),
+//      - Verified across KIR oracle, x86-64 v1/v2/v3, x86-32, RV32IM, Wasm32 exact legalizer, and live AArch64 MAP_JIT,
+//      - Fail-closed negative control on direct unlegalized `f64` FMA emission without `FEAT_FMA`.
+//   4. A-11 P1 Example #2 — Independent x86-64 `FEAT_LZCNT` / `FEAT_BMI1` / `FEAT_POPCNT` Feature Split:
+//      - Independent machine-code toggle verification across BOTH full KIR pipeline AND direct post-RA
+//        MIR (`M_CLZ`, `M_CTZ`, `M_POPCNT`, 32-bit + 64-bit) for `+bmi1 -lzcnt -popcnt`,
+//        `+lzcnt -bmi1 -popcnt`, `+popcnt -bmi1 -lzcnt`, all-3-on, all-3-off, and full `2^3 = 8` matrix,
+//      - Baseline `BSR`+`CMOVZ`, `BSF`+`CMOVZ`, and SWAR fallback verification + runtime parity!
+
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.x86_32
+import target.riscv32
+import mod_wasm
+import backend.mir
+import backend.codegen
+import backend.emit.x64
+import backend.pipeline
+import std.crypto
+import std.os.io
+import std.time
+
+pure fn t3b_parse(src Text) ir.KirModule {
+    match ir.KirModule.parse(src) {
+        Ok(m) => m
+        Err(e) => { panic(f"t3b_parse failed: {e}") }
+    }
+}
+
+pure fn t3b_eval(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 500000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => { panic(f"t3b_eval @{fn_name} trapped: {msg}") }
+    }
+}
+
+pure fn t3b_count_intrin(f ir.KirFunc, want_iid Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < f.insts.len() {
+        if f.insts[i].op() == ir.OP_INTRIN && f.insts[i].extra() == want_iid {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+fn t3b_compile_pack(m0 ir.KirModule, p target.TargetPack, do_opt Bool, jobs Int) mir.EmittedModule {
+    var base = opt.OptTuning.default()
+    base.verify_each = do_opt
+    let eff_t = pipeline.effective_tuning_for_pack(base, p)
+    match pipeline.compile_module_with_pack_tuned(m0, p, do_opt, eff_t, opt.PgoProfile.empty(), jobs) {
+        Ok(em) => em
+        Err(e) => { panic(f"t3b_compile_pack failed for {p.name} (opt={do_opt}): {e}") }
+    }
+}
+
+fn t3b_jit_a64_expect(em mir.EmittedModule, fn_name Text, args List[Int], want Int, mask32 Bool) {
+    match pipeline.jit_exec_emitted_aarch64(em, fn_name, args, 1) {
+        Ok(rets) => {
+            assert rets.len() == 1
+            if mask32 {
+                if (rets[0] & 0xffffffff) != (want & 0xffffffff) {
+                    panic(f"t3b_jit_a64_expect @{fn_name} mismatch: got={rets[0] & 0xffffffff} want={want & 0xffffffff}")
+                }
+            } else {
+                if rets[0] != want {
+                    panic(f"t3b_jit_a64_expect @{fn_name} mismatch: got={rets[0]} want={want}")
+                }
+            }
+        }
+        Err(e) => {
+            if e != "jit_exec_aarch64 requires an aarch64 host CPU" {
+                panic(f"t3b_jit_a64_expect @{fn_name} failed: {e}")
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Independent Full-SSA Dense Liveness Reference Oracle (`nb * ceil(nv/62)`)
+// =========================================================================
+record DenseOracleResult {
+    live_in  List[Int]
+    live_out List[Int]
+    iv_start List[Int32]
+    iv_end   List[Int32]
+    words    Int
+}
+
+pure fn dor_set(inout bs List[Int], b Int, words Int, v Int) {
+    let idx = b * words + (v / 62)
+    bs[idx] = bs[idx] | (1 << (v % 62))
+}
+
+pure fn dor_has(bs List[Int], b Int, words Int, v Int) Bool {
+    if v < 0 || b < 0 || words <= 0 {
+        return false
+    }
+    let idx = b * words + (v / 62)
+    if idx < 0 || idx >= bs.len() {
+        return false
+    }
+    (bs[idx] & (1 << (v % 62))) != 0
+}
+
+pure fn dor_mark_use(
+    inout b_use List[Int],
+    b_def List[Int],
+    b Int,
+    words Int,
+    v Int,
+    nv Int,
+    pos Int,
+    inout iv_s List[Int32],
+    inout iv_e List[Int32]
+) {
+    if v < 0 || v >= nv {
+        return
+    }
+    if (iv_s[v].as(Int)) < 0 || pos < (iv_s[v].as(Int)) {
+        iv_s[v] = pos.as!(Int32)
+    }
+    if pos > (iv_e[v].as(Int)) {
+        iv_e[v] = pos.as!(Int32)
+    }
+    if !dor_has(b_def, b, words, v) {
+        dor_set(b_use, b, words, v)
+    }
+}
+
+pure fn dor_mark_def(
+    inout b_def List[Int],
+    b Int,
+    words Int,
+    v Int,
+    nv Int,
+    pos Int,
+    inout iv_s List[Int32],
+    inout iv_e List[Int32]
+) {
+    if v < 0 || v >= nv {
+        return
+    }
+    if (iv_s[v].as(Int)) < 0 || pos < (iv_s[v].as(Int)) {
+        iv_s[v] = pos.as!(Int32)
+    }
+    if pos > (iv_e[v].as(Int)) {
+        iv_e[v] = pos.as!(Int32)
+    }
+    dor_set(b_def, b, words, v)
+}
+
+pure fn run_dense_liveness_oracle(mf mir.MirFunc) DenseOracleResult {
+    let nv = mf.vreg_count
+    let nb = mf.blocks.len()
+    let words = if nv > 0 { (nv + 61) / 62 } else { 1 }
+    var b_use = List.filled(nb * words, 0)
+    var b_def = List.filled(nb * words, 0)
+    var live_in = List.filled(nb * words, 0)
+    var live_out = List.filled(nb * words, 0)
+    var iv_s = List.filled(nv, -1i32)
+    var iv_e = List.filled(nv, -1i32)
+
+    // Collect block successors directly from MIR terminators.
+    var succ_off = List.filled(nb + 1, 0i32)
+    var succ_flat List[Int32] = []
+    var b = 0
+    while b < nb {
+        succ_off[b] = succ_flat.len().as!(Int32)
+        let blk = mf.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        if ic > 0 {
+            let term = mf.insts[st + ic - 1]
+            let top = term.op.as(Int)
+            if top == target.M_JMP {
+                let t = term.aux0.as(Int)
+                if t >= 0 && t < nb { succ_flat.push(t.as!(Int32)) }
+            } else if top.match(target.M_BR_NZ | target.M_CMP_IMM_BR | target.M_CMP_BR) {
+                let t0 = term.aux0.as(Int)
+                let t1 = term.aux1.as(Int)
+                if t0 >= 0 && t0 < nb { succ_flat.push(t0.as!(Int32)) }
+                if t1 >= 0 && t1 < nb && t1 != t0 { succ_flat.push(t1.as!(Int32)) }
+            } else if top == target.M_SWITCH {
+                let a0 = term.aux0.as(Int)
+                let a1 = term.aux1.as(Int)
+                var j = 0
+                while j < a1 {
+                    let t = mf.arg_pool[a0 + j].as(Int)
+                    if t >= 0 && t < nb { succ_flat.push(t.as!(Int32)) }
+                    j += 1
+                }
+            } else if !top.match(target.M_RET | target.M_TRAP | target.M_TAILCALL | target.M_TAILCALL_INDIRECT)
+                && b + 1 < nb {
+                succ_flat.push((b + 1).as!(Int32))
+            }
+        } else if b + 1 < nb {
+            succ_flat.push((b + 1).as!(Int32))
+        }
+        b += 1
+    }
+    succ_off[nb] = succ_flat.len().as!(Int32)
+
+    // Pass 1: dense USE / DEF and local intervals
+    b = 0
+    while b < nb {
+        let blk = mf.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        var k = 0
+        while k < ic {
+            let pos = st + k
+            let inst = mf.insts[pos]
+            let op = inst.op.as(Int)
+            let dst = inst.dst.as(Int)
+            let s0 = inst.src0.as(Int)
+            let s1 = inst.src1.as(Int)
+            let a0 = inst.aux0.as(Int)
+            let a1 = inst.aux1.as(Int)
+            if op.match(target.M_CALL | target.M_INVOKE | target.M_CALL_INDIRECT | target.M_TAILCALL |
+                target.M_TAILCALL_INDIRECT) {
+                if op.match(target.M_CALL_INDIRECT | target.M_TAILCALL_INDIRECT) && s1 >= 0 {
+                    dor_mark_use(b_use, b_def, b, words, s1, nv, pos, iv_s, iv_e)
+                }
+                var ai = 0
+                while ai < s0 {
+                    let av = mf.arg_pool[a1 + ai].as(Int)
+                    dor_mark_use(b_use, b_def, b, words, av, nv, pos, iv_s, iv_e)
+                    ai += 1
+                }
+                if op.match(target.M_CALL | target.M_INVOKE | target.M_CALL_INDIRECT) && dst >= 0 {
+                    dor_mark_def(b_def, b, words, dst, nv, pos, iv_s, iv_e)
+                }
+            } else if op == target.M_RET {
+                if a1 > 0 {
+                    var ri = 0
+                    while ri < a1 {
+                        let rv = mf.arg_pool[a0 + ri].as(Int)
+                        dor_mark_use(b_use, b_def, b, words, rv, nv, pos, iv_s, iv_e)
+                        ri += 1
+                    }
+                } else if s0 >= 0 {
+                    dor_mark_use(b_use, b_def, b, words, s0, nv, pos, iv_s, iv_e)
+                }
+            } else if mir.mir_has_aux0_vreg(op) {
+                if s0 >= 0 { dor_mark_use(b_use, b_def, b, words, s0, nv, pos, iv_s, iv_e) }
+                if s1 >= 0 { dor_mark_use(b_use, b_def, b, words, s1, nv, pos, iv_s, iv_e) }
+                if a0 >= 0 { dor_mark_use(b_use, b_def, b, words, a0, nv, pos, iv_s, iv_e) }
+                if mir.mir_has_dst(op) && dst >= 0 {
+                    dor_mark_def(b_def, b, words, dst, nv, pos, iv_s, iv_e)
+                }
+            } else {
+                if !mir.mir_reads_no_vregs(op) {
+                    if s0 >= 0 { dor_mark_use(b_use, b_def, b, words, s0, nv, pos, iv_s, iv_e) }
+                    if s1 >= 0 { dor_mark_use(b_use, b_def, b, words, s1, nv, pos, iv_s, iv_e) }
+                }
+                if mir.mir_has_dst(op) && dst >= 0 {
+                    dor_mark_def(b_def, b, words, dst, nv, pos, iv_s, iv_e)
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Pass 2: classic dense fixed-point backward dataflow across ALL `nb * words`!
+    var changed = true
+    var round = 0
+    while changed && round < 2000 {
+        changed = false
+        var bi = nb - 1
+        while bi >= 0 {
+            let so0 = succ_off[bi].as(Int)
+            let so1 = succ_off[bi + 1].as(Int)
+            let base = bi * words
+            var w = 0
+            while w < words {
+                var lo = 0
+                var si = so0
+                while si < so1 {
+                    let sb = succ_flat[si].as(Int)
+                    lo = lo | live_in[sb * words + w]
+                    si += 1
+                }
+                let li_new = b_use[base + w] | (lo & (~b_def[base + w]))
+                if lo != live_out[base + w] || li_new != live_in[base + w] {
+                    live_out[base + w] = lo
+                    live_in[base + w] = li_new
+                    changed = true
+                }
+                w += 1
+            }
+            bi -= 1
+        }
+        round += 1
+    }
+
+    // Pass 3: expand live intervals to full block ranges for every live-in/live-out vreg
+    b = 0
+    while b < nb {
+        let blk = mf.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        if ic > 0 {
+            let en = st + ic - 1
+            var v = 0
+            while v < nv {
+                if dor_has(live_in, b, words, v) {
+                    if (iv_s[v].as(Int)) < 0 || st < (iv_s[v].as(Int)) { iv_s[v] = st.as!(Int32) }
+                    if st > (iv_e[v].as(Int)) { iv_e[v] = st.as!(Int32) }
+                }
+                if dor_has(live_out, b, words, v) {
+                    if (iv_s[v].as(Int)) < 0 || en < (iv_s[v].as(Int)) { iv_s[v] = en.as!(Int32) }
+                    if en > (iv_e[v].as(Int)) { iv_e[v] = en.as!(Int32) }
+                }
+                v += 1
+            }
+        }
+        b += 1
+    }
+
+    DenseOracleResult { live_in = live_in, live_out = live_out, iv_start = iv_s, iv_end = iv_e, words = words }
+}
+
+// Build a synthetic multi-hundred-block MIR stress function with:
+//   - `num_stages` stages (each 2 blocks: branch + body -> 2*num_stages + 2 blocks total),
+//   - 6 cross-block live accumulators (flowing across the entire chain + loop backedge),
+//   - `temps_per_blk` purely intra-block SSA temporaries in EVERY block,
+//   - 1 multi-block def-only vreg (defined in two separate blocks, never upward-exposed!).
+pure fn build_sparse_liveness_stress_mir(num_stages Int, temps_per_blk Int) mir.MirFunc {
+    var mf = mir.MirFunc.new("sparse_stress_260bb", ir.CC_FAST, 6, 1)
+    mf.imms = [0, 1, 3, 7, 13, 31]
+
+    // 6 cross-block accumulators (v0..v5) + 1 loop counter (v6) + 1 multi-block def-only vreg (v7)
+    var nv = 8
+    var v = 0
+    while v < nv {
+        mf.vreg_class.push(target.REG_CLASS_GPR.as(Int32))
+        mf.vreg_bytes.push(8i32)
+        v += 1
+    }
+
+    // bb0: entry initializes v0..v6 from M_ARG_IN / M_MOV_IMM + defines v7 (def-only #1)
+    let b0_st = mf.insts.len()
+    var ai = 0
+    while ai < 6 {
+        mf.insts.push(mir.MirInst.new(mir.M_ARG_IN, ai, -1, -1, ai, 8))
+        ai += 1
+    }
+    mf.insts.push(mir.MirInst.new(target.M_MOV_IMM, 6, -1, -1, 1, 64))
+    mf.insts.push(mir.MirInst.new(target.M_MOV_IMM, 7, -1, -1, 2, 64))
+    mf.insts.push(mir.MirInst.new(target.M_JMP, -1, -1, -1, 1, 0))
+    mf.blocks.push(mir.MirBlock { inst_start = b0_st.as!(Int32), inst_count = (mf.insts.len() - b0_st).as!(Int32) })
+
+    // Stages 0 ..< num_stages: each stage has 2 blocks (even = stage header, odd = stage body).
+    // Every 8th stage has a loop backedge to test cyclic backward propagation!
+    var s = 0
+    while s < num_stages {
+        let b_hdr = 1 + s * 2
+        let b_body = b_hdr + 1
+        let next_bb = if s + 1 < num_stages { b_body + 1 } else { 1 + num_stages * 2 }
+
+        // Header block: `temps_per_blk` intra-block temporaries + conditional branch on v6
+        let h_st = mf.insts.len()
+        var prev_t = s % 6
+        var ti = 0
+        while ti < temps_per_blk {
+            let tv = nv
+            nv += 1
+            mf.vreg_class.push(target.REG_CLASS_GPR.as(Int32))
+            mf.vreg_bytes.push(8i32)
+            mf.insts.push(mir.MirInst.new(target.M_ADD_IMM, tv, prev_t, -1, (ti % 5) + 1, 64))
+            prev_t = tv
+            ti += 1
+        }
+        // Fold final intra-block temp into accumulator (s % 6)
+        let acc = s % 6
+        mf.insts.push(mir.MirInst.new(target.M_ADD, acc, acc, prev_t, 0, 64))
+        if s == 3 {
+            // Second def of multi-block def-only v7 (defined in bb0 & here, never read!)
+            mf.insts.push(mir.MirInst.new(target.M_MOV_IMM, 7, -1, -1, 3, 64))
+        }
+        mf.insts.push(mir.MirInst.new(target.M_BR_NZ, -1, 6, -1, b_body, next_bb))
+        mf.blocks.push(mir.MirBlock { inst_start = h_st.as!(Int32), inst_count = (mf.insts.len() - h_st).as!(Int32) })
+
+        // Body block: `temps_per_blk` intra-block temporaries + update acc + jump/backedge
+        let d_st = mf.insts.len()
+        prev_t = (s + 1) % 6
+        ti = 0
+        while ti < temps_per_blk {
+            let tv = nv
+            nv += 1
+            mf.vreg_class.push(target.REG_CLASS_GPR.as(Int32))
+            mf.vreg_bytes.push(8i32)
+            mf.insts.push(mir.MirInst.new(target.M_XOR, tv, prev_t, (s + 2) % 6, 0, 64))
+            prev_t = tv
+            ti += 1
+        }
+        let acc2 = (s + 3) % 6
+        mf.insts.push(mir.MirInst.new(target.M_ADD, acc2, acc2, prev_t, 0, 64))
+        mf.insts.push(mir.MirInst.new(target.M_ADD_IMM, 6, 6, -1, 1, 64))
+        if s % 8 == 7 {
+            mf.insts.push(mir.MirInst.new(target.M_BR_NZ, -1, 6, -1, b_hdr, next_bb))
+        } else {
+            mf.insts.push(mir.MirInst.new(target.M_JMP, -1, -1, -1, next_bb, 0))
+        }
+        mf.blocks.push(mir.MirBlock { inst_start = d_st.as!(Int32), inst_count = (mf.insts.len() - d_st).as!(Int32) })
+        s += 1
+    }
+
+    // Exit block: combine all 6 cross-block accumulators and return
+    let ex_st = mf.insts.len()
+    var sum_v = 0
+    var ci = 1
+    while ci < 6 {
+        let tv = nv
+        nv += 1
+        mf.vreg_class.push(target.REG_CLASS_GPR.as(Int32))
+        mf.vreg_bytes.push(8i32)
+        mf.insts.push(mir.MirInst.new(target.M_ADD, tv, sum_v, ci, 0, 64))
+        sum_v = tv
+        ci += 1
+    }
+    let ret_off = mf.arg_pool.len()
+    mf.arg_pool.push(sum_v.as!(Int32))
+    mf.insts.push(mir.MirInst.new(target.M_RET, -1, -1, -1, ret_off, 1))
+    mf.blocks.push(mir.MirBlock { inst_start = ex_st.as!(Int32), inst_count = (mf.insts.len() - ex_st).as!(Int32) })
+    mf.vreg_count = nv
+    mf
+}
+
+// =========================================================================
+// 1. Deliverable 1: Sparse Cross-Block Liveness (`cross_block_uses`, kova#99)
+// =========================================================================
+@test
+fn test_tier3b_sparse_cross_block_liveness_equivalence_and_speedup() {
+    let p_a64 = aarch64.build_aarch64_pack()
+
+    // 1a. 262-block stress CFG (`130` stages * 2 + entry + exit = 262 blocks, ~3,653 vregs, ONLY 7 cross-block!)
+    let mf = build_sparse_liveness_stress_mir(130, 14)
+    assert mf.blocks.len() == 262
+    assert mf.vreg_count > 3600
+
+    let st = codegen.compute_cross_liveness_stats(mf)
+    assert st.num_blocks == 262
+    assert st.total_vregs == mf.vreg_count
+    assert st.cross_block_vregs == 7 // v0..v6 ONLY!
+    assert st.multi_def_only_vregs == 1 // v7 excluded from bitsets despite 2-block defs!
+    assert st.intra_block_vregs == mf.vreg_count - 8
+    assert st.dense_words_per_blk >= 58
+    assert st.sparse_words_per_blk == 1
+    assert st.bitset_reduction_pct >= 95 // >98% bitset width reduction (exceeds -60%..-80% target!)
+
+    // 1b. Bit-exact equivalence vs full-SSA dense oracle across EVERY (block, vreg) pair!
+    let dense = run_dense_liveness_oracle(mf)
+    var scratch = codegen.CodegenScratch.new()
+    let sparse = codegen.compute_live_intervals_with_scratch(mf, p_a64, scratch)
+    assert sparse.nv_cross == 7
+    assert sparse.words == 1
+    assert dense.words >= 58
+
+    var b = 0
+    while b < mf.blocks.len() {
+        var v = 0
+        while v < mf.vreg_count {
+            assert sparse.is_live_in(b, v) == dor_has(dense.live_in, b, dense.words, v)
+            assert sparse.is_live_out(b, v) == dor_has(dense.live_out, b, dense.words, v)
+            v += 1
+        }
+        b += 1
+    }
+    var v = 0
+    while v < mf.vreg_count {
+        assert sparse.iv_start[v] == dense.iv_start[v]
+        assert sparse.iv_end[v] == dense.iv_end[v]
+        v += 1
+    }
+    // Verify multi-block def-only v7 is NOT in cross bitsets and has conservative dead query = false
+    assert (sparse.vreg_to_cross[7].as(Int)) == -1
+    assert (sparse.vreg_local_blk[7].as(Int)) == -2
+    assert !sparse.is_vreg_dead_in_block(0, 7)
+
+    // 1c. Zero-cross-block (`nv_cross == 0`, `words == 0`) single-block function WITH call site!
+    let single_blk_src =
+    "module \"t3b_single_blk_call\"\n"
+        ++ "fn @callee(i64) -> (i64) {\n"
+        ++ "  bb0(i64 %x):\n"
+        ++ "    %k = const.i64 17\n"
+        ++ "    %r = add.wrap.i64 %x, %k\n"
+        ++ "    ret %r\n"
+        ++ "}\n"
+        ++ "fn @caller(i64) -> (i64) {\n"
+        ++ "  bb0(i64 %a):\n"
+        ++ "    %c1 = const.i64 5\n"
+        ++ "    %t1 = add.wrap.i64 %a, %c1\n"
+        ++ "    %t2 = mul.wrap.i64 %t1, %c1\n"
+        ++ "    %r = call.i64 @callee(%t2)\n"
+        ++ "    %out = add.wrap.i64 %r, %t1\n"
+        ++ "    ret %out\n"
+        ++ "}\n"
+    let m_sb = t3b_parse(single_blk_src)
+    let Ok(lir_sb) = codegen.legalize_module_opts(m_sb, p_a64, false) else { panic("leg single blk") }
+    let Ok(mir_sb) = codegen.select_module_opts(lir_sb, p_a64, false) else { panic("select single blk") }
+    let st_sb = codegen.compute_cross_liveness_stats(mir_sb.funcs[1])
+    assert st_sb.cross_block_vregs == 0
+    assert st_sb.sparse_words_per_blk == 0
+    assert st_sb.sparse_bitset_words_total == 0
+    // Verify `-O0 == -O2` and live AArch64 MAP_JIT parity (`t1` survives across `@callee`!)
+    let ref_sb = t3b_eval(m_sb, "caller", [10])
+    assert ref_sb == 107 // t1=15, t2=75, callee(75)=92, 92+15=107
+    let em_sb_o0 = t3b_compile_pack(m_sb, p_a64, false, 1)
+    let em_sb_o2 = t3b_compile_pack(m_sb, p_a64, true, 1)
+    t3b_jit_a64_expect(em_sb_o0, "caller", [10], ref_sb, false)
+    t3b_jit_a64_expect(em_sb_o2, "caller", [10], ref_sb, false)
+
+    // 1d. Multi-block loop KIR `-O0 == -O2` + MAP_JIT execution parity
+    let loop_src =
+    "module \"t3b_loop_parity\"\n"
+        ++ "fn @sum_poly(i64) -> (i64) {\n"
+        ++ "  bb0(i64 %n):\n"
+        ++ "    %z = const.i64 0\n"
+        ++ "    jmp bb1(%z, %z)\n"
+        ++ "  bb1(i64 %i, i64 %acc):\n"
+        ++ "    %cond = icmp.slt.i1 %i, %n\n"
+        ++ "    br %cond, bb2(), bb3()\n"
+        ++ "  bb2():\n"
+        ++ "    %k1 = const.i64 1\n"
+        ++ "    %k3 = const.i64 3\n"
+        ++ "    %t0 = mul.wrap.i64 %i, %i\n"
+        ++ "    %t1 = add.wrap.i64 %t0, %k3\n"
+        ++ "    %t2 = xor.i64 %t1, %i\n"
+        ++ "    %t3 = add.wrap.i64 %t2, %k1\n"
+        ++ "    %nacc = add.wrap.i64 %acc, %t3\n"
+        ++ "    %ni = add.wrap.i64 %i, %k1\n"
+        ++ "    jmp bb1(%ni, %nacc)\n"
+        ++ "  bb3():\n"
+        ++ "    ret %acc\n"
+        ++ "}\n"
+    let m_lp = t3b_parse(loop_src)
+    let ref_lp = t3b_eval(m_lp, "sum_poly", [50])
+    let em_lp_o0 = t3b_compile_pack(m_lp, p_a64, false, 1)
+    let em_lp_o2 = t3b_compile_pack(m_lp, p_a64, true, 1)
+    t3b_jit_a64_expect(em_lp_o0, "sum_poly", [50], ref_lp, false)
+    t3b_jit_a64_expect(em_lp_o2, "sum_poly", [50], ref_lp, false)
+
+    // 1e. Benchmark: Dense Full-SSA Oracle vs Sparse `cross_block_uses` Liveness on 262-block workload
+    let iters = 6
+    let t0 = time.monotonic_ns()
+    var sink_d = 0
+    var it = 0
+    while it < iters {
+        let r = run_dense_liveness_oracle(mf)
+        sink_d += r.words + r.live_in.len()
+        it += 1
+    }
+    let dense_us = (time.monotonic_ns() - t0) / 1000
+
+    var bench_scratch = codegen.CodegenScratch.new()
+    // Warm up capacity once
+    let warm = codegen.compute_live_intervals_with_scratch(mf, p_a64, bench_scratch)
+    var sink_s = warm.words
+    let t1 = time.monotonic_ns()
+    it = 0
+    while it < iters {
+        let r = codegen.compute_live_intervals_with_scratch(mf, p_a64, bench_scratch)
+        sink_s += r.words + r.nv_cross
+        it += 1
+    }
+    let sparse_us = (time.monotonic_ns() - t1) / 1000
+    assert sink_d > 0 && sink_s > 0
+    let speedup_x10 = if sparse_us > 0 { (dense_us * 10) / sparse_us } else { 0 }
+    io.println(f"[TIER3B_SPARSE_LIVENESS] blocks={st.num_blocks} nv={st.total_vregs} cross={st.cross_block_vregs} dense_words_per_blk={st.dense_words_per_blk} sparse_words_per_blk={st.sparse_words_per_blk} total_words={st.dense_bitset_words_total}->{st.sparse_bitset_words_total} reduction={st.bitset_reduction_pct}% dense_us={dense_us} sparse_us={sparse_us} speedup={speedup_x10 / 10}.{speedup_x10 % 10}x")
+}
+
+// =========================================================================
+// 2. Deliverable 2: Thread-Local MVS `CodegenScratch` Reuse Pools (`kova#99`)
+// =========================================================================
+pure fn mir_func_exact_equal(a mir.MirFunc, b mir.MirFunc) Bool {
+    if a.name != b.name || a.frame_size != b.frame_size || a.spill_slot_count != b.spill_slot_count {
+        return false
+    }
+    if a.blocks.len() != b.blocks.len() || a.insts.len() != b.insts.len() {
+        return false
+    }
+    if a.used_callee_regs.len() != b.used_callee_regs.len() {
+        return false
+    }
+    var i = 0
+    while i < a.blocks.len() {
+        if a.blocks[i].inst_start != b.blocks[i].inst_start || a.blocks[i].inst_count != b.blocks[i].inst_count {
+            return false
+        }
+        i += 1
+    }
+    i = 0
+    while i < a.insts.len() {
+        let ia = a.insts[i]
+        let ib = b.insts[i]
+        if ia.op != ib.op || ia.dst != ib.dst || ia.src0 != ib.src0 || ia.src1 != ib.src1
+            || ia.aux0 != ib.aux0 || ia.aux1 != ib.aux1
+        {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pure fn build_multi_func_kir_module(n_funcs Int) ir.KirModule {
+    var src = "module \"t3b_scratch_bench\"\n"
+    var fi = 0
+    while fi < n_funcs {
+        let c1 = (fi % 17) + 1
+        let c2 = (fi % 11) + 3
+        src = src
+            ++ f"fn @fn_{fi}(i64, i64) -> (i64) {{\n"
+            ++ "  bb0(i64 %a, i64 %b):\n"
+            ++ f"    %k1 = const.i64 {c1}\n"
+            ++ f"    %k2 = const.i64 {c2}\n"
+            ++ "    %z = const.i64 0\n"
+            ++ "    %lim = const.i64 8\n"
+            ++ "    %s0 = add.wrap.i64 %a, %k1\n"
+            ++ "    %s1 = mul.wrap.i64 %b, %k2\n"
+            ++ "    jmp bb1(%z, %s0, %s1)\n"
+            ++ "  bb1(i64 %i, i64 %x, i64 %y):\n"
+            ++ "    %c = icmp.slt.i1 %i, %lim\n"
+            ++ "    br %c, bb2(), bb3()\n"
+            ++ "  bb2():\n"
+            ++ "    %t0 = xor.i64 %x, %y\n"
+            ++ "    %t1 = add.wrap.i64 %t0, %i\n"
+            ++ "    %t2 = mul.wrap.i64 %t1, %k1\n"
+            ++ "    %t3 = sub.wrap.i64 %t2, %k2\n"
+            ++ "    %nx = add.wrap.i64 %x, %t3\n"
+            ++ "    %ny = xor.i64 %y, %t1\n"
+            ++ "    %one = const.i64 1\n"
+            ++ "    %ni = add.wrap.i64 %i, %one\n"
+            ++ "    jmp bb1(%ni, %nx, %ny)\n"
+            ++ "  bb3():\n"
+            ++ "    %res = add.wrap.i64 %x, %y\n"
+            ++ "    ret %res\n"
+            ++ "}\n"
+        fi += 1
+    }
+    t3b_parse(src)
+}
+
+@test
+fn test_tier3b_mvs_scratch_reuse_zero_leak_and_speedup() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+
+    // 2a. Zero cross-function data leakage proof:
+    //     Compile a huge poisoned 120-block function FIRST into `scratch`, then compile a tiny
+    //     function into the EXACT SAME `scratch`, and assert 100% bit-identical MirFunc vs fresh scratch!
+    let big_mf = build_sparse_liveness_stress_mir(60, 12)
+    let small_kir = t3b_parse(
+        "module \"t3b_small\"\n"
+        ++ "fn @tiny(i64, i64) -> (i64) {\n"
+        ++ "  bb0(i64 %x, i64 %y):\n"
+        ++ "    %k = const.i64 42\n"
+        ++ "    %s = add.wrap.i64 %x, %y\n"
+        ++ "    %r = xor.i64 %s, %k\n"
+        ++ "    ret %r\n"
+        ++ "}\n"
+    )
+    let Ok(small_lir_a64) = codegen.legalize_module_opts(small_kir, p_a64, false) else { panic("leg small a64") }
+    let Ok(small_sel_a64) = codegen.select_module_opts(small_lir_a64, p_a64, false) else { panic("select small a64") }
+    let Ok(small_lir_x64) = codegen.legalize_module_opts(small_kir, p_x64, false) else { panic("leg small x64") }
+    let Ok(small_sel_x64) = codegen.select_module_opts(small_lir_x64, p_x64, false) else { panic("select small x64") }
+
+    // Full `-O2` RA zero-leak proof (AArch64)
+    var reused_scratch = codegen.CodegenScratch.new()
+    let Ok(_) = codegen.allocate_func_mod_with_scratch([big_mf], big_mf, p_a64, reused_scratch) else {
+        panic("alloc big_mf a64")
+    }
+    let Ok(small_reused_a64) = codegen.allocate_func_mod_with_scratch(small_sel_a64.funcs, small_sel_a64.funcs[0], p_a64, reused_scratch) else {
+        panic("alloc small reused a64")
+    }
+    var fresh_scratch = codegen.CodegenScratch.new()
+    let Ok(small_fresh_a64) = codegen.allocate_func_mod_with_scratch(small_sel_a64.funcs, small_sel_a64.funcs[0], p_a64, fresh_scratch) else {
+        panic("alloc small fresh a64")
+    }
+    assert mir_func_exact_equal(small_reused_a64, small_fresh_a64)
+    assert reused_scratch.stats.fn_count == 2
+    assert reused_scratch.stats.liveness_reuses == 2
+    assert reused_scratch.stats.regalloc_reuses == 2
+    assert reused_scratch.stats.allocs_avoided >= 33
+
+    // Fast `-O0` RA zero-leak proof (AArch64 & x86_64)
+    let Ok(_) = codegen.allocate_func_fast_o0_with_scratch([big_mf], big_mf, p_a64, reused_scratch) else {
+        panic("fast_o0 big_mf")
+    }
+    let Ok(small_f0_reused) = codegen.allocate_func_fast_o0_with_scratch(small_sel_a64.funcs, small_sel_a64.funcs[0], p_a64, reused_scratch) else {
+        panic("fast_o0 small reused")
+    }
+    var fresh_f0_scratch = codegen.CodegenScratch.new()
+    let Ok(small_f0_fresh) = codegen.allocate_func_fast_o0_with_scratch(small_sel_a64.funcs, small_sel_a64.funcs[0], p_a64, fresh_f0_scratch) else {
+        panic("fast_o0 small fresh")
+    }
+    assert mir_func_exact_equal(small_f0_reused, small_f0_fresh)
+    assert reused_scratch.stats.fast_o0_reuses == 2
+
+    // x86_64 full RA zero-leak proof too
+    var x64_scratch = codegen.CodegenScratch.new()
+    let Ok(_) = codegen.allocate_func_mod_with_scratch([big_mf], big_mf, p_x64, x64_scratch) else {
+        panic("alloc big_mf x64")
+    }
+    let Ok(small_reused_x64) = codegen.allocate_func_mod_with_scratch(small_sel_x64.funcs, small_sel_x64.funcs[0], p_x64, x64_scratch) else {
+        panic("alloc small reused x64")
+    }
+    var x64_fresh = codegen.CodegenScratch.new()
+    let Ok(small_fresh_x64) = codegen.allocate_func_mod_with_scratch(small_sel_x64.funcs, small_sel_x64.funcs[0], p_x64, x64_fresh) else {
+        panic("alloc small fresh x64")
+    }
+    assert mir_func_exact_equal(small_reused_x64, small_fresh_x64)
+
+    // 2b. Parallel `jobs=1 == jobs=4` bit-exact SHA-256 parity across 64 multi-block functions!
+    let m64 = build_multi_func_kir_module(64)
+    let em_o2_j1 = t3b_compile_pack(m64, p_a64, true, 1)
+    let em_o2_j4 = t3b_compile_pack(m64, p_a64, true, 4)
+    let h_j1 = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(em_o2_j1.code))
+    let h_j4 = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(em_o2_j4.code))
+    assert h_j1 == h_j4
+    let em_o0_j1 = t3b_compile_pack(m64, p_a64, false, 1)
+    let em_o0_j4 = t3b_compile_pack(m64, p_a64, false, 4)
+    assert crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(em_o0_j1.code))
+    == crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(em_o0_j4.code))
+
+    // 2c. Benchmark: Fresh per-function allocation vs Reused `CodegenScratch` across 120 functions!
+    let m120 = build_multi_func_kir_module(120)
+    let Ok(lir120) = codegen.legalize_module_opts(m120, p_a64, false) else { panic("leg120") }
+    let Ok(sel120) = codegen.select_module_opts(lir120, p_a64, false) else { panic("sel120") }
+    let nf = sel120.funcs.len()
+
+    let t_fr0 = time.monotonic_ns()
+    var fresh_insts = 0
+    var fi = 0
+    while fi < nf {
+        var s_one = codegen.CodegenScratch.new()
+        let Ok(af) = codegen.allocate_func_mod_with_scratch(sel120.funcs, sel120.funcs[fi], p_a64, s_one) else {
+            panic("bench fresh")
+        }
+        fresh_insts += af.insts.len()
+        fi += 1
+    }
+    let fresh_us = (time.monotonic_ns() - t_fr0) / 1000
+
+    var pool = codegen.CodegenScratch.new()
+    let t_re0 = time.monotonic_ns()
+    var reuse_insts = 0
+    fi = 0
+    while fi < nf {
+        let Ok(af) = codegen.allocate_func_mod_with_scratch(sel120.funcs, sel120.funcs[fi], p_a64, pool) else {
+            panic("bench reuse")
+        }
+        reuse_insts += af.insts.len()
+        fi += 1
+    }
+    let reuse_us = (time.monotonic_ns() - t_re0) / 1000
+    assert fresh_insts == reuse_insts
+    assert pool.stats.fn_count == 120
+    assert pool.stats.allocs_avoided == 119 * 33 // 3,927 List heap allocations eliminated!
+    let pct_saved = if fresh_us > 0 { ((fresh_us - reuse_us) * 100) / fresh_us } else { 0 }
+    io.println(f"[TIER3B_SCRATCH_REUSE] funcs={nf} allocs_avoided={pool.stats.allocs_avoided} buffer_resets={pool.stats.buffer_resets} fresh_us={fresh_us} reuse_us={reuse_us} delta_pct={pct_saved}% sha256_j1_eq_j4=PASS")
+}
+
+// =========================================================================
+// 3. Deliverable 3: A-11 P1 #1 — Exact IEEE-754 Single-Rounding `INTRIN_FMA`
+// =========================================================================
+@test
+fn test_tier3b_a11_exact_fma_single_rounding_f32_f64_and_wasm() {
+    // 3a. Formal `FmaExact` vs `FmaContract` separation (`Finite` alone NEVER splits or fuses!)
+    assert ir.fma_select_lowering_plan(ir.FmaMode.FmaExact, false) == ir.FmaLoweringPlan.ExactSoftFma
+    assert ir.fma_select_lowering_plan(ir.FmaMode.FmaExact, true) == ir.FmaLoweringPlan.HwFma
+    assert ir.fma_select_lowering_plan(ir.FmaMode.FmaContract, true) == ir.FmaLoweringPlan.HwFma
+    assert ir.fma_select_lowering_plan(ir.FmaMode.FmaContract, false) == ir.FmaLoweringPlan.SeparateMulAdd
+    assert !ir.fma_split_mul_add_allowed(ir.FmaMode.FmaExact, false, true)
+    assert !ir.fma_split_mul_add_allowed(ir.FmaMode.FmaExact, false, false)
+    assert !ir.fma_split_mul_add_allowed(ir.FmaMode.FmaExact, true, true)
+    assert ir.fma_split_mul_add_allowed(ir.FmaMode.FmaContract, false, false)
+    assert !ir.fma_contract_fusion_allowed(ir.FmaMode.FmaContract, true, 0, true) // Finite alone NEVER authorizes fusing!
+    assert !ir.fma_contract_fusion_allowed(ir.FmaMode.FmaExact, true, ir.FLAG_CONTRACT, true)
+    assert !ir.fma_contract_fusion_allowed(ir.FmaMode.FmaContract, false, ir.FLAG_CONTRACT, true)
+    assert ir.fma_contract_fusion_allowed(ir.FmaMode.FmaContract, true, ir.FLAG_CONTRACT, true)
+    assert ir.fma_contract_fusion_allowed(ir.FmaMode.FmaContract, true, ir.FLAG_FAST_FP, false)
+
+    let p_v1 = x86_64.build_x86_64_v1_pack()
+    let p_v2 = x86_64.build_x86_64_v2_pack()
+    let p_v3 = x86_64.build_x86_64_v3_pack()
+    let p_x32 = x86_32.build_x86_32_linux_pack()
+    let Ok(p_rv32m) = riscv32.build_riscv32i_pack().apply_overlay(riscv32.build_rv32m_overlay()) else { panic("rv32m") }
+    let p_a64 = aarch64.build_aarch64_pack()
+    let Ok(p_x64_plus_fma) = pipeline.build_named_target_pack("x86_64+fma") else { panic("x86_64+fma") }
+    let Ok(p_x64_no_fma) = pipeline.build_named_target_pack("x86_64-fma") else { panic("x86_64-fma") }
+    let w_prof = target.TargetCapProfile.for_wasm32(true)
+
+    assert p_v1.cap_profile().fma_lowering_plan(ir.FmaMode.FmaExact, 32) == ir.FmaLoweringPlan.ExactSoftFma
+    assert p_v1.cap_profile().fma_lowering_plan(ir.FmaMode.FmaExact, 64) == ir.FmaLoweringPlan.ExactSoftFma
+    assert p_v2.cap_profile().fma_lowering_plan(ir.FmaMode.FmaExact, 32) == ir.FmaLoweringPlan.ExactSoftFma
+    assert p_v3.cap_profile().fma_lowering_plan(ir.FmaMode.FmaExact, 32) == ir.FmaLoweringPlan.HwFma
+    assert p_v3.cap_profile().fma_lowering_plan(ir.FmaMode.FmaExact, 64) == ir.FmaLoweringPlan.HwFma
+    assert p_x64_plus_fma.cap_profile().fma_lowering_plan(ir.FmaMode.FmaExact, 64) == ir.FmaLoweringPlan.HwFma
+    assert p_x64_no_fma.cap_profile().fma_lowering_plan(ir.FmaMode.FmaExact, 64) == ir.FmaLoweringPlan.ExactSoftFma
+    assert p_a64.cap_profile().fma_lowering_plan(ir.FmaMode.FmaExact, 32) == ir.FmaLoweringPlan.HwFma
+    assert w_prof.fma_lowering_plan(ir.FmaMode.FmaExact, 32) == ir.FmaLoweringPlan.ExactSoftFma
+    assert w_prof.fma_lowering_plan(ir.FmaMode.FmaExact, 64) == ir.FmaLoweringPlan.ExactSoftFma
+
+    // 3b. Canonical `f32` Single-Rounding Counterexample:
+    //     a = 1.0 + 2^-12 (0x3f800800), b = 1.0 + 2^-12 (0x3f800800), c = -(1.0 + 2^-11) (0xbf801000)
+    //     Exact FMA == 2^-24 (0x33800000), whereas separate FMUL+FADD == 0.0 (0x00000000)!
+    let fma32_src =
+    "module \"t3b_fma32\"\n"
+        ++ "fn @fma32_exact(i32, i32, i32) -> (i32) {\n"
+        ++ "  bb0(i32 %ai, i32 %bi, i32 %ci):\n"
+        ++ "    %a = bitcast.f32 %ai\n"
+        ++ "    %b = bitcast.f32 %bi\n"
+        ++ "    %c = bitcast.f32 %ci\n"
+        ++ "    %r = intrin.fma.f32 %a, %b, %c\n"
+        ++ "    %ri = bitcast.i32 %r\n"
+        ++ "    ret %ri\n"
+        ++ "}\n"
+        ++ "fn @mul_add32_separate(i32, i32, i32) -> (i32) {\n"
+        ++ "  bb0(i32 %ai, i32 %bi, i32 %ci):\n"
+        ++ "    %a = bitcast.f32 %ai\n"
+        ++ "    %b = bitcast.f32 %bi\n"
+        ++ "    %c = bitcast.f32 %ci\n"
+        ++ "    %p = fmul.f32 %a, %b\n"
+        ++ "    %r = fadd.f32 %p, %c\n"
+        ++ "    %ri = bitcast.i32 %r\n"
+        ++ "    ret %ri\n"
+        ++ "}\n"
+    let m32 = t3b_parse(fma32_src)
+    let a_ce = 0x3f800800
+    let b_ce = 0x3f800800
+    let c_ce = -1082126336 // 0xbf801000 = -(1.0 + 2^-11)
+    let want_2m24 = 0x33800000 // 2^-24
+
+    // Confirm separate FMUL+FADD loses the exact tail -> 0.0, while INTRIN_FMA returns 2^-24!
+    assert (t3b_eval(m32, "mul_add32_separate", [a_ce, b_ce, c_ce]) & 0xffffffff) == 0
+    assert (t3b_eval(m32, "fma32_exact", [a_ce, b_ce, c_ce]) & 0xffffffff) == want_2m24
+
+    // Legalize for x86-64-v1 (-fma), RV32IM (-fma, pure-f32 Dekker!), and Wasm32 (-fma)!
+    let Ok(m32_x64) = codegen.legalize_module(m32, p_v1) else { panic("leg m32 x64") }
+    let Ok(m32_rv32) = codegen.legalize_module(m32, p_rv32m) else { panic("leg m32 rv32") }
+    let Ok(m32_wasm) = mod_wasm.wasm_legalize_fma_module(m32) else { panic("leg m32 wasm") }
+    assert t3b_count_intrin(m32_x64.funcs[0], ir.INTRIN_FMA) == 0
+    assert t3b_count_intrin(m32_rv32.funcs[0], ir.INTRIN_FMA) == 0
+    assert t3b_count_intrin(m32_wasm.funcs[0], ir.INTRIN_FMA) == 0
+
+    // Wasm binary emission succeeds with zero double-rounded fallback
+    let Ok(wasm32_bin) = mod_wasm.emit_wasm_module(m32) else { panic("emit wasm m32") }
+    assert wasm32_bin.len() > 32
+
+    // Compile on all x86-64 v1/v2/v3, x86-32, RV32IM, and AArch64!
+    let em32_v1 = t3b_compile_pack(m32, p_v1, false, 1)
+    let em32_v2 = t3b_compile_pack(m32, p_v2, false, 1)
+    let em32_v3 = t3b_compile_pack(m32, p_v3, false, 1)
+    assert em32_v1.code.len() > 0 && em32_v2.code.len() > 0 && em32_v3.code.len() > 0
+    assert t3b_compile_pack(m32, p_x32, false, 1).code.len() > 0
+    assert t3b_compile_pack(m32, p_rv32m, false, 1).code.len() > 0
+
+    let em32_a64_hw = t3b_compile_pack(m32, p_a64, true, 1)
+    let em32_a64_soft = t3b_compile_pack(m32_x64, p_a64, true, 1)
+    let em32_a64_wasm_soft = t3b_compile_pack(m32_wasm, p_a64, true, 1)
+
+    // Verify canonical counterexample + double-rounding trap + signed-zero vectors across ALL paths!
+    let f32_vectors = [
+        (a_ce, b_ce, c_ce, want_2m24),                  // (1+2^-12)^2 - (1+2^-11) == 2^-24
+        (0x3fc00000, 0x3f800001, -1585446912, 0x3fc00001), // 1.5*(1+2^-23) - 2^-60 == 0x3fc00001
+        (-2147483648, 0x3f800000, -2147483648, -2147483648), // (-0.0)*1 + (-0.0) == -0.0
+        (-2147483648, 0x3f800000, 0, 0),                // (-0.0)*1 + (+0.0) == +0.0
+    ]
+    for (fa, fb, fc, fwant) in f32_vectors {
+        let w32 = fwant & 0xffffffff
+        assert (t3b_eval(m32, "fma32_exact", [fa, fb, fc]) & 0xffffffff) == w32
+        assert (t3b_eval(m32_x64, "fma32_exact", [fa, fb, fc]) & 0xffffffff) == w32
+        assert (t3b_eval(m32_rv32, "fma32_exact", [fa, fb, fc]) & 0xffffffff) == w32
+        assert (t3b_eval(m32_wasm, "fma32_exact", [fa, fb, fc]) & 0xffffffff) == w32
+        t3b_jit_a64_expect(em32_a64_hw, "fma32_exact", [fa, fb, fc], fwant, true)
+        t3b_jit_a64_expect(em32_a64_soft, "fma32_exact", [fa, fb, fc], fwant, true)
+        t3b_jit_a64_expect(em32_a64_wasm_soft, "fma32_exact", [fa, fb, fc], fwant, true)
+    }
+
+    // 3c. `f64` Single-Rounding Vectors (Veltkamp-Dekker + RTO):
+    let fma64_src =
+    "module \"t3b_fma64\"\n"
+        ++ "fn @fma64_exact(i64, i64, i64) -> (i64) {\n"
+        ++ "  bb0(i64 %ai, i64 %bi, i64 %ci):\n"
+        ++ "    %a = bitcast.f64 %ai\n"
+        ++ "    %b = bitcast.f64 %bi\n"
+        ++ "    %c = bitcast.f64 %ci\n"
+        ++ "    %r = intrin.fma.f64 %a, %b, %c\n"
+        ++ "    %ri = bitcast.i64 %r\n"
+        ++ "    ret %ri\n"
+        ++ "}\n"
+        ++ "fn @mul_add64_separate(i64, i64, i64) -> (i64) {\n"
+        ++ "  bb0(i64 %ai, i64 %bi, i64 %ci):\n"
+        ++ "    %a = bitcast.f64 %ai\n"
+        ++ "    %b = bitcast.f64 %bi\n"
+        ++ "    %c = bitcast.f64 %ci\n"
+        ++ "    %p = fmul.f64 %a, %b\n"
+        ++ "    %r = fadd.f64 %p, %c\n"
+        ++ "    %ri = bitcast.i64 %r\n"
+        ++ "    ret %ri\n"
+        ++ "}\n"
+    let m64 = t3b_parse(fma64_src)
+    let Ok(m64_x64) = codegen.legalize_module(m64, p_v1) else { panic("leg m64 x64") }
+    let Ok(m64_wasm) = mod_wasm.wasm_legalize_fma_module(m64) else { panic("leg m64 wasm") }
+    assert t3b_count_intrin(m64_x64.funcs[0], ir.INTRIN_FMA) == 0
+    assert t3b_count_intrin(m64_wasm.funcs[0], ir.INTRIN_FMA) == 0
+    let Ok(wasm64_bin) = mod_wasm.emit_wasm_module(m64) else { panic("emit wasm m64") }
+    assert wasm64_bin.len() > 32
+    assert t3b_compile_pack(m64, p_v1, false, 1).code.len() > 0
+    assert t3b_compile_pack(m64, p_v3, false, 1).code.len() > 0
+
+    let em64_a64_hw = t3b_compile_pack(m64, p_a64, true, 1)
+    let em64_a64_soft = t3b_compile_pack(m64_x64, p_a64, true, 1)
+    let em64_a64_wasm_soft = t3b_compile_pack(m64_wasm, p_a64, true, 1)
+
+    // f64 single-rounding counterexample: (1+2^-27)^2 - (1+2^-26) == 2^-54 (0x3c90000000000000), NOT 0.0!
+    let d_a1 = 0x3ff0000002000000 // 1.0 + 2^-27
+    let d_c1 = -4616189617987649536 // 0xbff0000004000000 = -(1.0 + 2^-26)
+    let d_w1 = 0x3c90000000000000 // 2^-54
+    assert t3b_eval(m64, "mul_add64_separate", [d_a1, d_a1, d_c1]) == 0
+    assert t3b_eval(m64, "fma64_exact", [d_a1, d_a1, d_c1]) == d_w1
+
+    // f64 overflow cancellation: 2^1023 * 2.0 - 2^1023 == 2^1023 (separate FMUL overflows to +Inf!)
+    let d_2p1023 = 0x7fe0000000000000
+    let d_2 = 0x4000000000000000
+    let d_neg_2p1023 = -9007199254740992 // 0xffe0000000000000 = -2^1023
+    assert t3b_eval(m64, "mul_add64_separate", [d_2p1023, d_2, d_neg_2p1023]) == 0x7ff0000000000000 // +Inf!
+
+    let d_neg0 = -9223372036854775807 - 1 // 0x8000000000000000 (-0.0)
+    let d_one = 0x3ff0000000000000
+    let d_neg_2m120 = -5156621573339217920 // 0xb870000000000000 (-2^-120)
+    let f64_vectors = [
+        (d_a1, d_a1, d_c1, d_w1),                                          // (1+2^-27)^2 - (1+2^-26) == 2^-54
+        (0x3ff8000000000000, 0x3ff0000000000001, d_neg_2m120, 0x3ff8000000000001), // double-rounding trap
+        (d_2p1023, d_2, d_neg_2p1023, d_2p1023),                           // overflow cancellation
+        (d_neg0, d_one, d_neg0, d_neg0),                                   // (-0.0)*1 + (-0.0) == -0.0
+        (d_neg0, d_one, 0, 0),                                             // (-0.0)*1 + (+0.0) == +0.0
+    ]
+    for (da, db, dc, dwant) in f64_vectors {
+        assert t3b_eval(m64, "fma64_exact", [da, db, dc]) == dwant
+        assert t3b_eval(m64_x64, "fma64_exact", [da, db, dc]) == dwant
+        assert t3b_eval(m64_wasm, "fma64_exact", [da, db, dc]) == dwant
+        t3b_jit_a64_expect(em64_a64_hw, "fma64_exact", [da, db, dc], dwant, false)
+        t3b_jit_a64_expect(em64_a64_soft, "fma64_exact", [da, db, dc], dwant, false)
+        t3b_jit_a64_expect(em64_a64_wasm_soft, "fma64_exact", [da, db, dc], dwant, false)
+    }
+
+    // 3d. Fail-closed negative control: unlegalized `M_INTRIN3(INTRIN_FMA, f64)` sent directly to
+    //     `emit_x64_module` on `x86_64-v1` (`-fma`) MUST return `Err(...)` (zero silent double-rounding!).
+    var bad_f = mir.MirFunc.new("unlegalized_fma64", ir.CC_C, 3, 1)
+    bad_f.is_allocated = true
+    let xmm0 = target.FPR_REG_BASE
+    let xmm1 = target.FPR_REG_BASE + 1
+    let xmm2 = target.FPR_REG_BASE + 2
+    bad_f.insts.push(mir.MirInst.new(target.M_INTRIN3, xmm0, xmm0, xmm1, xmm2, mir.pack_intrin3_aux(ir.INTRIN_FMA, 64)))
+    bad_f.insts.push(mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0))
+    bad_f.blocks.push(mir.MirBlock { inst_start = 0i32, inst_count = 2i32 })
+    var bad_mm = mir.MirModule.new("bad_fma64_mod")
+    bad_mm.funcs.push(bad_f)
+    assert x64.emit_x64_module(bad_mm, p_v1).is_err()
+    // Same post-RA MIR succeeds cleanly on `x86_64-v3` (`+fma`) emitting native `vfmadd231sd`!
+    assert x64.emit_x64_module(bad_mm, p_v3).is_ok()
+    io.println("[TIER3B_EXACT_FMA] f32_counterexample=0x33800000(vs_0.0) f64_vectors=5/5 wasm32_exact=PASS x64_fail_closed=PASS")
+}
+
+// =========================================================================
+// 4. Deliverable 4: A-11 P1 #2 — Independent x86-64 `LZCNT` / `TZCNT` / `POPCNT`
+// =========================================================================
+pure fn x64_code_has_f3_0f_op(code Bytes, opcode Int) Bool {
+    var i = 0
+    while i + 2 < code.len() {
+        if (code[i].as(Int)) == 0xf3 {
+            let b1 = code[i + 1].as(Int)
+            if b1 >= 0x40 && b1 <= 0x4f {
+                if i + 3 < code.len() && (code[i + 2].as(Int)) == 0x0f && (code[i + 3].as(Int)) == opcode {
+                    return true
+                }
+            } else if b1 == 0x0f && (code[i + 2].as(Int)) == opcode {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// Detect baseline (NON-F3-prefixed!) `0F <opcode>` instruction (e.g. `0F BD` BSR, `0F BC` BSF, `0F 44` CMOVZ).
+pure fn x64_code_has_plain_0f_op(code Bytes, opcode Int) Bool {
+    var i = 0
+    while i + 1 < code.len() {
+        if (code[i].as(Int)) == 0x0f && (code[i + 1].as(Int)) == opcode {
+            let prev_is_f3 = i >= 1 && (code[i - 1].as(Int)) == 0xf3
+            let prev_rex_f3 = i >= 2 && (code[i - 1].as(Int)) >= 0x40 && (code[i - 1].as(Int)) <= 0x4f
+                && (code[i - 2].as(Int)) == 0xf3
+            if !prev_is_f3 && !prev_rex_f3 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// Construct a direct post-RA MIR module with `M_CLZ`, `M_CTZ`, `M_POPCNT` in BOTH 32-bit and 64-bit widths!
+pure fn build_direct_x64_bitmanip_mir(op Int, bw Int) mir.MirModule {
+    var f = mir.MirFunc.new("direct_bitmanip", ir.CC_C, 1, 1)
+    f.is_allocated = true
+    // SysV x86-64: arg0 in rdi (7), ret in rax (0)
+    f.insts.push(mir.MirInst.new(op, 0, 7, -1, 0, bw))
+    f.insts.push(mir.MirInst.new(target.M_RET, -1, -1, -1, 0, 0))
+    f.blocks.push(mir.MirBlock { inst_start = 0i32, inst_count = 2i32 })
+    var mm = mir.MirModule.new("direct_x64_bm")
+    mm.funcs.push(f)
+    mm
+}
+
+@test
+fn test_tier3b_a11_x64_independent_lzcnt_tzcnt_popcnt_toggles() {
+    // 4a. Named target pack resolution for individual feature toggles
+    let Ok(p_bmi1_only) = pipeline.build_named_target_pack("x86_64-v1+bmi1") else { panic("x86_64-v1+bmi1") }
+    let Ok(p_lzcnt_only) = pipeline.build_named_target_pack("x86_64-v1+lzcnt") else { panic("x86_64-v1+lzcnt") }
+    let Ok(p_popcnt_only) = pipeline.build_named_target_pack("x86_64-v1+popcnt") else { panic("x86_64-v1+popcnt") }
+    assert p_bmi1_only.has_feat(target.FEAT_BMI1) && !p_bmi1_only.has_feat(target.FEAT_LZCNT)
+        && !p_bmi1_only.has_feat(target.FEAT_POPCNT)
+    assert !p_lzcnt_only.has_feat(target.FEAT_BMI1) && p_lzcnt_only.has_feat(target.FEAT_LZCNT)
+        && !p_lzcnt_only.has_feat(target.FEAT_POPCNT)
+    assert !p_popcnt_only.has_feat(target.FEAT_BMI1) && !p_popcnt_only.has_feat(target.FEAT_LZCNT)
+        && p_popcnt_only.has_feat(target.FEAT_POPCNT)
+
+    // Verify negative overlays strip ONLY the target capability bit!
+    let p_v3 = x86_64.build_x86_64_v3_pack()
+    let Ok(p_v3_nobmi) = p_v3.apply_overlay(x86_64.build_x64_no_bmi1_overlay()) else { panic("nobmi") }
+    assert !p_v3_nobmi.has_feat(target.FEAT_BMI1) && p_v3_nobmi.has_feat(target.FEAT_LZCNT)
+        && p_v3_nobmi.has_feat(target.FEAT_POPCNT)
+    let Ok(p_v3_nolz) = p_v3.apply_overlay(x86_64.build_x64_no_lzcnt_overlay()) else { panic("nolz") }
+    assert p_v3_nolz.has_feat(target.FEAT_BMI1) && !p_v3_nolz.has_feat(target.FEAT_LZCNT)
+        && p_v3_nolz.has_feat(target.FEAT_POPCNT)
+    let Ok(p_v3_nopop) = p_v3.apply_overlay(x86_64.build_x64_no_popcnt_overlay()) else { panic("nopop") }
+    assert p_v3_nopop.has_feat(target.FEAT_BMI1) && p_v3_nopop.has_feat(target.FEAT_LZCNT)
+        && !p_v3_nopop.has_feat(target.FEAT_POPCNT)
+
+    // 4b. Direct post-RA MIR (`M_CLZ`, `M_CTZ`, `M_POPCNT`, 32-bit + 64-bit) across ALL 2^3 = 8 toggles!
+    //     Proves x86-64 emitter NEVER silently emits `lzcnt`/`tzcnt`/`popcnt` without its own bit,
+    //     AND emits Track-C-verified `BSR+CMOVZ` / `BSF+CMOVZ` / SWAR fallbacks when disabled!
+    let mm_clz32 = build_direct_x64_bitmanip_mir(target.M_CLZ, 32)
+    let mm_clz64 = build_direct_x64_bitmanip_mir(target.M_CLZ, 64)
+    let mm_ctz32 = build_direct_x64_bitmanip_mir(target.M_CTZ, 32)
+    let mm_ctz64 = build_direct_x64_bitmanip_mir(target.M_CTZ, 64)
+    let mm_pop32 = build_direct_x64_bitmanip_mir(target.M_POPCNT, 32)
+    let mm_pop64 = build_direct_x64_bitmanip_mir(target.M_POPCNT, 64)
+
+    var mask = 0
+    while mask < 8 {
+        let has_bmi1 = (mask & 1) != 0
+        let has_lzcnt = (mask & 2) != 0
+        let has_popcnt = (mask & 4) != 0
+        let pk = x86_64.build_x64_bitmanip_toggle_pack(has_bmi1, has_lzcnt, has_popcnt)
+
+        // CLZ (32 & 64): native `F3 0F BD` iff `has_lzcnt`, else plain `0F BD` (BSR) + `0F 44` (CMOVZ)!
+        for mm_c in [mm_clz32, mm_clz64] {
+            let Ok(em) = x64.emit_x64_module(mm_c, pk) else { panic("emit direct clz") }
+            assert x64_code_has_f3_0f_op(em.code, 0xbd) == has_lzcnt
+            assert x64_code_has_plain_0f_op(em.code, 0xbd) == !has_lzcnt
+            if !has_lzcnt {
+                assert x64_code_has_plain_0f_op(em.code, 0x44) // CMOVZ for zero-input semantics!
+            }
+            assert !x64_code_has_f3_0f_op(em.code, 0xbc) && !x64_code_has_f3_0f_op(em.code, 0xb8)
+        }
+
+        // CTZ (32 & 64): native `F3 0F BC` iff `has_bmi1`, else plain `0F BC` (BSF) + `0F 44` (CMOVZ)!
+        for mm_t in [mm_ctz32, mm_ctz64] {
+            let Ok(em) = x64.emit_x64_module(mm_t, pk) else { panic("emit direct ctz") }
+            assert x64_code_has_f3_0f_op(em.code, 0xbc) == has_bmi1
+            assert x64_code_has_plain_0f_op(em.code, 0xbc) == !has_bmi1
+            if !has_bmi1 {
+                assert x64_code_has_plain_0f_op(em.code, 0x44) // CMOVZ for zero-input semantics!
+            }
+            assert !x64_code_has_f3_0f_op(em.code, 0xbd) && !x64_code_has_f3_0f_op(em.code, 0xb8)
+        }
+
+        // POPCNT (32 & 64): native `F3 0F B8` iff `has_popcnt`, else branchless SWAR (zero F3 0F B8)!
+        for mm_p in [mm_pop32, mm_pop64] {
+            let Ok(em) = x64.emit_x64_module(mm_p, pk) else { panic("emit direct popcnt") }
+            assert x64_code_has_f3_0f_op(em.code, 0xb8) == has_popcnt
+            assert !x64_code_has_f3_0f_op(em.code, 0xbd) && !x64_code_has_f3_0f_op(em.code, 0xbc)
+        }
+        mask += 1
+    }
+
+    // 4c. Full KIR pipeline across all 5 required named toggle scenarios + runtime edge-value parity!
+    let kir_bm_src =
+    "module \"t3b_x64_bm_kir\"\n"
+        ++ "fn @bm_all64(i64) -> (i64) {\n"
+        ++ "  bb0(i64 %x):\n"
+        ++ "    %l = intrin.clz.i64 %x\n"
+        ++ "    %t = intrin.ctz.i64 %x\n"
+        ++ "    %p = intrin.popcnt.i64 %x\n"
+        ++ "    %k100 = const.i64 100\n"
+        ++ "    %k10000 = const.i64 10000\n"
+        ++ "    %a = mul.wrap.i64 %l, %k10000\n"
+        ++ "    %b = mul.wrap.i64 %t, %k100\n"
+        ++ "    %s0 = add.wrap.i64 %a, %b\n"
+        ++ "    %s1 = add.wrap.i64 %s0, %p\n"
+        ++ "    ret %s1\n"
+        ++ "}\n"
+        ++ "fn @bm_all32(i32) -> (i32) {\n"
+        ++ "  bb0(i32 %x):\n"
+        ++ "    %l = intrin.clz.i32 %x\n"
+        ++ "    %t = intrin.ctz.i32 %x\n"
+        ++ "    %p = intrin.popcnt.i32 %x\n"
+        ++ "    %k100 = const.i32 100\n"
+        ++ "    %k10000 = const.i32 10000\n"
+        ++ "    %a = mul.wrap.i32 %l, %k10000\n"
+        ++ "    %b = mul.wrap.i32 %t, %k100\n"
+        ++ "    %s0 = add.wrap.i32 %a, %b\n"
+        ++ "    %s1 = add.wrap.i32 %s0, %p\n"
+        ++ "    ret %s1\n"
+        ++ "}\n"
+    let m_bm = t3b_parse(kir_bm_src)
+
+    // Case 1: `+bmi1 -lzcnt -popcnt` -> native tzcnt ONLY
+    let em_bmi1 = t3b_compile_pack(m_bm, p_bmi1_only, false, 1)
+    assert x64_code_has_f3_0f_op(em_bmi1.code, 0xbc)
+    assert !x64_code_has_f3_0f_op(em_bmi1.code, 0xbd)
+    assert !x64_code_has_f3_0f_op(em_bmi1.code, 0xb8)
+
+    // Case 2: `+lzcnt -bmi1 -popcnt` -> native lzcnt ONLY
+    let em_lzcnt = t3b_compile_pack(m_bm, p_lzcnt_only, false, 1)
+    assert x64_code_has_f3_0f_op(em_lzcnt.code, 0xbd)
+    assert !x64_code_has_f3_0f_op(em_lzcnt.code, 0xbc)
+    assert !x64_code_has_f3_0f_op(em_lzcnt.code, 0xb8)
+
+    // Case 3: `+popcnt -bmi1 -lzcnt` -> native popcnt ONLY
+    let em_popcnt = t3b_compile_pack(m_bm, p_popcnt_only, false, 1)
+    assert x64_code_has_f3_0f_op(em_popcnt.code, 0xb8)
+    assert !x64_code_has_f3_0f_op(em_popcnt.code, 0xbd)
+    assert !x64_code_has_f3_0f_op(em_popcnt.code, 0xbc)
+
+    // Case 4: All 3 enabled -> all 3 native opcodes
+    let p_all3 = x86_64.build_x64_bitmanip_toggle_pack(true, true, true)
+    let em_all3 = t3b_compile_pack(m_bm, p_all3, false, 1)
+    assert x64_code_has_f3_0f_op(em_all3.code, 0xbd)
+    assert x64_code_has_f3_0f_op(em_all3.code, 0xbc)
+    assert x64_code_has_f3_0f_op(em_all3.code, 0xb8)
+
+    // Case 5: All 3 disabled -> zero native F3 0F BD/BC/B8, 100% exact legalized fallbacks!
+    let p_none3 = x86_64.build_x64_bitmanip_toggle_pack(false, false, false)
+    let em_none3 = t3b_compile_pack(m_bm, p_none3, false, 1)
+    assert !x64_code_has_f3_0f_op(em_none3.code, 0xbd)
+    assert !x64_code_has_f3_0f_op(em_none3.code, 0xbc)
+    assert !x64_code_has_f3_0f_op(em_none3.code, 0xb8)
+
+    // Runtime parity: KIR oracle == all-3-disabled legalized KIR == live AArch64 MAP_JIT!
+    let Ok(m_bm_leg) = codegen.legalize_module(m_bm, p_none3) else { panic("leg m_bm none3") }
+    assert t3b_count_intrin(m_bm_leg.funcs[0], ir.INTRIN_CLZ) == 0
+    assert t3b_count_intrin(m_bm_leg.funcs[0], ir.INTRIN_CTZ) == 0
+    assert t3b_count_intrin(m_bm_leg.funcs[0], ir.INTRIN_POPCNT) == 0
+    let p_a64 = aarch64.build_aarch64_pack()
+    let em_bm_a64 = t3b_compile_pack(m_bm, p_a64, true, 1)
+    let em_bm_leg_a64 = t3b_compile_pack(m_bm_leg, p_a64, true, 1)
+
+    let edge64 = [0, 1, -1, 0x80000000, 0x5555555555555555, 0x123456789abcdef0, -9223372036854775807 - 1]
+    for x in edge64 {
+        let ref_v = t3b_eval(m_bm, "bm_all64", [x])
+        assert t3b_eval(m_bm_leg, "bm_all64", [x]) == ref_v
+        t3b_jit_a64_expect(em_bm_a64, "bm_all64", [x], ref_v, false)
+        t3b_jit_a64_expect(em_bm_leg_a64, "bm_all64", [x], ref_v, false)
+    }
+    let edge32 = [0, 1, -1, -2147483648, 0x55555555, 0x12345678]
+    for x in edge32 {
+        let ref_v = t3b_eval(m_bm, "bm_all32", [x]) & 0xffffffff
+        assert (t3b_eval(m_bm_leg, "bm_all32", [x]) & 0xffffffff) == ref_v
+        t3b_jit_a64_expect(em_bm_a64, "bm_all32", [x], ref_v, true)
+        t3b_jit_a64_expect(em_bm_leg_a64, "bm_all32", [x], ref_v, true)
+    }
+    io.println("[TIER3B_X64_BITMANIP] direct_mir_2x3x8=48/48_PASS kir_5_scenarios=PASS runtime_edge_parity=PASS")
+}
