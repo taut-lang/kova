@@ -1,0 +1,541 @@
+// targetpack_seqmoves_test.taut — End-to-End Test & Ratchet Suite for:
+//   1. Declarative `TargetPack` + `RegClassMask` + `TargetArchPolicy` (`ARCH_* == 0` Ratchet!)
+//   2. 64B Cache-Line-Packed `LiveIntervalFields` (`size == 64`, bijection, non-interference)
+//   3. Unified Lean-4-Proved Parallel-Move Sequencer (`target.sequence_moves`: chains, cycles,
+//      multi-cycles, native x86 `Swap`, mixed GPR/FPR/VEC, `m > 16` O(m) linear path, ISel SSA)
+//   4. A-05 Symbolic Edge-State Verification (`EdgeSeqMovesCert` wired into `kova-mc-cert-v2`
+//      leaf + loop certificates, Z3-free `BvSolver` replay + anti-tamper negative controls)
+//   5. Multi-arch end-to-end compilation & verification (`live=0`)
+
+import std.os.fs
+import std.text
+import ir
+import target
+import target.aarch64
+import target.x86_64
+import target.x86_32
+import target.riscv64
+import target.riscv32
+import target.arm32
+import target.xtensa
+import backend.mir
+import backend.codegen
+import backend.obj
+import backend.pipeline
+import verify
+import verify.cert as vcert
+import taut_lean.formal_core.{BvSolver, BvResult}
+
+fn contains_arch_ident(line Text) Bool {
+    let trimmed = line.trim_start()
+    if trimmed.starts_with("//") {
+        return false
+    }
+    let n = trimmed.len()
+    var i = 0
+    while i + 5 <= n {
+        if trimmed[i..(i + 5)] == "ARCH_" {
+            let left_ok = i == 0 || {
+                let b = trimmed.byte_at(i - 1).as(Int)
+                !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95)
+            }
+            if left_ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn count_arch_leaks_in_dir(dir_path Text) Int {
+    let entries = fs.read_dir(dir_path)
+    var total = 0
+    var i = 0
+    while i < entries.len() {
+        let nm = entries[i]
+        if nm.ends_with(".taut") && !nm.ends_with("_test.taut") {
+            let full = f"{dir_path}/{nm}"
+            match fs.read(full) {
+                Ok(src) => {
+                    let lines = src.lines()
+                    var li = 0
+                    while li < lines.len() {
+                        if contains_arch_ident(lines[li]) {
+                            total += 1
+                        }
+                        li += 1
+                    }
+                }
+                Err(_) => panic(f"failed to read {full}")
+            }
+        }
+        i += 1
+    }
+    total
+}
+
+// =========================================================================
+// 1. Automated Ratchet: 0 Hardcoded `ARCH_*` Leaks in `backend/codegen/` & `backend/mir/`
+// =========================================================================
+
+@test
+fn test_ratchet_zero_arch_leaks_in_generic_codegen_and_mir() {
+    let cg_leaks = count_arch_leaks_in_dir("backend/codegen")
+    let mir_leaks = count_arch_leaks_in_dir("backend/mir")
+    assert cg_leaks == 0
+    assert mir_leaks == 0
+}
+
+// =========================================================================
+// 2. Declarative `TargetPack` (`RegClassMask`, `CallAbiRegMask`, `OperandConstraint`, `AddrModeSpec`)
+// =========================================================================
+
+@test
+fn test_all_builtin_target_packs_policy_and_regmasks_valid() {
+    let packs = [
+        aarch64.build_aarch64_pack(),
+        aarch64.build_aarch64_linux_pack(),
+        aarch64.build_aarch64_windows_pack(),
+        x86_64.build_x86_64_sysv_pack(),
+        x86_64.build_x86_64_macos_pack(),
+        x86_64.build_x86_64_win64_pack(),
+        x86_32.build_x86_32_linux_pack(),
+        riscv64.build_riscv64gc_pack(),
+        riscv32.build_riscv32i_pack(),
+        arm32.build_arm32_thumbv7m_pack(),
+        xtensa.build_xtensa_core_pack(),
+    ]
+    var i = 0
+    while i < packs.len() {
+        let p = packs[i]
+        assert p.verify().is_ok()
+        let pol = p.effective_policy()
+        assert pol.is_populated
+        assert pol.gpr_mask.is_valid()
+        assert pol.fpr_mask.is_valid()
+        // Allocatable GPR mask must be non-empty and strictly disjoint from SP/FP/LR/scratch/reserved/pinned.
+        assert pol.gpr_mask.allocatable != 0u64
+        assert (pol.gpr_mask.allocatable & pol.gpr_mask.reserved) == 0u64
+        assert (pol.gpr_mask.allocatable & pol.gpr_mask.pinned) == 0u64
+        assert (pol.gpr_mask.allocatable & pol.gpr_mask.scratch) == 0u64
+        assert (pol.gpr_mask.allocatable & pol.gpr_mask.fixed_sp_fp_lr) == 0u64
+        // Scratch registers must be distinct from each other and non-negative for GPR.
+        let s0 = p.scratch_reg_for_class(target.REG_CLASS_GPR)
+        let s1 = p.alt_scratch_reg_for_class(target.REG_CLASS_GPR)
+        assert s0 >= 0 && s1 >= 0 && s0 != s1
+        assert !pol.gpr_mask.has_alloc(s0)
+        assert !pol.gpr_mask.has_alloc(s1)
+        // Binary `.ktpk` encode/decode round-trip preserves valid populated policy.
+        let enc = p.encode()
+        let Ok(dec) = target.TargetPack.decode(enc) else { panic(f"decode failed for {p.name}") }
+        assert dec.policy.is_populated
+        assert dec.policy.gpr_mask.is_valid()
+        assert dec.policy.fpr_mask.is_valid()
+        assert dec.policy.gpr_mask.allocatable == pol.gpr_mask.allocatable
+        i += 1
+    }
+
+    // Spot-check declarative policies across distinct architectures (no ARCH_* branching!).
+    let a64 = aarch64.build_aarch64_pack().effective_policy()
+    let x64_sysv = x86_64.build_x86_64_sysv_pack().effective_policy()
+    let x64_win = x86_64.build_x86_64_win64_pack().effective_policy()
+    let rv64 = riscv64.build_riscv64gc_pack().effective_policy()
+    let xt = xtensa.build_xtensa_core_pack().effective_policy()
+
+    assert a64.is_three_addr_risc && !a64.is_two_addr_x86 && !a64.allow_gpr_native_swap
+    assert a64.sret_reg == 8i32 && a64.is_darwin_a64_abi && !a64.is_win_a64_abi
+    assert a64.addr_mode.mem_disp_legal(4095 * 8, 8)
+    assert !a64.addr_mode.mem_disp_legal(4096 * 8, 8)
+    assert a64.addr_mode.mem_disp_legal(-256, 8)
+    assert !a64.addr_mode.mem_disp_legal(-257, 8)
+
+    assert x64_sysv.is_two_addr_x86 && x64_sysv.allow_gpr_native_swap && x64_sysv.byval_uses_stack
+    assert x64_sysv.has_x64_elf_tls_gd && !x64_win.has_x64_elf_tls_gd && !x64_win.byval_uses_stack
+    assert x64_sysv.addr_mode.mem_disp_legal(-1048576, 8) && x64_sysv.addr_mode.mem_disp_legal(1048576, 8)
+
+    assert rv64.is_three_addr_risc && rv64.addr_mode.mem_disp_legal(-2048, 8) && !rv64.addr_mode.mem_disp_legal(2048, 8)
+    assert !xt.supports_sibling_tailcall && !xt.allow_slot_remat
+}
+
+@test
+fn test_red_formal_misconfigured_regmask_rejected_fail_closed() {
+    let base = aarch64.build_aarch64_pack()
+    let good_m = base.effective_policy().gpr_mask
+    assert good_m.is_valid()
+
+    // Negative control 1: allocatable overlaps SP (bit 31).
+    var bad_sp = good_m
+    bad_sp.allocatable = bad_sp.allocatable | (1u64 << 31u64)
+    assert !bad_sp.is_valid()
+
+    // Negative control 2: allocatable overlaps active pinned register (x28).
+    var bad_pin = good_m.apply_pinned_mask(1u64 << 28u64)
+    assert bad_pin.is_valid()
+    assert !bad_pin.has_alloc(28)
+    bad_pin.allocatable = bad_pin.allocatable | (1u64 << 28u64)
+    assert !bad_pin.is_valid()
+
+    // Negative control 3: allocatable overlaps scratch register (x16).
+    var bad_scr = good_m
+    bad_scr.allocatable = bad_scr.allocatable | (1u64 << 16u64)
+    assert !bad_scr.is_valid()
+
+    // Negative control 4: TargetPack.verify() rejects corrupted RegClassMask fail-closed.
+    var bad_pack = base
+    bad_pack.policy.gpr_mask = bad_sp
+    assert bad_pack.verify().is_err()
+
+    // OperandConstraint checks across all 5 constraint kinds.
+    let c_any = target.OperandConstraint.any_in_class(target.REG_CLASS_GPR)
+    let c_fix = target.OperandConstraint.fixed(target.REG_CLASS_GPR, 0)
+    let c_sub = target.OperandConstraint.mask_subset(target.REG_CLASS_GPR, 0xffu64)
+    let c_scr = target.OperandConstraint.scratch_temp(target.REG_CLASS_GPR)
+    assert c_any.satisfies(good_m, 0)
+    assert !c_any.satisfies(good_m, 31) // SP rejected
+    assert c_fix.satisfies(good_m, 0) && !c_fix.satisfies(good_m, 1)
+    assert c_sub.satisfies(good_m, 7) && !c_sub.satisfies(good_m, 9)
+    assert c_scr.satisfies(good_m, 16) && !c_scr.satisfies(good_m, 0)
+}
+
+// =========================================================================
+// 3. 64B Cache-Line-Packed `LiveIntervalFields` Bijection & Non-Interference
+// =========================================================================
+
+@test
+fn test_live_interval_fields_64b_bijection_and_non_interference() {
+    // Exact 64-byte cache-line size guarantee (`tp_li_struct_size_exact_64_bytes`).
+    assert codegen.LiveIntervalFields.type.size == 64
+
+    let r = codegen.LiveIntervalRaw {
+        start_pos = 17,
+        end_pos = 4093,
+        use_weight = 123456,
+        loop_depth = 3,
+        call_cross_count = 7,
+        reg_class = target.REG_CLASS_GPR,
+        phys_reg = 19,
+        spill_slot = 42,
+        flags = codegen.LI_FLAG_HAS_PHYS | codegen.LI_FLAG_PREFER_CALLEE,
+        call_mask = 5,
+        abi_hint = 2,
+        copy_hint = 99,
+        remat_imm_idx = 314,
+        remat_bw = 64,
+        def_count = 1,
+        static_uses = 11,
+        allowed_mask = 0x0000_0000_1ff8_00ffu64,
+        forbidden_mask = 0x0000_0000_0000_000fu64,
+    }
+    let packed = codegen.LiveIntervalFields.pack(r)
+    let u = packed.unpack()
+    assert u.start_pos == r.start_pos && u.end_pos == r.end_pos
+    assert u.use_weight == r.use_weight && u.loop_depth == r.loop_depth
+    assert u.call_cross_count == r.call_cross_count && u.reg_class == r.reg_class
+    assert u.phys_reg == r.phys_reg && u.spill_slot == r.spill_slot && u.flags == r.flags
+    assert u.call_mask == r.call_mask && u.abi_hint == r.abi_hint && u.copy_hint == r.copy_hint
+    assert u.remat_imm_idx == r.remat_imm_idx && u.remat_bw == r.remat_bw
+    assert u.def_count == r.def_count && u.static_uses == r.static_uses
+    assert u.allowed_mask == r.allowed_mask && u.forbidden_mask == r.forbidden_mask
+
+    // Field-update non-interference (`with_phys_reg`, `with_spill_slot`, `with_flag_bit`).
+    let p2 = packed.with_phys_reg(22)
+    assert p2.phys_reg() == 22
+    assert p2.reg_class() == r.reg_class && p2.spill_slot() == r.spill_slot && p2.flags() == r.flags
+    let p3 = p2.with_spill_slot(777)
+    assert p3.spill_slot() == 777
+    assert p3.phys_reg() == 22 && p3.reg_class() == r.reg_class && p3.flags() == r.flags
+    let p4 = p3.with_flag_bit(3)
+    assert (p4.flags() & codegen.LI_FLAG_COLD_SPLIT) != 0
+    assert p4.phys_reg() == 22 && p4.spill_slot() == 777 && p4.reg_class() == r.reg_class
+
+    // Masked overflow protection: oversized `use_weight` MUST NOT bleed into `loop_depth`!
+    var ovf_r = r
+    ovf_r.use_weight = 0x1_0000_0000 // 2^32 (overflows 32-bit field)
+    ovf_r.loop_depth = 5
+    let ovf_p = codegen.LiveIntervalFields.pack(ovf_r)
+    assert ovf_p.loop_depth() == 5
+
+    // RegMask-driven candidate selection never picks forbidden, SP, or scratch regs.
+    let a64_m = aarch64.build_aarch64_pack().effective_policy().gpr_mask
+    let picked = packed.pick_candidate_reg(a64_m)
+    assert picked >= 0 && a64_m.has_alloc(picked)
+    assert ((1u64 << (picked.as(UInt64))) & r.forbidden_mask) == 0u64
+}
+
+// =========================================================================
+// 4. Unified Lean-4-Proved `target.sequence_moves` (All Graph Shapes + Edge Cases)
+// =========================================================================
+
+fn assert_seq_moves_exact(
+    moves List[target.ParMove],
+    cfg target.SeqMoveConfig,
+    reg_count Int
+) List[target.SeqMove] {
+    let Ok(seq) = target.sequence_moves(moves, cfg) else { panic("sequence_moves failed") }
+    var init List[Int] = []
+    var i = 0
+    while i < reg_count {
+        init.push(1000 + i * 37)
+        i += 1
+    }
+    let exp = target.eval_par_moves_concrete(moves, init)
+    let got = target.exec_seq_moves_concrete(seq, init)
+    var r = 0
+    while r < reg_count {
+        let is_scr = (cfg.gpr_scratch != -1i32 && r == (cfg.gpr_scratch.as(Int)))
+            || (cfg.fpr_scratch != -1i32 && r == (cfg.fpr_scratch.as(Int)))
+            || (cfg.vec_scratch != -1i32 && r == (cfg.vec_scratch.as(Int)))
+            || (cfg.pred_scratch != -1i32 && r == (cfg.pred_scratch.as(Int)))
+        if !is_scr {
+            assert got[r] == exp[r]
+        }
+        r += 1
+    }
+    seq
+}
+
+fn pm(d Int, s Int, cls Int) target.ParMove {
+    target.ParMove { dst = d.as!(Int32), src = s.as!(Int32), reg_class = cls.as!(Int32) }
+}
+
+@test
+fn test_sequence_moves_chains_cycles_swaps_mixed_and_linear_large() {
+    let a64_pack = aarch64.build_aarch64_pack()
+    let x64_pack = x86_64.build_x86_64_sysv_pack()
+    let cfg_a64 = target.SeqMoveConfig.from_target_pack(a64_pack, false)
+    let cfg_x64_swap = target.SeqMoveConfig.from_target_pack(x64_pack, true)
+    assert !cfg_a64.allow_gpr_swap
+    assert cfg_x64_swap.allow_gpr_swap
+
+    // 1. Empty & all self-moves elided to 0 instructions.
+    let empty_mvs List[target.ParMove] = []
+    let seq_empty = assert_seq_moves_exact(empty_mvs, cfg_a64, 32)
+    assert seq_empty.len() == 0
+    let self_mvs = [pm(0, 0, target.REG_CLASS_GPR), pm(5, 5, target.REG_CLASS_GPR), pm(64, 64, target.REG_CLASS_FPR)]
+    let seq_self = assert_seq_moves_exact(self_mvs, cfg_a64, 96)
+    assert seq_self.len() == 0
+
+    // 2. Colliding acyclic chain `(1 <- 0, 2 <- 1, 3 <- 2)`: 0 scratch uses!
+    let chain_mvs = [pm(1, 0, target.REG_CLASS_GPR), pm(2, 1, target.REG_CLASS_GPR), pm(3, 2, target.REG_CLASS_GPR)]
+    let chain_seq = assert_seq_moves_exact(chain_mvs, cfg_a64, 32)
+    assert chain_seq.len() == 3
+
+    // 3. 2-cycle `(0 <- 1, 1 <- 0)` on AArch64 (scratch x16 -> 3 Copies) vs x86_64 (`Swap` -> 1 `xchg`!).
+    let cyc2 = [pm(0, 1, target.REG_CLASS_GPR), pm(1, 0, target.REG_CLASS_GPR)]
+    let seq_cyc2_a64 = assert_seq_moves_exact(cyc2, cfg_a64, 32)
+    assert seq_cyc2_a64.len() == 3
+    let seq_cyc2_x64 = assert_seq_moves_exact(cyc2, cfg_x64_swap, 16)
+    assert seq_cyc2_x64.len() == 1
+    assert seq_cyc2_x64[0].op == target.SeqMoveOp.Swap
+
+    // 4. Multi-disjoint cycles `(0<->1)` + `(2<-3<-4<-2)` reusing SINGLE scratch `x16`!
+    let multi_cyc = [
+        pm(0, 1, target.REG_CLASS_GPR), pm(1, 0, target.REG_CLASS_GPR),
+        pm(2, 3, target.REG_CLASS_GPR), pm(3, 4, target.REG_CLASS_GPR), pm(4, 2, target.REG_CLASS_GPR),
+    ]
+    let seq_multi = assert_seq_moves_exact(multi_cyc, cfg_a64, 32)
+    assert seq_multi.len() == 7 // 5 moves + 2 cycles = 7 (optimal lower bound m + c!)
+
+    // 5. Mixed GPR (`0..5`) + FPR (`64..67`) + VEC (`70..72`) simultaneous cycles with 0 cross-class aliasing!
+    let mixed = [
+        pm(0, 1, target.REG_CLASS_GPR), pm(1, 0, target.REG_CLASS_GPR),
+        pm(64, 65, target.REG_CLASS_FPR), pm(65, 64, target.REG_CLASS_FPR),
+        pm(70, 71, target.REG_CLASS_VEC), pm(71, 72, target.REG_CLASS_VEC), pm(72, 70, target.REG_CLASS_VEC),
+    ]
+    let seq_mixed = assert_seq_moves_exact(mixed, cfg_a64, 96)
+    assert seq_mixed.len() > 0
+
+    // 6. Large graph (`m = 24 > 16`, exercising O(m) `sequence_moves_linear`):
+    //    4-cycle (0..3) + 2-cycle (4..5) + chain (6..15) + FPR 3-cycle (64..66) + chain (67..71).
+    let large_ok = [
+        pm(0, 1, target.REG_CLASS_GPR), pm(1, 2, target.REG_CLASS_GPR),
+        pm(2, 3, target.REG_CLASS_GPR), pm(3, 0, target.REG_CLASS_GPR),
+        pm(4, 5, target.REG_CLASS_GPR), pm(5, 4, target.REG_CLASS_GPR),
+        pm(7, 6, target.REG_CLASS_GPR), pm(8, 7, target.REG_CLASS_GPR),
+        pm(9, 8, target.REG_CLASS_GPR), pm(10, 9, target.REG_CLASS_GPR),
+        pm(11, 10, target.REG_CLASS_GPR), pm(12, 11, target.REG_CLASS_GPR),
+        pm(13, 12, target.REG_CLASS_GPR), pm(14, 13, target.REG_CLASS_GPR),
+        pm(15, 14, target.REG_CLASS_GPR), pm(19, 19, target.REG_CLASS_GPR),
+        pm(64, 65, target.REG_CLASS_FPR), pm(65, 66, target.REG_CLASS_FPR), pm(66, 64, target.REG_CLASS_FPR),
+        pm(68, 67, target.REG_CLASS_FPR), pm(69, 68, target.REG_CLASS_FPR),
+        pm(70, 69, target.REG_CLASS_FPR), pm(71, 70, target.REG_CLASS_FPR),
+        pm(72, 71, target.REG_CLASS_FPR),
+    ]
+    let seq_large = assert_seq_moves_exact(large_ok, cfg_a64, 96)
+    assert seq_large.len() > 0
+}
+
+@test
+fn test_sequence_moves_errors_and_isel_ssa() {
+    let a64_pack = aarch64.build_aarch64_pack()
+    let cfg_a64 = target.SeqMoveConfig.from_target_pack(a64_pack, false)
+
+    // Duplicate dst `15` is rejected fail-closed!
+    let dup_dst = [
+        pm(15, 14, target.REG_CLASS_GPR),
+        pm(15, 13, target.REG_CLASS_GPR),
+    ]
+    match target.sequence_moves(dup_dst, cfg_a64) {
+        Ok(_) => panic("expected duplicate dst rejection")
+        Err(_) => {}
+    }
+
+    // Fail-closed negative control: scratch register collision rejected!
+    let bad_scr_mv = [pm(16, 0, target.REG_CLASS_GPR)]
+    match target.sequence_moves(bad_scr_mv, cfg_a64) {
+        Ok(_) => panic("expected scratch collision rejection")
+        Err(_) => {}
+    }
+
+    // Virtual-register SSA ISel adapter (`emit_seq_moves_vreg`): allocates fresh single-def vreg per cycle.
+    var mf = mir.MirFunc.new("test_vreg_seq", 0, 0, 0)
+    discard mf.add_block()
+    let v0 = mf.alloc_vreg_class(target.REG_CLASS_GPR)
+    let v1 = mf.alloc_vreg_class(target.REG_CLASS_GPR)
+    let v2 = mf.alloc_vreg_class(target.REG_CLASS_GPR)
+    let v3 = mf.alloc_vreg_class(target.REG_CLASS_GPR)
+    let before_nv = mf.vreg_count
+    let dst_vs = [v0.as!(Int32), v1.as!(Int32), v2.as!(Int32), v3.as!(Int32)]
+    let src_vs = [v1.as!(Int32), v0.as!(Int32), v3.as!(Int32), v2.as!(Int32)]
+    codegen.emit_seq_moves_vreg(mf, dst_vs, src_vs)
+    // Two disjoint 2-cycles must allocate 2 distinct fresh SSA vregs (`before_nv + 2`) and emit 6 copies!
+    assert mf.vreg_count == before_nv + 2
+    assert mf.insts.len() == 6
+}
+
+// =========================================================================
+// 5. A-05 Symbolic Edge-State Verification (`EdgeSeqMovesCert` + Zero-Z3 Replay)
+// =========================================================================
+
+@test
+fn test_a05_edge_seq_moves_symbolic_bv_and_anti_tamper() {
+    let a64_pack = aarch64.build_aarch64_pack()
+    let x64_pack = x86_64.build_x86_64_sysv_pack()
+    let cfg_a64 = target.SeqMoveConfig.from_target_pack(a64_pack, false)
+    let cfg_x64 = target.SeqMoveConfig.from_target_pack(x64_pack, true)
+
+    // Multi-cycle + mixed class symbolic BV equivalence proof (ZERO Z3!).
+    let moves = [
+        pm(0, 1, target.REG_CLASS_GPR), pm(1, 0, target.REG_CLASS_GPR),
+        pm(2, 3, target.REG_CLASS_GPR), pm(3, 4, target.REG_CLASS_GPR), pm(4, 2, target.REG_CLASS_GPR),
+        pm(64, 65, target.REG_CLASS_FPR), pm(65, 64, target.REG_CLASS_FPR),
+    ]
+    let Ok(ent_a64) = vcert.EdgeSeqMovesEntry.prove_and_certify(1, 2, moves, cfg_a64) else {
+        panic("A-05 edge-seq prove_and_certify failed on AArch64")
+    }
+    assert ent_a64.replay_verify().is_ok()
+
+    // Native x86 `Swap` (`xchg`) 2-cycle symbolic BV proof!
+    let cyc2 = [pm(0, 1, target.REG_CLASS_GPR), pm(1, 0, target.REG_CLASS_GPR)]
+    let Ok(ent_x64) = vcert.EdgeSeqMovesEntry.prove_and_certify(0, 1, cyc2, cfg_x64) else {
+        panic("A-05 edge-seq prove_and_certify failed on x86_64 Swap")
+    }
+    assert ent_x64.seq.len() == 1 && ent_x64.seq[0].op == target.SeqMoveOp.Swap
+    assert ent_x64.replay_verify().is_ok()
+
+    // Adversarial negative control 1: naive sequential lowering `(0<-1; 1<-0)` MUST produce SAT counterexample!
+    let naive_seq = [
+        target.SeqMove { op = target.SeqMoveOp.Copy, dst = 0i32, src = 1i32, reg_class = 0i32 },
+        target.SeqMove { op = target.SeqMoveOp.Copy, dst = 1i32, src = 0i32, reg_class = 0i32 },
+    ]
+    let Ok(bad_q) = vcert.build_edge_seq_moves_bv_query(cyc2, naive_seq, cfg_a64) else {
+        panic("build_edge_seq_moves_bv_query failed")
+    }
+    let solver = BvSolver.new(10000)
+    match solver.solve(bad_q) {
+        BvResult.BvSat(_) => {}
+        BvResult.BvUnsat(_) => panic("BUG: naive clobbering sequence was wrongly proved UNSAT!"),
+        BvResult.BvUnknown => panic("unexpected BvUnknown on 2-reg counterexample"),
+    }
+
+    // Adversarial negative control 2: replaying honest `bv_cert` against tampered `naive_seq` FAILS CLOSED!
+    var tampered = ent_x64
+    tampered.seq = naive_seq
+    assert tampered.replay_verify().is_err()
+
+    // 11-predicate fail-closed replay classifier checks.
+    assert vcert.mc_cert_v2_classify_verdict_with_edge(
+        true, true, true, true, true, true, true, true, true, true, true
+    ) == verify.McRefinementVerdict.RefinedMachineCode
+    assert vcert.mc_cert_v2_classify_verdict_with_edge(
+        true, true, true, true, true, true, true, true, true, true, false
+    ) == verify.McRefinementVerdict.Unsupported
+}
+
+@test
+fn test_a05_end_to_end_loop_and_diamond_phi_cert_v2_replay() {
+    // 1. Real loop function with parallel phi-edge swap `(a, b) = (b, a + b)` + countdown `n`:
+    let fib_src = """
+module "fib_edge_cert"
+
+fn @fib_loop(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %z = const.i64 0
+    %one = const.i64 1
+    jmp hdr(%n, %z, %one)
+hdr(i64 %k, i64 %a, i64 %b):
+    %c = icmp.sle.i1 %k, %z
+    br %c, exit(%a), body()
+body():
+    %sum = add.wrap.i64 %a, %b
+    %k1 = sub.wrap.i64 %k, %one
+    jmp hdr(%k1, %b, %sum)
+exit(i64 %res):
+    ret %res
+}
+"""
+    let Ok(m) = ir.KirModule.parse(fib_src) else { panic("parse fib_loop") }
+    assert m.verify().is_ok()
+    let kir_fn = m.funcs[0]
+    let kir_raw = fib_src.to_bytes()
+
+    // Compile to AArch64 Mach-O object and run full Z3-free A-05 loop certificate prover + offline replay!
+    let a64_p = aarch64.build_aarch64_pack()
+    let Ok(alloc_a64) = codegen.compile_module_parallel(m, a64_p, 1) else { panic("compile fib_loop a64") }
+    let Ok(em_a64) = pipeline.emit_mir_module_for_pack(alloc_a64, a64_p) else { panic("emit fib_loop a64") }
+    let Ok(obj_a64) = obj.write_macho_arm64_object_checked(em_a64) else { panic("macho fib_loop") }
+
+    let Ok(cert) = vcert.LeafMcCertV2Prover.prove_auto(obj_a64, "fib_loop", kir_fn, kir_raw) else {
+        panic("A-05 prove_auto failed on fib_loop")
+    }
+    assert cert.edge_seq_moves.is_some()
+    let json_s = cert.to_json()
+    assert json_s.contains("\"edge_seq_moves\"")
+
+    // Independent offline Z3-free replay PASSES!
+    let rep = vcert.LeafMcCertV2Verifier.replay(json_s, obj_a64, "fib_loop", kir_fn, kir_raw)
+    assert rep.independent_replay
+    assert rep.verdict == verify.McRefinementVerdict.RefinedMachineCode
+    assert !rep.z3_used
+
+    // Anti-tamper negative control: stripping `edge_seq_moves` and re-sealing FAILS CLOSED on replay!
+    var stripped = cert
+    stripped.edge_seq_moves = None
+    let stripped_sealed = stripped.seal()
+    let rep_bad = vcert.LeafMcCertV2Verifier.replay(
+        stripped_sealed.to_json(), obj_a64, "fib_loop", kir_fn, kir_raw
+    )
+    assert !rep_bad.independent_replay
+    assert rep_bad.verdict == verify.McRefinementVerdict.Unsupported
+
+    // 2. Also verify x86_64 compilation (exercising consolidated `x64_emit_par_move_pair` + `xchg` + 0 ARCH_* leaks)!
+    let rot_src = """
+module "x64_rot_and_swap"
+
+fn @rot_swap(i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b, i64 %s):
+    %r1 = intrin.rotl.i64 %a, %s
+    %r2 = intrin.rotr.i64 %b, %s
+    %sum = add.wrap.i64 %r1, %r2
+    ret %sum
+}
+"""
+    let Ok(mr) = ir.KirModule.parse(rot_src) else { panic("parse rot_swap") }
+    assert mr.verify().is_ok()
+    let x64_p = x86_64.build_x86_64_sysv_pack()
+    let Ok(alloc_x64) = codegen.compile_module_parallel(mr, x64_p, 1) else { panic("compile rot_swap x64") }
+    let Ok(em_x64) = pipeline.emit_mir_module_for_pack(alloc_x64, x64_p) else { panic("emit rot_swap x64") }
+    assert em_x64.fn_names.len() == 1
+    assert em_x64.code.len() > 0
+}

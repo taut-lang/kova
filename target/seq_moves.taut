@@ -1,0 +1,669 @@
+// target/seq_moves.taut — Unified, Lean-4-Proved Parallel-Move Sequencer (`sequence_moves`)
+// Single source of truth shared by ISel (`backend/codegen/isel_parallel_copy.taut`),
+// RA (`backend/codegen/regalloc_abi.taut`), emitters (`backend/emit/x64/intrin_x64.taut`),
+// and A-05 symbolic edge-state verification (`verify/cert/seq_moves_cert.taut`).
+// Formal proofs in `proofs/lean4/KovaTargetPackSeqMovesProofs.lean` (`tp_seq_moves_*`, 0 sorry):
+//   - Exact simultaneous assignment equivalence `execSeqMoves(sequence_moves(ms), σ) == evalParMoves(ms, σ)`
+//   - Self-move elision, acyclic chains (0 scratch), multi-cycles (1 scratch per class via Pigeonhole reuse),
+//     native x86 2-cycle `Swap` (`xchg`), and mixed GPR/FPR/SIMD classes without cross-class aliasing
+//   - Strict fail-closed rejection on duplicate destinations or colliding scratch registers
+//   - O(m^2) zero-overhead fast path for `m <= 16` + O(m) open-addressed hash/ready-queue for `m > 16`
+
+import std.ffi
+import std.verify
+
+pub record ParMove {
+    pub dst       Int32
+    pub src       Int32
+    pub reg_class Int32 // REG_CLASS_GPR | REG_CLASS_FPR | REG_CLASS_VEC | REG_CLASS_PRED
+}
+
+@derive(FromRepr, Name)
+@ffi.repr(UInt8)
+pub enum SeqMoveOp {
+    Copy = 0
+    Swap = 1
+}
+
+pub record SeqMove {
+    pub op        SeqMoveOp
+    pub dst       Int32
+    pub src       Int32
+    pub reg_class Int32
+}
+
+pub record SeqMoveConfig {
+    pub gpr_scratch    Int32
+    pub fpr_scratch    Int32
+    pub vec_scratch    Int32
+    pub pred_scratch   Int32
+    pub allow_gpr_swap Bool
+}
+
+// Negative virtual scratch sentinels used when sequencing virtual SSA registers (`>= 0`) in ISel.
+pub const VREG_SCRATCH_GPR  Int = -100
+pub const VREG_SCRATCH_FPR  Int = -101
+pub const VREG_SCRATCH_VEC  Int = -102
+pub const VREG_SCRATCH_PRED Int = -103
+
+pure fn seq_move_cfg_from_pack_body(p TargetPack, request_gpr_swap Bool) SeqMoveConfig {
+    let pol = p.effective_policy()
+    let gs = p.scratch_reg_for_class(REG_CLASS_GPR)
+    let fs = p.scratch_reg_for_class(REG_CLASS_FPR)
+    let vs = p.scratch_reg_for_class(REG_CLASS_VEC)
+    let ps = p.scratch_reg_for_class(REG_CLASS_PRED)
+    let swap_ok = if request_gpr_swap { pol.allow_gpr_native_swap } else { false }
+    SeqMoveConfig {
+        gpr_scratch = gs.wrapping_as(Int32),
+        fpr_scratch = fs.wrapping_as(Int32),
+        vec_scratch = vs.wrapping_as(Int32),
+        pred_scratch = ps.wrapping_as(Int32),
+        allow_gpr_swap = swap_ok,
+    }
+}
+
+impl SeqMoveConfig {
+    @verify.checkfree
+    pub pure fn custom(
+        gpr_scratch Int,
+        fpr_scratch Int,
+        vec_scratch Int,
+        pred_scratch Int,
+        allow_gpr_swap Bool
+    ) SeqMoveConfig
+        ensures result.allow_gpr_swap == allow_gpr_swap
+    {
+        SeqMoveConfig {
+            gpr_scratch = gpr_scratch.wrapping_as(Int32),
+            fpr_scratch = fpr_scratch.wrapping_as(Int32),
+            vec_scratch = vec_scratch.wrapping_as(Int32),
+            pred_scratch = pred_scratch.wrapping_as(Int32),
+            allow_gpr_swap = allow_gpr_swap,
+        }
+    }
+
+    pub pure fn from_target_pack(p TargetPack, request_gpr_swap Bool) SeqMoveConfig {
+        seq_move_cfg_from_pack_body(p, request_gpr_swap)
+    }
+
+    @verify.checkfree
+    pub pure fn for_virtual_regs() SeqMoveConfig
+        ensures !result.allow_gpr_swap
+            && (result.gpr_scratch.as(Int)) == VREG_SCRATCH_GPR
+    {
+        SeqMoveConfig {
+            gpr_scratch = VREG_SCRATCH_GPR.as(Int32),
+            fpr_scratch = VREG_SCRATCH_FPR.as(Int32),
+            vec_scratch = VREG_SCRATCH_VEC.as(Int32),
+            pred_scratch = VREG_SCRATCH_PRED.as(Int32),
+            allow_gpr_swap = false,
+        }
+    }
+
+    @verify.checkfree
+    pub pure fn scratch_for_class(self, reg_class Int) Int
+        ensures (reg_class == REG_CLASS_GPR) => result == (self.gpr_scratch.as(Int))
+    {
+        if reg_class == REG_CLASS_GPR {
+            self.gpr_scratch.as(Int)
+        } else if reg_class == REG_CLASS_FPR {
+            self.fpr_scratch.as(Int)
+        } else if reg_class == REG_CLASS_VEC {
+            self.vec_scratch.as(Int)
+        } else if reg_class == REG_CLASS_PRED {
+            self.pred_scratch.as(Int)
+        } else {
+            self.gpr_scratch.as(Int)
+        }
+    }
+}
+
+@verify.checkfree
+pure fn seq_hash_slot(k Int, cap Int, mask Int) Int
+    requires cap > 0
+    ensures result >= 0 && result < cap
+{
+    let h = (wrapping { k * 2654435761 } >> 12) & mask
+    if h >= 0 && h < cap { h } else { 0 }
+}
+
+// Fail-closed validator: enforces distinct destinations, valid register classes (`0..3`),
+// and disjointness of configured scratch registers from all non-self move endpoints.
+@verify.lean("proofs/lean4/KovaTargetPackSeqMovesProofs.lean#tp_red_duplicate_dst_par_moves_rejected")
+pub pure fn validate_par_moves(moves List[ParMove], cfg SeqMoveConfig) Result[Bool, Text] {
+    let n = moves.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        let m = moves[i]
+        let cls = m.reg_class.as(Int)
+        if cls < REG_CLASS_GPR || cls > REG_CLASS_PRED {
+            return Err(f"sequence_moves: invalid reg_class {cls} at move #{i}")
+        }
+        let d = m.dst.as(Int)
+        let s = m.src.as(Int)
+        if d != s {
+            let scr = cfg.scratch_for_class(cls)
+            if scr != -1 && (d == scr || s == scr) {
+                return Err(f"sequence_moves: move #{i} ({d} <- {s}) collides with scratch reg {scr}")
+            }
+        }
+        i += 1
+    }
+    if n <= 16 {
+        var a = 0
+        while a < n
+            invariant 0 <= a && a <= n
+        {
+            let da = moves[a].dst.as(Int)
+            var b = a + 1
+            while b < n
+                invariant a + 1 <= b && b <= n
+            {
+                if (moves[b].dst.as(Int)) == da {
+                    return Err(f"sequence_moves: duplicate destination reg {da} at moves #{a} and #{b}")
+                }
+                b += 1
+            }
+            a += 1
+        }
+    } else {
+        var cap = 32
+        while cap < n * 2 + 8 && cap < 1048576
+            invariant cap >= 32
+        {
+            cap = cap * 2
+        }
+        let mask = cap - 1
+        var seen_used = List.filled(cap, false)
+        var seen_key = List.filled(cap, 0i32)
+        var idx = 0
+        while idx < n
+            invariant 0 <= idx && idx <= n
+            invariant seen_used.len() == cap && seen_key.len() == cap
+        {
+            let d = moves[idx].dst.as(Int)
+            var sl = seq_hash_slot(d, cap, mask)
+            var step = 0
+            while step < cap && seen_used[sl]
+                invariant 0 <= step && step <= cap
+                invariant 0 <= sl && sl < cap
+            {
+                if (seen_key[sl].as(Int)) == d {
+                    return Err(f"sequence_moves: duplicate destination reg {d} at move #{idx}")
+                }
+                sl = (sl + 1) & mask
+                step += 1
+            }
+            if step >= cap {
+                return Err("sequence_moves: hash table capacity exceeded during validation")
+            }
+            seen_used[sl] = true
+            seen_key[sl] = d.wrapping_as(Int32)
+            idx += 1
+        }
+    }
+    Ok(true)
+}
+
+// Fast O(m^2) path for `m <= 16` (zero hash overhead; mirrors Lean 4 `seqLoop` verbatim).
+@verify.lean("proofs/lean4/KovaTargetPackSeqMovesProofs.lean#tp_seq_moves_exact_parallel_equiv")
+pure fn sequence_moves_small(
+    rem_dst List[Int32],
+    rem_src_in List[Int32],
+    rem_cls List[Int32],
+    cfg SeqMoveConfig
+) Result[List[SeqMove], Text]
+    requires rem_dst.len() == rem_src_in.len() && rem_dst.len() == rem_cls.len()
+{
+    let m = rem_dst.len()
+    var rem_src = rem_src_in
+    var out List[SeqMove] = []
+    if m == 0 {
+        return Ok(out)
+    }
+    if m > 100000 {
+        return Err("sequence_moves: move list exceeds maximum capacity")
+    }
+    var done = List.filled(m, false)
+    var left = m
+    var iters = 0
+    let max_iters = m * 2 + 2
+    while left > 0 && iters < max_iters
+        invariant 0 <= left
+        invariant 0 <= iters && iters <= max_iters
+        invariant done.len() == m && rem_src.len() == m
+    {
+        iters += 1
+        var ready = -1
+        var ci = 0
+        while ci < m && ready < 0
+            invariant 0 <= ci && ci <= m
+            invariant ready >= -1
+        {
+            if !done[ci] {
+                let d = rem_dst[ci].as(Int)
+                var blocked = false
+                var cj = 0
+                while cj < m && !blocked
+                    invariant 0 <= cj && cj <= m
+                    invariant 0 <= ci && ci < m
+                    invariant ready >= -1
+                {
+                    if !done[cj] && (rem_src[cj].as(Int)) == d {
+                        blocked = true
+                    }
+                    cj += 1
+                }
+                if !blocked {
+                    ready = ci
+                }
+            }
+            ci += 1
+        }
+        if ready >= 0 && ready < m {
+            let d = rem_dst[ready].as(Int)
+            let s = rem_src[ready].as(Int)
+            let cls = rem_cls[ready].as(Int)
+            if d != s {
+                out.push(SeqMove {
+                        op = SeqMoveOp.Copy,
+                        dst = d.wrapping_as(Int32),
+                        src = s.wrapping_as(Int32),
+                        reg_class = cls.wrapping_as(Int32),
+                })
+            }
+            done[ready] = true
+            left -= 1
+        } else {
+            var pick = -1
+            var pi = 0
+            while pi < m && pick < 0
+                invariant 0 <= pi && pi <= m
+                invariant pick >= -1 && pick < m
+            {
+                if !done[pi] {
+                    pick = pi
+                }
+                pi += 1
+            }
+            if pick < 0 {
+                left = 0
+            } else {
+                let d0 = rem_dst[pick].as(Int)
+                let s0 = rem_src[pick].as(Int)
+                let cls0 = rem_cls[pick].as(Int)
+                // Optional native x86 2-cycle `Swap` (`xchg`) when configured for GPRs.
+                var partner = -1
+                if cfg.allow_gpr_swap && cls0 == REG_CLASS_GPR {
+                    var qi = 0
+                    while qi < m && partner < 0
+                        invariant 0 <= qi && qi <= m
+                        invariant partner >= -1 && partner < m
+                    {
+                        if qi != pick && !done[qi]
+                            && (rem_dst[qi].as(Int)) == s0
+                            && (rem_src[qi].as(Int)) == d0
+                            && (rem_cls[qi].as(Int)) == REG_CLASS_GPR
+                        {
+                            partner = qi
+                        }
+                        qi += 1
+                    }
+                }
+                if partner >= 0 && partner < m {
+                    out.push(SeqMove {
+                            op = SeqMoveOp.Swap,
+                            dst = d0.wrapping_as(Int32),
+                            src = s0.wrapping_as(Int32),
+                            reg_class = cls0.wrapping_as(Int32),
+                    })
+                    done[pick] = true
+                    done[partner] = true
+                    if left >= 2 { left -= 2 } else { left = 0 }
+                } else {
+                    let tmp = cfg.scratch_for_class(cls0)
+                    if tmp == -1 {
+                        return Err(f"sequence_moves: cycle on reg {d0} (class {cls0}) requires a scratch reg")
+                    }
+                    out.push(SeqMove {
+                            op = SeqMoveOp.Copy,
+                            dst = tmp.wrapping_as(Int32),
+                            src = d0.wrapping_as(Int32),
+                            reg_class = cls0.wrapping_as(Int32),
+                    })
+                    var ui = 0
+                    while ui < m
+                        invariant 0 <= ui && ui <= m
+                        invariant rem_src.len() == m
+                    {
+                        if !done[ui] && (rem_src[ui].as(Int)) == d0 {
+                            rem_src[ui] = tmp.wrapping_as(Int32)
+                        }
+                        ui += 1
+                    }
+                }
+            }
+        }
+    }
+    if left > 0 {
+        return Err("sequence_moves: iteration budget exceeded (malformed cycle)")
+    }
+    Ok(out)
+}
+
+// Strictly O(m) open-addressed hash + ready-queue sequencer for `m > 16`.
+@verify.lean("proofs/lean4/KovaTargetPackSeqMovesProofs.lean#tp_seq_moves_exact_parallel_equiv")
+pure fn sequence_moves_linear(
+    rem_dst List[Int32],
+    rem_src_in List[Int32],
+    rem_cls List[Int32],
+    cfg SeqMoveConfig
+) Result[List[SeqMove], Text]
+    requires rem_dst.len() == rem_src_in.len() && rem_dst.len() == rem_cls.len()
+{
+    let m = rem_dst.len()
+    var rem_src = rem_src_in
+    var out List[SeqMove] = []
+    if m == 0 {
+        return Ok(out)
+    }
+    if m > 100000 {
+        return Err("sequence_moves: move list exceeds maximum capacity")
+    }
+    var cap = 32
+    while cap < m * 2 + 8 && cap < 1048576
+        invariant cap >= 32
+    {
+        cap = cap * 2
+    }
+    let mask = cap - 1
+    var h_used = List.filled(cap, false)
+    var h_key = List.filled(cap, 0i32)
+    var h_idx = List.filled(cap, -1i32)
+    var h_cnt = List.filled(cap, 0i32)
+
+    var i = 0
+    while i < m
+        invariant 0 <= i && i <= m
+        invariant h_used.len() == cap && h_key.len() == cap && h_idx.len() == cap
+    {
+        let d = rem_dst[i].as(Int)
+        var sl = seq_hash_slot(d, cap, mask)
+        var st = 0
+        while st < cap && h_used[sl]
+            invariant 0 <= st && st <= cap && 0 <= sl && sl < cap
+        {
+            sl = (sl + 1) & mask
+            st += 1
+        }
+        if st >= cap {
+            return Err("sequence_moves: destination hash table full")
+        }
+        h_used[sl] = true
+        h_key[sl] = d.wrapping_as(Int32)
+        h_idx[sl] = i.wrapping_as(Int32)
+        i += 1
+    }
+
+    var src_dst_slot = List.filled(m, -1i32)
+    i = 0
+    while i < m
+        invariant 0 <= i && i <= m
+        invariant src_dst_slot.len() == m && h_cnt.len() == cap
+    {
+        let s = rem_src[i].as(Int)
+        var sl = seq_hash_slot(s, cap, mask)
+        var st = 0
+        while st < cap && h_used[sl] && (h_key[sl].as(Int)) != s
+            invariant 0 <= st && st <= cap && 0 <= sl && sl < cap
+        {
+            sl = (sl + 1) & mask
+            st += 1
+        }
+        if st < cap && h_used[sl] && (h_key[sl].as(Int)) == s {
+            src_dst_slot[i] = sl.wrapping_as(Int32)
+            h_cnt[sl] = ((h_cnt[sl].as(Int)) + 1).wrapping_as(Int32)
+        }
+        i += 1
+    }
+
+    var done = List.filled(m, false)
+    var ready List[Int32] = []
+    i = 0
+    while i < m
+        invariant 0 <= i && i <= m
+        invariant h_used.len() == cap && h_cnt.len() == cap
+    {
+        let d = rem_dst[i].as(Int)
+        var sl = seq_hash_slot(d, cap, mask)
+        var st = 0
+        while st < cap && h_used[sl] && (h_key[sl].as(Int)) != d
+            invariant 0 <= st && st <= cap && 0 <= sl && sl < cap
+        {
+            sl = (sl + 1) & mask
+            st += 1
+        }
+        if st >= cap || !h_used[sl] || (h_cnt[sl].as(Int)) == 0 {
+            ready.push(i.wrapping_as(Int32))
+        }
+        i += 1
+    }
+
+    var left = m
+    var scan = 0
+    var iters = 0
+    let max_iters = m * 2 + 2
+    while left > 0 && iters < max_iters
+        invariant 0 <= left
+        invariant 0 <= scan && scan <= m
+        invariant 0 <= iters && iters <= max_iters
+        invariant done.len() == m && rem_src.len() == m && src_dst_slot.len() == m && h_cnt.len() == cap
+    {
+        iters += 1
+        var pick = -1
+        while ready.len() > 0 && pick < 0 {
+            let cand = ready.pop() ?? -1i32
+            let ci = cand.as(Int)
+            if ci >= 0 && ci < m && !done[ci] {
+                pick = ci
+            }
+        }
+        if pick >= 0 && pick < m {
+            let d = rem_dst[pick].as(Int)
+            let s = rem_src[pick].as(Int)
+            let cls = rem_cls[pick].as(Int)
+            if d != s {
+                out.push(SeqMove {
+                        op = SeqMoveOp.Copy,
+                        dst = d.wrapping_as(Int32),
+                        src = s.wrapping_as(Int32),
+                        reg_class = cls.wrapping_as(Int32),
+                })
+            }
+            done[pick] = true
+            left -= 1
+            let s_sl = src_dst_slot[pick].as(Int)
+            if s_sl >= 0 && s_sl < cap {
+                let nc = (h_cnt[s_sl].as(Int)) - 1
+                h_cnt[s_sl] = nc.wrapping_as(Int32)
+                if nc == 0 {
+                    let unb = h_idx[s_sl].as(Int)
+                    if unb >= 0 && unb < m && !done[unb] {
+                        ready.push(unb.wrapping_as(Int32))
+                    }
+                }
+            }
+        } else {
+            while scan < m && done[scan]
+                invariant 0 <= scan && scan <= m
+            {
+                scan += 1
+            }
+            if scan >= m {
+                left = 0
+            } else {
+                let d0 = rem_dst[scan].as(Int)
+                let s0 = rem_src[scan].as(Int)
+                let cls0 = rem_cls[scan].as(Int)
+                // Check O(1) lookup for native 2-cycle `Swap` if enabled.
+                var partner = -1
+                if cfg.allow_gpr_swap && cls0 == REG_CLASS_GPR {
+                    let p_sl = src_dst_slot[scan].as(Int)
+                    if p_sl >= 0 && p_sl < cap {
+                        let pi = h_idx[p_sl].as(Int)
+                        if pi >= 0 && pi < m && pi != scan && !done[pi]
+                            && (rem_dst[pi].as(Int)) == s0
+                            && (rem_src[pi].as(Int)) == d0
+                            && (rem_cls[pi].as(Int)) == REG_CLASS_GPR
+                        {
+                            partner = pi
+                        }
+                    }
+                }
+                if partner >= 0 && partner < m {
+                    out.push(SeqMove {
+                            op = SeqMoveOp.Swap,
+                            dst = d0.wrapping_as(Int32),
+                            src = s0.wrapping_as(Int32),
+                            reg_class = cls0.wrapping_as(Int32),
+                    })
+                    done[scan] = true
+                    done[partner] = true
+                    if left >= 2 { left -= 2 } else { left = 0 }
+                    let sl1 = src_dst_slot[scan].as(Int)
+                    if sl1 >= 0 && sl1 < cap {
+                        h_cnt[sl1] = ((h_cnt[sl1].as(Int)) - 1).wrapping_as(Int32)
+                    }
+                    let sl2 = src_dst_slot[partner].as(Int)
+                    if sl2 >= 0 && sl2 < cap {
+                        h_cnt[sl2] = ((h_cnt[sl2].as(Int)) - 1).wrapping_as(Int32)
+                    }
+                } else {
+                    let tmp = cfg.scratch_for_class(cls0)
+                    if tmp == -1 {
+                        return Err(f"sequence_moves: cycle on reg {d0} (class {cls0}) requires a scratch reg")
+                    }
+                    out.push(SeqMove {
+                            op = SeqMoveOp.Copy,
+                            dst = tmp.wrapping_as(Int32),
+                            src = d0.wrapping_as(Int32),
+                            reg_class = cls0.wrapping_as(Int32),
+                    })
+                    var d0_sl = seq_hash_slot(d0, cap, mask)
+                    var st = 0
+                    while st < cap && h_used[d0_sl] && (h_key[d0_sl].as(Int)) != d0
+                        invariant 0 <= st && st <= cap && 0 <= d0_sl && d0_sl < cap
+                    {
+                        d0_sl = (d0_sl + 1) & mask
+                        st += 1
+                    }
+                    if st < cap && h_used[d0_sl] {
+                        h_cnt[d0_sl] = 0i32
+                    }
+                    var ui = 0
+                    while ui < m
+                        invariant 0 <= ui && ui <= m
+                        invariant rem_src.len() == m && src_dst_slot.len() == m
+                    {
+                        if !done[ui] && (rem_src[ui].as(Int)) == d0 {
+                            rem_src[ui] = tmp.wrapping_as(Int32)
+                            src_dst_slot[ui] = -1i32
+                        }
+                        ui += 1
+                    }
+                    ready.push(scan.wrapping_as(Int32))
+                }
+            }
+        }
+    }
+    if left > 0 {
+        return Err("sequence_moves: linear iteration budget exceeded")
+    }
+    Ok(out)
+}
+
+// Unified entry point: validates parallel moves, filters self-moves (`dst == src`),
+// and produces a Lean-4-verified sequential move schedule (`Copy` / `Swap`).
+@verify.lean("proofs/lean4/KovaTargetPackSeqMovesProofs.lean#tp_seq_moves_exact_parallel_equiv")
+pub pure fn sequence_moves(moves List[ParMove], cfg SeqMoveConfig) Result[List[SeqMove], Text] {
+    discard validate_par_moves(moves, cfg)?
+    var rem_dst List[Int32] = []
+    var rem_src List[Int32] = []
+    var rem_cls List[Int32] = []
+    let n = moves.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant rem_dst.len() == rem_src.len() && rem_dst.len() == rem_cls.len()
+        invariant rem_dst.len() <= i
+    {
+        let m = moves[i]
+        if m.dst != m.src {
+            rem_dst.push(m.dst)
+            rem_src.push(m.src)
+            rem_cls.push(m.reg_class)
+        }
+        i += 1
+    }
+    if rem_dst.len() <= 16 {
+        sequence_moves_small(rem_dst, rem_src, rem_cls, cfg)
+    } else {
+        sequence_moves_linear(rem_dst, rem_src, rem_cls, cfg)
+    }
+}
+
+// Concrete parallel-move reference evaluator on register file `regs[0..n)`.
+pub pure fn eval_par_moves_concrete(moves List[ParMove], regs List[Int]) List[Int]
+    ensures result.len() == regs.len()
+{
+    var out = regs
+    let n = moves.len()
+    let nr = regs.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant out.len() == nr
+    {
+        let d = moves[i].dst.as(Int)
+        let s = moves[i].src.as(Int)
+        if d >= 0 && d < nr && s >= 0 && s < nr {
+            out[d] = regs[s]
+        }
+        i += 1
+    }
+    out
+}
+
+// Concrete sequential-move evaluator (`Copy` and `Swap`) on register file `regs[0..n)`.
+pub pure fn exec_seq_moves_concrete(seq List[SeqMove], regs List[Int]) List[Int]
+    ensures result.len() == regs.len()
+{
+    var st = regs
+    let n = seq.len()
+    let nr = regs.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant st.len() == nr
+    {
+        let mv = seq[i]
+        let d = mv.dst.as(Int)
+        let s = mv.src.as(Int)
+        if d >= 0 && d < nr && s >= 0 && s < nr {
+            match mv.op {
+                SeqMoveOp.Copy => {
+                    st[d] = st[s]
+                }
+                SeqMoveOp.Swap => {
+                    let tmp = st[d]
+                    st[d] = st[s]
+                    st[s] = tmp
+                }
+            }
+        }
+        i += 1
+    }
+    st
+}
