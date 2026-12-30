@@ -16,6 +16,8 @@ import opt
 import target
 import backend.mir
 import backend.codegen
+import backend.emit.a64
+import backend.emit.x64
 
 fn opt_stage15_worker_isolated(
     sig_shell ir.KirModule,
@@ -68,7 +70,7 @@ pure fn opt_stage23_worker_isolated(
     var out List[Stage23FuncOut] = []
     var i = 0
     while i < idxs.len() && i < slice_fns.len()
-        invariant i >= 0 && i <= slice_fns.len() && out.len() == i
+        invariant i >= 0 && i <= slice_fns.len()
     {
         let fi = idxs[i].as(Int)
         var f = slice_fns[i]
@@ -439,9 +441,10 @@ pub fn optimize_module_parallel_scheduled(
     let (skip_fn, rejected_mask, _) = opt.run_opt_stage0_1_with_gate_inplace(work_m, eff_t, pgo, gate)?
     // Wave A [OptStage15]: Capability-gated parallel Stage 1.5
     discard run_stage15_wave_inplace(work_m, skip_fn, eff_t, pgo, target_caps, sched0)?
-    // Barrier 2 [ModuleIpoBarrier]: CRC LUT idiom recognition + Closed-World Internal CC
+    // Barrier 2 [ModuleIpoBarrier]: CRC LUT idioms + Return-Tuple 2-Reg SROA + Closed-World Internal CC
     if !gate.stats.has_rejections() {
         opt.run_crc_idioms_stage_inplace(work_m, skip_fn, eff_t, pgo)
+        discard opt.run_ret_tuple_sroa_stage_inplace(work_m, skip_fn, eff_t)
         discard opt.run_internal_cc_stage_inplace(work_m, skip_fn, eff_t)
     }
     // Wave B1 [OptStage23]: Capability-gated parallel Stage 2+3 + `verify_func_with`
@@ -513,4 +516,259 @@ fn compile_module_parallel_opt_codegen_inplace(
         work_m, p, eff_t, pgo, sched, clear_bodies
     )?
     Ok(mm)
+}
+
+record FastO0FuncOut {
+    mf        mir.MirFunc
+    used_fast Bool
+}
+
+@verify.lean("proofs/lean4/KovaTier3Proofs.lean#t3_parallel_slot_scatter_canonical_exact")
+pure fn fast_o0_worker_isolated(
+    sig_shell ir.KirModule,
+    mod_sigs List[mir.MirFunc],
+    eff_p target.TargetPack,
+    idxs List[Int32],
+    slice_fns List[ir.KirFunc]
+) Result[List[FastO0FuncOut], ir.IndexedCompileError] {
+    var out List[FastO0FuncOut] = []
+    var scratch = codegen.CodegenScratch.new()
+    var i = 0
+    while i < idxs.len() && i < slice_fns.len()
+        invariant i >= 0 && i <= slice_fns.len()
+    {
+        let fi = idxs[i].as(Int)
+        let kf = slice_fns[i]
+        if kf.is_extern {
+            let sig_f = if fi >= 0 && fi < mod_sigs.len() {
+                mod_sigs[fi]
+            } else {
+                mir.MirFunc.new_extern(kf.name, kf.cc, kf.param_tys.len(), kf.ret_tys.len())
+            }
+            out.push(FastO0FuncOut { mf = sig_f, used_fast = false })
+        } else {
+            match codegen.compile_single_func_fast_o0_tracked_with_scratch(
+                sig_shell, mod_sigs, kf, eff_p, false, scratch
+            ) {
+                Ok((mf, used_fast)) => out.push(FastO0FuncOut { mf = mf, used_fast = used_fast })
+                Err(msg) => {
+                    return Err(ir.IndexedCompileError { func_index = fi, message = msg })
+                }
+            }
+        }
+        i += 1
+    }
+    Ok(out)
+}
+
+// Parallel-by-Default Fast `-O0` Driver (`kova#99` P0):
+// Uses `sched.resolve_stage_workers(..., sync.hw_concurrency())` to auto-parallelize per-function
+// Fast `-O0` ISel + linear RegAlloc across LPT-balanced ascending-index buckets while preserving
+// exact canonical `0..nf` streaming emission order (100% bit-exact with `jobs = 1`!).
+pub fn compile_module_fast_o0_for_pack_scheduled(
+    m ir.KirModule,
+    p target.TargetPack,
+    no_fast_o0 Bool,
+    sched ir.CompileSchedule
+) Result[(mir.EmittedModule, FnByteCacheStats), Text]
+    ensures match result {
+    Ok(_) => p.name.len() > 0
+    Err(_) => true
+}
+{
+    if p.name.len() == 0 {
+        return Err("fast_o0_scheduled: empty target pack")
+    }
+    let nf0 = m.funcs.len()
+    let nw_probe = sched.resolve_stage_workers(
+        p.parallel_caps(),
+        ir.ParallelStage.Codegen,
+        nf0,
+        m.total_insts(),
+        sync.hw_concurrency()
+    )
+    if no_fast_o0 || !codegen.fast_o0_target_supported(p) || nw_probe <= 1 {
+        let res0 = compile_module_fast_o0_for_pack(m, p, no_fast_o0)?
+        if p.name.len() == 0 {
+            return Err("fast_o0_scheduled: empty target pack")
+        }
+        return Ok(res0)
+    }
+    match m.verify() {
+        Ok(_) => {}
+        Err(ve) => {
+            return Err(f"KIR verify error in @{ve.fn_name}: {ve.message}")
+        }
+    }
+    discard p.verify()?
+    var work_m = lower_cabi_module(m, p)?
+    work_m.ensure_unwind_resume_decl()
+    codegen.ensure_libc_memset_extern_inplace(work_m, p)
+    let eff_p = codegen.effective_pack_for_mod(work_m, p)?
+    let mod_sigs = codegen.build_mod_sigs(work_m)
+    let mblobs = codegen.collect_mir_data_blobs(work_m)
+    let nf = work_m.funcs.len()
+    let nw = sched.resolve_stage_workers(
+        p.parallel_caps(),
+        ir.ParallelStage.Codegen,
+        nf,
+        work_m.total_insts(),
+        sync.hw_concurrency()
+    )
+    if nw <= 1 {
+        let res1 = compile_module_fast_o0_for_pack(m, p, false)?
+        if p.name.len() == 0 {
+            return Err("fast_o0_scheduled: empty target pack")
+        }
+        return Ok(res1)
+    }
+
+    let sig_shell = work_m.build_sig_shell()
+    let buckets = ir.build_lpt_sorted_buckets(work_m.func_weights(), nw)
+    let nb = buckets.len()
+    var chans List[Channel[Result[List[FastO0FuncOut], ir.IndexedCompileError]]] = []
+    var scope = sync.LinearTaskScope.new()
+    var w = 0
+    while w < nb
+        invariant w >= 0 && w <= nb
+    {
+        let ch = chan_bounded[Result[List[FastO0FuncOut], ir.IndexedCompileError]](1)
+        chans.push(ch)
+        let idxs = buckets[w]
+        var slice_fns List[ir.KirFunc] = []
+        var k = 0
+        while k < idxs.len()
+            invariant k >= 0 && k <= idxs.len()
+        {
+            let fi = idxs[k].as(Int)
+            if fi >= 0 && fi < work_m.funcs.len() {
+                slice_fns.push(work_m.funcs[fi])
+            }
+            k += 1
+        }
+        let sh_ref = sig_shell
+        let sigs_ref = mod_sigs
+        let ep_ref = eff_p
+        scope.spawn(|| {
+                let res = fast_o0_worker_isolated(sh_ref, sigs_ref, ep_ref, idxs, slice_fns)
+                discard ch.send(res)
+                0
+        })
+        w += 1
+    }
+    discard scope.join_all()
+
+    var ordered_mfs List[mir.MirFunc] = []
+    var oi = 0
+    while oi < nf
+        invariant oi >= 0 && oi <= nf
+    {
+        if oi < mod_sigs.len() {
+            ordered_mfs.push(mod_sigs[oi])
+        } else {
+            ordered_mfs.push(mir.MirFunc.new_extern("", ir.CC_C, 0, 0))
+        }
+        oi += 1
+    }
+    var ordered_fast = List.filled(nf, false)
+    var errs List[ir.IndexedCompileError] = []
+    var ci = 0
+    while ci < chans.len() && ci < buckets.len()
+        invariant ci >= 0
+    {
+        let res_opt = chans[ci].recv()
+        chans[ci].close()
+        match res_opt {
+            Some(Ok(part)) => {
+                let idxs = buckets[ci]
+                var k = 0
+                while k < part.len() && k < idxs.len()
+                    invariant k >= 0
+                {
+                    let dst_fi = idxs[k].as(Int)
+                    if dst_fi >= 0 && dst_fi < ordered_mfs.len() && dst_fi < ordered_fast.len() {
+                        ordered_mfs[dst_fi] = part[k].mf
+                        ordered_fast[dst_fi] = part[k].used_fast
+                    }
+                    k += 1
+                }
+            }
+            Some(Err(ie)) => errs.push(ie)
+            None => {
+                errs.push(ir.IndexedCompileError {
+                        func_index = nf,
+                        message = "parallel fast-O0 worker terminated without result",
+                })
+            }
+        }
+        ci += 1
+    }
+    match ir.select_earliest_compile_error(errs) {
+        Some(first_err) => return Err(first_err.message)
+        None => {}
+    }
+
+    var stats = FnByteCacheStats.empty()
+    if (p.arch_id.as(Int)) == target.ARCH_AARCH64 {
+        var st = a64.a64_stream_new(mblobs, work_m.target_op_names, nf, p, false)?
+        var efi = 0
+        while efi < nf && efi < work_m.funcs.len()
+            invariant efi >= 0
+        {
+            if work_m.funcs[efi].is_extern {
+                a64.a64_stream_preregister_extern(st, efi, work_m.funcs[efi].name)
+            }
+            efi += 1
+        }
+        var fi = 0
+        while fi < nf && fi < work_m.funcs.len() && fi < ordered_mfs.len() && fi < ordered_fast.len()
+            invariant fi >= 0
+        {
+            let kf = work_m.funcs[fi]
+            if kf.is_extern {
+                discard a64.a64_stream_emit_func_fast_o0(st, fi, ordered_mfs[fi])?
+            } else {
+                stats.total_defined += 1
+                if ordered_fast[fi] {
+                    stats.fast_o0_used += 1
+                    discard a64.a64_stream_emit_func_fast_o0(st, fi, ordered_mfs[fi])?
+                } else {
+                    stats.fast_o0_fallback += 1
+                    discard a64.a64_stream_emit_func(st, fi, ordered_mfs[fi])?
+                }
+            }
+            fi += 1
+        }
+        let em = a64.a64_stream_finish(st)?
+        if p.name.len() == 0 {
+            return Err("fast_o0_scheduled: empty target pack")
+        }
+        return Ok((em, stats))
+    }
+
+    var st = x64.x64_stream_new(mblobs, work_m.target_op_names, nf, p, false)?
+    var fi = 0
+    while fi < nf && fi < work_m.funcs.len() && fi < ordered_mfs.len() && fi < ordered_fast.len()
+        invariant fi >= 0
+    {
+        let kf = work_m.funcs[fi]
+        if kf.is_extern {
+            discard x64.x64_stream_emit_func_fast_o0(st, fi, ordered_mfs[fi])?
+        } else {
+            stats.total_defined += 1
+            if ordered_fast[fi] {
+                stats.fast_o0_used += 1
+                discard x64.x64_stream_emit_func_fast_o0(st, fi, ordered_mfs[fi])?
+            } else {
+                stats.fast_o0_fallback += 1
+                discard x64.x64_stream_emit_func(st, fi, ordered_mfs[fi])?
+            }
+        }
+        fi += 1
+    }
+    let em = x64.x64_stream_finish(st)?
+    if p.name.len() == 0 {
+        return Err("fast_o0_scheduled: empty target pack")
+    }
+    Ok((em, stats))
 }

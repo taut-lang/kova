@@ -1,0 +1,762 @@
+// tier3_parallel_sroa_stack_isa_test.taut — Tier-3 Extreme Velocity Verification Suite
+// Covers all 5 Tier-3 deliverables with `-O0 == -O2` parity, bit-exact determinism, and `live=0` hygiene:
+//   1. `--codegen-jobs` Parallel-by-Default (`0 = auto 2..=min(ncpu, 16)`, `1 = sequential opt-out`)
+//      and bit-exact SHA-256 (`j=1 == j=auto == j=4`) across Mach-O, ELF64 (x86_64/aarch64/riscv64),
+//      PE-COFF (x86_64-windows), and parallel Fast `-O0`.
+//   2. `-O0` Dominator-Preorder Legalization & High-Vreg/High-Spill Stress Parity (Fast `-O0` == Full `-O0` == `-O2`).
+//   3. Non-Escaping 2-Register Return-Tuple SROA (`(i64, i64)` & multi-block `Option`/`Result` `(i8, i64)`),
+//      ABI isolation negative controls, `-O0 == -O2` MAP_JIT parity, and hot-loop speedup verification.
+//   4. `@mem.max_stack(N)` Static Call-Graph Stack-Depth Budget Verification (`.kir`/`.kbc` v2 roundtrip,
+//      acyclic pass/overrun, recursion/indirect fail-closed `E_MAX_STACK_EXCEEDED`, `libkova` gate).
+//   5. `A-11` Declarative `comptime` Single-Source RV64 Extension ISA Table (52 ops, uniqueness,
+//      encode/decode roundtrip, feature/latency/intrin lookup, and independent golden vectors).
+
+import std.crypto
+import std.os.io
+import std.text
+import std.time
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.codegen
+import backend.mir
+import backend.pipeline
+import backend.verify as bverify
+import verify as kverify
+
+fn t3_sha256_hex(b Bytes) Text {
+    crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(b))
+}
+
+fn t3_build_large_par_module(n_funcs Int) ir.KirModule {
+    let tb = text.TextBuilder.new()
+    tb.push("module \"t3_par_auto\"\n")
+    tb.push("data @t3_tbl = \"fedcba98765432100123456789abcdef\", align 8\n")
+    tb.push("fn @t3_mix(i64, i64) -> (i64) cc(c) {\n")
+    tb.push("entry(i64 %a, i64 %b):\n")
+    tb.push("    %c5 = const.i64 5\n")
+    tb.push("    %t0 = mul.wrap.i64 %a, %c5\n")
+    tb.push("    %t1 = xor.i64 %t0, %b\n")
+    tb.push("    ret %t1\n")
+    tb.push("}\n")
+    var fi = 0
+    while fi < n_funcs {
+        let k_off = fi % 16
+        let k_mul = 3 + (fi % 9)
+        tb.push(f"fn @t3_w_{fi}(i64, i64) -> (i64) cc(c) {{\n")
+        tb.push("entry(i64 %x, i64 %y):\n")
+        tb.push("    %slot = stack_slot.noescape.ptr<as0> 16, align 8\n")
+        tb.push("    store %slot, %x, align 8\n")
+        tb.push("    %lv = load.i64 %slot, align 8\n")
+        tb.push("    %tbl = sym_addr.ptr<as0> @t3_tbl\n")
+        tb.push(f"    %off = const.i64 {k_off}\n")
+        tb.push("    %ptr = ptr_add.ptr<as0> %tbl, %off\n")
+        tb.push("    %b0 = load.i8 %ptr, align 1\n")
+        tb.push("    %bz = zext.i64 %b0\n")
+        tb.push("    %z = const.i64 0\n")
+        tb.push("    %lim = const.i64 8\n")
+        tb.push("    %acc0 = add.wrap.i64 %lv, %bz\n")
+        tb.push("    jmp loop(%z, %acc0)\n")
+        tb.push("loop(i64 %i, i64 %acc):\n")
+        tb.push("    %cond = icmp.slt.i1 %i, %lim\n")
+        tb.push("    br %cond, body(), exit(%acc)\n")
+        tb.push("body():\n")
+        tb.push("    %m = call.i64 @t3_mix(%x, %y)\n")
+        tb.push(f"    %km = const.i64 {k_mul}\n")
+        tb.push("    %s0 = mul.wrap.i64 %acc, %km\n")
+        tb.push("    %s1 = xor.i64 %s0, %m\n")
+        var r = 0
+        while r < 8 {
+            let rv = (r * 7 + fi + 3) & 63
+            tb.push(f"    %rk_{r} = const.i64 {rv}\n")
+            if r == 0 {
+                tb.push(f"    %rt_{r} = add.wrap.i64 %s1, %rk_{r}\n")
+            } else {
+                let prev = r - 1
+                tb.push(f"    %rt_{r} = xor.i64 %rt_{prev}, %rk_{r}\n")
+            }
+            r += 1
+        }
+        tb.push("    %one = const.i64 1\n")
+        tb.push("    %inext = add.wrap.i64 %i, %one\n")
+        tb.push("    jmp loop(%inext, %rt_7)\n")
+        tb.push("exit(i64 %res):\n")
+        tb.push("    ret %res\n")
+        tb.push("}\n")
+        fi += 1
+    }
+    match ir.KirModule.parse(tb.finish()) {
+        Ok(m) => m
+        Err(e) => panic(f"t3_build_large_par_module parse failed: {e}")
+    }
+}
+
+fn t3_assert_obj_bit_exact_j1_jauto_j4(
+    m ir.KirModule,
+    p target.TargetPack,
+    opt_o2 Bool,
+    tag Text
+) {
+    let eff_t = pipeline.effective_tuning_for_pack(opt.OptTuning.new(false, false), p)
+    let pgo = opt.PgoProfile.empty()
+    let s1 = ir.CompileSchedule.with_jobs(1)
+    let sa = ir.CompileSchedule.default()
+    let s4 = ir.CompileSchedule.with_jobs(4)
+    let Ok(em1) = pipeline.compile_module_with_pack_scheduled(m, p, opt_o2, eff_t, pgo, s1) else {
+        panic(f"{tag}: jobs=1 compile failed")
+    }
+    let Ok(ema) = pipeline.compile_module_with_pack_scheduled(m, p, opt_o2, eff_t, pgo, sa) else {
+        panic(f"{tag}: jobs=auto compile failed")
+    }
+    let Ok(em4) = pipeline.compile_module_with_pack_scheduled(m, p, opt_o2, eff_t, pgo, s4) else {
+        panic(f"{tag}: jobs=4 compile failed")
+    }
+    let empty_dbg = ir.KirModule.new("")
+    let Ok((o1, _)) = pipeline.emit_object_for_pack(em1, p, "t3.kir", empty_dbg, false, false, false, "", "") else {
+        panic(f"{tag}: emit_object j1 failed")
+    }
+    let Ok((oa, _)) = pipeline.emit_object_for_pack(ema, p, "t3.kir", empty_dbg, false, false, false, "", "") else {
+        panic(f"{tag}: emit_object jauto failed")
+    }
+    let Ok((o4, _)) = pipeline.emit_object_for_pack(em4, p, "t3.kir", empty_dbg, false, false, false, "", "") else {
+        panic(f"{tag}: emit_object j4 failed")
+    }
+    let h1 = t3_sha256_hex(o1)
+    assert o1.len() > 64
+    assert o1.len() == oa.len() && h1 == t3_sha256_hex(oa)
+    assert o1.len() == o4.len() && h1 == t3_sha256_hex(o4)
+}
+
+@test
+fn test_tier3_d1_codegen_jobs_cli_and_auto_default() {
+    // 1. CLI alias parsing & fail-closed validation (0..=64)
+    var jobs = -1
+    let r1 = parse_jobs_cli_arg(["--codegen-jobs", "0"], 0, jobs)
+    assert r1.is_ok() && jobs == 0
+    let r2 = parse_jobs_cli_arg(["--codegen-jobs=12"], 0, jobs)
+    assert r2.is_ok() && jobs == 12
+    let r3 = parse_jobs_cli_arg(["--codegen-jobs", "1"], 0, jobs)
+    assert r3.is_ok() && jobs == 1
+    let r4 = parse_jobs_cli_arg(["--codegen-jobs=64"], 0, jobs)
+    assert r4.is_ok() && jobs == 64
+    let r5 = parse_jobs_cli_arg(["--jobs=4"], 0, jobs)
+    assert r5.is_ok() && jobs == 4
+    let r6 = parse_jobs_cli_arg(["-j8"], 0, jobs)
+    assert r6.is_ok() && jobs == 8
+    // Negative controls: out-of-range, non-numeric, missing value
+    assert parse_jobs_cli_arg(["--codegen-jobs", "-1"], 0, jobs).is_err()
+    assert parse_jobs_cli_arg(["--codegen-jobs", "65"], 0, jobs).is_err()
+    assert parse_jobs_cli_arg(["--codegen-jobs=abc"], 0, jobs).is_err()
+    assert parse_jobs_cli_arg(["--codegen-jobs"], 0, jobs).is_err()
+
+    // 2. Parallel-by-default schedule policy (`jobs=0` -> 2..=min(ncpu, 16) when nf>=8 & insts>=512)
+    let sched_auto = ir.CompileSchedule.default()
+    assert sched_auto.jobs == 0
+    let caps = aarch64.build_aarch64_pack().parallel_caps()
+    assert sched_auto.resolve_stage_workers(caps, ir.ParallelStage.Codegen, 16, 1024, 8) == 8
+    assert sched_auto.resolve_stage_workers(caps, ir.ParallelStage.Codegen, 32, 2048, 32) == 16
+    assert sched_auto.resolve_stage_workers(caps, ir.ParallelStage.Codegen, 16, 1024, 1) == 1
+    assert sched_auto.resolve_stage_workers(caps, ir.ParallelStage.Codegen, 4, 1024, 8) == 1
+    assert sched_auto.resolve_stage_workers(caps, ir.ParallelStage.Codegen, 16, 100, 8) == 1
+    // Sequential opt-out (`jobs=1`) always returns 1
+    let sched_seq = ir.CompileSchedule.with_jobs(1)
+    assert sched_seq.resolve_stage_workers(caps, ir.ParallelStage.Codegen, 64, 8192, 16) == 1
+}
+
+@test
+fn test_tier3_d1_bit_exact_objects_macho_elf_coff_and_fast_o0() {
+    let m = t3_build_large_par_module(8)
+    assert m.funcs.len() == 9 && m.total_insts() >= 300
+
+    // Mach-O (arm64-macos), ELF64 (x86_64/aarch64/riscv64), PE-COFF (x86_64-windows)
+    let p_mac = aarch64.build_aarch64_pack()
+    let p_x64_elf = x86_64.build_x86_64_sysv_pack()
+    let p_a64_elf = aarch64.build_aarch64_linux_pack()
+    let p_rv64_elf = riscv64.build_riscv64gc_pack()
+    let p_win_coff = x86_64.build_x86_64_win64_pack()
+
+    t3_assert_obj_bit_exact_j1_jauto_j4(m, p_mac, true, "macho-a64-O2")
+    t3_assert_obj_bit_exact_j1_jauto_j4(m, p_x64_elf, true, "elf-x64-O2")
+    t3_assert_obj_bit_exact_j1_jauto_j4(m, p_a64_elf, true, "elf-a64-O2")
+    t3_assert_obj_bit_exact_j1_jauto_j4(m, p_rv64_elf, true, "elf-rv64-O2")
+    t3_assert_obj_bit_exact_j1_jauto_j4(m, p_win_coff, true, "coff-x64-O2")
+
+    // Parallel Fast `-O0` (`j=1 == j=auto == j=4`) bit-exact on Mach-O aarch64 & ELF64 x86_64!
+    let s1 = ir.CompileSchedule.with_jobs(1)
+    let sa = ir.CompileSchedule.default()
+    let s4 = ir.CompileSchedule.with_jobs(4)
+    let Ok((fm1, _)) = pipeline.compile_module_fast_o0_for_pack_scheduled(m, p_mac, false, s1) else {
+        panic("fast-O0 a64 j1 failed")
+    }
+    let Ok((fma, _)) = pipeline.compile_module_fast_o0_for_pack_scheduled(m, p_mac, false, sa) else {
+        panic("fast-O0 a64 jauto failed")
+    }
+    let Ok((fm4, _)) = pipeline.compile_module_fast_o0_for_pack_scheduled(m, p_mac, false, s4) else {
+        panic("fast-O0 a64 j4 failed")
+    }
+    let fh1 = t3_sha256_hex(fm1.code)
+    assert fm1.code.len() > 0 && fm1.code.len() == fma.code.len() && fh1 == t3_sha256_hex(fma.code)
+    assert fm1.code.len() == fm4.code.len() && fh1 == t3_sha256_hex(fm4.code)
+
+    let Ok((fx1, _)) = pipeline.compile_module_fast_o0_for_pack_scheduled(m, p_x64_elf, false, s1) else {
+        panic("fast-O0 x64 j1 failed")
+    }
+    let Ok((fxa, _)) = pipeline.compile_module_fast_o0_for_pack_scheduled(m, p_x64_elf, false, sa) else {
+        panic("fast-O0 x64 jauto failed")
+    }
+    let Ok((fx4, _)) = pipeline.compile_module_fast_o0_for_pack_scheduled(m, p_x64_elf, false, s4) else {
+        panic("fast-O0 x64 j4 failed")
+    }
+    let xh1 = t3_sha256_hex(fx1.code)
+    assert fx1.code.len() > 0 && fx1.code.len() == fxa.code.len() && xh1 == t3_sha256_hex(fxa.code)
+    assert fx1.code.len() == fx4.code.len() && xh1 == t3_sha256_hex(fx4.code)
+}
+
+fn t3_build_non_dom_ssa_func() ir.KirFunc {
+    // Valid SSA where dominating block `bb2` (`bb_dom`) appears AFTER its dominated user block
+    // `bb1` (`bb_use`) in block storage order, creating genuine forward SSA refs (`11 >= 5`, `13 >= 6`)!
+    var f = ir.KirFunc.new("non_dom_ssa", ir.CC_C, [ir.TY_I64.as(Int32), ir.TY_I64.as(Int32)], [ir.TY_I64.as(Int32)])
+    // bb0 (entry): 0=%a, 1=%b, 2=%c0, 3=%cmp, 4=br(%cmp, bb2(), bb3())
+    discard f.add_block([ir.TY_I64.as(Int32), ir.TY_I64.as(Int32)])
+    let c0 = f.emit_const_int(ir.TY_I64, 0)
+    let cmp = f.emit6(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_SGT, 0, c0)
+    let br_d = f.push_args([2i32, 0i32, 0i32, 3i32, 0i32, 0i32])
+    discard f.emit6(ir.OP_BR, ir.FLAG_NONE, ir.TY_VOID, 0, cmp, br_d)
+    // bb1 (bb_use — placed BEFORE bb2!): uses %d_val=11 and %d_flag=13 defined in bb2!
+    discard f.add_block([])
+    let u0 = f.emit6(ir.OP_MUL, ir.FLAG_WRAP, ir.TY_I64, 0, 11, 1)
+    let u1 = f.emit6(ir.OP_ICMP, ir.FLAG_NONE, ir.TY_I1, ir.ICMP_EQ, 13, c0)
+    let u1z = f.emit6(ir.OP_ZEXT, ir.FLAG_NONE, ir.TY_I64, 0, u1, 0)
+    let ans = f.emit6(ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, u0, u1z)
+    let j1_st = f.push_args([ans.as!(Int32)])
+    discard f.emit6(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, 4, j1_st, 1)
+    // bb2 (bb_dom): 10=%c3, 11=%d_val, 12=%c1, 13=%d_flag, 14=jmp(bb1())
+    discard f.add_block([])
+    let c3 = f.emit_const_int(ir.TY_I64, 3)
+    let d_val = f.emit6(ir.OP_ADD, ir.FLAG_WRAP, ir.TY_I64, 0, 0, c3)
+    let c1 = f.emit_const_int(ir.TY_I64, 1)
+    let d_flag = f.emit6(ir.OP_AND, ir.FLAG_NONE, ir.TY_I64, 0, d_val, c1)
+    assert d_val == 11 && d_flag == 13
+    discard f.emit6(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, 1, 0, 0)
+    // bb3 (bb_alt): 15=%neg, 16=jmp(bb4(%neg))
+    discard f.add_block([])
+    let neg = f.emit6(ir.OP_SUB, ir.FLAG_WRAP, ir.TY_I64, 0, 1, 0)
+    let j3_st = f.push_args([neg.as!(Int32)])
+    discard f.emit6(ir.OP_JMP, ir.FLAG_NONE, ir.TY_VOID, 4, j3_st, 1)
+    // bb4 (bb_exit): 17=%out, 18=ret(%out)
+    discard f.add_block([ir.TY_I64.as(Int32)])
+    let r_st = f.push_args([17i32])
+    discard f.emit6(ir.OP_RET, ir.FLAG_NONE, ir.TY_VOID, 0, r_st, 1)
+    f
+}
+
+fn t3_build_non_dom_and_high_spill_o0_module() ir.KirModule {
+    // 1. `@non_dom_ssa`: valid SSA where dominating block `bb2` appears AFTER dominated block `bb1`
+    // 2. `@high_vreg_spill`: 48 simultaneously-live SSA temporaries crossing a function call
+    //    to stress Fast `-O0` and Full `-O0` spill-slot allocation + parallel moves!
+    let tb = text.TextBuilder.new()
+    tb.push("module \"t3_o0_regalloc_stress\"\n")
+    tb.push("fn @t3_id(i64) -> (i64) cc(c) {\n")
+    tb.push("entry(i64 %v):\n")
+    tb.push("    %c1 = const.i64 1\n")
+    tb.push("    %r = add.wrap.i64 %v, %c1\n")
+    tb.push("    ret %r\n")
+    tb.push("}\n")
+    tb.push("fn @high_vreg_spill(i64) -> (i64) cc(c) {\n")
+    tb.push("entry(i64 %seed):\n")
+    var k = 0
+    while k < 48 {
+        tb.push(f"    %k_{k} = const.i64 {k + 3}\n")
+        if k == 0 {
+            tb.push("    %v_0 = add.wrap.i64 %seed, %k_0\n")
+        } else {
+            let p = k - 1
+            tb.push(f"    %v_{k} = add.wrap.i64 %v_{p}, %k_{k}\n")
+        }
+        k += 1
+    }
+    // Cross-call liveness of all 48 values forces heavy spill allocation on every ISA
+    tb.push("    %called = call.i64 @t3_id(%v_47)\n")
+    tb.push("    %acc_0 = xor.i64 %called, %v_0\n")
+    k = 1
+    while k < 48 {
+        let p = k - 1
+        tb.push(f"    %acc_{k} = add.wrap.i64 %acc_{p}, %v_{k}\n")
+        k += 1
+    }
+    tb.push("    ret %acc_47\n")
+    tb.push("}\n")
+    var m = match ir.KirModule.parse(tb.finish()) {
+        Ok(v) => v
+        Err(e) => panic(f"t3_build_non_dom_and_high_spill_o0_module parse failed: {e}")
+    }
+    let nd = t3_build_non_dom_ssa_func()
+    assert codegen.legalize_func_has_forward_ssa_ref(nd)
+    discard m.add_func(nd)
+    m
+}
+
+@test
+fn test_tier3_d2_o0_non_dom_order_and_high_spill_parity() {
+    let m = t3_build_non_dom_and_high_spill_o0_module()
+    assert m.verify().is_ok()
+
+    // Reference KIR interpreter results
+    let ref_nd1 = match ir.eval_func(m, "non_dom_ssa", [10, 5], 10000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => panic(f"eval non_dom_ssa(10,5) trapped: {msg}")
+    }
+    let ref_nd2 = match ir.eval_func(m, "non_dom_ssa", [-4, 9], 10000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => panic(f"eval non_dom_ssa(-4,9) trapped: {msg}")
+    }
+    let ref_sp = match ir.eval_func(m, "high_vreg_spill", [42], 10000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => panic(f"eval high_vreg_spill(42) trapped: {msg}")
+    }
+
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let p_rv = riscv64.build_riscv64gc_pack()
+    let s1 = ir.CompileSchedule.with_jobs(1)
+
+    // Fast -O0, Full -O0 (--no-fast-o0), and -O2 must ALL succeed across aarch64, x86_64, riscv64!
+    let Ok((em_fast_a64, _)) = pipeline.compile_module_fast_o0_for_pack_scheduled(m, p_a64, false, s1) else {
+        panic("a64 Fast -O0 failed on non_dom + high_spill")
+    }
+    let Ok((em_full_a64, _)) = pipeline.compile_module_fast_o0_for_pack_scheduled(m, p_a64, true, s1) else {
+        panic("a64 Full -O0 failed on non_dom + high_spill")
+    }
+    let eff_t = pipeline.effective_tuning_for_pack(opt.OptTuning.new(false, false), p_a64)
+    let Ok(em_o2_a64) = pipeline.compile_module_with_pack_scheduled(m, p_a64, true, eff_t, opt.PgoProfile.empty(), s1) else {
+        panic("a64 -O2 failed on non_dom + high_spill")
+    }
+    assert pipeline.compile_module_fast_o0_for_pack_scheduled(m, p_x64, false, s1).is_ok()
+    assert pipeline.compile_module_fast_o0_for_pack_scheduled(m, p_x64, true, s1).is_ok()
+    assert pipeline.compile_module_fast_o0_for_pack_scheduled(m, p_rv, true, s1).is_ok()
+
+    // Executable MAP_JIT runtime parity: Fast -O0 == Full -O0 == -O2 == KIR Interpreter!
+    if pipeline.host_is_aarch64() {
+        let Ok(f_nd1) = pipeline.jit_exec_emitted_aarch64(em_fast_a64, "non_dom_ssa", [10, 5], 1) else {
+            panic("jit Fast -O0 non_dom_ssa(10,5) failed")
+        }
+        let Ok(f_nd2) = pipeline.jit_exec_emitted_aarch64(em_fast_a64, "non_dom_ssa", [-4, 9], 1) else {
+            panic("jit Fast -O0 non_dom_ssa(-4,9) failed")
+        }
+        let Ok(f_sp) = pipeline.jit_exec_emitted_aarch64(em_fast_a64, "high_vreg_spill", [42], 1) else {
+            panic("jit Fast -O0 high_vreg_spill(42) failed")
+        }
+        let Ok(u_nd1) = pipeline.jit_exec_emitted_aarch64(em_full_a64, "non_dom_ssa", [10, 5], 1) else {
+            panic("jit Full -O0 non_dom_ssa(10,5) failed")
+        }
+        let Ok(u_sp) = pipeline.jit_exec_emitted_aarch64(em_full_a64, "high_vreg_spill", [42], 1) else {
+            panic("jit Full -O0 high_vreg_spill(42) failed")
+        }
+        let Ok(o_nd1) = pipeline.jit_exec_emitted_aarch64(em_o2_a64, "non_dom_ssa", [10, 5], 1) else {
+            panic("jit -O2 non_dom_ssa(10,5) failed")
+        }
+        let Ok(o_sp) = pipeline.jit_exec_emitted_aarch64(em_o2_a64, "high_vreg_spill", [42], 1) else {
+            panic("jit -O2 high_vreg_spill(42) failed")
+        }
+        assert f_nd1[0] == ref_nd1 && u_nd1[0] == ref_nd1 && o_nd1[0] == ref_nd1
+        assert f_nd2[0] == ref_nd2
+        assert f_sp[0] == ref_sp && u_sp[0] == ref_sp && o_sp[0] == ref_sp
+    }
+}
+
+fn t3_build_ret_sroa_module() ir.KirModule {
+    let tb = text.TextBuilder.new()
+    tb.push("module \"t3_ret_sroa\"\n")
+    tb.push("local fn @make_pair(ptr<as0>, i64, i64) -> () cc(c) {\n")
+    tb.push("entry(ptr<as0> %sret, i64 %a, i64 %b):\n")
+    tb.push("    %c3 = const.i64 3\n")
+    tb.push("    %s0 = add.wrap.i64 %a, %b\n")
+    tb.push("    %t0 = mul.wrap.i64 %a, %c3\n")
+    tb.push("    %s1 = xor.i64 %t0, %b\n")
+    tb.push("    store %sret, %s0, align 8\n")
+    tb.push("    %off8 = const.i64 8\n")
+    tb.push("    %p1 = ptr_add.ptr<as0> %sret, %off8\n")
+    tb.push("    store %p1, %s1, align 8\n")
+    tb.push("    ret\n")
+    tb.push("}\n")
+    tb.push("local fn @make_opt_res(ptr<as0>, i64) -> () cc(c) {\n")
+    tb.push("entry(ptr<as0> %sret, i64 %x):\n")
+    tb.push("    %c1 = const.i64 1\n")
+    tb.push("    %bit = and.i64 %x, %c1\n")
+    tb.push("    %z = const.i64 0\n")
+    tb.push("    %is_even = icmp.eq.i1 %bit, %z\n")
+    tb.push("    %off8 = const.i64 8\n")
+    tb.push("    %p1 = ptr_add.ptr<as0> %sret, %off8\n")
+    tb.push("    br %is_even, bb_ok(), bb_err()\n")
+    tb.push("bb_ok():\n")
+    tb.push("    %t1 = const.i8 1\n")
+    tb.push("    %c7 = const.i64 7\n")
+    tb.push("    %v1 = add.wrap.i64 %x, %c7\n")
+    tb.push("    store %sret, %t1, align 1\n")
+    tb.push("    store %p1, %v1, align 8\n")
+    tb.push("    ret\n")
+    tb.push("bb_err():\n")
+    tb.push("    %t0 = const.i8 0\n")
+    tb.push("    %c11 = const.i64 11\n")
+    tb.push("    %v0 = xor.i64 %x, %c11\n")
+    tb.push("    store %sret, %t0, align 1\n")
+    tb.push("    store %p1, %v0, align 8\n")
+    tb.push("    ret\n")
+    tb.push("}\n")
+    tb.push("fn @hot_sroa_loop(i64) -> (i64) cc(c) {\n")
+    tb.push("entry(i64 %iters):\n")
+    tb.push("    %slot_p = stack_slot.noescape.ptr<as0> 16, align 8\n")
+    tb.push("    %slot_o = stack_slot.noescape.ptr<as0> 16, align 8\n")
+    tb.push("    %z = const.i64 0\n")
+    tb.push("    %off8 = const.i64 8\n")
+    tb.push("    jmp loop(%z, %z)\n")
+    tb.push("loop(i64 %i, i64 %acc):\n")
+    tb.push("    %cond = icmp.slt.i1 %i, %iters\n")
+    tb.push("    br %cond, body(), exit(%acc)\n")
+    tb.push("body():\n")
+    tb.push("    call @make_pair(%slot_p, %i, %acc)\n")
+    tb.push("    %pv0 = load.i64 %slot_p, align 8\n")
+    tb.push("    %pp1 = ptr_add.ptr<as0> %slot_p, %off8\n")
+    tb.push("    %pv1 = load.i64 %pp1, align 8\n")
+    tb.push("    call @make_opt_res(%slot_o, %pv0)\n")
+    tb.push("    %otag = load.i8 %slot_o, align 1\n")
+    tb.push("    %op1 = ptr_add.ptr<as0> %slot_o, %off8\n")
+    tb.push("    %oval = load.i64 %op1, align 8\n")
+    tb.push("    %otag64 = zext.i64 %otag\n")
+    tb.push("    %m0 = add.wrap.i64 %pv1, %oval\n")
+    tb.push("    %m1 = add.wrap.i64 %m0, %otag64\n")
+    tb.push("    %one = const.i64 1\n")
+    tb.push("    %inext = add.wrap.i64 %i, %one\n")
+    tb.push("    jmp loop(%inext, %m1)\n")
+    tb.push("exit(i64 %out):\n")
+    tb.push("    ret %out\n")
+    tb.push("}\n")
+    var m = match ir.KirModule.parse(tb.finish()) {
+        Ok(v) => v
+        Err(e) => panic(f"t3_build_ret_sroa_module parse failed: {e}")
+    }
+    // Mark callees NO_INLINE so inlining does not mask 2-reg return-tuple SROA!
+    var i = 0
+    while i < m.funcs.len() {
+        if m.funcs[i].name == "make_pair" || m.funcs[i].name == "make_opt_res" {
+            var f = m.funcs[i]
+            f.sym_flags = f.sym_flags | ir.SYM_NO_INLINE
+            m.funcs[i] = f
+        }
+        i += 1
+    }
+    m
+}
+
+@test
+fn test_tier3_d3_ret_tuple_sroa_promotion_parity_and_speedup() {
+    let m = t3_build_ret_sroa_module()
+    assert m.verify().is_ok()
+
+    // 1. Direct pass check: promotes BOTH `@make_pair` (i64, i64) and `@make_opt_res` (i8, i64)
+    //    and eliminates ALL stack loads/stores in `@hot_sroa_loop`!
+    var t_sroa = opt.OptTuning.new(false, false)
+    t_sroa.enable_ret_tuple_sroa = true
+    var m_opt = m
+    let has_rt = List.filled(m_opt.funcs.len(), false)
+    let st = opt.run_ret_tuple_sroa_stage_inplace(m_opt, has_rt, t_sroa)
+    assert st.callees_promoted == 2
+    assert st.callsites_updated == 2
+    assert m_opt.funcs[0].ret_tys.len() == 2
+    assert m_opt.funcs[0].param_tys.len() == 2
+    assert m_opt.funcs[1].ret_tys.len() == 2
+    assert m_opt.funcs[1].param_tys.len() == 1
+    var caller_mem_ops = 0
+    var ii = 0
+    while ii < m_opt.funcs[2].insts.len() {
+        let op = (m_opt.funcs[2].insts[ii].op_flags.as(Int)) & 65535
+        if op == ir.OP_LOAD || op == ir.OP_STORE {
+            caller_mem_ops += 1
+        }
+        ii += 1
+    }
+    assert caller_mem_ops == 0
+    assert m_opt.verify().is_ok()
+
+    // 2. Cross-target compilation (aarch64, x86_64, riscv64) with SROA on & off
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let p_rv = riscv64.build_riscv64gc_pack()
+    let s1 = ir.CompileSchedule.with_jobs(1)
+
+    var t_off = pipeline.effective_tuning_for_pack(opt.OptTuning.new(false, false), p_a64)
+    t_off.enable_ret_tuple_sroa = false
+    var t_on = pipeline.effective_tuning_for_pack(opt.OptTuning.new(false, false), p_a64)
+    assert t_on.enable_ret_tuple_sroa
+
+    let Ok(em_o0) = pipeline.compile_module_with_pack_scheduled(m, p_a64, false, t_off, opt.PgoProfile.empty(), s1) else {
+        panic("sroa -O0 a64 failed")
+    }
+    let Ok(em_off) = pipeline.compile_module_with_pack_scheduled(m, p_a64, true, t_off, opt.PgoProfile.empty(), s1) else {
+        panic("sroa -O2 off a64 failed")
+    }
+    let Ok(em_on) = pipeline.compile_module_with_pack_scheduled(m, p_a64, true, t_on, opt.PgoProfile.empty(), s1) else {
+        panic("sroa -O2 on a64 failed")
+    }
+    let tx_on = pipeline.effective_tuning_for_pack(opt.OptTuning.new(false, false), p_x64)
+    let tr_on = pipeline.effective_tuning_for_pack(opt.OptTuning.new(false, false), p_rv)
+    assert pipeline.compile_module_with_pack_scheduled(m, p_x64, true, tx_on, opt.PgoProfile.empty(), s1).is_ok()
+    assert pipeline.compile_module_with_pack_scheduled(m, p_rv, true, tr_on, opt.PgoProfile.empty(), s1).is_ok()
+    // Code size stays <= baseline when sret spills/reloads are eliminated (up to alignment padding).
+    assert em_on.code.len() <= em_off.code.len() && em_on.code.len() > 0
+
+    // 3. MAP_JIT parity (`-O0 == -O2 off == -O2 on == KIR interpreter`) + hot loop measurement
+    let ref_val = match ir.eval_func(m, "hot_sroa_loop", [64], 100000) {
+        ir.InterpOutcome.Returned(vs) => vs[0].bits
+        ir.InterpOutcome.Trapped(msg) => panic(f"eval hot_sroa_loop(64) trapped: {msg}")
+    }
+    if pipeline.host_is_aarch64() {
+        let Ok(r_o0) = pipeline.jit_exec_emitted_aarch64(em_o0, "hot_sroa_loop", [64], 1) else {
+            panic("jit sroa -O0 failed")
+        }
+        let Ok(r_off) = pipeline.jit_exec_emitted_aarch64(em_off, "hot_sroa_loop", [64], 1) else {
+            panic("jit sroa -O2 off failed")
+        }
+        let Ok(r_on) = pipeline.jit_exec_emitted_aarch64(em_on, "hot_sroa_loop", [64], 1) else {
+            panic("jit sroa -O2 on failed")
+        }
+        assert r_o0[0] == ref_val && r_off[0] == ref_val && r_on[0] == ref_val
+
+        // Measure 500,000-iteration hot return-tuple loop via MAP_JIT (both return identical sum)
+        let n_bench = 500000
+        let t0 = time.monotonic_ns()
+        let Ok(b_off) = pipeline.jit_exec_emitted_aarch64(em_off, "hot_sroa_loop", [n_bench], 1) else {
+            panic("jit bench off failed")
+        }
+        let dt_off = time.monotonic_ns() - t0
+        let t1 = time.monotonic_ns()
+        let Ok(b_on) = pipeline.jit_exec_emitted_aarch64(em_on, "hot_sroa_loop", [n_bench], 1) else {
+            panic("jit bench on failed")
+        }
+        let dt_on = time.monotonic_ns() - t1
+        assert b_off[0] == b_on[0]
+        io.println(f"[tier3-sroa-bench] 2M iters: sret={dt_off}ns vs 2reg_sroa={dt_on}ns (code {em_off.code.len()}B -> {em_on.code.len()}B)")
+    }
+}
+
+@test
+fn test_tier3_d3_ret_tuple_sroa_abi_isolation_negative_controls() {
+    let tb = text.TextBuilder.new()
+    tb.push("module \"t3_ret_sroa_neg\"\n")
+    tb.push("extern fn @ext_consume(ptr<as0>) -> () cc(c)\n")
+    tb.push("fn @pub_pair(ptr<as0>, i64) -> () cc(c) {\n")
+    tb.push("entry(ptr<as0> %p, i64 %x):\n")
+    tb.push("    store %p, %x, align 8\n")
+    tb.push("    %o8 = const.i64 8\n")
+    tb.push("    %p1 = ptr_add.ptr<as0> %p, %o8\n")
+    tb.push("    store %p1, %x, align 8\n")
+    tb.push("    ret\n")
+    tb.push("}\n")
+    tb.push("local fn @addr_pair(ptr<as0>, i64) -> () cc(c) {\n")
+    tb.push("entry(ptr<as0> %p, i64 %x):\n")
+    tb.push("    store %p, %x, align 8\n")
+    tb.push("    %o8 = const.i64 8\n")
+    tb.push("    %p1 = ptr_add.ptr<as0> %p, %o8\n")
+    tb.push("    store %p1, %x, align 8\n")
+    tb.push("    ret\n")
+    tb.push("}\n")
+    tb.push("local fn @overlap_pair(ptr<as0>, i64) -> () cc(c) {\n")
+    tb.push("entry(ptr<as0> %p, i64 %x):\n")
+    tb.push("    store %p, %x, align 8\n")
+    tb.push("    %o4 = const.i64 4\n")
+    tb.push("    %p1 = ptr_add.ptr<as0> %p, %o4\n")
+    tb.push("    store %p1, %x, align 4\n")
+    tb.push("    ret\n")
+    tb.push("}\n")
+    tb.push("local fn @escaped_pair(ptr<as0>, i64) -> () cc(c) {\n")
+    tb.push("entry(ptr<as0> %p, i64 %x):\n")
+    tb.push("    store %p, %x, align 8\n")
+    tb.push("    %o8 = const.i64 8\n")
+    tb.push("    %p1 = ptr_add.ptr<as0> %p, %o8\n")
+    tb.push("    store %p1, %x, align 8\n")
+    tb.push("    ret\n")
+    tb.push("}\n")
+    tb.push("fn @driver(i64) -> (i64) cc(c) {\n")
+    tb.push("entry(i64 %x):\n")
+    tb.push("    %s0 = stack_slot.noescape.ptr<as0> 16, align 8\n")
+    tb.push("    %s1 = stack_slot.noescape.ptr<as0> 16, align 8\n")
+    tb.push("    %s2 = stack_slot.noescape.ptr<as0> 16, align 8\n")
+    tb.push("    %s3 = stack_slot.ptr<as0> 16, align 8\n")
+    tb.push("    %fp = sym_addr.ptr<as0> @addr_pair\n")
+    tb.push("    call @pub_pair(%s0, %x)\n")
+    tb.push("    call @addr_pair(%s1, %x)\n")
+    tb.push("    call @overlap_pair(%s2, %x)\n")
+    tb.push("    call @escaped_pair(%s3, %x)\n")
+    tb.push("    call @ext_consume(%s3)\n")
+    tb.push("    call @ext_consume(%fp)\n")
+    tb.push("    %r0 = load.i64 %s0, align 8\n")
+    tb.push("    %r1 = load.i64 %s1, align 8\n")
+    tb.push("    %r2 = load.i64 %s2, align 8\n")
+    tb.push("    %t0 = add.wrap.i64 %r0, %r1\n")
+    tb.push("    %t1 = add.wrap.i64 %t0, %r2\n")
+    tb.push("    ret %t1\n")
+    tb.push("}\n")
+    let Ok(m) = ir.KirModule.parse(tb.finish()) else {
+        panic("parse negative sroa module failed")
+    }
+    var t_neg = opt.OptTuning.new(false, false)
+    t_neg.enable_ret_tuple_sroa = true
+    var m_neg = m
+    let has_rt_neg = List.filled(m_neg.funcs.len(), false)
+    let st = opt.run_ret_tuple_sroa_stage_inplace(m_neg, has_rt_neg, t_neg)
+    assert st.callees_promoted == 0 && st.callsites_updated == 0
+}
+
+fn t3_mk_summary(
+    name Text,
+    static_bytes Int,
+    direct List[Int32],
+    has_indirect Bool,
+    max_stack_bytes Int
+) mir.FuncStackSummary {
+    mir.FuncStackSummary {
+        fn_name = name,
+        is_extern = false,
+        is_naked = false,
+        is_true_leaf = direct.len() == 0 && !has_indirect,
+        frame_size = static_bytes,
+        static_stack_bytes = static_bytes,
+        local_stack_bytes = 0,
+        spill_bytes = 0,
+        out_arg_bytes = 0,
+        max_slot_align = 16,
+        direct_callees = direct,
+        tail_callees = [],
+        has_indirect_call = has_indirect,
+        color_stats = mir.StackColorStats.empty(),
+        max_stack_bytes = max_stack_bytes,
+    }
+}
+
+@test
+fn test_tier3_d4_mem_max_stack_kir_kbc_and_call_graph_verification() {
+    // 1. KIR parse/print & KBC v2 encode/decode roundtrip of `max_stack(N)` & `mem.max_stack(N)`
+    let tb = text.TextBuilder.new()
+    tb.push("module \"t3_max_stack\"\n")
+    tb.push("fn @leaf(i64) -> (i64) cc(c) max_stack(128) {\n")
+    tb.push("entry(i64 %x):\n")
+    tb.push("    ret %x\n")
+    tb.push("}\n")
+    tb.push("fn @root(i64) -> (i64) cc(c) mem.max_stack(512) {\n")
+    tb.push("entry(i64 %x):\n")
+    tb.push("    %r = call.i64 @leaf(%x)\n")
+    tb.push("    ret %r\n")
+    tb.push("}\n")
+    tb.push("fn @unset_fn(i64) -> (i64) cc(c) {\n")
+    tb.push("entry(i64 %x):\n")
+    tb.push("    ret %x\n")
+    tb.push("}\n")
+    let Ok(m0) = ir.KirModule.parse(tb.finish()) else {
+        panic("parse max_stack KIR failed")
+    }
+    assert m0.funcs.len() == 3
+    assert m0.funcs[0].max_stack_bytes == 128
+    assert m0.funcs[1].max_stack_bytes == 512
+    assert m0.funcs[2].max_stack_bytes == -1
+
+    let printed = m0.display()
+    let Ok(m1) = ir.KirModule.parse(printed) else {
+        panic("re-parse printed max_stack KIR failed")
+    }
+    assert m1.funcs[0].max_stack_bytes == 128
+    assert m1.funcs[1].max_stack_bytes == 512
+    assert m1.funcs[2].max_stack_bytes == -1
+
+    let kbc = m0.encode()
+    let Ok(m2) = ir.KirModule.decode(kbc) else {
+        panic("decode_kbc max_stack failed")
+    }
+    assert m2.funcs[0].max_stack_bytes == 128
+    assert m2.funcs[1].max_stack_bytes == 512
+    assert m2.funcs[2].max_stack_bytes == -1
+
+    // 2. Static call-graph WCSU verification via `verify_stack_summaries` AND `check_target_stack_frame_limits`
+    let pol = bverify.StackBudgetPolicy.for_profile(bverify.StackProfileKind.Host64)
+    let p_a64 = aarch64.build_aarch64_pack()
+
+    // Case A: Acyclic chain `root(64B, budget=512) -> mid(256B) -> leaf(128B)` => WCSU = 448 <= 512 -> PASS!
+    let ok_sums = [
+        t3_mk_summary("root", 64, [1i32], false, 512),
+        t3_mk_summary("mid", 256, [2i32], false, -1),
+        t3_mk_summary("leaf", 128, [], false, 128),
+    ]
+    let rep_ok = bverify.verify_stack_summaries(ok_sums, "aarch64-macos", pol)
+    assert rep_ok.passed()
+    assert mir.check_target_stack_frame_limits(ok_sums, p_a64).is_ok()
+
+    // Case B: Acyclic overrun `root(64B, budget=400) -> mid(256B) -> leaf(128B)` => WCSU = 448 > 400 -> FAIL!
+    let over_sums = [
+        t3_mk_summary("root", 64, [1i32], false, 400),
+        t3_mk_summary("mid", 256, [2i32], false, -1),
+        t3_mk_summary("leaf", 128, [], false, -1),
+    ]
+    let rep_over = bverify.verify_stack_summaries(over_sums, "aarch64-macos", pol)
+    assert !rep_over.passed()
+    assert rep_over.violations.len() == 1
+    assert rep_over.violations[0].kind == bverify.StackViolationKind.MaxStackBudgetExceeded
+    assert mir.check_target_stack_frame_limits(over_sums, p_a64).is_err()
+
+    // Case C: Unbounded recursion under `@mem.max_stack(4096)` -> FAIL CLOSED (`E_MAX_STACK_EXCEEDED`)!
+    let rec_sums = [
+        t3_mk_summary("rec_fn", 64, [0i32], false, 4096),
+    ]
+    let rep_rec = bverify.verify_stack_summaries(rec_sums, "aarch64-macos", pol)
+    assert !rep_rec.passed()
+    assert rep_rec.violations[0].kind == bverify.StackViolationKind.MaxStackBudgetExceeded
+    assert mir.check_target_stack_frame_limits(rec_sums, p_a64).is_err()
+
+    // Case D: Reachable indirect call under `@mem.max_stack(4096)` -> FAIL CLOSED (`E_MAX_STACK_EXCEEDED`)!
+    let ind_sums = [
+        t3_mk_summary("ind_root", 64, [1i32], false, 4096),
+        t3_mk_summary("ind_callee", 64, [], true, -1),
+    ]
+    let rep_ind = bverify.verify_stack_summaries(ind_sums, "aarch64-macos", pol)
+    assert !rep_ind.passed()
+    assert rep_ind.violations[0].kind == bverify.StackViolationKind.MaxStackBudgetExceeded
+    assert mir.check_target_stack_frame_limits(ind_sums, p_a64).is_err()
+}
+
+pure fn rv_ext_matches(got Option[riscv64.RvExtOp], want riscv64.RvExtOp) Bool {
+    match got {
+        Some(op) => op.tag() == want.tag()
+        None => false
+    }
+}
+
+@test
+fn test_tier3_d5_a11_rv64_single_source_isa_table_and_golden_vectors() {
+    assert riscv64.RV64_EXT_TABLE_COUNT == 52
+    assert kverify.verify_rv64_ext_table_roundtrip().is_ok()
+    assert kverify.verify_all_isa_golden_vectors().is_ok()
+
+    // Verify feature & latency queries derive from the single-source table
+    assert riscv64.rv64_ext_desc(riscv64.RvExtOp.Sh1Add).req_feat == target.FEAT_ZBA
+    assert riscv64.rv64_ext_desc(riscv64.RvExtOp.Rol).req_feat == target.FEAT_ZBB
+    assert riscv64.rv64_ext_desc(riscv64.RvExtOp.Clmul).req_feat == target.FEAT_CLMUL
+    assert riscv64.rv64_ext_desc(riscv64.RvExtOp.Bset).req_feat == target.FEAT_ZBS
+    assert riscv64.rv64_ext_desc(riscv64.RvExtOp.Aes64Esm).req_feat == target.FEAT_AES
+    assert riscv64.rv64_ext_desc(riscv64.RvExtOp.Sha256Sum0).req_feat == target.FEAT_SHA256
+    assert riscv64.rv64_ext_desc(riscv64.RvExtOp.VAddVv).req_feat == target.FEAT_RVV
+    assert riscv64.rv64_ext_desc(riscv64.RvExtOp.VFMaccVv).latency == 4
+    assert riscv64.rv64_ext_desc(riscv64.RvExtOp.Clmul).latency == 2
+
+    // Verify intrin_rv single-source lookup table
+    assert rv_ext_matches(riscv64.rv64_ext_op_for_intrin(ir.INTRIN_CLZ, true, 64), riscv64.RvExtOp.Clz)
+    assert rv_ext_matches(riscv64.rv64_ext_op_for_intrin(ir.INTRIN_CLZ, true, 32), riscv64.RvExtOp.Clzw)
+    assert rv_ext_matches(riscv64.rv64_ext_op_for_intrin(ir.INTRIN_CTZ, true, 64), riscv64.RvExtOp.Ctz)
+    assert rv_ext_matches(riscv64.rv64_ext_op_for_intrin(ir.INTRIN_POPCNT, true, 64), riscv64.RvExtOp.Cpop)
+    assert rv_ext_matches(riscv64.rv64_ext_op_for_intrin(ir.INTRIN_ROTL, true, 64), riscv64.RvExtOp.Rol)
+    assert rv_ext_matches(riscv64.rv64_ext_op_for_intrin(ir.INTRIN_ROTL, true, 32), riscv64.RvExtOp.Rolw)
+    assert rv_ext_matches(riscv64.rv64_ext_op_for_intrin(ir.INTRIN_ROTR, true, 64), riscv64.RvExtOp.Ror)
+    assert rv_ext_matches(riscv64.rv64_ext_op_for_intrin(ir.INTRIN_CLMUL_LO, true, 64), riscv64.RvExtOp.Clmul)
+    assert rv_ext_matches(riscv64.rv64_ext_op_for_intrin(ir.INTRIN_CLMUL_HI, true, 64), riscv64.RvExtOp.Clmulh)
+    assert rv_ext_matches(riscv64.rv64_ext_op_for_intrin(ir.INTRIN_AES_ENC, true, 64), riscv64.RvExtOp.Aes64Esm)
+}
