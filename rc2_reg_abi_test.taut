@@ -1,0 +1,651 @@
+// rc2_reg_abi_test.taut — `kova#99` RC-2 STRICT FTDD 4R Register-ABI Consolidation Suite
+// Covers all 4 RC-2 architectural invariants (with negative controls & live Apple Silicon MAP_JIT):
+//   1. `ctx_regs ∩ pinned_regs = ∅` across all 7 target packs, `TargetPack.validate()`,
+//      `apply_pinned_regs_pack` defense-in-depth `ctx_regs` filter, and fail-closed `ctx(slot)` bounds
+//   2. Explicit `AbiSpec.active_pinned_regs` vs static candidate `pinned_regs` separation,
+//      user `--reserve-reg` non-conflation, idempotence, and `.ktpk v4` round-trip compatibility
+//   3. `SYM_C_ENTRY` (`c_entry`) C-ABI boundary save/restore protocol across AArch64/x86_64/RV64,
+//      0-save internal calls, 0-prologue pure-leaf C entries, tailcall guard, KIR/`.kbc v1` round-trip,
+//      and LIVE Apple Silicon `MAP_JIT` hardware `x28` preservation (`-O0 fast_o0` & `-O2`)
+//   4. `fast_o0` pinned-register support (AArch64 + x86_64 SysV/Win64), Track-C Kildall + clobber
+//      verification, `-O0 == -O2` live parity (`pinned_regs 1 & 2`), and `-O0` speedup measurement
+
+import std.os.io
+import std.text
+import std.time
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import target.riscv32
+import target.arm32
+import target.x86_32
+import target.xtensa
+import backend.mir
+import backend.codegen
+import backend.pipeline
+import backend.emit.a64
+import backend.emit.x64
+
+pure fn rc2_has_i32(xs List[Int32], val Int) Bool {
+    var i = 0
+    while i < xs.len() {
+        if (xs[i].as(Int)) == val {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn rc2_has_phys(xs List[mir.PhysReg], reg Int) Bool {
+    var i = 0
+    while i < xs.len() {
+        if xs[i].as_int() == reg {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn rc2_assert_disjoint_ctx_pin(p target.TargetPack) {
+    match p.validate() {
+        Ok(_) => {}
+        Err(e) => { panic(f"rc2 pack `{p.name}` validate failed: {e}") }
+    }
+    assert p.abi.active_pinned_regs.len() == 0
+    var ci = 0
+    while ci < p.abi.ctx_regs.len() {
+        let cr = p.abi.ctx_regs[ci].as(Int)
+        assert !rc2_has_i32(p.abi.pinned_regs, cr)
+        assert !rc2_has_i32(p.abi.reserved_regs, cr)
+        ci += 1
+    }
+}
+
+pure fn rc2_parse_ok(src Text) ir.KirModule {
+    let m = match ir.KirModule.parse(src) {
+        Ok(v) => v
+        Err(e) => { panic(f"rc2 KIR parse failed: {e}") }
+    }
+    match m.verify() {
+        Ok(_) => m
+        Err(ve) => { panic(f"rc2 KIR verify failed in @{ve.fn_name}: {ve.message}") }
+    }
+}
+
+pure fn rc2_fn_code_words_a64(em mir.EmittedModule, fn_name Text) List[Int] {
+    var idx = -1
+    var i = 0
+    while i < em.fn_names.len() {
+        if em.fn_names[i] == fn_name {
+            idx = i
+            break
+        }
+        i += 1
+    }
+    assert idx >= 0
+    let st = em.fn_offsets[idx].as(Int)
+    let en = if idx + 1 < em.fn_offsets.len() { em.fn_offsets[idx + 1].as(Int) } else { em.code.len() }
+    var out List[Int] = []
+    var off = st
+    while off + 4 <= en {
+        out.push(em.code.read_u32_le(off).as(Int))
+        off += 4
+    }
+    out
+}
+
+pure fn rc2_a64_has_stp_or_ldp(words List[Int]) Bool {
+    // Any 64-bit GPR STP/LDP (`(w & 0x3A00_0000) == 0x2800_0000` with bit 31 = 1)
+    var i = 0
+    while i < words.len() {
+        let w = words[i] & 0xFFFF_FFFF
+        if (w & 0xBA00_0000) == 0xA800_0000 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rc2_jit_em_i64(em mir.EmittedModule, fn_name Text, args List[Int]) Option[Int] {
+    match pipeline.jit_exec_emitted_aarch64(em, fn_name, args, 1) {
+        Ok(vs) => {
+            assert vs.len() == 1
+            Some(vs[0])
+        }
+        Err(e) => {
+            if e.contains("only supported on AArch64") {
+                None
+            } else {
+                panic(f"rc2 MAP_JIT @{fn_name} failed: {e}")
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 1. Defect #1: `ctx_regs ∩ pinned_regs = ∅`, Pack Validation & `ctx(slot)` Bounds
+// =========================================================================
+@test
+fn test_rc2_d1_all_targets_ctx_pinned_disjoint_and_ctx_bounds() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_a64_lin = aarch64.build_aarch64_linux_pack()
+    let p_a64_win = aarch64.build_aarch64_windows_pack()
+    let p_x64_sysv = x86_64.build_x86_64_sysv_pack()
+    let p_x64_mac = x86_64.build_x86_64_macos_pack()
+    let p_x64_win = x86_64.build_x86_64_win64_pack()
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+    let p_rv32 = match riscv32.compose_riscv32im_pack() { Ok(v) => v, Err(e) => { panic(e) } }
+    let p_arm32 = arm32.build_arm32_thumbv7m_pack()
+    let p_x86_32 = x86_32.build_x86_32_linux_pack()
+    let p_xt_core = xtensa.build_xtensa_core_pack()
+    let p_xt_esp = match xtensa.compose_xtensa_esp32s3_pack() { Ok(v) => v, Err(e) => { panic(e) } }
+
+    rc2_assert_disjoint_ctx_pin(p_a64)
+    rc2_assert_disjoint_ctx_pin(p_a64_lin)
+    rc2_assert_disjoint_ctx_pin(p_a64_win)
+    rc2_assert_disjoint_ctx_pin(p_x64_sysv)
+    rc2_assert_disjoint_ctx_pin(p_x64_mac)
+    rc2_assert_disjoint_ctx_pin(p_x64_win)
+    rc2_assert_disjoint_ctx_pin(p_rv64)
+    rc2_assert_disjoint_ctx_pin(p_rv32)
+    rc2_assert_disjoint_ctx_pin(p_arm32)
+    rc2_assert_disjoint_ctx_pin(p_x86_32)
+    rc2_assert_disjoint_ctx_pin(p_xt_core)
+    rc2_assert_disjoint_ctx_pin(p_xt_esp)
+
+    // Tightened x86_64 (`[13, 12]` vs `[15, 14]`) and Xtensa (`[6]` vs `[7]`)
+    assert p_x64_sysv.abi.ctx_regs.len() == 2
+    assert p_x64_sysv.abi.ctx_regs[0] == 13i32 && p_x64_sysv.abi.ctx_regs[1] == 12i32
+    assert p_x64_sysv.abi.pinned_regs.len() == 2
+    assert p_x64_sysv.abi.pinned_regs[0] == 15i32 && p_x64_sysv.abi.pinned_regs[1] == 14i32
+    assert p_x64_win.abi.ctx_regs.len() == 2
+    assert p_x64_win.abi.ctx_regs[0] == 13i32 && p_x64_win.abi.ctx_regs[1] == 12i32
+    assert p_xt_core.abi.ctx_regs.len() == 1 && p_xt_core.abi.ctx_regs[0] == 6i32
+    assert p_xt_core.abi.pinned_regs.len() == 1 && p_xt_core.abi.pinned_regs[0] == 7i32
+
+    // Negative control: synthetic overlapping pack MUST be rejected fail-closed by `validate()`/`verify()`
+    var bad_pack = p_x64_sysv
+    bad_pack.abi.ctx_regs = [13i32, 12i32, 15i32]
+    assert bad_pack.validate().is_err()
+    assert bad_pack.verify().is_err()
+
+    // Defense-in-depth: `effective_pack_for_mod` (`apply_pinned_regs_pack`) filters active pins out of `ctx_regs`
+    var m_p2 = ir.KirModule.new("d1_filter")
+    m_p2.pinned_reg_count = 2
+    let eff_bad = match codegen.effective_pack_for_mod(m_p2, bad_pack) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert !rc2_has_i32(eff_bad.abi.ctx_regs, 15)
+    assert !rc2_has_i32(eff_bad.abi.ctx_regs, 14)
+    assert eff_bad.abi.ctx_regs.len() == 2
+
+    // Fail-closed `ctx(slot)` out of target bounds: `ctx(2)` rejected on x86_64 (cap 2), `ctx(1)` rejected on xtensa (cap 1)
+    let src_ctx2 = "module \"d1_ctx2\"\n"
+        ++ "fn @use_ctx2(ctx(2) i64) -> (i64) cc(c) {\n"
+        ++ "bb0(ctx(2) i64 %c):\n"
+        ++ "  ret %c\n"
+        ++ "}\n"
+    let m_ctx2 = rc2_parse_ok(src_ctx2)
+    assert m_ctx2.verify_ctx_slot_bounds(p_a64.abi.ctx_regs.len()).is_ok()
+    assert m_ctx2.verify_ctx_slot_bounds(p_x64_sysv.abi.ctx_regs.len()).is_err()
+    assert pipeline.compile_module_x64(m_ctx2, false, false, false).is_err()
+    assert pipeline.compile_module_fast_o0_for_pack(m_ctx2, p_x64_sysv, false).is_err()
+    let sigs_ctx2 = codegen.build_mod_sigs(m_ctx2)
+    assert codegen.compile_single_func_opts(m_ctx2, sigs_ctx2, m_ctx2.funcs[0], p_x64_sysv, false, false).is_err()
+
+    let src_ctx1 = "module \"d1_ctx1\"\n"
+        ++ "fn @use_ctx1(ctx(1) i32) -> (i32) cc(c) {\n"
+        ++ "bb0(ctx(1) i32 %c):\n"
+        ++ "  ret %c\n"
+        ++ "}\n"
+    let m_ctx1 = rc2_parse_ok(src_ctx1)
+    assert m_ctx1.verify_ctx_slot_bounds(p_x64_sysv.abi.ctx_regs.len()).is_ok()
+    assert m_ctx1.verify_ctx_slot_bounds(p_xt_core.abi.ctx_regs.len()).is_err()
+    assert pipeline.compile_module_xtensa(m_ctx1, false, false).is_err()
+
+    // Exact `effective_tuning_for_pack` `internal_cc_max_ctx` clamping without ad-hoc prefix helper
+    let base_t = opt.OptTuning.new(false, false)
+    assert pipeline.effective_tuning_for_pack(base_t, p_a64).internal_cc_max_ctx == 2
+    assert pipeline.effective_tuning_for_pack(base_t, p_rv64).internal_cc_max_ctx == 2
+    assert pipeline.effective_tuning_for_pack(base_t, p_x64_sysv).internal_cc_max_ctx == 1
+    assert pipeline.effective_tuning_for_pack(base_t, p_arm32).internal_cc_max_ctx == 1
+    assert pipeline.effective_tuning_for_pack(base_t, p_xt_core).internal_cc_max_ctx == 0
+}
+
+// =========================================================================
+// 2. Defect #2: Explicit `active_pinned_regs` vs Static Candidate `pinned_regs`
+// =========================================================================
+@test
+fn test_rc2_d2_explicit_active_pinned_vs_static_candidates() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+
+    // Static packs always start with `active_pinned_regs == []`
+    assert p_a64.abi.active_pinned_regs.len() == 0
+    assert !codegen.is_active_pinned_reg(p_a64.abi, 28)
+    assert !codegen.is_active_pinned_reg(p_a64.abi, 27)
+
+    // Non-conflation regression: user reserves x28 (in `reserved_regs` AND in static `pinned_regs`)
+    // while `pinned_reg_count == 0` -> `is_active_pinned_reg` MUST remain `false`!
+    var reserved_only_abi = p_a64.abi
+    reserved_only_abi.reserved_regs = [18i32, 28i32]
+    assert rc2_has_i32(reserved_only_abi.pinned_regs, 28)
+    assert rc2_has_i32(reserved_only_abi.reserved_regs, 28)
+    assert !codegen.is_active_pinned_reg(reserved_only_abi, 28)
+
+    // Also test real `--reserve-reg x28` overlay + `pinned_reg_count == 0`
+    let p_res28 = match p_a64.apply_reserve_regs(["x28"]) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert !codegen.is_active_pinned_reg(p_res28.abi, 28)
+    assert p_res28.abi.active_pinned_regs.len() == 0
+
+    // `apply_pinned_regs_pack(p, 0 / 1 / 2)` preserves static `pinned_regs` AND sets exact `active_pinned_regs`
+    var m = ir.KirModule.new("d2_pin")
+    m.pinned_reg_count = 0
+    let ep0 = match codegen.effective_pack_for_mod(m, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ep0.abi.pinned_regs.len() == 2 && ep0.abi.active_pinned_regs.len() == 0
+    assert !codegen.is_active_pinned_reg(ep0.abi, 28) && !codegen.is_active_pinned_reg(ep0.abi, 27)
+
+    m.pinned_reg_count = 1
+    let ep1 = match codegen.effective_pack_for_mod(m, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ep1.abi.pinned_regs.len() == 2 && ep1.abi.active_pinned_regs.len() == 1
+    assert ep1.abi.active_pinned_regs[0] == 28i32
+    assert codegen.is_active_pinned_reg(ep1.abi, 28) && !codegen.is_active_pinned_reg(ep1.abi, 27)
+    // Idempotence: applying `effective_pack_for_mod` twice yields identical `active_pinned_regs` & static `pinned_regs`
+    let ep1_again = match codegen.effective_pack_for_mod(m, ep1) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ep1_again.abi.pinned_regs.len() == 2 && ep1_again.abi.active_pinned_regs.len() == 1
+    assert ep1_again.abi.active_pinned_regs[0] == 28i32
+
+    m.pinned_reg_count = 2
+    let ep2 = match codegen.effective_pack_for_mod(m, p_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert ep2.abi.pinned_regs.len() == 2 && ep2.abi.active_pinned_regs.len() == 2
+    assert codegen.is_active_pinned_reg(ep2.abi, 28) && codegen.is_active_pinned_reg(ep2.abi, 27)
+
+    // Out-of-bounds `pinned_reg_count` (-1 or > max) fails closed
+    m.pinned_reg_count = -1
+    assert codegen.effective_pack_for_mod(m, p_a64).is_err()
+    m.pinned_reg_count = 3
+    assert codegen.effective_pack_for_mod(m, p_a64).is_err()
+
+    // `.ktpk v4` binary codec round-trip compatibility (0 regressions!)
+    let enc_a64 = p_a64.encode()
+    let dec_a64 = match target.TargetPack.decode(enc_a64) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert dec_a64.abi.pinned_regs.len() == 2 && dec_a64.abi.active_pinned_regs.len() == 0
+    let enc_x64 = p_x64.encode()
+    let dec_x64 = match target.TargetPack.decode(enc_x64) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert dec_x64.abi.ctx_regs.len() == 2 && dec_x64.abi.pinned_regs.len() == 2
+    assert dec_x64.abi.active_pinned_regs.len() == 0
+}
+
+// =========================================================================
+// 3. Defect #3: `SYM_C_ENTRY` C-ABI Boundary Save/Restore + Live Apple Silicon JIT
+// =========================================================================
+@test
+fn test_rc2_d3_sym_c_entry_3arch_and_live_jit_preservation() {
+    let src = """
+module "rc2_d3"
+pinned_regs 1
+
+fn @internal_bump(i64) -> (i64) cc(c) {
+bb0(i64 %delta):
+  %cur = intrin.pinned_get.i64 0
+  %nxt = add.wrap.i64 %cur, %delta
+  intrin.pinned_set 0, %nxt
+  ret %nxt
+}
+
+c_entry fn @c_entry_mut(i64) -> (i64) cc(c) {
+bb0(i64 %seed):
+  intrin.pinned_set 0, %seed
+  %k = const.i64 42
+  %res = call.i64 @internal_bump(%k)
+  %obs = intrin.pinned_get.i64 0
+  %chk = add.wrap.i64 %res, %obs
+  ret %chk
+}
+
+c_entry fn @c_entry_nonleaf_call_only(i64) -> (i64) cc(c) {
+bb0(i64 %delta):
+  %r = call.i64 @internal_bump(%delta)
+  ret %r
+}
+
+c_entry fn @c_entry_pure_leaf(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+  %p = intrin.pinned_get.i64 0
+  %sum = add.wrap.i64 %p, %x
+  ret %sum
+}
+
+c_entry fn @c_entry_tail_guard(i64) -> (i64) cc(c) {
+bb0(i64 %delta):
+  tailcall @internal_bump(%delta)
+}
+
+c_entry fn @c_caller_harness(i64, i64) -> (i64) cc(c) {
+bb0(i64 %sentinel, i64 %seed):
+  intrin.pinned_set 0, %sentinel
+  %m_res = call.i64 @c_entry_mut(%seed)
+  %after_mut = intrin.pinned_get.i64 0
+  %c_ok1 = icmp.eq.i1 %after_mut, %sentinel
+  %ok1 = zext.i64 %c_ok1
+  %k100 = const.i64 100
+  %leaf_res = call.i64 @c_entry_pure_leaf(%k100)
+  %after_leaf = intrin.pinned_get.i64 0
+  %c_ok2 = icmp.eq.i1 %after_leaf, %sentinel
+  %ok2 = zext.i64 %c_ok2
+  %k7 = const.i64 7
+  %nl_res = call.i64 @c_entry_nonleaf_call_only(%k7)
+  %after_nl = intrin.pinned_get.i64 0
+  %c_ok3 = icmp.eq.i1 %after_nl, %sentinel
+  %ok3 = zext.i64 %c_ok3
+  %k9 = const.i64 9
+  %tg_res = call.i64 @c_entry_tail_guard(%k9)
+  %after_tg = intrin.pinned_get.i64 0
+  %c_ok4 = icmp.eq.i1 %after_tg, %sentinel
+  %ok4 = zext.i64 %c_ok4
+  %s1 = add.wrap.i64 %ok1, %ok2
+  %s2 = add.wrap.i64 %ok3, %ok4
+  %ok_all = add.wrap.i64 %s1, %s2
+  %sh = const.i64 32
+  %hi = shl.i64 %ok_all, %sh
+  %part = add.wrap.i64 %m_res, %nl_res
+  %part2 = add.wrap.i64 %part, %tg_res
+  %part3 = sub.wrap.i64 %leaf_res, %sentinel
+  %lo = add.wrap.i64 %part2, %part3
+  %out = add.wrap.i64 %hi, %lo
+  ret %out
+}
+"""
+    let m = rc2_parse_ok(src)
+    assert (m.funcs[0].sym_flags & ir.SYM_C_ENTRY) == 0
+    assert (m.funcs[1].sym_flags & ir.SYM_C_ENTRY) != 0
+    assert (m.funcs[2].sym_flags & ir.SYM_C_ENTRY) != 0
+    assert (m.funcs[3].sym_flags & ir.SYM_C_ENTRY) != 0
+    assert (m.funcs[4].sym_flags & ir.SYM_C_ENTRY) != 0
+    assert (m.funcs[5].sym_flags & ir.SYM_C_ENTRY) != 0
+
+    // KIR print -> re-parse AND `.kbc v1` encode -> decode round-trip!
+    let printed = m.display()
+    assert printed.contains("c_entry fn @c_entry_mut")
+    let m_reparsed = rc2_parse_ok(printed)
+    assert (m_reparsed.funcs[0].sym_flags & ir.SYM_C_ENTRY) == 0
+    assert (m_reparsed.funcs[1].sym_flags & ir.SYM_C_ENTRY) != 0
+    let kbc = m.encode()
+    assert kbc.read_u32_le(4).as(Int) == ir.KBC_VERSION // strictly .kbc v1 backward compatible!
+    let m_dec = match ir.KirModule.decode(kbc) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m_dec.funcs[0].sym_flags == m.funcs[0].sym_flags
+    assert m_dec.funcs[1].sym_flags == m.funcs[1].sym_flags
+    assert m_dec.funcs[3].sym_flags == m.funcs[3].sym_flags
+
+    // Verify all 4 targets: AArch64 (`x28`=28), x86_64 SysV (`r15`=15), x86_64 Win64 (`r15`=15), RV64 (`s11`=27)
+    let packs = [
+        aarch64.build_aarch64_pack(),
+        x86_64.build_x86_64_sysv_pack(),
+        x86_64.build_x86_64_win64_pack(),
+        riscv64.build_riscv64gc_pack(),
+    ]
+    let pin_regs = [28, 15, 15, 27]
+    let sigs = codegen.build_mod_sigs(m)
+    var pi = 0
+    while pi < packs.len() {
+        let p = packs[pi]
+        let pr = pin_regs[pi]
+        let eff_p = match codegen.effective_pack_for_mod(m, p) { Ok(v) => v, Err(e) => { panic(e) } }
+        // [0] Internal `@internal_bump`: ZERO save/restore of `pr`!
+        let mf_int = match codegen.compile_single_func_opts(m, sigs, m.funcs[0], eff_p, false, false) {
+            Ok(v) => v, Err(e) => { panic(e) }
+        }
+        assert !rc2_has_phys(mf_int.used_callee_regs, pr)
+        // [1] Mutating `c_entry @c_entry_mut`: MUST save/restore `pr`!
+        let mf_mut = match codegen.compile_single_func_opts(m, sigs, m.funcs[1], eff_p, false, false) {
+            Ok(v) => v, Err(e) => { panic(e) }
+        }
+        assert rc2_has_phys(mf_mut.used_callee_regs, pr)
+        // [2] Non-leaf `c_entry @c_entry_nonleaf_call_only`: MUST save/restore `pr`!
+        let mf_nl = match codegen.compile_single_func_opts(m, sigs, m.funcs[2], eff_p, false, false) {
+            Ok(v) => v, Err(e) => { panic(e) }
+        }
+        assert rc2_has_phys(mf_nl.used_callee_regs, pr)
+        // [3] Pure-leaf `c_entry @c_entry_pure_leaf`: ZERO save/restore of `pr`!
+        let mf_leaf = match codegen.compile_single_func_opts(m, sigs, m.funcs[3], eff_p, false, false) {
+            Ok(v) => v, Err(e) => { panic(e) }
+        }
+        assert !rc2_has_phys(mf_leaf.used_callee_regs, pr)
+        assert mf_leaf.used_callee_regs.len() == 0
+        // [4] `c_entry @c_entry_tail_guard`: MUST NOT emit `M_TAILCALL`, MUST save/restore `pr`!
+        let mf_tg = match codegen.compile_single_func_opts(m, sigs, m.funcs[4], eff_p, false, false) {
+            Ok(v) => v, Err(e) => { panic(e) }
+        }
+        assert rc2_has_phys(mf_tg.used_callee_regs, pr)
+        var ii = 0
+        while ii < mf_tg.insts.len() {
+            assert (mf_tg.insts[ii].op.as(Int)) != target.M_TAILCALL
+            ii += 1
+        }
+        pi += 1
+    }
+
+    // Verify full codegen + emission on AArch64 (`fast_o0` -O0 AND -O2), x86_64 SysV/Win64, RV64
+    let p_a64 = packs[0]
+    let (em_f0_a64, st_f0_a64) = match pipeline.compile_module_fast_o0_for_pack(m, p_a64, false) {
+        Ok(v) => v, Err(e) => { panic(e) }
+    }
+    assert st_f0_a64.fast_o0_used == 6 && st_f0_a64.fast_o0_fallback == 0
+
+    // Pure-leaf `c_entry @c_entry_pure_leaf` emits ZERO prologue `stp`/`ldp` instructions!
+    let leaf_words_f0 = rc2_fn_code_words_a64(em_f0_a64, "c_entry_pure_leaf")
+    assert !rc2_a64_has_stp_or_ldp(leaf_words_f0)
+    // Mutating `c_entry @c_entry_mut` DOES emit prologue/epilogue `stp`/`ldp` saving `x28`!
+    let mut_words_f0 = rc2_fn_code_words_a64(em_f0_a64, "c_entry_mut")
+    assert rc2_a64_has_stp_or_ldp(mut_words_f0)
+
+    let o2_cfg = pipeline.FnByteCacheConfig {
+        cache_dir = "",
+        mode = pipeline.FnCacheMode.Disabled,
+        opt_level = 2,
+        opt_size = false,
+        fast_o0 = false,
+        debug_info = false,
+        cold_traps = true,
+        tune_spec = "",
+    }
+    let (em_o2_a64, _) = match pipeline.compile_module_with_fn_byte_cache(m, p_a64, o2_cfg) {
+        Ok(v) => v, Err(e) => { panic(e) }
+    }
+    let leaf_words_o2 = rc2_fn_code_words_a64(em_o2_a64, "c_entry_pure_leaf")
+    assert !rc2_a64_has_stp_or_ldp(leaf_words_o2)
+
+    // Verify x86_64 SysV, Win64 & RV64 full emission pass Track-C clobber verifier
+    assert pipeline.compile_module_x64(m, false, true, false).is_ok()
+    assert pipeline.compile_module_x64(m, true, true, false).is_ok()
+    assert pipeline.compile_module_rv64(m, true, false).is_ok()
+
+    // LIVE APPLE SILICON `MAP_JIT` HARDWARE EXECUTION (`fast_o0` -O0 AND -O2)!
+    // sentinel = 100000, seed = 500:
+    //   c_entry_mut(500)           -> (500+42)*2 = 1084; x28 restored to 100000 -> ok1 = 1
+    //   c_entry_pure_leaf(100)     -> 100000+100 = 100100; x28 untouched (100000) -> ok2 = 1
+    //   c_entry_nonleaf(7)         -> 100000+7 = 100007; x28 restored to 100000 -> ok3 = 1
+    //   c_entry_tail_guard(9)      -> 100000+9 = 100009; x28 restored to 100000 -> ok4 = 1
+    //   ok_all = 4, lo = 1084 + 100007 + 100009 + 100 = 201200
+    let sentinel = 100000
+    let seed = 500
+    let expected = (4 << 32) + (1084 + 100007 + 100009 + 100)
+    if let Some(r_f0) = rc2_jit_em_i64(em_f0_a64, "c_caller_harness", [sentinel, seed]) {
+        assert r_f0 == expected
+    }
+    if let Some(r_o2) = rc2_jit_em_i64(em_o2_a64, "c_caller_harness", [sentinel, seed]) {
+        assert r_o2 == expected
+    }
+}
+
+// =========================================================================
+// 4. Defect #4: `fast_o0` Pinned-Reg Support, Clobber Audit, `-O0 == -O2` & Speedup
+// =========================================================================
+@test
+fn test_rc2_d4_fast_o0_pinned_regs_parity_clobber_and_speedup() {
+    let p_a64 = aarch64.build_aarch64_pack()
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let p_win64 = x86_64.build_x86_64_win64_pack()
+
+    // Multi-slot (`pinned_regs 2`) loop + call + `c_entry` preservation differential workload
+    let src2 = """
+module "rc2_d4_pin2"
+pinned_regs 2
+
+fn @accum_step(i64) -> (i64) cc(c) {
+bb0(i64 %i):
+  %s0 = intrin.pinned_get.i64 0
+  %s1 = intrin.pinned_get.i64 1
+  %n0 = add.wrap.i64 %s0, %i
+  %t1 = add.wrap.i64 %s1, %n0
+  intrin.pinned_set 0, %n0
+  intrin.pinned_set 1, %t1
+  ret %t1
+}
+
+c_entry fn @run_pin2_loop(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %n, i64 %init0, i64 %init1):
+  intrin.pinned_set 0, %init0
+  intrin.pinned_set 1, %init1
+  %z = const.i64 0
+  jmp hdr(%z)
+hdr(i64 %i):
+  %cond = icmp.slt.i1 %i, %n
+  br %cond, body(), exit()
+body:
+  %step = call.i64 @accum_step(%i)
+  %one = const.i64 1
+  %ni = add.wrap.i64 %i, %one
+  jmp hdr(%ni)
+exit:
+  %f0 = intrin.pinned_get.i64 0
+  %f1 = intrin.pinned_get.i64 1
+  %out = add.wrap.i64 %f0, %f1
+  ret %out
+}
+"""
+    let m2 = rc2_parse_ok(src2)
+    let packs = [p_a64, p_x64, p_win64]
+    var pi = 0
+    while pi < packs.len() {
+        let p = packs[pi]
+        let eff_p = match codegen.effective_pack_for_mod(m2, p) { Ok(v) => v, Err(e) => { panic(e) } }
+        let mod_sigs = codegen.build_mod_sigs(m2)
+        // 100% fast_o0 eligibility + Track-C Kildall symbolic Post-RA check!
+        var fi = 0
+        while fi < m2.funcs.len() {
+            let kf = m2.funcs[fi]
+            assert codegen.fast_o0_func_eligible(m2, kf, eff_p)
+            let lf = match codegen.legalize_func(kf, eff_p) { Ok(v) => v, Err(e) => { panic(e) } }
+            let pre = match codegen.select_func_fast_o0(m2, lf, eff_p) { Ok(v) => v, Err(e) => { panic(e) } }
+            let post = match codegen.allocate_func_fast_o0(mod_sigs, pre, eff_p) { Ok(v) => v, Err(e) => { panic(e) } }
+            match codegen.check_post_ra_symbolic_mod(mod_sigs, pre, post, eff_p) {
+                Ok(_) => {}
+                Err(e) => { panic(f"rc2 fast_o0 Kildall ({p.name}) @{kf.name} failed: {e}") }
+            }
+            fi += 1
+        }
+        // Track-C machine-code `emit_clobber_verify` over `compile_module_fast_o0` MIR!
+        let mm_f0 = match codegen.compile_module_fast_o0(m2, p, false) { Ok(v) => v, Err(e) => { panic(e) } }
+        if (p.arch_id.as(Int)) == target.ARCH_AARCH64 {
+            assert a64.emit_aarch64_module(mm_f0, p).is_ok()
+        } else {
+            assert x64.emit_x64_module(mm_f0, p).is_ok()
+        }
+        let (_, st) = match pipeline.compile_module_fast_o0_for_pack(m2, p, false) {
+            Ok(v) => v, Err(e) => { panic(e) }
+        }
+        assert st.fast_o0_used == 2 && st.fast_o0_fallback == 0
+        pi += 1
+    }
+
+    // Live Apple Silicon `MAP_JIT` `-O0` (`fast_o0`) == Full `-O0` == `-O2` parity!
+    let (em_f0, _) = match pipeline.compile_module_fast_o0_for_pack(m2, p_a64, false) {
+        Ok(v) => v, Err(e) => { panic(e) }
+    }
+    let (em_full, _) = match pipeline.compile_module_fast_o0_for_pack(m2, p_a64, true) {
+        Ok(v) => v, Err(e) => { panic(e) }
+    }
+    let o2_cfg = pipeline.FnByteCacheConfig {
+        cache_dir = "",
+        mode = pipeline.FnCacheMode.Disabled,
+        opt_level = 2,
+        opt_size = false,
+        fast_o0 = false,
+        debug_info = false,
+        cold_traps = true,
+        tune_spec = "",
+    }
+    let (em_o2, _) = match pipeline.compile_module_with_fn_byte_cache(m2, p_a64, o2_cfg) {
+        Ok(v) => v, Err(e) => { panic(e) }
+    }
+    // Trace n=6, init0=10, init1=3:
+    //   i=0: s0=10, s1=13
+    //   i=1: s0=11, s1=24
+    //   i=2: s0=13, s1=37
+    //   i=3: s0=16, s1=53
+    //   i=4: s0=20, s1=73
+    //   i=5: s0=25, s1=98 -> f0+f1 = 123
+    if let Some(r_f0) = rc2_jit_em_i64(em_f0, "run_pin2_loop", [6, 10, 3]) {
+        assert r_f0 == 123
+    }
+    if let Some(r_full) = rc2_jit_em_i64(em_full, "run_pin2_loop", [6, 10, 3]) {
+        assert r_full == 123
+    }
+    if let Some(r_o2) = rc2_jit_em_i64(em_o2, "run_pin2_loop", [6, 10, 3]) {
+        assert r_o2 == 123
+    }
+
+    // `-O0` compile-time speedup benchmark on a 24-function `pinned_regs 1` module!
+    let tb = text.TextBuilder.new()
+    tb.push("module \"rc2_d4_bench\"\npinned_regs 1\n")
+    var bi = 0
+    while bi < 24 {
+        if (bi % 4) == 0 { tb.push("c_entry ") }
+        tb.push(f"fn @pfn_{bi}(i64, i64) -> (i64) cc(c) " ++ "{\n")
+        tb.push("bb0(i64 %a, i64 %b):\n")
+        tb.push("  %p0 = intrin.pinned_get.i64 0\n")
+        tb.push(f"  %k = const.i64 {bi + 3}\n")
+        tb.push("  %t1 = add.wrap.i64 %a, %p0\n")
+        tb.push("  %t2 = mul.wrap.i64 %b, %k\n")
+        tb.push("  %t3 = xor.i64 %t1, %t2\n")
+        if (bi % 2) == 0 { tb.push("  intrin.pinned_set 0, %t3\n") }
+        tb.push("  %p1 = intrin.pinned_get.i64 0\n")
+        tb.push("  %res = add.wrap.i64 %t3, %p1\n")
+        tb.push("  ret %res\n}\n")
+        bi += 1
+    }
+    let m_bench = rc2_parse_ok(tb.finish())
+    let iters = 5
+    let t0 = time.monotonic_ns()
+    var r = 0
+    while r < iters {
+        let (_, st_fast) = match pipeline.compile_module_fast_o0_for_pack(m_bench, p_a64, false) {
+            Ok(v) => v, Err(e) => { panic(e) }
+        }
+        assert st_fast.fast_o0_used == 24 && st_fast.fast_o0_fallback == 0
+        r += 1
+    }
+    let t_fast_ns = time.monotonic_ns() - t0
+    let t1 = time.monotonic_ns()
+    r = 0
+    while r < iters {
+        let (_, st_full) = match pipeline.compile_module_fast_o0_for_pack(m_bench, p_a64, true) {
+            Ok(v) => v, Err(e) => { panic(e) }
+        }
+        assert st_full.fast_o0_used == 0 && st_full.fast_o0_fallback == 24
+        r += 1
+    }
+    let t_full_ns = time.monotonic_ns() - t1
+    let fast_ms = (t_fast_ns.as(Float)) / 1000000.0
+    let full_ms = (t_full_ns.as(Float)) / 1000000.0
+    let speedup = if fast_ms > 0.0 { full_ms / fast_ms } else { 1.0 }
+    io.println(
+        f"RC2_FAST_O0_PINNED1_BENCH (24 fns x {iters} iters, AArch64): fast_o0={fast_ms:.2f}ms full_o0={full_ms:.2f}ms speedup={speedup:.2f}x (24/24 eligible)"
+    )
+    assert t_fast_ns > 0 && t_full_ns > 0
+}
