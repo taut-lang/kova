@@ -1,0 +1,926 @@
+// ip_specialize_test.taut — Tier-3C Budgeted Interprocedural KnownBits / Parity & Range
+// Call-Site Specialization FTDD Regression, Negative-Control & Live Apple Silicon MAP_JIT Suite
+
+import std.os.io
+import std.time
+import ir
+import opt
+import target.aarch64
+import backend.mir
+import backend.pipeline
+
+pure fn ips_t_parse(src Text) ir.KirModule {
+    match ir.KirModule.parse(src) {
+        Ok(m) => m
+        Err(e) => { panic(f"ips_t_parse failed: {e}") }
+    }
+}
+
+pure fn ips_t_count_op(f ir.KirFunc, want_op Int) Int {
+    var c = 0
+    var i = 0
+    while i < f.insts.len() {
+        if f.insts[i].op() == want_op { c += 1 }
+        i += 1
+    }
+    c
+}
+
+pure fn ips_t_find_spec(m ir.KirModule, prefix Text) Int {
+    var i = 0
+    while i < m.funcs.len() {
+        if m.funcs[i].name.starts_with(prefix) { return i }
+        i += 1
+    }
+    -1
+}
+
+pure fn ips_t_count_specs(m ir.KirModule, prefix Text) Int {
+    var c = 0
+    var i = 0
+    while i < m.funcs.len() {
+        if m.funcs[i].name.starts_with(prefix) { c += 1 }
+        i += 1
+    }
+    c
+}
+
+pure fn ips_t_eval(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 200000) {
+        ir.InterpOutcome.Returned(res) => if res.len() > 0 { res[0].bits } else { 0 }
+        ir.InterpOutcome.Trapped(e) => { panic(f"eval_func(@{fn_name}) trapped: {e}") }
+    }
+}
+
+fn ips_t_jit_a64(em mir.EmittedModule, fn_name Text, args List[Int]) Option[Int] {
+    if !pipeline.host_is_aarch64() {
+        return None
+    }
+    match pipeline.jit_exec_emitted_aarch64(em, fn_name, args, 1) {
+        Ok(res) => if res.len() > 0 { Some(res[0]) } else { Some(0) }
+        Err(e) => { panic(f"jit_exec_emitted_aarch64(@{fn_name}) failed: {e}") }
+    }
+}
+
+fn ips_t_compile_a64_opt(m ir.KirModule, enable_ips Bool) mir.EmittedModule {
+    let p = aarch64.build_aarch64_pack()
+    var t = pipeline.effective_tuning_for_pack(opt.OptTuning.default(), p)
+    t.enable_ip_specialize = enable_ips
+    match pipeline.compile_module_with_pack_tuned(m, p, true, t, opt.PgoProfile.empty(), 1) {
+        Ok(em) => em
+        Err(e) => { panic(f"ips_t_compile_a64_opt emit failed: {e}") }
+    }
+}
+
+fn ips_t_compile_a64_o0(m ir.KirModule) mir.EmittedModule {
+    let p = aarch64.build_aarch64_pack()
+    let t = pipeline.effective_tuning_for_pack(opt.OptTuning.default(), p)
+    match pipeline.compile_module_with_pack_tuned(m, p, false, t, opt.PgoProfile.empty(), 1) {
+        Ok(em) => em
+        Err(e) => { panic(f"ips_t_compile_a64_o0 failed: {e}") }
+    }
+}
+
+// =========================================================================
+// 1. Loop Odd-Dispatch Parity + Non-Neg IV Elimination & Live MAP_JIT Speedup
+// =========================================================================
+
+const IPS_LOOP_DISPATCH_KIR Text = """
+module "ip_spec_loop_dispatch"
+
+fn @dispatch_strategy(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 1
+    %bit = and.i64 %x, %c1
+    %is_odd = icmp.eq.i1 %bit, %c1
+    br %is_odd, odd_path(), even_path()
+odd_path():
+    %z0 = const.i64 0
+    %nonneg = icmp.sge.i1 %x, %z0
+    br %nonneg, odd_pos(), odd_neg()
+odd_pos():
+    %k3 = const.i64 3
+    %k7 = const.i64 7
+    %a = mul.wrap.i64 %x, %k3
+    %b = add.wrap.i64 %a, %k7
+    %c = xor.i64 %b, %x
+    ret %c
+odd_neg():
+    %k5 = const.i64 5
+    %d = sub.wrap.i64 %x, %k5
+    ret %d
+even_path():
+    %k11 = const.i64 11
+    %k13 = const.i64 13
+    %e = mul.wrap.i64 %x, %k11
+    %f = add.wrap.i64 %e, %k13
+    ret %f
+}
+
+fn @loop_odd_driver(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %z = const.i64 0
+    jmp loop(%z, %z)
+loop(i64 %i, i64 %acc):
+    %cond = icmp.slt.i1 %i, %n
+    br %cond, body(), exit(%acc)
+body():
+    %c1 = const.i64 1
+    %bit = and.i64 %i, %c1
+    %odd = icmp.eq.i1 %bit, %c1
+    br %odd, call_odd(), skip(%acc)
+call_odd():
+    %v = call.i64 @dispatch_strategy(%i)
+    %acc2 = add.wrap.i64 %acc, %v
+    jmp skip(%acc2)
+skip(i64 %acc_next):
+    %one = const.i64 1
+    %i2 = add.wrap.i64 %i, %one
+    jmp loop(%i2, %acc_next)
+exit(i64 %res):
+    ret %res
+}
+
+fn @even_caller(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %r = call.i64 @dispatch_strategy(%x)
+    ret %r
+}
+"""
+
+// Realistic non-inlined callee with a hot inner loop (`k in 0..16`) that re-checks
+// `(x & 1) == 1` and `x >= 0` with a cold fallback call on the dead arms (live Apple Silicon
+// MAP_JIT benchmark). Eliminating the parity/sign guards prunes the cold calls, turns the
+// clone into a pure zero-frame leaf, and collapses the inner loop to a branchless single-block
+// loop that Stage-2 unrolling optimizes cleanly!
+const IPS_BENCH_KIR Text = """
+module "ip_spec_bench"
+
+fn @cold_even_fallback(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %k11 = const.i64 11
+    %k13 = const.i64 13
+    %e = mul.wrap.i64 %x, %k11
+    %f = add.wrap.i64 %e, %k13
+    ret %f
+}
+
+fn @heavy_strategy(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %z0 = const.i64 0
+    jmp inner(%z0, %x)
+inner(i64 %k, i64 %acc):
+    %lim = const.i64 16
+    %cont = icmp.slt.i1 %k, %lim
+    br %cont, body(), done(%acc)
+body():
+    %c1 = const.i64 1
+    %b0 = and.i64 %x, %c1
+    %p0 = icmp.eq.i1 %b0, %c1
+    br %p0, odd_chk(), even_cold()
+odd_chk():
+    %z1 = const.i64 0
+    %p1 = icmp.sge.i1 %x, %z1
+    br %p1, odd_hot(), neg_cold()
+odd_hot():
+    %k3 = const.i64 3
+    %t0 = mul.wrap.i64 %acc, %k3
+    %t1 = add.wrap.i64 %t0, %k
+    %t2 = xor.i64 %t1, %x
+    jmp latch(%t2)
+neg_cold():
+    %e1 = call.i64 @cold_even_fallback(%acc)
+    jmp latch(%e1)
+even_cold():
+    %e2 = call.i64 @cold_even_fallback(%acc)
+    jmp latch(%e2)
+latch(i64 %acc_next):
+    %one = const.i64 1
+    %k2 = add.wrap.i64 %k, %one
+    jmp inner(%k2, %acc_next)
+done(i64 %res):
+    ret %res
+}
+
+fn @bench_loop(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %z = const.i64 0
+    jmp loop(%z, %z)
+loop(i64 %i, i64 %acc):
+    %cond = icmp.slt.i1 %i, %n
+    br %cond, body(), exit(%acc)
+body():
+    %c1 = const.i64 1
+    %bit = and.i64 %i, %c1
+    %odd = icmp.eq.i1 %bit, %c1
+    br %odd, call_odd(), skip(%acc)
+call_odd():
+    %v = call.i64 @heavy_strategy(%i)
+    %acc2 = add.wrap.i64 %acc, %v
+    jmp skip(%acc2)
+skip(i64 %acc_next):
+    %one = const.i64 1
+    %i2 = add.wrap.i64 %i, %one
+    jmp loop(%i2, %acc_next)
+exit(i64 %res):
+    ret %res
+}
+"""
+
+@test
+fn test_ip_spec_loop_odd_dispatch_parity_and_jit_speedup() {
+    var m0 = ips_t_parse(IPS_LOOP_DISPATCH_KIR)
+    m0.funcs[0].sym_flags = m0.funcs[0].sym_flags | ir.SYM_NO_INLINE
+    assert m0.verify().is_ok()
+
+    var t = opt.OptTuning.default()
+    t.verify_each = true
+    t.strict_opt_contracts = true
+    let (m_opt, _, cstats) = match opt.run_opt_pipeline_with_contracts(m0, t, opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(f"strict opt pipeline failed: {e}") }
+    }
+    assert !cstats.has_rejections()
+    assert m_opt.verify().is_ok()
+
+    // 1. Exactly 1 specialized clone created (`dispatch_strategy$ipspec_0`) with internal linkage & !SYM_C_ENTRY!
+    assert ips_t_count_specs(m_opt, "dispatch_strategy$ipspec_") == 1
+    let spec_idx = ips_t_find_spec(m_opt, "dispatch_strategy$ipspec_")
+    assert spec_idx >= 0
+    let spec_f = m_opt.funcs[spec_idx]
+    assert (spec_f.sym_flags & ir.SYM_LINK_LOCAL) != 0
+    assert (spec_f.sym_flags & ir.SYM_C_ENTRY) == 0
+
+    // 2. ALL redundant parity & sign branches (`OP_BR`, `OP_ICMP`, `OP_AND`) eliminated inside clone!
+    assert ips_t_count_op(spec_f, ir.OP_BR) == 0
+    assert ips_t_count_op(spec_f, ir.OP_ICMP) == 0
+    assert ips_t_count_op(spec_f, ir.OP_AND) == 0
+    assert spec_f.blocks.len() == 1
+
+    // 3. Original `@dispatch_strategy` preserved 100% untouched for even/unknown/negative callers!
+    let orig_idx = m_opt.find_func("dispatch_strategy")
+    assert orig_idx >= 0
+    assert ips_t_count_op(m_opt.funcs[orig_idx], ir.OP_BR) >= 1
+
+    // 4. Bit-exact differential parity: KIR Oracle == -O2 KIR Oracle == -O0 MAP_JIT == -O2 MAP_JIT!
+    let n_test = 100
+    let gold_loop = ips_t_eval(m0, "loop_odd_driver", [n_test])
+    assert ips_t_eval(m_opt, "loop_odd_driver", [n_test]) == gold_loop
+    // Untouched original symbol handles even (+4), negative odd (-3), positive odd (+5) identically!
+    let inputs = [-5, -4, -3, -1, 0, 1, 2, 4, 7]
+    var ii = 0
+    while ii < inputs.len() {
+        let x = inputs[ii]
+        assert ips_t_eval(m_opt, "even_caller", [x]) == ips_t_eval(m0, "even_caller", [x])
+        assert ips_t_eval(m_opt, "dispatch_strategy", [x]) == ips_t_eval(m0, "dispatch_strategy", [x])
+        ii += 1
+    }
+
+    let em_o0 = ips_t_compile_a64_o0(m0)
+    let em_o2 = ips_t_compile_a64_opt(m0, true)
+    if let Some(j0) = ips_t_jit_a64(em_o0, "loop_odd_driver", [n_test]) {
+        assert j0 == gold_loop
+    }
+    if let Some(j2) = ips_t_jit_a64(em_o2, "loop_odd_driver", [n_test]) {
+        assert j2 == gold_loop
+    }
+    if let Some(je2) = ips_t_jit_a64(em_o2, "dispatch_strategy", [4]) {
+        assert je2 == ips_t_eval(m0, "dispatch_strategy", [4])
+    }
+    if let Some(jn2) = ips_t_jit_a64(em_o2, "dispatch_strategy", [-3]) {
+        assert jn2 == ips_t_eval(m0, "dispatch_strategy", [-3])
+    }
+
+    // 5. Measured Live Apple Silicon `MAP_JIT` Speedup: non-specialized `-O2` vs specialized `-O2`!
+    var mb = ips_t_parse(IPS_BENCH_KIR)
+    mb.funcs[0].sym_flags = mb.funcs[0].sym_flags | ir.SYM_NO_INLINE
+    mb.funcs[1].sym_flags = mb.funcs[1].sym_flags | ir.SYM_NO_INLINE
+    assert mb.verify().is_ok()
+    let em_nospec = ips_t_compile_a64_opt(mb, false)
+    let em_spec = ips_t_compile_a64_opt(mb, true)
+    // Verify benchmark clone eliminates BOTH redundant parity/sign branches + cold calls!
+    let (mb_opt, _) = match opt.run_opt_pipeline_tuned(mb, opt.OptTuning.default(), opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    let borig_idx = mb_opt.find_func("heavy_strategy")
+    assert borig_idx >= 0
+    assert ips_t_count_op(mb_opt.funcs[borig_idx], ir.OP_BR) >= 3
+    assert ips_t_count_op(mb_opt.funcs[borig_idx], ir.OP_CALL) >= 1
+    let bspec_idx = ips_t_find_spec(mb_opt, "heavy_strategy$ipspec_")
+    assert bspec_idx >= 0
+    assert ips_t_count_op(mb_opt.funcs[bspec_idx], ir.OP_BR) <= 1
+    assert ips_t_count_op(mb_opt.funcs[bspec_idx], ir.OP_AND) == 0
+    assert ips_t_count_op(mb_opt.funcs[bspec_idx], ir.OP_CALL) == 0
+
+    if pipeline.host_is_aarch64() {
+        let n_bench = 2000000
+        // Bit-exact Golden Oracle check + JIT warmup
+        let g50 = ips_t_eval(mb, "bench_loop", [50])
+        assert (ips_t_jit_a64(em_nospec, "bench_loop", [50]) ?? 0) == g50
+        assert (ips_t_jit_a64(em_spec, "bench_loop", [50]) ?? 0) == g50
+        let w0 = ips_t_jit_a64(em_nospec, "bench_loop", [10000]) ?? 0
+        let w1 = ips_t_jit_a64(em_spec, "bench_loop", [10000]) ?? 0
+        assert w0 == w1
+
+        let t0 = time.monotonic_ns()
+        let r_nospec = ips_t_jit_a64(em_nospec, "bench_loop", [n_bench]) ?? 0
+        let dt_nospec_ns = time.monotonic_ns() - t0
+
+        let t1 = time.monotonic_ns()
+        let r_spec = ips_t_jit_a64(em_spec, "bench_loop", [n_bench]) ?? 0
+        let dt_spec_ns = time.monotonic_ns() - t1
+
+        assert r_nospec == r_spec
+        let ms_nospec = (dt_nospec_ns.as(Float)) / 1000000.0
+        let ms_spec = (dt_spec_ns.as(Float)) / 1000000.0
+        let speedup = if dt_spec_ns > 0 { (dt_nospec_ns.as(Float)) / (dt_spec_ns.as(Float)) } else { 1.0 }
+        io.println(
+            f"TIER3C_IP_SPEC_MAP_JIT_BENCH (N={n_bench}): O2_nospec={ms_nospec:.3f}ms O2_ipspec={ms_spec:.3f}ms speedup={speedup:.2f}x checksum={r_spec}"
+        )
+    }
+}
+
+// =========================================================================
+// 2. Signed Negative `srem(x, 2)` Adversarial Negative Control & Unit Proofs
+// =========================================================================
+
+const IPS_SREM_ADVERSARIAL_KIR Text = """
+module "ip_spec_srem_neg"
+
+fn @check_parity(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 1
+    %bit = and.i64 %x, %c1
+    %is_odd = icmp.eq.i1 %bit, %c1
+    br %is_odd, odd_b(), even_b()
+odd_b():
+    %k100 = const.i64 100
+    %r1 = add.wrap.i64 %x, %k100
+    ret %r1
+even_b():
+    %k200 = const.i64 200
+    %r2 = add.wrap.i64 %x, %k200
+    ret %r2
+}
+
+fn @caller_srem_ne_one(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c2 = const.i64 2
+    %c1 = const.i64 1
+    %rem = srem.i64 %x, %c2
+    %ne1 = icmp.ne.i1 %rem, %c1
+    br %ne1, take_call(), ret_pos_odd()
+take_call():
+    %v = call.i64 @check_parity(%x)
+    ret %v
+ret_pos_odd():
+    %k999 = const.i64 999
+    ret %k999
+}
+
+fn @caller_srem_eq_neg_one(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c2 = const.i64 2
+    %cm1 = const.i64 -1
+    %rem = srem.i64 %x, %c2
+    %eqm1 = icmp.eq.i1 %rem, %cm1
+    br %eqm1, take_neg_odd(), ret_other()
+take_neg_odd():
+    %v = call.i64 @check_parity(%x)
+    ret %v
+ret_other():
+    %k0 = const.i64 0
+    ret %k0
+}
+"""
+
+@test
+fn test_ip_spec_signed_negative_srem2_adversarial_negative_control() {
+    // 1. Direct unit checks on formally pinned KnownBits / srem / urem / mask functions!
+    let kb_bad = opt.KnownBits { zero_mask = 1u64, one_mask = 1u64 }
+    assert !kb_bad.is_valid()
+    let (ok_m, _) = (opt.KnownBits { zero_mask = 1u64, one_mask = 0u64 }).meet(
+        opt.KnownBits { zero_mask = 0u64, one_mask = 1u64 }
+    )
+    assert !ok_m
+
+    // Contradictory bitmask `(x & 1) == 2` MUST return `(false, top)`.
+    let (ok_c, _) = opt.ips_refine_mask_eq(1u64, 2u64, 64)
+    assert !ok_c
+
+    // Multi-bit `(x & 3) != 0` MUST NOT refine bit 0 (returns top).
+    let (ok_mb, kb_mb) = opt.ips_refine_mask_ne(3u64, 0u64, 64)
+    assert ok_mb && kb_mb.is_top()
+
+    // Single-bit `(x & 8) != 0` DOES refine bit 3 = 1!
+    let (ok_sb, kb_sb) = opt.ips_refine_mask_ne(8u64, 0u64, 64)
+    assert ok_sb && kb_sb.one_mask == 8u64 && kb_sb.zero_mask == 0u64
+
+    // CRITICAL: `srem(x, 2) != 1` without `x >= 0` MUST NOT claim even (`x = -3 => -3 % 2 == -1`!).
+    let (ok_s_neg, pf_s_neg) = opt.ips_refine_srem2(false, 1, 64, false, false)
+    assert ok_s_neg && !pf_s_neg.is_nontrivial()
+
+    // When `x >= 0` IS known, `srem(x, 2) != 1` soundly proves even (`zero_mask == 1`).
+    let (ok_s_nn, pf_s_nn) = opt.ips_refine_srem2(false, 1, 64, true, false)
+    assert ok_s_nn && pf_s_nn.has_kb && pf_s_nn.kb.zero_mask == 1u64
+
+    // `srem(x, 2) == -1` proves odd + negative (`one_mask == 1`, `hi == -1`).
+    let (ok_sm1, pf_sm1) = opt.ips_refine_srem2(true, -1, 64, false, false)
+    assert ok_sm1 && pf_sm1.has_kb && (pf_sm1.kb.one_mask & 1u64) == 1u64 && pf_sm1.has_range && pf_sm1.hi == -1
+
+    // 2. End-to-end adversarial `-O0 == -O2` + live `MAP_JIT` parity on negative odd inputs `-3, -5, -1, -99`!
+    var m0 = ips_t_parse(IPS_SREM_ADVERSARIAL_KIR)
+    m0.funcs[0].sym_flags = m0.funcs[0].sym_flags | ir.SYM_NO_INLINE
+    assert m0.verify().is_ok()
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m0, opt.OptTuning.default(), opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert m_opt.verify().is_ok()
+    // `caller_srem_eq_neg_one` DOES specialize `check_parity` (`srem == -1 -> odd`), eliminating `br`!
+    let spec_idx = ips_t_find_spec(m_opt, "check_parity$ipspec_")
+    assert spec_idx >= 0
+    assert ips_t_count_op(m_opt.funcs[spec_idx], ir.OP_BR) == 0
+
+    let em_o0 = ips_t_compile_a64_o0(m0)
+    let em_o2 = ips_t_compile_a64_opt(m0, true)
+    let test_xs = [-99, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 7]
+    var i = 0
+    while i < test_xs.len() {
+        let x = test_xs[i]
+        let g1 = ips_t_eval(m0, "caller_srem_ne_one", [x])
+        assert ips_t_eval(m_opt, "caller_srem_ne_one", [x]) == g1
+        let g2 = ips_t_eval(m0, "caller_srem_eq_neg_one", [x])
+        assert ips_t_eval(m_opt, "caller_srem_eq_neg_one", [x]) == g2
+        if let Some(j0) = ips_t_jit_a64(em_o0, "caller_srem_ne_one", [x]) { assert j0 == g1 }
+        if let Some(j2) = ips_t_jit_a64(em_o2, "caller_srem_ne_one", [x]) { assert j2 == g1 }
+        if let Some(k0) = ips_t_jit_a64(em_o0, "caller_srem_eq_neg_one", [x]) { assert k0 == g2 }
+        if let Some(k2) = ips_t_jit_a64(em_o2, "caller_srem_eq_neg_one", [x]) { assert k2 == g2 }
+        i += 1
+    }
+    // Explicitly check `-3` took the ODD arm (`-3 + 100 = 97`, NEVER `-3 + 200 = 197`!)
+    assert ips_t_eval(m_opt, "caller_srem_ne_one", [-3]) == 97
+    assert ips_t_eval(m_opt, "caller_srem_eq_neg_one", [-3]) == 97
+}
+
+// =========================================================================
+// 3. Range `[0, 1023]` & Multi-Bit Mask `(x & 7) == 5` Specialization
+// =========================================================================
+
+const IPS_RANGE_AND_MASK_KIR Text = """
+module "ip_spec_range_mask"
+
+fn @range_helper(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %z = const.i64 0
+    %ge0 = icmp.sge.i1 %x, %z
+    br %ge0, chk_hi(), neg_err()
+chk_hi():
+    %lim = const.i64 2048
+    %lt = icmp.slt.i1 %x, %lim
+    br %lt, fast_ok(), oob_err()
+fast_ok():
+    %k2 = const.i64 2
+    %r = mul.wrap.i64 %x, %k2
+    %k1 = const.i64 1
+    %r2 = add.wrap.i64 %r, %k1
+    ret %r2
+neg_err():
+    %e1 = const.i64 -1
+    ret %e1
+oob_err():
+    %e2 = const.i64 -2
+    ret %e2
+}
+
+fn @caller_in_range(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %z = const.i64 0
+    %c1024 = const.i64 1024
+    %g0 = icmp.sge.i1 %x, %z
+    br %g0, chk2(), fallback()
+chk2():
+    %g1 = icmp.slt.i1 %x, %c1024
+    br %g1, call_fast(), fallback()
+call_fast():
+    %v = call.i64 @range_helper(%x)
+    ret %v
+fallback():
+    %v2 = call.i64 @range_helper(%x)
+    ret %v2
+}
+
+fn @mask7_helper(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c2 = const.i64 2
+    %z = const.i64 0
+    %b2 = and.i64 %x, %c2
+    %is_z = icmp.eq.i1 %b2, %z
+    br %is_z, bit2_zero(), bit2_one()
+bit2_zero():
+    %k10 = const.i64 10
+    %r = add.wrap.i64 %x, %k10
+    ret %r
+bit2_one():
+    %k99 = const.i64 99
+    %r2 = add.wrap.i64 %x, %k99
+    ret %r2
+}
+
+fn @caller_mask5(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %m7 = const.i64 7
+    %c5 = const.i64 5
+    %masked = and.i64 %x, %m7
+    %ok = icmp.eq.i1 %masked, %c5
+    br %ok, call_m(), other_m()
+call_m():
+    %v = call.i64 @mask7_helper(%x)
+    ret %v
+other_m():
+    %z = const.i64 0
+    ret %z
+}
+"""
+
+@test
+fn test_ip_spec_range_and_bitmask_specialization() {
+    var m0 = ips_t_parse(IPS_RANGE_AND_MASK_KIR)
+    m0.funcs[0].sym_flags = m0.funcs[0].sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[2].sym_flags = m0.funcs[2].sym_flags | ir.SYM_NO_INLINE
+    assert m0.verify().is_ok()
+
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m0, opt.OptTuning.default(), opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert m_opt.verify().is_ok()
+
+    // Both `range_helper$ipspec_0` and `mask7_helper$ipspec_0` eliminate ALL redundant guards!
+    let r_idx = ips_t_find_spec(m_opt, "range_helper$ipspec_")
+    assert r_idx >= 0
+    assert ips_t_count_op(m_opt.funcs[r_idx], ir.OP_BR) == 0
+    assert m_opt.funcs[r_idx].blocks.len() == 1
+
+    let m_idx = ips_t_find_spec(m_opt, "mask7_helper$ipspec_")
+    assert m_idx >= 0
+    assert ips_t_count_op(m_opt.funcs[m_idx], ir.OP_BR) == 0
+    assert m_opt.funcs[m_idx].blocks.len() == 1
+
+    // Out-of-range fallback & in-range fast path match Golden Oracle + live MAP_JIT!
+    let em_o0 = ips_t_compile_a64_o0(m0)
+    let em_o2 = ips_t_compile_a64_opt(m0, true)
+    let r_xs = [-5, 0, 42, 1023, 1024, 2047, 5000]
+    var i = 0
+    while i < r_xs.len() {
+        let x = r_xs[i]
+        let g = ips_t_eval(m0, "caller_in_range", [x])
+        assert ips_t_eval(m_opt, "caller_in_range", [x]) == g
+        if let Some(j0) = ips_t_jit_a64(em_o0, "caller_in_range", [x]) { assert j0 == g }
+        if let Some(j2) = ips_t_jit_a64(em_o2, "caller_in_range", [x]) { assert j2 == g }
+        i += 1
+    }
+    let m_xs = [0, 5, 7, 13, 21, 23]
+    i = 0
+    while i < m_xs.len() {
+        let x = m_xs[i]
+        let g = ips_t_eval(m0, "caller_mask5", [x])
+        assert ips_t_eval(m_opt, "caller_mask5", [x]) == g
+        if let Some(j2) = ips_t_jit_a64(em_o2, "caller_mask5", [x]) { assert j2 == g }
+        i += 1
+    }
+}
+
+// =========================================================================
+// 4. Budget, Profitability, `SYM_C_ENTRY`, Indirect-Call & Recursion Guards
+// =========================================================================
+
+const IPS_GUARDS_KIR Text = """
+module "ip_spec_guards"
+
+fn @unprofitable_callee(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %k3 = const.i64 3
+    %k7 = const.i64 7
+    %a = mul.wrap.i64 %x, %k3
+    %b = add.wrap.i64 %a, %k7
+    ret %b
+}
+
+fn @caller_unprofitable(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 1
+    %bit = and.i64 %x, %c1
+    %odd = icmp.eq.i1 %bit, %c1
+    br %odd, call_u(), ret0()
+call_u():
+    %r = call.i64 @unprofitable_callee(%x)
+    ret %r
+ret0():
+    %z = const.i64 0
+    ret %z
+}
+
+fn @capped_callee(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 1
+    %eq1 = icmp.eq.i1 %x, %c1
+    br %eq1, a1(), chk2()
+chk2():
+    %c2 = const.i64 2
+    %eq2 = icmp.eq.i1 %x, %c2
+    br %eq2, a2(), chk3()
+chk3():
+    %c3 = const.i64 3
+    %eq3 = icmp.eq.i1 %x, %c3
+    br %eq3, a3(), a_def()
+a1():
+    %r1 = const.i64 11
+    ret %r1
+a2():
+    %r2 = const.i64 22
+    ret %r2
+a3():
+    %r3 = const.i64 33
+    ret %r3
+a_def():
+    %r4 = const.i64 44
+    ret %r4
+}
+
+fn @caller_5_sites(i64) -> (i64) cc(c) {
+entry(i64 %sel):
+    %c1 = const.i64 1
+    %c2 = const.i64 2
+    %c3 = const.i64 3
+    %c4 = const.i64 4
+    %c5 = const.i64 5
+    %r1 = call.i64 @capped_callee(%c1)
+    %r2 = call.i64 @capped_callee(%c2)
+    %r3 = call.i64 @capped_callee(%c3)
+    %r4 = call.i64 @capped_callee(%c4)
+    %r5 = call.i64 @capped_callee(%c5)
+    %s1 = add.wrap.i64 %r1, %r2
+    %s2 = add.wrap.i64 %s1, %r3
+    %s3 = add.wrap.i64 %s2, %r4
+    %s4 = add.wrap.i64 %s3, %r5
+    %out = add.wrap.i64 %s4, %sel
+    ret %out
+}
+
+c_entry fn @c_entry_addr_callee(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 1
+    %bit = and.i64 %x, %c1
+    %odd = icmp.eq.i1 %bit, %c1
+    br %odd, is_odd(), is_even()
+is_odd():
+    %k10 = const.i64 10
+    %ro = add.wrap.i64 %x, %k10
+    ret %ro
+is_even():
+    %k200 = const.i64 200
+    %re = add.wrap.i64 %x, %k200
+    ret %re
+}
+
+fn @caller_c_entry_and_indirect(i64, i64) -> (i64) cc(c) {
+entry(i64 %a, i64 %b):
+    %c1 = const.i64 1
+    %bit = and.i64 %a, %c1
+    %odd = icmp.eq.i1 %bit, %c1
+    br %odd, direct_odd(), only_ind()
+direct_odd():
+    %d = call.i64 @c_entry_addr_callee(%a)
+    %fp = sym_addr.ptr<as0> @c_entry_addr_callee
+    %ind = call_indirect.i64 %fp(%b)
+    %sum = add.wrap.i64 %d, %ind
+    ret %sum
+only_ind():
+    %fp2 = sym_addr.ptr<as0> @c_entry_addr_callee
+    %ind2 = call_indirect.i64 %fp2(%b)
+    ret %ind2
+}
+
+fn @rec_parity(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %z = const.i64 0
+    %le0 = icmp.sle.i1 %x, %z
+    br %le0, done(), step()
+done():
+    ret %z
+step():
+    %c1 = const.i64 1
+    %bit = and.i64 %x, %c1
+    %odd = icmp.eq.i1 %bit, %c1
+    br %odd, odd_arm(), even_arm()
+odd_arm():
+    %nx = sub.wrap.i64 %x, %c1
+    %sub1 = call.i64 @rec_parity(%nx)
+    %k3 = const.i64 3
+    %out1 = add.wrap.i64 %sub1, %k3
+    ret %out1
+even_arm():
+    %nx2 = sub.wrap.i64 %x, %c1
+    %sub2 = call.i64 @rec_parity(%nx2)
+    %k1 = const.i64 1
+    %out2 = add.wrap.i64 %sub2, %k1
+    ret %out2
+}
+
+fn @caller_rec_odd(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 1
+    %bit = and.i64 %x, %c1
+    %odd = icmp.eq.i1 %bit, %c1
+    br %odd, go(), zero()
+go():
+    %r = call.i64 @rec_parity(%x)
+    ret %r
+zero():
+    %z = const.i64 0
+    ret %z
+}
+"""
+
+@test
+fn test_ip_spec_budget_profitability_c_entry_and_indirect_guards() {
+    var m0 = ips_t_parse(IPS_GUARDS_KIR)
+    m0.funcs[0].sym_flags = m0.funcs[0].sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[2].sym_flags = m0.funcs[2].sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[4].sym_flags = m0.funcs[4].sym_flags | ir.SYM_NO_INLINE
+    m0.funcs[6].sym_flags = m0.funcs[6].sym_flags | ir.SYM_NO_INLINE
+    assert m0.verify().is_ok()
+
+    // Direct pass test to inspect exact clone counts & profitability enforcement!
+    let (m_ip, ip_st) = opt.ip_specialize_module(m0)
+    assert m_ip.verify().is_ok()
+
+    // (a) Unprofitable callee (`unprofitable_callee`) MUST produce 0 clones!
+    assert ips_t_count_specs(m_ip, "unprofitable_callee$ipspec_") == 0
+
+    // (b) 5 distinct call sites to `capped_callee` MUST strictly respect `MAX_CLONES_PER_CALLEE == 2`!
+    assert ips_t_count_specs(m_ip, "capped_callee$ipspec_") == opt.IP_SPEC_MAX_CLONES_PER_CALLEE
+    assert ips_t_count_specs(m_ip, "capped_callee$ipspec_") == 2
+
+    // (c) `SYM_C_ENTRY` + address-taken callee: original symbol retains `SYM_C_ENTRY` & full branches,
+    //     while internal clone gets `SYM_LINK_LOCAL` & `!SYM_C_ENTRY`!
+    let orig_ce_idx = m_ip.find_func("c_entry_addr_callee")
+    assert orig_ce_idx >= 0
+    assert (m_ip.funcs[orig_ce_idx].sym_flags & ir.SYM_C_ENTRY) != 0
+    assert ips_t_count_op(m_ip.funcs[orig_ce_idx], ir.OP_BR) == 1
+    let spec_ce_idx = ips_t_find_spec(m_ip, "c_entry_addr_callee$ipspec_")
+    assert spec_ce_idx >= 0
+    assert (m_ip.funcs[spec_ce_idx].sym_flags & ir.SYM_LINK_LOCAL) != 0
+    assert (m_ip.funcs[spec_ce_idx].sym_flags & ir.SYM_C_ENTRY) == 0
+    assert ips_t_count_op(m_ip.funcs[spec_ce_idx], ir.OP_BR) == 0
+
+    // (d) Self-recursive `rec_parity`: odd caller creates `rec_parity$ipspec_0`, and `odd_arm`'s
+    //     `sub %x, 1` proves even -> creates `rec_parity$ipspec_1`, strictly capped at `MAX_CLONES_PER_CALLEE = 2`
+    //     with depth-1 finite termination (zero recursive re-cloning of clones!).
+    assert ips_t_count_specs(m_ip, "rec_parity$ipspec_") == 2
+    assert ip_st.clones_created == 5
+
+    // Full `-O2` pipeline + Golden Oracle + live Apple Silicon `MAP_JIT` parity!
+    let (m_opt, _) = match opt.run_opt_pipeline_tuned(m0, opt.OptTuning.default(), opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert m_opt.verify().is_ok()
+    assert ips_t_count_specs(m_opt, "unprofitable_callee$ipspec_") == 0
+    assert ips_t_count_specs(m_opt, "capped_callee$ipspec_") <= opt.IP_SPEC_MAX_CLONES_PER_CALLEE
+
+    // `caller_c_entry_and_indirect(7, 4)`: direct odd call = 7+10=17, indirect even call = 4+200=204 -> 221!
+    let g_ce = ips_t_eval(m0, "caller_c_entry_and_indirect", [7, 4])
+    assert g_ce == 221
+    assert ips_t_eval(m_opt, "caller_c_entry_and_indirect", [7, 4]) == g_ce
+    let g_5 = ips_t_eval(m0, "caller_5_sites", [10])
+    assert ips_t_eval(m_opt, "caller_5_sites", [10]) == g_5
+    let g_rec = ips_t_eval(m0, "caller_rec_odd", [7])
+    assert ips_t_eval(m_opt, "caller_rec_odd", [7]) == g_rec
+
+    let em_o2 = ips_t_compile_a64_opt(m0, true)
+    if let Some(j_ce) = ips_t_jit_a64(em_o2, "caller_c_entry_and_indirect", [7, 4]) { assert j_ce == g_ce }
+    if let Some(j_5) = ips_t_jit_a64(em_o2, "caller_5_sites", [10]) { assert j_5 == g_5 }
+    if let Some(j_rec) = ips_t_jit_a64(em_o2, "caller_rec_odd", [7]) { assert j_rec == g_rec }
+
+    // (e) Pinned-reg `SYM_C_ENTRY` fail-closed guard (`pinned_regs 1`): MUST NOT strip `SYM_C_ENTRY`!
+    var m_pin = ips_t_parse(
+        """
+module "ip_spec_pin_ce"
+pinned_regs 1
+c_entry fn @ce_pin_callee(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 1
+    %b = and.i64 %x, %c1
+    %eq = icmp.eq.i1 %b, %c1
+    br %eq, t(), f()
+t():
+    %p = intrin.pinned_get.i64 0
+    %r = add.wrap.i64 %x, %p
+    ret %r
+f():
+    ret %x
+}
+fn @caller_pin(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 1
+    %b = and.i64 %x, %c1
+    %eq = icmp.eq.i1 %b, %c1
+    br %eq, go(), z()
+go():
+    %v = call.i64 @ce_pin_callee(%x)
+    ret %v
+z():
+    %r0 = const.i64 0
+    ret %r0
+}
+"""
+    )
+    let (m_pin_out, pin_st) = opt.ip_specialize_module(m_pin)
+    assert pin_st.clones_created == 0
+    assert ips_t_count_specs(m_pin_out, "ce_pin_callee$ipspec_") == 0
+
+    // (f) Naturally non-inlined callee WITHOUT `SYM_NO_INLINE` (> 8 blocks, <= 160 insts) at `-O2`!
+    let m_nat = ips_t_parse(
+        """
+module "ip_spec_natural_noinline"
+fn @natural_medium_dispatch(i64) -> (i64) cc(c) {
+entry(i64 %x):
+    %c1 = const.i64 1
+    %b0 = and.i64 %x, %c1
+    %is_odd = icmp.eq.i1 %b0, %c1
+    br %is_odd, odd_0(), even_0()
+odd_0():
+    %c10 = const.i64 10
+    %g1 = icmp.sgt.i1 %x, %c10
+    br %g1, odd_1(), odd_2()
+odd_1():
+    %k3 = const.i64 3
+    %r1 = mul.wrap.i64 %x, %k3
+    ret %r1
+odd_2():
+    %k5 = const.i64 5
+    %r2 = add.wrap.i64 %x, %k5
+    ret %r2
+even_0():
+    %c20 = const.i64 20
+    %g2 = icmp.sgt.i1 %x, %c20
+    br %g2, even_1(), even_2()
+even_1():
+    %c40 = const.i64 40
+    %g3 = icmp.sgt.i1 %x, %c40
+    br %g3, even_1a(), even_1b()
+even_1a():
+    %k7 = const.i64 7
+    %r3 = add.wrap.i64 %x, %k7
+    ret %r3
+even_1b():
+    %k9 = const.i64 9
+    %r4 = add.wrap.i64 %x, %k9
+    ret %r4
+even_2():
+    %k11 = const.i64 11
+    %r5 = add.wrap.i64 %x, %k11
+    ret %r5
+}
+fn @natural_caller(i64) -> (i64) cc(c) {
+entry(i64 %n):
+    %z = const.i64 0
+    jmp loop(%z, %z)
+loop(i64 %i, i64 %acc):
+    %c = icmp.slt.i1 %i, %n
+    br %c, body(), exit(%acc)
+body():
+    %c1 = const.i64 1
+    %b = and.i64 %i, %c1
+    %odd = icmp.eq.i1 %b, %c1
+    br %odd, call_b(), next(%acc)
+call_b():
+    %v = call.i64 @natural_medium_dispatch(%i)
+    %a2 = add.wrap.i64 %acc, %v
+    jmp next(%a2)
+next(i64 %acc_n):
+    %one = const.i64 1
+    %i2 = add.wrap.i64 %i, %one
+    jmp loop(%i2, %acc_n)
+exit(i64 %res):
+    ret %res
+}
+"""
+    )
+    assert m_nat.verify().is_ok()
+    assert m_nat.funcs[0].blocks.len() == 9
+    let (m_nat_opt, _) = match opt.run_opt_pipeline_tuned(m_nat, opt.OptTuning.default(), opt.PgoProfile.empty()) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert m_nat_opt.verify().is_ok()
+    let nat_sp = ips_t_find_spec(m_nat_opt, "natural_medium_dispatch$ipspec_")
+    assert nat_sp >= 0
+    // Parity branch eliminated: `even_0`/`even_1`/`even_1a`/`even_1b`/`even_2` all dead and pruned!
+    assert m_nat_opt.funcs[nat_sp].blocks.len() < m_nat.funcs[0].blocks.len()
+    assert ips_t_count_op(m_nat_opt.funcs[nat_sp], ir.OP_AND) == 0
+    assert ips_t_eval(m_nat_opt, "natural_caller", [50]) == ips_t_eval(m_nat, "natural_caller", [50])
+}
