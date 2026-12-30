@@ -2446,6 +2446,10 @@ RV_ENCODER_FAMILIES: dict[str, tuple[str, ...]] = {
         "riscv64.rvc_add", "riscv64.rvc_addi", "riscv64.rvc_jr", "riscv64.rvc_ldsp",
         "riscv64.rvc_li", "riscv64.rvc_mv", "riscv64.rvc_nop", "riscv64.rvc_sdsp",
     ),
+    "ext_table_zba_zbb_zbc_zbs_zkn_rvv": (
+        "riscv64.rv64_encode_ext_op",
+        "riscv64.rv64_ext_op_for_intrin",
+    ),
 }
 
 
@@ -2572,6 +2576,16 @@ def build_rv64_decoder_totality_obligations() -> List[Tuple[str, str, bool]]:
             (= (rv_opc w) #x0000007f)
             (= (rv_opc w) #x0000000b)))
 (assert (not (rv32_unknown w)))
+""")
+
+    # 5. Single-source A-11 RV64 extension table opcodes ({0x13, 0x1b, 0x33, 0x3b, 0x57})
+    #    decode !unknown and never write x0 (bit 0 of eff_wmask is always 0).
+    add_rv("rv64_tot_ext_table_opcodes_safe", """
+(declare-const w (_ BitVec 32))
+(define-fun op () (_ BitVec 32) (rv_opc w))
+(assert (or (= op #x00000013) (= op #x0000001b) (= op #x00000033) (= op #x0000003b) (= op #x00000057)))
+(assert (or (rv32_unknown w)
+            (distinct (bvand (rv32_eff_wmask w) (_ bv1 32)) (_ bv0 32))))
 """)
 
     return tot
