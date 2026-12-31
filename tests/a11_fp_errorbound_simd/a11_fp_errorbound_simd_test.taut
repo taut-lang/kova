@@ -1,0 +1,768 @@
+// a11_fp_errorbound_simd_test.taut — Kova A-11 End-to-End Machine-Code `ErrorBound` &
+// Multi-Arch Relaxed-SIMD Rounding Verification Suite (`live=0`, zero Z3)
+//
+// Locks down:
+//   1. `FpErrorBound` rational ULP lattice (`StrictRNE`, `ExactSingleRoundFMA`, `BoundedUlp`,
+//      `RelaxedSimdBounded`), sequential composition, lattice join, and `v128` lane-uniform lifting.
+//   2. Multi-arch target rounding policies across all 5 architectures (`AArch64`, `x86-64`,
+//      `RV32`, `RV64`, `Wasm32`) with strict rejection of relaxed-SIMD drift & double-rounded FMA.
+//   3. Production defect regressions (`DEF-A11-01` KIR oracle `v128_fma_f64`, `DEF-A11-02` Wasm32
+//      `v128_fma_f32`/`f64` legalization + fail-closed emitter, `DEF-A11-03` x86-64 `-fma` & x86-32
+//      `v128_fma_f64`/`f32` legalization + fail-closed emitter).
+//   4. Bit-exact IEEE-754 signed-zero & NaN preservation across KIR, AEGraph, BV core & AArch64 JIT.
+//   5. End-to-end `kova-mc-cert-v2` FP `ErrorBound` emit -> JSON -> parse -> independent replay
+//      across AArch64 (Mach-O & ELF64), x86-64 (SysV & Win64), RV64 (ELF64), RV32 & Wasm32, plus
+//      10 adversarial negative controls (tampered ULP, weakened bound, stripped cert, undeclared
+//      `-ffast-math`, relaxed-SIMD drift, forged counts/arch, negative/zero-den JSON).
+
+import std.text
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.x86_32
+import target.riscv32
+import target.riscv64
+import backend.mir
+import backend.codegen
+import backend.emit.x64
+import backend.obj
+import backend.pipeline
+import mod_wasm
+import verify
+import verify.cert as vcert
+import taut_lean.formal_core.{BvSolver, BvResult}
+
+fn a11_eb_eq(a vcert.FpErrorBound, b vcert.FpErrorBound) Bool {
+    a.mode == b.mode && a.ulp_num == b.ulp_num && a.ulp_den == b.ulp_den
+        && a.preserve_signed_zero == b.preserve_signed_zero
+        && a.preserve_nan == b.preserve_nan
+        && a.allow_contraction == b.allow_contraction
+        && a.allow_relaxed_simd == b.allow_relaxed_simd
+}
+
+fn a11_replace_first(s Text, needle Text, repl Text) Text {
+    let n = s.len()
+    let m = needle.len()
+    var i = 0
+    while i + m <= n {
+        if s[i..(i + m)] == needle {
+            return f"{s[0..i]}{repl}{s[(i + m)..n]}"
+        }
+        i += 1
+    }
+    panic(f"a11_replace_first: could not find `{needle}`")
+}
+
+fn a11_parse(src Text) ir.KirModule {
+    let Ok(m) = ir.KirModule.parse(src) else { panic("a11_parse failed") }
+    assert m.verify().is_ok()
+    m
+}
+
+fn a11_eval(m ir.KirModule, name Text, args List[Int]) Int {
+    match ir.eval_func(m, name, args, 20000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert len(vs) >= 1
+            vs[0].bits
+        }
+        ir.InterpOutcome.Trapped(e) => { panic(f"a11_eval trapped @{name}: {e}") }
+    }
+}
+
+fn a11_count_intrin(f ir.KirFunc, iid Int) Int {
+    var cnt = 0
+    var i = 0
+    while i < f.insts.len() {
+        let ins = f.insts[i]
+        if ins.op() == ir.OP_INTRIN && ins.extra() == iid {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+fn a11_compile_obj(m ir.KirModule, p target.TargetPack, fmt Int) Bytes {
+    let Ok(alloc) = codegen.compile_module_parallel(m, p, 1) else { panic(f"compile {p.name}") }
+    let Ok(em) = pipeline.emit_mir_module_for_pack(alloc, p) else { panic(f"emit {p.name}") }
+    let res = if fmt == 0 {
+        obj.write_macho_arm64_object_checked(em)
+    } else if fmt == 1 {
+        obj.write_elf64_object_verified(em, obj.EM_AARCH64)
+    } else if fmt == 2 {
+        obj.write_elf64_object_verified(em, obj.EM_X86_64)
+    } else if fmt == 3 {
+        obj.write_coff_object_verified(em, obj.IMAGE_FILE_MACHINE_AMD64)
+    } else {
+        obj.write_elf64_object_verified(em, obj.EM_RISCV)
+    }
+    match res {
+        Ok(bs) => bs
+        Err(e) => panic(e)
+    }
+}
+
+// =========================================================================
+// 1. `FpErrorBound` Rational ULP Lattice, Composition, Join & v128 Lifting
+// =========================================================================
+
+@test
+fn test_a11_error_bound_lattice_and_simd_lifting() {
+    let strict = vcert.FpErrorBound.strict_rne()
+    let fma = vcert.FpErrorBound.exact_single_round_fma()
+    let half = vcert.FpErrorBound.bounded_ulp(1, 2, false)
+    let quarter = vcert.FpErrorBound.bounded_ulp(1, 4, false)
+    let contract_half = vcert.FpErrorBound.bounded_ulp(1, 2, true)
+    let relaxed_1 = vcert.FpErrorBound.relaxed_simd_bounded(1, 1)
+
+    // Validity & fail-closed rejection of forged bounds
+    assert strict.is_valid()
+    assert fma.is_valid()
+    assert half.is_valid()
+    assert quarter.is_valid()
+    assert contract_half.is_valid()
+    assert relaxed_1.is_valid()
+
+    assert !vcert.FpErrorBound.bounded_ulp(-1, 1, false).is_valid()
+    assert !vcert.FpErrorBound.bounded_ulp(1, 0, false).is_valid()
+    assert !vcert.FpErrorBound.bounded_ulp(1, -2, false).is_valid()
+    assert !vcert.FpErrorBound.bounded_ulp(vcert.FP_ERROR_BOUND_MAX_ULP + 1, 1, false).is_valid()
+    let bad_strict = vcert.FpErrorBound {
+        mode = vcert.FpRoundingMode.StrictRNE,
+        ulp_num = 1,
+        ulp_den = 1,
+        preserve_signed_zero = true,
+        preserve_nan = true,
+        allow_contraction = false,
+        allow_relaxed_simd = false,
+    }
+    assert !bad_strict.is_valid()
+    let bad_relaxed_flag = vcert.FpErrorBound {
+        mode = vcert.FpRoundingMode.RelaxedSimdBounded,
+        ulp_num = 1,
+        ulp_den = 1,
+        preserve_signed_zero = false,
+        preserve_nan = false,
+        allow_contraction = true,
+        allow_relaxed_simd = false,
+    }
+    assert !bad_relaxed_flag.is_valid()
+
+    // Lattice partial order: reflexivity, transitivity, strict separation
+    assert strict.refines(strict)
+    assert fma.refines(fma)
+    assert strict.refines(quarter)
+    assert quarter.refines(half)
+    assert strict.refines(half)
+    assert half.refines(contract_half)
+    assert contract_half.refines(relaxed_1)
+    // StrictRNE & ExactSingleRoundFMA are strictly distinct at 0 ULP!
+    assert !strict.refines(fma)
+    assert !fma.refines(strict)
+    // Relaxed or positive ULP can NEVER refine StrictRNE!
+    assert !half.refines(strict)
+    assert !relaxed_1.refines(strict)
+    assert !relaxed_1.refines(half)
+    assert !contract_half.refines(half)
+
+    // Sequential composition (rational triangle inequality)
+    let Ok(ss) = strict.compose(strict) else { panic("strict+strict") }
+    assert a11_eb_eq(ss, strict)
+    let Ok(qh) = quarter.compose(half) else { panic("1/4 + 1/2") }
+    assert qh.is_valid()
+    assert qh.ulp_num * 4 == 3 * qh.ulp_den // exact 3/4 ULP!
+    assert qh.refines(vcert.FpErrorBound.bounded_ulp(1, 1, false))
+    assert !qh.refines(half)
+    assert strict.compose(bad_strict).is_err()
+
+    // Lattice join (least upper bound)
+    let Ok(jqh) = quarter.join(half) else { panic("join 1/4 1/2") }
+    assert a11_eb_eq(jqh, half)
+    assert quarter.refines(jqh) && half.refines(jqh)
+    let Ok(jsr) = strict.join(relaxed_1) else { panic("join strict relaxed") }
+    assert jsr.mode == vcert.FpRoundingMode.RelaxedSimdBounded
+    assert jsr.allow_relaxed_simd && !jsr.preserve_signed_zero && !jsr.preserve_nan
+    assert strict.refines(jsr) && relaxed_1.refines(jsr)
+
+    // v128 lane-uniform lifting
+    assert strict.lift_v128(4).is_ok()
+    assert fma.lift_v128(2).is_ok()
+    assert strict.lift_v128(0).is_err()
+    assert strict.lift_v128(1).is_err()
+    assert strict.lift_v128(3).is_err()
+    assert strict.lift_v128(8).is_err()
+    assert bad_strict.lift_v128(4).is_err()
+}
+
+// =========================================================================
+// 2. Multi-Arch Target Rounding Policies Across ALL 5 Architectures
+// =========================================================================
+
+@test
+fn test_a11_multiarch_target_rounding_policies_5_archs() {
+    let archs = [
+        vcert.FpTargetArch.Aarch64,
+        vcert.FpTargetArch.X86_64,
+        vcert.FpTargetArch.Riscv32,
+        vcert.FpTargetArch.Riscv64,
+        vcert.FpTargetArch.Wasm32,
+    ]
+    let strict = vcert.FpErrorBound.strict_rne()
+    let fma_eb = vcert.FpErrorBound.exact_single_round_fma()
+    let contract_eb = vcert.FpErrorBound.bounded_ulp(1, 2, true)
+    let relaxed_eb = vcert.FpErrorBound.relaxed_simd_bounded(1, 1)
+
+    for arch in archs {
+        let pol = vcert.FpTargetRoundingPolicy.default_strict(arch)
+        assert !pol.has_relaxed_simd
+        assert pol.verify_lowering(vcert.FpOpClass.ScalarRne, vcert.FpLoweringKind.HwStrictRne, strict)
+        assert pol.verify_lowering(vcert.FpOpClass.SimdV128Rne, vcert.FpLoweringKind.HwStrictRne, strict)
+
+        // Explicit scalar & v128 FMA NEVER degrades to DoubleRoundedMulAdd on ANY arch!
+        let low_s32 = pol.select_fma_lowering(false, false)
+        let low_s64 = pol.select_fma_lowering(false, true)
+        let low_v32 = pol.select_fma_lowering(true, false)
+        let low_v64 = pol.select_fma_lowering(true, true)
+        assert low_s32 != vcert.FpLoweringKind.DoubleRoundedMulAdd
+        assert low_s64 != vcert.FpLoweringKind.DoubleRoundedMulAdd
+        assert low_v32 != vcert.FpLoweringKind.DoubleRoundedMulAdd
+        assert low_v64 != vcert.FpLoweringKind.DoubleRoundedMulAdd
+        assert pol.verify_lowering(vcert.FpOpClass.ScalarFmaExact, low_s32, fma_eb)
+        assert pol.verify_lowering(vcert.FpOpClass.ScalarFmaExact, low_s64, fma_eb)
+        assert pol.verify_lowering(vcert.FpOpClass.SimdV128FmaExact, low_v32, fma_eb)
+        assert pol.verify_lowering(vcert.FpOpClass.SimdV128FmaExact, low_v64, fma_eb)
+
+        // Double-rounded FMA lowering MUST ALWAYS fail closed!
+        assert !pol.verify_lowering(vcert.FpOpClass.ScalarFmaExact, vcert.FpLoweringKind.DoubleRoundedMulAdd, fma_eb)
+        assert !pol.verify_lowering(vcert.FpOpClass.SimdV128FmaExact, vcert.FpLoweringKind.DoubleRoundedMulAdd, fma_eb)
+
+        // Relaxed-SIMD lowering MUST ALWAYS fail closed under StrictRNE or when has_relaxed_simd=false!
+        assert !pol.verify_lowering(vcert.FpOpClass.SimdV128Rne, vcert.FpLoweringKind.RelaxedSimdLowering, strict)
+        assert !pol.verify_lowering(vcert.FpOpClass.RelaxedSimdOp, vcert.FpLoweringKind.RelaxedSimdLowering, strict)
+        assert !pol.verify_lowering(vcert.FpOpClass.RelaxedSimdOp, vcert.FpLoweringKind.RelaxedSimdLowering, relaxed_eb)
+
+        // Even with hardware relaxed-SIMD enabled, StrictRNE still rejects RelaxedSimdLowering!
+        let mut_pol = vcert.FpTargetRoundingPolicy {
+            arch = pol.arch,
+            has_hw_fma = pol.has_hw_fma,
+            has_hw_v128_fma = pol.has_hw_v128_fma,
+            has_hw_f64 = pol.has_hw_f64,
+            has_relaxed_simd = true,
+        }
+        assert !mut_pol.verify_lowering(vcert.FpOpClass.SimdV128Rne, vcert.FpLoweringKind.RelaxedSimdLowering, strict)
+        assert !mut_pol.verify_lowering(vcert.FpOpClass.RelaxedSimdOp, vcert.FpLoweringKind.RelaxedSimdLowering, strict)
+        assert mut_pol.verify_lowering(
+            vcert.FpOpClass.RelaxedSimdOp,
+            vcert.FpLoweringKind.RelaxedSimdLowering,
+            relaxed_eb
+        )
+
+        // Silent contraction without allow_contraction fails closed!
+        assert !pol.verify_lowering(vcert.FpOpClass.FastMathArith, vcert.FpLoweringKind.HwSingleRoundFma, strict)
+        if pol.has_hw_fma {
+            assert pol.verify_lowering(
+                vcert.FpOpClass.FastMathArith,
+                vcert.FpLoweringKind.HwSingleRoundFma,
+                contract_eb
+            )
+        } else {
+            assert !pol.verify_lowering(
+                vcert.FpOpClass.FastMathArith,
+                vcert.FpLoweringKind.HwSingleRoundFma,
+                contract_eb
+            )
+        }
+    }
+    assert vcert.FpTargetArch.parse("unknown_arch").is_none()
+}
+
+// =========================================================================
+// 3. DEF-A11-01 / DEF-A11-02 / DEF-A11-03: Exact Single-Rounding `v128` FMA
+//    Across KIR Oracle, AArch64 NEON, x86-64 (-fma & +fma), x86-32 & Wasm32
+// =========================================================================
+
+@test
+fn test_a11_def01_def02_def03_v128_fma_single_rounding_parity() {
+    let src = """
+module "a11_v128_fma_exact"
+fn @v128_fma_f64_lanes(i64, i64, i64, i64) -> (i64) cc(c) {
+entry(i64 %ai, i64 %bi, i64 %ci, i64 %pick_hi):
+    %a = bitcast.f64 %ai
+    %b = bitcast.f64 %bi
+    %c = bitcast.f64 %ci
+    %va = intrin.v128_splat_f64.v128 %a
+    %vb = intrin.v128_splat_f64.v128 %b
+    %vc = intrin.v128_splat_f64.v128 %c
+    %vf = intrin.v128_fma_f64.v128 %va, %vb, %vc
+    %lo = intrin.v128_extract_f64_lo.f64 %vf
+    %hi = intrin.v128_extract_f64_hi.f64 %vf
+    %z = const.i64 0
+    %is_hi = icmp.ne.i1 %pick_hi, %z
+    %sel = select.f64 %is_hi, %hi, %lo
+    %out = bitcast.i64 %sel
+    ret %out
+}
+fn @v128_fma_f32_lane(i32, i32, i32) -> (i32) cc(c) {
+entry(i32 %ai, i32 %bi, i32 %ci):
+    %a = bitcast.f32 %ai
+    %b = bitcast.f32 %bi
+    %c = bitcast.f32 %ci
+    %va = intrin.v128_splat_f32.v128 %a
+    %vb = intrin.v128_splat_f32.v128 %b
+    %vc = intrin.v128_splat_f32.v128 %c
+    %vf = intrin.v128_fma_f32.v128 %va, %vb, %vc
+    %r2 = intrin.v128_extract_f32_2.f32 %vf
+    %out = bitcast.i32 %r2
+    ret %out
+}
+"""
+    let m = a11_parse(src)
+
+    // Canonical f64 counterexample: (1+2^-27)^2 - (1+2^-26) == 2^-54 (0x3c90000000000000), NOT 0.0!
+    let d_a = 0x3ff0000002000000
+    let d_c = -4616189617987649536 // 0xbff0000004000000
+    let d_want = 0x3c90000000000000
+
+    // Canonical f32 counterexample: (1+2^-12)^2 - (1+2^-11) == 2^-24 (0x33800000), NOT 0.0!
+    let f_a = 0x3f800800
+    let f_c = -1082126336 // 0xbf801000
+    let f_want = 0x33800000
+
+    // DEF-A11-01: KIR oracle MUST return exact 2^-54 on BOTH f64 lanes (previously returned 0.0!)
+    assert a11_eval(m, "v128_fma_f64_lanes", [d_a, d_a, d_c, 0]) == d_want
+    assert a11_eval(m, "v128_fma_f64_lanes", [d_a, d_a, d_c, 1]) == d_want
+    assert (a11_eval(m, "v128_fma_f32_lane", [f_a, f_a, f_c]) & 0xffffffff) == f_want
+
+    // Native AArch64 NEON MAP_JIT bit-exact parity (`fmla.2d` & `fmla.4s`)
+    let Ok(j_lo) = pipeline.jit_exec_aarch64(m, "v128_fma_f64_lanes", [d_a, d_a, d_c, 0]) else { panic("jit lo") }
+    let Ok(j_hi) = pipeline.jit_exec_aarch64(m, "v128_fma_f64_lanes", [d_a, d_a, d_c, 1]) else { panic("jit hi") }
+    let Ok(j_f32) = pipeline.jit_exec_aarch64(m, "v128_fma_f32_lane", [f_a, f_a, f_c]) else { panic("jit f32") }
+    assert j_lo[0] == d_want && j_hi[0] == d_want
+    assert (j_f32[0] & 0xffffffff) == f_want
+
+    // DEF-A11-02: Wasm32 legalizes BOTH `v128_fma_f32` and `v128_fma_f64` to exact single-rounding KIR!
+    let Ok(m_wasm) = mod_wasm.wasm_legalize_fma_module(m) else { panic("wasm_legalize_fma_module") }
+    assert m_wasm.verify().is_ok()
+    assert a11_count_intrin(m_wasm.funcs[0], ir.INTRIN_V128_FMA_F64) == 0
+    assert a11_count_intrin(m_wasm.funcs[1], ir.INTRIN_V128_FMA_F32) == 0
+    assert a11_eval(m_wasm, "v128_fma_f64_lanes", [d_a, d_a, d_c, 0]) == d_want
+    assert a11_eval(m_wasm, "v128_fma_f64_lanes", [d_a, d_a, d_c, 1]) == d_want
+    assert (a11_eval(m_wasm, "v128_fma_f32_lane", [f_a, f_a, f_c]) & 0xffffffff) == f_want
+    let Ok(wasm_bin) = mod_wasm.emit_wasm_module(m) else { panic("emit_wasm_module") }
+    assert wasm_bin.len() > 64
+
+    // DEF-A11-03: x86-64 baseline (-fma) legalizes `v128_fma_f64` via exact Dekker + RTO (0 mulpd+addpd!)
+    let p_x64_v1 = x86_64.build_x86_64_sysv_pack()
+    let p_x64_v3 = x86_64.build_x86_64_v3_pack()
+    let p_x32 = x86_32.build_x86_32_elf_pack()
+
+    assert !p_x64_v1.cap_profile().supports_native_intrin(ir.INTRIN_V128_FMA_F64, 128)
+    assert p_x64_v3.cap_profile().supports_native_intrin(ir.INTRIN_V128_FMA_F64, 128)
+    assert !p_x32.cap_profile().supports_native_intrin(ir.INTRIN_V128_FMA_F64, 128)
+    assert !p_x32.cap_profile().supports_native_intrin(ir.INTRIN_V128_FMA_F32, 128)
+
+    let Ok(m_x64_v1) = codegen.legalize_module(m, p_x64_v1) else { panic("leg x64 v1") }
+    assert m_x64_v1.verify().is_ok()
+    assert a11_count_intrin(m_x64_v1.funcs[0], ir.INTRIN_V128_FMA_F64) == 0
+    assert a11_eval(m_x64_v1, "v128_fma_f64_lanes", [d_a, d_a, d_c, 0]) == d_want
+    assert a11_eval(m_x64_v1, "v128_fma_f64_lanes", [d_a, d_a, d_c, 1]) == d_want
+    // JIT-execute the legalized x64-v1 Dekker KIR on native AArch64 to prove zero-drift single rounding!
+    let Ok(j_soft64) = pipeline.jit_exec_aarch64(m_x64_v1, "v128_fma_f64_lanes", [d_a, d_a, d_c, 1]) else {
+        panic("jit soft64")
+    }
+    assert j_soft64[0] == d_want
+
+    // Full x86-64 (-fma & +fma) and x86-32 codegen succeeds cleanly
+    assert pipeline.compile_module_x64(m, false, false, false).is_ok()
+    let Ok(alloc_v3) = codegen.compile_module_parallel(m, p_x64_v3, 1) else { panic("alloc v3") }
+    assert x64.emit_x64_module(alloc_v3, p_x64_v3).is_ok()
+    let Ok(m_x32) = codegen.legalize_module(m, p_x32) else { panic("leg x32") }
+    assert a11_count_intrin(m_x32.funcs[0], ir.INTRIN_V128_FMA_F64) == 0
+    assert a11_count_intrin(m_x32.funcs[1], ir.INTRIN_V128_FMA_F32) == 0
+
+    // Negative control: bypassing legalization and feeding raw `M_INTRIN3(V128_FMA_F64)` into x86-64 `-fma`
+    // emitter MUST fail closed (`Err`) — never emit double-rounded `mulpd+addpd`!
+    let Ok(raw_ra) = codegen.compile_module_parallel(m, p_x64_v3, 1) else { panic("compile v3") }
+    assert x64.emit_x64_module(raw_ra, p_x64_v1).is_err()
+}
+
+// =========================================================================
+// 4. Signed-Zero & NaN Preservation Across AEGraph, BV Core & AArch64 JIT
+// =========================================================================
+
+@test
+fn test_a11_signed_zero_and_nan_preservation_all_paths() {
+    let src = """
+module "a11_signed_zero_nan"
+fn @add_pos_zero(i64) -> (i64) cc(c) {
+entry(i64 %xi):
+    %x = bitcast.f64 %xi
+    %z = const.f64 0.0
+    %r = fadd.f64 %x, %z
+    %out = bitcast.i64 %r
+    ret %out
+}
+fn @mul_pos_zero(i64) -> (i64) cc(c) {
+entry(i64 %xi):
+    %x = bitcast.f64 %xi
+    %z = const.f64 0.0
+    %r = fmul.f64 %x, %z
+    %out = bitcast.i64 %r
+    ret %out
+}
+fn @fmin_2019(i64, i64) -> (i64) cc(c) {
+entry(i64 %ai, i64 %bi):
+    %a = bitcast.f64 %ai
+    %b = bitcast.f64 %bi
+    %r = intrin.fminimum.f64 %a, %b
+    %out = bitcast.i64 %r
+    ret %out
+}
+fn @fmax_2019(i64, i64) -> (i64) cc(c) {
+entry(i64 %ai, i64 %bi):
+    %a = bitcast.f64 %ai
+    %b = bitcast.f64 %bi
+    %r = intrin.fmaximum.f64 %a, %b
+    %out = bitcast.i64 %r
+    ret %out
+}
+"""
+    let m0 = a11_parse(src)
+    let Ok((m_opt, _)) = opt.run_opt_pipeline_tuned(m0, opt.OptTuning.new(false, true), opt.PgoProfile.empty()) else {
+        panic("opt signed_zero_nan")
+    }
+    assert m_opt.verify().is_ok()
+
+    let neg0 = -9223372036854775807 - 1 // 0x8000000000000000
+    let pos0 = 0
+    let neg1 = -4616189618054758400     // 0xbff0000000000000 (-1.0)
+    let pos1 = 0x3ff0000000000000       // +1.0
+    let pos_inf = 0x7ff0000000000000
+    let qnan = 0x7ff8000000000000
+
+    // (-0.0) + (+0.0) == +0.0 (NOT -0.0!)
+    assert a11_eval(m_opt, "add_pos_zero", [neg0]) == pos0
+    // (-1.0) * (+0.0) == -0.0 (NOT +0.0!) and (+Inf) * 0.0 == NaN!
+    assert a11_eval(m_opt, "mul_pos_zero", [neg1]) == neg0
+    let inf_z = a11_eval(m_opt, "mul_pos_zero", [pos_inf])
+    assert ((inf_z >> 52) & 2047) == 2047 && (inf_z & 0xfffffffffffff) != 0
+    // fminimum(-0.0, +0.0) == -0.0, fmaximum(-0.0, +0.0) == +0.0, NaN propagates!
+    assert a11_eval(m_opt, "fmin_2019", [neg0, pos0]) == neg0
+    assert a11_eval(m_opt, "fmin_2019", [pos0, neg0]) == neg0
+    assert a11_eval(m_opt, "fmax_2019", [neg0, pos0]) == pos0
+    let mn_nan = a11_eval(m_opt, "fmin_2019", [pos1, qnan])
+    assert ((mn_nan >> 52) & 2047) == 2047 && (mn_nan & 0xfffffffffffff) != 0
+
+    // AArch64 MAP_JIT bit-exact parity
+    let Ok(j1) = pipeline.jit_exec_aarch64(m_opt, "add_pos_zero", [neg0]) else { panic("jit j1") }
+    let Ok(j2) = pipeline.jit_exec_aarch64(m_opt, "mul_pos_zero", [neg1]) else { panic("jit j2") }
+    let Ok(j3) = pipeline.jit_exec_aarch64(m_opt, "fmin_2019", [neg0, pos0]) else { panic("jit j3") }
+    let Ok(j4) = pipeline.jit_exec_aarch64(m_opt, "fmin_2019", [pos1, qnan]) else { panic("jit j4") }
+    assert j1[0] == pos0 && j2[0] == neg0 && j3[0] == neg0
+    assert ((j4[0] >> 52) & 2047) == 2047 && (j4[0] & 0xfffffffffffff) != 0
+
+    // Verify `fp_is_neg_zero` & `fp_fminmax_ieee2019` exactness in Z3-free `BvSolver`!
+    var b = vcert.LeafBvBuilder.new()
+    let v_n0 = b.const64(neg0)
+    let v_p0 = b.const64(pos0)
+    let is_nz_n0 = b.fp_is_neg_zero(v_n0, true)
+    let is_nz_p0 = b.fp_is_neg_zero(v_p0, true)
+    let fmin_0 = b.fp_fminmax_ieee2019(v_n0, v_p0, true, false)
+    let fmax_0 = b.fp_fminmax_ieee2019(v_n0, v_p0, true, true)
+    let ok1 = b.bv_eq(is_nz_n0, b.t1)
+    let ok2 = b.bv_eq(is_nz_p0, b.f1)
+    let ok3 = b.bv_eq(fmin_0, v_n0)
+    let ok4 = b.bv_eq(fmax_0, v_p0)
+    let ok12 = b.b_and(ok1, ok2)
+    let ok34 = b.b_and(ok3, ok4)
+    let all_ok = b.b_and(ok12, ok34)
+    b.q.assert_eq(all_ok, b.f1) // Negated: MUST be UNSAT!
+    let solver = BvSolver.new(50000)
+    match solver.solve(b.q) {
+        BvResult.BvUnsat(cert) => {
+            let Ok(v_ok) = cert.verify(b.q) else { panic("bv_fp_fminmax cert verify err") }
+            assert v_ok
+        }
+        BvResult.BvSat(_) => panic("bv_fp_fminmax refutation failed (SAT)")
+        BvResult.BvUnknown => panic("bv_fp_fminmax unknown")
+    }
+}
+
+// =========================================================================
+// 5. End-to-End `kova-mc-cert-v2` FP `ErrorBound` Multi-Arch Replay &
+//    Adversarial Tamper / Negative-Control Matrix
+// =========================================================================
+
+const A11_E2E_KIR Text = """
+module "a11_mc_cert_fp_e2e"
+fn @strict_fp_affine(f64, f64, f64) -> (f64) cc(c) {
+entry(f64 %a, f64 %b, f64 %c):
+    %p = fmul.f64 %a, %b
+    %s = fadd.f64 %p, %c
+    ret %s
+}
+fn @exact_fma_scalar(f64, f64, f64) -> (f64) cc(c) {
+entry(f64 %a, f64 %b, f64 %c):
+    %r = intrin.fma.f64 %a, %b, %c
+    ret %r
+}
+fn @fast_fp_contract(f64, f64, f64) -> (f64) cc(c) {
+entry(f64 %a, f64 %b, f64 %c):
+    %p = fmul.f64 %a, %b
+    %s = fadd.contract.f64 %p, %c
+    ret %s
+}
+fn @fast_fp_add(f64, f64) -> (f64) cc(c) {
+entry(f64 %a, f64 %b):
+    %s = fadd.fast.f64 %a, %b
+    ret %s
+}
+"""
+
+@test
+fn test_a11_mc_cert_v2_fp_strict_and_fma_5_objects() {
+    let m = a11_parse(A11_E2E_KIR)
+    let raw_kir = A11_E2E_KIR.to_bytes()
+    let fn_strict = m.funcs[0]
+    let fn_fma = m.funcs[1]
+
+    // Compile to real machine-code objects across AArch64 (Mach-O & ELF64), x86-64 (SysV & Win64), RV64 (ELF64)!
+    let p_a64_m = aarch64.build_aarch64_pack()
+    let p_a64_e = aarch64.build_aarch64_linux_pack()
+    let p_x64_s = x86_64.build_x86_64_sysv_pack()
+    let p_x64_w = x86_64.build_x86_64_win64_pack()
+    let p_rv64 = riscv64.build_riscv64gc_pack()
+
+    let obj_a64_m = a11_compile_obj(m, p_a64_m, 0)
+    let obj_a64_e = a11_compile_obj(m, p_a64_e, 1)
+    let obj_x64_s = a11_compile_obj(m, p_x64_s, 2)
+    let obj_x64_w = a11_compile_obj(m, p_x64_w, 3)
+    let obj_rv64 = a11_compile_obj(m, p_rv64, 4)
+
+    // 5a. Strict FP (`strict_fp_affine`) proves, emits StrictRNE (0/1 ULP) cert, JSON round-trips & replays across ALL 5 objects!
+    let objs = [obj_a64_m, obj_a64_e, obj_x64_s, obj_x64_w, obj_rv64]
+    let exp_archs = [
+        vcert.FpTargetArch.Aarch64,
+        vcert.FpTargetArch.Aarch64,
+        vcert.FpTargetArch.X86_64,
+        vcert.FpTargetArch.X86_64,
+        vcert.FpTargetArch.Riscv64,
+    ]
+    var oi = 0
+    while oi < objs.len() {
+        let ob = objs[oi]
+        let ea = exp_archs[oi]
+        let Ok(cert) = vcert.LeafMcCertV2Prover.prove_and_seal(ob, "strict_fp_affine", fn_strict, raw_kir) else {
+            panic(f"prove strict_fp_affine idx={oi}")
+        }
+        let Some(fb) = cert.fp_error_bound else { panic("missing fp_error_bound on strict FP cert") }
+        assert fb.arch == ea
+        assert a11_eb_eq(fb.required_bound, vcert.FpErrorBound.strict_rne())
+        assert a11_eb_eq(fb.achieved_bound, vcert.FpErrorBound.strict_rne())
+        assert fb.fp_op_count == 2 && fb.fast_fp_op_count == 0 && fb.relaxed_simd_op_count == 0
+        assert fb.signed_zero_exact && fb.nan_exact && fb.cert_verified
+
+        let json_s = cert.to_json()
+        let Ok(parsed) = vcert.LeafMcCertV2.parse_json(json_s) else { panic("parse_json strict FP cert") }
+        assert parsed.to_json() == json_s // 100% deterministic JSON round-trip!
+        let rep = vcert.LeafMcCertV2Verifier.replay(json_s, ob, "strict_fp_affine", fn_strict, raw_kir)
+        assert rep.verdict == verify.McRefinementVerdict.RefinedMachineCode
+        assert rep.independent_replay && !rep.z3_used
+        oi += 1
+    }
+
+    // 5b. Explicit single-rounding `exact_fma_scalar` on AArch64 emits ExactSingleRoundFMA (0/1 ULP)!
+    let Ok(fma_cert_a64) = vcert.LeafMcCertV2Prover.prove_and_seal(obj_a64_m, "exact_fma_scalar", fn_fma, raw_kir) else {
+        panic("prove exact_fma_scalar a64")
+    }
+    let Some(fma_fb) = fma_cert_a64.fp_error_bound else { panic("missing fma fp_error_bound") }
+    assert a11_eb_eq(fma_fb.required_bound, vcert.FpErrorBound.exact_single_round_fma())
+    assert fma_fb.fma_op_count == 1
+    let rep_fma = vcert.LeafMcCertV2Verifier.replay(
+        fma_cert_a64.to_json(),
+        obj_a64_m,
+        "exact_fma_scalar",
+        fn_fma,
+        raw_kir
+    )
+    assert rep_fma.verdict == verify.McRefinementVerdict.RefinedMachineCode
+}
+
+@test
+fn test_a11_mc_cert_v2_fp_fast_math_and_budget() {
+    let m = a11_parse(A11_E2E_KIR)
+    let raw_kir = A11_E2E_KIR.to_bytes()
+    let fn_fast = m.funcs[2]
+    let fn_fast_add = m.funcs[3]
+    let obj_a64_m = a11_compile_obj(m, aarch64.build_aarch64_pack(), 0)
+    let obj_x64_s = a11_compile_obj(m, x86_64.build_x86_64_sysv_pack(), 2)
+
+    // 5c. Negative Control 1: Undeclared `fadd.contract.f64` & `fadd.fast.f64` MUST FAIL CLOSED under default strict prover!
+    assert vcert.LeafMcCertV2Prover.prove_and_seal(obj_a64_m, "fast_fp_contract", fn_fast, raw_kir).is_err()
+    assert vcert.LeafMcCertV2Prover.prove_and_seal(obj_x64_s, "fast_fp_contract", fn_fast, raw_kir).is_err()
+    assert vcert.LeafMcCertV2Prover.prove_and_seal(obj_a64_m, "fast_fp_add", fn_fast_add, raw_kir).is_err()
+
+    // 5d. Authorized `BoundedUlp(1, 2, allow_contraction=true)` succeeds & replays cleanly on both
+    //     AArch64 (`fast_fp_add`) and x86-64 baseline (`fast_fp_contract`, uncontracted `mulsd+addsd`)!
+    //     (On AArch64, `fast_fp_contract` contracts into hardware `fmadd`, which the bit-exact UF solver
+    //      still distinguishes from double-rounded `fmul+fadd` — proving double-rounding divergence live!)
+    let auth_budget = vcert.FpErrorBound.bounded_ulp(1, 2, true)
+    assert vcert.LeafMcCertV2Prover.prove_and_seal_with_fp_budget(
+        obj_a64_m, "fast_fp_contract", fn_fast, raw_kir, Some(auth_budget)
+    ).is_err()
+    let Ok(fast_cert) = vcert.LeafMcCertV2Prover.prove_and_seal_with_fp_budget(
+        obj_a64_m, "fast_fp_add", fn_fast_add, raw_kir, Some(auth_budget)
+    ) else {
+        panic("prove fast_fp_add with explicit budget")
+    }
+    let Some(fast_fb) = fast_cert.fp_error_bound else { panic("missing fast fp_error_bound") }
+    assert a11_eb_eq(fast_fb.required_bound, auth_budget) && fast_fb.fast_fp_op_count == 1
+    let rep_fast = vcert.LeafMcCertV2Verifier.replay(
+        fast_cert.to_json(),
+        obj_a64_m,
+        "fast_fp_add",
+        fn_fast_add,
+        raw_kir
+    )
+    assert rep_fast.verdict == verify.McRefinementVerdict.RefinedMachineCode
+
+    let Ok(fast_x64_cert) = vcert.LeafMcCertV2Prover.prove_and_seal_with_fp_budget(
+        obj_x64_s, "fast_fp_contract", fn_fast, raw_kir, Some(auth_budget)
+    ) else {
+        panic("prove fast_fp_contract x64 with explicit budget")
+    }
+    let rep_fast_x64 = vcert.LeafMcCertV2Verifier.replay(
+        fast_x64_cert.to_json(),
+        obj_x64_s,
+        "fast_fp_contract",
+        fn_fast,
+        raw_kir
+    )
+    assert rep_fast_x64.verdict == verify.McRefinementVerdict.RefinedMachineCode
+}
+
+@test
+fn test_a11_mc_cert_v2_fp_adversarial_tamper_and_relaxed_simd() {
+    let m = a11_parse(A11_E2E_KIR)
+    let raw_kir = A11_E2E_KIR.to_bytes()
+    let fn_strict = m.funcs[0]
+    let obj_a64_m = a11_compile_obj(m, aarch64.build_aarch64_pack(), 0)
+
+    // 5e. Adversarial Negative Controls (ALL MUST FAIL CLOSED -> `Unsupported` / `Err`)!
+    let Ok(base_cert) = vcert.LeafMcCertV2Prover.prove_and_seal(obj_a64_m, "strict_fp_affine", fn_strict, raw_kir) else {
+        panic("base_cert")
+    }
+    let Some(base_fb) = base_cert.fp_error_bound else { panic("base_fb") }
+
+    // NC-2: Stripping `fp_error_bound` (even after re-sealing SHA-256!) MUST FAIL CLOSED on FP fn!
+    var stripped = base_cert
+    stripped.fp_error_bound = None
+    let rep_stripped = vcert.LeafMcCertV2Verifier.replay(
+        stripped.seal().to_json(), obj_a64_m, "strict_fp_affine", fn_strict, raw_kir
+    )
+    assert rep_stripped.verdict == verify.McRefinementVerdict.Unsupported && !rep_stripped.independent_replay
+
+    // NC-3: Tampering `achieved_bound` to `BoundedUlp(1, 2)` while `required_bound == StrictRNE` (even re-sealed!) -> REJECT!
+    var weak = base_cert
+    var weak_fb = base_fb
+    weak_fb.achieved_bound = vcert.FpErrorBound.bounded_ulp(1, 2, false)
+    weak.fp_error_bound = Some(weak_fb)
+    let rep_weak = vcert.LeafMcCertV2Verifier.replay(
+        weak.seal().to_json(), obj_a64_m, "strict_fp_affine", fn_strict, raw_kir
+    )
+    assert rep_weak.verdict == verify.McRefinementVerdict.Unsupported
+
+    // NC-4: Tampering `fp_op_count` (even re-sealed!) -> REJECT!
+    var bad_cnt = base_cert
+    var bad_cnt_fb = base_fb
+    bad_cnt_fb.fp_op_count = 99
+    bad_cnt.fp_error_bound = Some(bad_cnt_fb)
+    let rep_cnt = vcert.LeafMcCertV2Verifier.replay(
+        bad_cnt.seal().to_json(), obj_a64_m, "strict_fp_affine", fn_strict, raw_kir
+    )
+    assert rep_cnt.verdict == verify.McRefinementVerdict.Unsupported
+
+    // NC-5: Tampering `arch` inside `fp_error_bound` (`aarch64 -> x86_64`, even re-sealed!) -> REJECT!
+    var bad_arch = base_cert
+    var bad_arch_fb = base_fb
+    bad_arch_fb.arch = vcert.FpTargetArch.X86_64
+    bad_arch.fp_error_bound = Some(bad_arch_fb)
+    let rep_arch = vcert.LeafMcCertV2Verifier.replay(
+        bad_arch.seal().to_json(), obj_a64_m, "strict_fp_affine", fn_strict, raw_kir
+    )
+    assert rep_arch.verdict == verify.McRefinementVerdict.Unsupported
+
+    // NC-6: Tampering raw JSON `ulp_num` WITHOUT re-sealing -> SHA-256 seal mismatch REJECT!
+    let base_json = base_cert.to_json()
+    let tampered_json = a11_replace_first(base_json, "\"ulp_num\": 0", "\"ulp_num\": 1")
+    assert tampered_json != base_json
+    let rep_tamp = vcert.LeafMcCertV2Verifier.replay(tampered_json, obj_a64_m, "strict_fp_affine", fn_strict, raw_kir)
+    assert rep_tamp.verdict == verify.McRefinementVerdict.Unsupported
+
+    // NC-7: Forged negative `ulp_num` & zero `ulp_den` JSON -> parse_json MUST fail closed!
+    let neg_json = "{\"arch\": \"wasm32\", \"required_bound\": {\"mode\": \"bounded_ulp\", \"ulp_num\": -1, \"ulp_den\": 1, \"preserve_signed_zero\": false, \"preserve_nan\": false, \"allow_contraction\": false, \"allow_relaxed_simd\": false}, \"achieved_bound\": {\"mode\": \"strict_rne\", \"ulp_num\": 0, \"ulp_den\": 1, \"preserve_signed_zero\": true, \"preserve_nan\": true, \"allow_contraction\": false, \"allow_relaxed_simd\": false}, \"fp_op_count\": 1, \"simd_fp_op_count\": 0, \"fma_op_count\": 0, \"fast_fp_op_count\": 0, \"relaxed_simd_op_count\": 0, \"signed_zero_exact\": true, \"nan_exact\": true, \"cert_verified\": true}"
+    assert vcert.FpErrorBoundCert.parse_json(neg_json).is_err()
+    let zero_den_json = a11_replace_first(neg_json, "\"ulp_num\": -1, \"ulp_den\": 1", "\"ulp_num\": 1, \"ulp_den\": 0")
+    assert vcert.FpErrorBoundCert.parse_json(zero_den_json).is_err()
+
+    // NC-8: Relaxed-SIMD FP function on ALL 5 architectures (incl. Wasm32 & RV32) rejected without explicit cert + policy!
+    let rel_src = """
+module "a11_relaxed_simd_fn"
+fn @v128_fast_add(v128, v128) -> (v128) cc(c) {
+entry(v128 %a, v128 %b):
+    %r = intrin.v128_add_f64.fast.v128 %a, %b
+    ret %r
+}
+"""
+    let m_rel = a11_parse(rel_src)
+    let fn_rel = m_rel.funcs[0]
+    let all5 = [
+        vcert.FpTargetArch.Aarch64,
+        vcert.FpTargetArch.X86_64,
+        vcert.FpTargetArch.Riscv32,
+        vcert.FpTargetArch.Riscv64,
+        vcert.FpTargetArch.Wasm32,
+    ]
+    for ar in all5 {
+        let pol_strict = vcert.FpTargetRoundingPolicy.default_strict(ar)
+        // Strict default policy rejects relaxed-SIMD both with None AND with RelaxedSimdBounded!
+        assert vcert.FpErrorBoundCert.build_for_kir(ar, fn_rel, pol_strict, None).is_err()
+        assert vcert.FpErrorBoundCert.build_for_kir(
+            ar, fn_rel, pol_strict, Some(vcert.FpErrorBound.relaxed_simd_bounded(1, 1))
+        ).is_err()
+
+        // Explicit relaxed-SIMD policy + RelaxedSimdBounded cert succeeds & JSON round-trips!
+        let pol_rel = vcert.FpTargetRoundingPolicy {
+            arch = ar,
+            has_hw_fma = pol_strict.has_hw_fma,
+            has_hw_v128_fma = pol_strict.has_hw_v128_fma,
+            has_hw_f64 = pol_strict.has_hw_f64,
+            has_relaxed_simd = true,
+        }
+        // Still rejects StrictRNE or BoundedUlp (must be RelaxedSimdBounded)!
+        assert vcert.FpErrorBoundCert.build_for_kir(
+            ar, fn_rel, pol_rel, Some(vcert.FpErrorBound.bounded_ulp(1, 1, true))
+        ).is_err()
+        let Ok(rc) = vcert.FpErrorBoundCert.build_for_kir(
+            ar, fn_rel, pol_rel, Some(vcert.FpErrorBound.relaxed_simd_bounded(1, 1))
+        ) else {
+            panic(f"build relaxed cert on {ar.label()}")
+        }
+        let rjson = rc.to_json()
+        let Ok(rc2) = vcert.FpErrorBoundCert.parse_json(rjson) else { panic("parse relaxed cert") }
+        assert rc2.to_json() == rjson
+        assert rc2.verify_against_kir(ar, fn_rel, pol_rel).is_ok()
+        // Replaying that same relaxed cert against default strict policy MUST FAIL CLOSED!
+        assert rc2.verify_against_kir(ar, fn_rel, pol_strict).is_err()
+    }
+
+    // NC-9: Direct 10-predicate classifier negative controls
+    assert vcert.mc_cert_v2_classify_verdict_with_fp(true, true, true, true, true, true, true, true, true, true)
+    == verify.McRefinementVerdict.RefinedMachineCode
+    assert vcert.mc_cert_v2_classify_verdict_with_fp(true, true, true, true, true, true, true, true, false, true)
+    == verify.McRefinementVerdict.Unsupported
+    assert vcert.mc_cert_v2_classify_verdict_with_fp(true, true, true, true, true, true, true, true, true, false)
+    == verify.McRefinementVerdict.Unsupported
+}

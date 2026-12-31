@@ -1,0 +1,414 @@
+// backend/codegen/live_interval.taut — 64B Cache-Line-Packed `LiveIntervalFields` & `RegMask` RA Engine
+// Packs all 18 hot per-vreg RA fields (live range, weight, loop depth, class, phys reg, spill slot,
+// flags, call mask, ABI/copy hints, remat info, and 64-bit `allowed_mask`/`forbidden_mask`) into
+// exactly 8 x UInt64 = 64 bytes (`LiveIntervalFields.type.size == 64`), eliminating cache-line scatter
+// across 12+ parallel `List` arrays during linear-scan allocation.
+// Formal properties proved in `proofs/lean4/KovaTargetPackSeqMovesProofs.lean` (`tp_li_*`, 0 sorry).
+
+import std.verify
+import target
+import backend.mir
+
+// Flag bit positions inside `LiveIntervalFields.w2[56..63]`:
+pub const LI_FLAG_HAS_PHYS      Int = 1 << 0
+pub const LI_FLAG_IS_SPILLED    Int = 1 << 1
+pub const LI_FLAG_IS_BORROWED   Int = 1 << 2
+pub const LI_FLAG_COLD_SPLIT    Int = 1 << 3
+pub const LI_FLAG_PREFER_CALLEE Int = 1 << 4
+pub const LI_FLAG_ELEM_LOW16    Int = 1 << 5
+pub const LI_FLAG_HAS_REMAT     Int = 1 << 6
+pub const LI_FLAG_CROSS_INVOKE  Int = 1 << 7
+
+// Exact 64-byte (`8 x UInt64`) cache-line-aligned RA live-interval descriptor.
+// Bit layout (1:1 with Lean 4 `LiveIntervalFields`):
+//   w0: [0..31]  start_pos (u32)    | [32..63] end_pos (u32)
+//   w1: [0..31]  use_weight (u32)   | [32..47] loop_depth (u16)    | [48..63] call_cross_count (u16)
+//   w2: [0..7]   reg_class (u8)     | [8..23]  phys_reg (u16)      | [24..55] spill_slot (u32)     | [56..63] flags (u8)
+//   w3: [0..15]  call_mask (u16)    | [16..31] abi_hint (u16)      | [32..63] copy_hint (u32)
+//   w4: [0..31]  remat_imm_idx (u32)| [32..47] remat_bw (u16)      | [48..55] def_count (u8)       | [56..63] static_uses (u8)
+//   w5: [0..63]  allowed_mask (u64) — legal target `RegClassMask` subset for this vreg
+//   w6: [0..63]  forbidden_mask (u64) — interfered / call-clobbered / fixed-occ physical regs
+//   w7: [0..63]  aux_reserved (u64) — cold_save_slot / split metadata (padding to exact 64B line)
+pub record LiveIntervalFields {
+    pub w0 UInt64
+    pub w1 UInt64
+    pub w2 UInt64
+    pub w3 UInt64
+    pub w4 UInt64
+    pub w5 UInt64
+    pub w6 UInt64
+    pub w7 UInt64
+}
+
+pub record LiveIntervalRaw {
+    pub start_pos        Int // 0..2^32-1 (0xFFFFFFFF = empty)
+    pub end_pos          Int // 0..2^32-1
+    pub use_weight       Int // 0..2^32-1
+    pub loop_depth       Int // 0..65535
+    pub call_cross_count Int // 0..65535
+    pub reg_class        Int // 0..255 (REG_CLASS_*)
+    pub phys_reg         Int // 0..65535 (0xFFFF = unassigned)
+    pub spill_slot       Int // 0..2^32-1 (0xFFFFFFFF = unspilled)
+    pub flags            Int // 0..255 (LI_FLAG_*)
+    pub call_mask        Int // 0..65535
+    pub abi_hint         Int // 0..65535 (0xFFFF = none)
+    pub copy_hint        Int // 0..2^32-1 (0xFFFFFFFF = none)
+    pub remat_imm_idx    Int // 0..2^32-1 (0xFFFFFFFF = none)
+    pub remat_bw         Int // 0..65535
+    pub def_count        Int // 0..255 (saturated)
+    pub static_uses      Int // 0..255 (saturated)
+    pub allowed_mask     UInt64
+    pub forbidden_mask   UInt64
+}
+
+pub const LI_NO_U16 Int = 65535
+pub const LI_NO_U32 Int = 4294967295
+
+@verify.checkfree
+pure fn li_clamp_u8(v Int) UInt64
+    ensures result <= 255u64
+{
+    if v <= 0 {
+        0u64
+    } else if v >= 255 {
+        255u64
+    } else {
+        v.as(UInt64)
+    }
+}
+
+@verify.checkfree
+pure fn li_clamp_u16(v Int) UInt64
+    ensures result <= 65535u64
+{
+    if v <= 0 {
+        0u64
+    } else if v >= 65535 {
+        65535u64
+    } else {
+        v.as(UInt64)
+    }
+}
+
+@verify.checkfree
+pure fn li_clamp_u32(v Int) UInt64
+    ensures result <= 4294967295u64
+{
+    if v <= 0 {
+        0u64
+    } else if v >= 4294967295 {
+        4294967295u64
+    } else {
+        v.as(UInt64)
+    }
+}
+
+@verify.checkfree
+pure fn li_opt_u16(v Int) UInt64
+    ensures result <= 65535u64
+{
+    if v < 0 { 65535u64 } else { li_clamp_u16(v) }
+}
+
+@verify.checkfree
+pure fn li_opt_u32(v Int) UInt64
+    ensures result <= 4294967295u64
+{
+    if v < 0 { 4294967295u64 } else { li_clamp_u32(v) }
+}
+
+impl LiveIntervalFields {
+    @verify.checkfree
+    pub pure fn empty() LiveIntervalFields
+        ensures result.w5 == 0u64 && result.w6 == 0u64 && result.w7 == 0u64
+    {
+        LiveIntervalFields {
+            w0 = 0xffffffffffffffffu64,
+            w1 = 0u64,
+            w2 = 0x00ffffffffffff00u64,
+            w3 = 0xffffffffffff0000u64,
+            w4 = 0x00000040ffffffffu64,
+            w5 = 0u64,
+            w6 = 0u64,
+            w7 = 0u64,
+        }
+    }
+
+    // Masked bitfield pack (Lean 4: `tp_li_full_pack_unpack_bijection` & `tp_li_masked_pack_prevents_field_bleed`).
+    @verify.checkfree
+    pub pure fn pack(r LiveIntervalRaw) LiveIntervalFields
+        ensures result.w5 == r.allowed_mask && result.w6 == r.forbidden_mask
+    {
+        let w0 = wrapping {
+            (r.start_pos.wrapping_as(UInt64) & 0xffffffffu64) |
+            ((r.end_pos.wrapping_as(UInt64) & 0xffffffffu64) << 32u64)
+        }
+        let w1 = wrapping {
+            (r.use_weight.wrapping_as(UInt64) & 0xffffffffu64) |
+            ((r.loop_depth.wrapping_as(UInt64) & 0xffffu64) << 32u64) |
+            ((r.call_cross_count.wrapping_as(UInt64) & 0xffffu64) << 48u64)
+        }
+        let w2 = wrapping {
+            (r.reg_class.wrapping_as(UInt64) & 0xffu64) |
+            ((r.phys_reg.wrapping_as(UInt64) & 0xffffu64) << 8u64) |
+            ((r.spill_slot.wrapping_as(UInt64) & 0xffffffffu64) << 24u64) |
+            ((r.flags.wrapping_as(UInt64) & 0xffu64) << 56u64)
+        }
+        let w3 = wrapping {
+            (r.call_mask.wrapping_as(UInt64) & 0xffffu64) |
+            ((r.abi_hint.wrapping_as(UInt64) & 0xffffu64) << 16u64) |
+            ((r.copy_hint.wrapping_as(UInt64) & 0xffffffffu64) << 32u64)
+        }
+        let w4 = wrapping {
+            (r.remat_imm_idx.wrapping_as(UInt64) & 0xffffffffu64) |
+            ((r.remat_bw.wrapping_as(UInt64) & 0xffffu64) << 32u64) |
+            ((r.def_count.wrapping_as(UInt64) & 0xffu64) << 48u64) |
+            ((r.static_uses.wrapping_as(UInt64) & 0xffu64) << 56u64)
+        }
+        LiveIntervalFields {
+            w0 = w0,
+            w1 = w1,
+            w2 = w2,
+            w3 = w3,
+            w4 = w4,
+            w5 = r.allowed_mask,
+            w6 = r.forbidden_mask,
+            w7 = 0u64,
+        }
+    }
+
+    @verify.checkfree
+    pub pure fn unpack(self) LiveIntervalRaw
+        ensures result.allowed_mask == self.w5 && result.forbidden_mask == self.w6
+    {
+        LiveIntervalRaw {
+            start_pos = (self.w0 & 0xffffffffu64).as(Int),
+            end_pos = ((self.w0 >> 32u64) & 0xffffffffu64).as(Int),
+            use_weight = (self.w1 & 0xffffffffu64).as(Int),
+            loop_depth = ((self.w1 >> 32u64) & 0xffffu64).as(Int),
+            call_cross_count = ((self.w1 >> 48u64) & 0xffffu64).as(Int),
+            reg_class = (self.w2 & 0xffu64).as(Int),
+            phys_reg = ((self.w2 >> 8u64) & 0xffffu64).as(Int),
+            spill_slot = ((self.w2 >> 24u64) & 0xffffffffu64).as(Int),
+            flags = ((self.w2 >> 56u64) & 0xffu64).as(Int),
+            call_mask = (self.w3 & 0xffffu64).as(Int),
+            abi_hint = ((self.w3 >> 16u64) & 0xffffu64).as(Int),
+            copy_hint = ((self.w3 >> 32u64) & 0xffffffffu64).as(Int),
+            remat_imm_idx = (self.w4 & 0xffffffffu64).as(Int),
+            remat_bw = ((self.w4 >> 32u64) & 0xffffu64).as(Int),
+            def_count = ((self.w4 >> 48u64) & 0xffu64).as(Int),
+            static_uses = ((self.w4 >> 56u64) & 0xffu64).as(Int),
+            allowed_mask = self.w5,
+            forbidden_mask = self.w6,
+        }
+    }
+
+    @verify.checkfree
+    pub pure fn start_pos(self) Int
+        ensures result >= 0 && result <= 4294967295
+    {
+        (self.w0 & 0xffffffffu64).as(Int)
+    }
+
+    @verify.checkfree
+    pub pure fn end_pos(self) Int
+        ensures result >= 0 && result <= 4294967295
+    {
+        ((self.w0 >> 32u64) & 0xffffffffu64).as(Int)
+    }
+
+    @verify.checkfree
+    pub pure fn use_weight(self) Int
+        ensures result >= 0 && result <= 4294967295
+    {
+        (self.w1 & 0xffffffffu64).as(Int)
+    }
+
+    @verify.checkfree
+    pub pure fn loop_depth(self) Int
+        ensures result >= 0 && result <= 65535
+    {
+        ((self.w1 >> 32u64) & 0xffffu64).as(Int)
+    }
+
+    @verify.checkfree
+    pub pure fn reg_class(self) Int
+        ensures result >= 0 && result <= 255
+    {
+        (self.w2 & 0xffu64).as(Int)
+    }
+
+    @verify.checkfree
+    pub pure fn phys_reg(self) Int
+        ensures result >= 0 && result <= 65535
+    {
+        ((self.w2 >> 8u64) & 0xffffu64).as(Int)
+    }
+
+    @verify.checkfree
+    pub pure fn spill_slot(self) Int
+        ensures result >= 0 && result <= 4294967295
+    {
+        ((self.w2 >> 24u64) & 0xffffffffu64).as(Int)
+    }
+
+    @verify.checkfree
+    pub pure fn flags(self) Int
+        ensures result >= 0 && result <= 255
+    {
+        ((self.w2 >> 56u64) & 0xffu64).as(Int)
+    }
+
+    @verify.checkfree
+    pub pure fn with_phys_reg(self, pr Int) LiveIntervalFields
+        ensures result.w0 == self.w0 && result.w1 == self.w1
+        && result.w5 == self.w5 && result.w6 == self.w6
+    {
+        let clear_mask = ~(0xffffu64 << 8u64)
+        let new_w2 = (self.w2 & clear_mask) | ((pr.wrapping_as(UInt64) & 0xffffu64) << 8u64)
+        LiveIntervalFields {
+            w0 = self.w0, w1 = self.w1, w2 = new_w2, w3 = self.w3,
+            w4 = self.w4, w5 = self.w5, w6 = self.w6, w7 = self.w7,
+        }
+    }
+
+    @verify.checkfree
+    pub pure fn with_spill_slot(self, slot Int) LiveIntervalFields
+        ensures result.w0 == self.w0 && result.w1 == self.w1
+        && result.w5 == self.w5 && result.w6 == self.w6
+    {
+        let clear_mask = ~(0xffffffffu64 << 24u64)
+        let new_w2 = (self.w2 & clear_mask) | ((slot.wrapping_as(UInt64) & 0xffffffffu64) << 24u64)
+        LiveIntervalFields {
+            w0 = self.w0, w1 = self.w1, w2 = new_w2, w3 = self.w3,
+            w4 = self.w4, w5 = self.w5, w6 = self.w6, w7 = self.w7,
+        }
+    }
+
+    @verify.checkfree
+    pub pure fn with_flag_bit(self, bit_idx Int) LiveIntervalFields
+        ensures result.w0 == self.w0 && result.w1 == self.w1
+        && result.w5 == self.w5 && result.w6 == self.w6
+    {
+        let bit_u = if bit_idx >= 0 && bit_idx < 8 {
+            wrapping { 1u64 << (((56 + bit_idx) & 63).as(UInt64)) }
+        } else {
+            0u64
+        }
+        LiveIntervalFields {
+            w0 = self.w0, w1 = self.w1, w2 = self.w2 | bit_u, w3 = self.w3,
+            w4 = self.w4, w5 = self.w5, w6 = self.w6, w7 = self.w7,
+        }
+    }
+
+    @verify.checkfree
+    pub pure fn with_forbidden(self, forbid_mask UInt64) LiveIntervalFields
+        ensures result.w0 == self.w0 && result.w5 == self.w5
+    {
+        LiveIntervalFields {
+            w0 = self.w0, w1 = self.w1, w2 = self.w2, w3 = self.w3,
+            w4 = self.w4, w5 = self.w5, w6 = self.w6 | forbid_mask, w7 = self.w7,
+        }
+    }
+
+    // Declarative `RegMask`-driven candidate register set (Lean 4: `tp_li_candidate_mask_sound`):
+    // guaranteed subset of `rcm.allocatable`, disjoint from `reserved | pinned | scratch | fixed_sp_fp_lr | forbidden`.
+    @verify.checkfree
+    pub pure fn candidate_reg_mask(self, rcm target.RegClassMask) UInt64 {
+        li_candidate_reg_mask_body(self, rcm)
+    }
+
+    @verify.checkfree
+    pub pure fn pick_candidate_reg(self, rcm target.RegClassMask) Int
+        ensures result >= -1 && result < 64
+    {
+        rcm.pick_first(self.candidate_reg_mask(rcm))
+    }
+}
+
+@verify.checkfree
+pure fn li_candidate_reg_mask_body(li LiveIntervalFields, rcm target.RegClassMask) UInt64 {
+    (rcm.allocatable & li.w5) & (~li.w6)
+}
+
+// Build a compact 64B-packed `LiveIntervalFields` vector for all vregs of `mf` from declarative
+// `TargetArchPolicy` `RegClassMask`s (strictly O(nv), zero hardcoded `ARCH_*` checks!).
+pub pure fn build_packed_live_intervals(
+    mf mir.MirFunc,
+    p target.TargetPack,
+    iv_start List[Int32],
+    iv_end List[Int32],
+    use_weight List[Int32],
+    vreg_loop_depth List[Int32],
+    call_mask List[Int32],
+    call_cross_count List[Int32],
+    abi_hint List[Int32],
+    copy_hint List[Int32],
+    elem_low16_pref List[Bool]
+) List[LiveIntervalFields]
+    ensures result.len() == (if mf.vreg_count > 0 { mf.vreg_count } else { 0 })
+{
+    let nv = mf.vreg_count
+    if nv <= 0 {
+        return []
+    }
+    let pol = p.effective_policy()
+    let gpr_m = pol.gpr_mask
+    let fpr_m = pol.fpr_mask
+    let has_fp = (p.abi.fp_phys_reg_count.as(Int)) > 0
+    var out List[LiveIntervalFields] = []
+    var v = 0
+    while v < nv
+        invariant 0 <= v && v <= nv
+        invariant out.len() == v
+    {
+        let cls = mf.get_vreg_class(v)
+        let is_fp = has_fp && (cls == target.REG_CLASS_FPR || cls == target.REG_CLASS_VEC)
+        let cm = if v < call_mask.len() { call_mask[v].as(Int) } else { 0 }
+        var allow = if is_fp { fpr_m.allocatable } else { gpr_m.allocatable }
+        if is_fp && v < elem_low16_pref.len() && elem_low16_pref[v] {
+            allow = allow & 0xffffu64
+        }
+        var forbid = 0u64
+        if (cm & CALL_CROSS_NORMAL) != 0 {
+            forbid = forbid | (if is_fp { pol.call_abi.fpr_call_clobbers } else { pol.call_abi.gpr_call_clobbers })
+        }
+        if (cm & CALL_CROSS_PMOST) != 0 && !is_fp {
+            forbid = forbid | pol.call_abi.gpr_pmost_clobbers
+        }
+        if (cm & CALL_CROSS_RETURNS_TWICE) != 0 {
+            forbid = 0xffffffffffffffffu64
+        }
+        let s_raw = if v < iv_start.len() { iv_start[v].as(Int) } else { -1 }
+        let e_raw = if v < iv_end.len() { iv_end[v].as(Int) } else { -1 }
+        let w_raw = if v < use_weight.len() { use_weight[v].as(Int) } else { 0 }
+        let d_raw = if v < vreg_loop_depth.len() { vreg_loop_depth[v].as(Int) } else { 0 }
+        let cc_raw = if v < call_cross_count.len() { call_cross_count[v].as(Int) } else { 0 }
+        let ah_raw = if v < abi_hint.len() { abi_hint[v].as(Int) } else { -1 }
+        let ch_raw = if v < copy_hint.len() { copy_hint[v].as(Int) } else { -1 }
+        let fl = if is_fp && v < elem_low16_pref.len() && elem_low16_pref[v] { LI_FLAG_ELEM_LOW16 } else { 0 }
+        let raw = LiveIntervalRaw {
+            start_pos = li_opt_u32(s_raw).as(Int),
+            end_pos = li_opt_u32(e_raw).as(Int),
+            use_weight = li_clamp_u32(w_raw).as(Int),
+            loop_depth = li_clamp_u16(d_raw).as(Int),
+            call_cross_count = li_clamp_u16(cc_raw).as(Int),
+            reg_class = li_clamp_u8(cls).as(Int),
+            phys_reg = LI_NO_U16,
+            spill_slot = LI_NO_U32,
+            flags = li_clamp_u8(fl).as(Int),
+            call_mask = li_clamp_u16(cm).as(Int),
+            abi_hint = li_opt_u16(ah_raw).as(Int),
+            copy_hint = li_opt_u32(ch_raw).as(Int),
+            remat_imm_idx = LI_NO_U32,
+            remat_bw = 64,
+            def_count = 0,
+            static_uses = 0,
+            allowed_mask = allow,
+            forbidden_mask = forbid,
+        }
+        out.push(LiveIntervalFields.pack(raw))
+        v += 1
+    }
+    out
+}
