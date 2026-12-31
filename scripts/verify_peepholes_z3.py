@@ -8135,6 +8135,190 @@ def build_tier1_fullwidth_rule_and_w4b_a05_obligations() -> List[Tuple[str, str,
     return obs
 
 
+def build_perf3a_perf1b_obligations() -> List[Tuple[str, str, bool]]:
+    """Perf-3A (loop/sort/CMOV/NZCV/range/cmp3) & Perf-1B (direct dynamic linker) 64-bit QF_BV proofs."""
+    obs: List[Tuple[str, str, bool]] = []
+
+    # 1. Scaled `ptr_add` reassociation (`base + ((x + k) << s) == (base + (x << s)) + (k << s)`) mod 2^64
+    obs.append(("perf3a_scaled_ptr_add_reassoc_s123_bv64", """(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const x (_ BitVec 64))
+(declare-const k (_ BitVec 64))
+(assert (or
+  (distinct (bvadd base (bvshl (bvadd x k) (_ bv1 64)))
+            (bvadd (bvadd base (bvshl x (_ bv1 64))) (bvshl k (_ bv1 64))))
+  (distinct (bvadd base (bvshl (bvadd x k) (_ bv2 64)))
+            (bvadd (bvadd base (bvshl x (_ bv2 64))) (bvshl k (_ bv2 64))))
+  (distinct (bvadd base (bvshl (bvadd x k) (_ bv3 64)))
+            (bvadd (bvadd base (bvshl x (_ bv3 64))) (bvshl k (_ bv3 64))))
+  (distinct (bvadd base (bvshl (bvsub x k) (_ bv3 64)))
+            (bvsub (bvadd base (bvshl x (_ bv3 64))) (bvshl k (_ bv3 64))))))
+(check-sat)
+""", False))
+
+    # 2. 3-way signed `Ord.cmp` fold (`sub(zext(sgt(a,b)), zext(slt(a,b))) <pred> 0 <=> a <pred> b`) across all 6 preds
+    obs.append(("perf3a_cmp3_signed_all6_preds_bv64", """(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun gt64 () (_ BitVec 64) (ite (bvsgt a b) (_ bv1 64) (_ bv0 64)))
+(define-fun lt64 () (_ BitVec 64) (ite (bvslt a b) (_ bv1 64) (_ bv0 64)))
+(define-fun d () (_ BitVec 64) (bvsub gt64 lt64))
+(assert (or
+  (distinct (= d (_ bv0 64)) (= a b))
+  (distinct (distinct d (_ bv0 64)) (distinct a b))
+  (distinct (bvslt d (_ bv0 64)) (bvslt a b))
+  (distinct (bvsle d (_ bv0 64)) (bvsle a b))
+  (distinct (bvsgt d (_ bv0 64)) (bvsgt a b))
+  (distinct (bvsge d (_ bv0 64)) (bvsge a b))))
+(check-sat)
+""", False))
+
+    # 3. 3-way unsigned `Ord.cmp` fold (`sub(zext(ugt(a,b)), zext(ult(a,b))) <spred> 0 <=> a <upred> b`)
+    obs.append(("perf3a_cmp3_unsigned_all6_preds_bv64", """(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun gt64 () (_ BitVec 64) (ite (bvugt a b) (_ bv1 64) (_ bv0 64)))
+(define-fun lt64 () (_ BitVec 64) (ite (bvult a b) (_ bv1 64) (_ bv0 64)))
+(define-fun d () (_ BitVec 64) (bvsub gt64 lt64))
+(assert (or
+  (distinct (= d (_ bv0 64)) (= a b))
+  (distinct (distinct d (_ bv0 64)) (distinct a b))
+  (distinct (bvslt d (_ bv0 64)) (bvult a b))
+  (distinct (bvsle d (_ bv0 64)) (bvule a b))
+  (distinct (bvsgt d (_ bv0 64)) (bvugt a b))
+  (distinct (bvsge d (_ bv0 64)) (bvuge a b))))
+(check-sat)
+""", False))
+
+    # 4. Dynamic non-negative upper-bound range check (`(x >=s 0 && x <s n) <=> (x <u n)` for all `n >=s 0`)
+    obs.append(("perf3a_dyn_range_nonneg_upper_bv64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const n (_ BitVec 64))
+(assert (bvsge n (_ bv0 64)))
+(assert (distinct (and (bvsge x (_ bv0 64)) (bvslt x n)) (bvult x n)))
+(check-sat)
+""", False))
+
+    # 5. Negative control (sat): without `n >=s 0`, `(x >=s 0 && x <s n)` != `(x <u n)`!
+    obs.append(("perf3a_neg_ctrl_dyn_range_neg_upper_bv64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const n (_ BitVec 64))
+(assert (bvslt n (_ bv0 64)))
+(assert (distinct (and (bvsge x (_ bv0 64)) (bvslt x n)) (bvult x n)))
+(check-sat)
+""", True))
+
+    # 6. VRP non-negative pow2 `sdiv(x, 2^k) == lshr(x, k)` for `k in {1, 2, 3, 4}` across all `x >=s 0`
+    obs.append(("perf3a_vrp_nonneg_sdiv_pow2_eq_lshr_bv64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(assert (bvsge x (_ bv0 64)))
+(assert (or
+  (distinct (bvsdiv x (_ bv2 64)) (bvlshr x (_ bv1 64)))
+  (distinct (bvsdiv x (_ bv4 64)) (bvlshr x (_ bv2 64)))
+  (distinct (bvsdiv x (_ bv8 64)) (bvlshr x (_ bv3 64)))
+  (distinct (bvsdiv x (_ bv16 64)) (bvlshr x (_ bv4 64)))))
+(check-sat)
+""", False))
+
+    # 7. Negative control (sat): for negative `x <s 0`, `bvsdiv(x, 2) != bvlshr(x, 1)`!
+    obs.append(("perf3a_neg_ctrl_vrp_neg_sdiv2_ne_lshr_bv64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(assert (bvslt x (_ bv0 64)))
+(assert (distinct (bvsdiv x (_ bv2 64)) (bvlshr x (_ bv1 64))))
+(check-sat)
+""", True))
+
+    # 8. AArch64 NZCV duplicate-`CMP` elision: `CMP rn, rm; CSET r1, gt; CSET r2, lt` == `CMP; CSET gt; CMP; CSET lt`
+    obs.append(("perf3a_a64_nzcv_dup_cmp_cset_preserves_flags_bv64", """(set-logic QF_BV)
+(declare-const rn (_ BitVec 64))
+(declare-const rm (_ BitVec 64))
+(define-fun diff () (_ BitVec 64) (bvsub rn rm))
+(define-fun N () Bool (= ((_ extract 63 63) diff) #b1))
+(define-fun Z () Bool (= diff (_ bv0 64)))
+(define-fun C () Bool (bvuge rn rm))
+(define-fun V () Bool (and (distinct ((_ extract 63 63) rn) ((_ extract 63 63) rm))
+                           (distinct ((_ extract 63 63) diff) ((_ extract 63 63) rn))))
+(define-fun cond_gt () Bool (and (not Z) (= N V)))
+(define-fun cond_lt () Bool (distinct N V))
+(define-fun cond_ge () Bool (= N V))
+(define-fun cond_le () Bool (or Z (distinct N V)))
+(define-fun cond_hi () Bool (and C (not Z)))
+(define-fun cond_lo () Bool (not C))
+(assert (or
+  (distinct cond_gt (bvsgt rn rm))
+  (distinct cond_lt (bvslt rn rm))
+  (distinct cond_ge (bvsge rn rm))
+  (distinct cond_le (bvsle rn rm))
+  (distinct cond_hi (bvugt rn rm))
+  (distinct cond_lo (bvult rn rm))))
+(check-sat)
+""", False))
+
+    # 9. Negative control (sat): if `CSET rn, gt` overwrites `rn`, stale NZCV does NOT match fresh `CMP rn_new, rm`!
+    obs.append(("perf3a_neg_ctrl_nzcv_cmp_operand_clobbered_bv64", """(set-logic QF_BV)
+(declare-const rn (_ BitVec 64))
+(declare-const rm (_ BitVec 64))
+(define-fun rn_new () (_ BitVec 64) (ite (bvsgt rn rm) (_ bv1 64) (_ bv0 64)))
+(assert (distinct (bvslt rn rm) (bvslt rn_new rm)))
+(check-sat)
+""", True))
+
+    # 10. Perf-1B ELF64/Mach-O AArch64 `ADRP` + `LDR [rd, #pageoff]` GOT address reconstruction exactness
+    obs.append(("perf1b_a64_got_load_adrp_ldr_va_exact_bv64", """(set-logic QF_BV)
+(declare-const pc_va (_ BitVec 64))
+(declare-const slot_va (_ BitVec 64))
+(assert (bvule pc_va #x0000000180000000))
+(assert (bvuge pc_va #x0000000000400000))
+(assert (bvule slot_va #x0000000180000000))
+(assert (bvuge slot_va #x0000000000400000))
+(assert (= (bvand slot_va (_ bv7 64)) (_ bv0 64)))
+(define-fun pc_page () (_ BitVec 64) (bvand pc_va #xfffffffffffff000))
+(define-fun rel_pages () (_ BitVec 64) (bvsub (bvlshr slot_va (_ bv12 64)) (bvlshr pc_va (_ bv12 64))))
+(define-fun adrp_res () (_ BitVec 64) (bvadd pc_page (bvshl rel_pages (_ bv12 64))))
+(define-fun page_off () (_ BitVec 64) (bvand slot_va (_ bv4095 64)))
+(define-fun eff_addr () (_ BitVec 64) (bvadd adrp_res page_off))
+(assert (distinct eff_addr slot_va))
+(check-sat)
+""", False))
+
+    # 11. VRP non-negative 64-bit sign-bit `lshr(x, 63) == 0`
+    obs.append(("perf3a_nonneg_lshr63_zero_bv64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(assert (bvsge x (_ bv0 64)))
+(assert (distinct (bvlshr x (_ bv63 64)) (_ bv0 64)))
+(check-sat)
+""", False))
+
+    # 12. VRP non-negative 32-bit sign-bit `lshr(x, 31) == 0`
+    obs.append(("perf3a_nonneg_lshr31_zero_bv32", """(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(assert (bvsge x (_ bv0 32)))
+(assert (distinct (bvlshr x (_ bv31 32)) (_ bv0 32)))
+(check-sat)
+""", False))
+
+    # 13. Non-negative `sdiv(x, 2) == ashr(add(x, lshr(x, 63)), 1) == ashr(x, 1)` (exact 64-bit QF_BV)
+    obs.append(("perf3a_nonneg_sdiv2_via_lshr63_bv64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(assert (bvsge x (_ bv0 64)))
+(define-fun orig () (_ BitVec 64) (bvashr (bvadd x (bvlshr x (_ bv63 64))) (_ bv1 64)))
+(define-fun simp () (_ BitVec 64) (bvashr x (_ bv1 64)))
+(define-fun exact_div () (_ BitVec 64) (bvsdiv x (_ bv2 64)))
+(assert (or (distinct orig simp) (distinct simp exact_div)))
+(check-sat)
+""", False))
+
+    # 14. Negative control (sat): negative `x < 0` has `lshr(x, 63) != 0`!
+    obs.append(("perf3a_neg_ctrl_neg_lshr63_nonzero_bv64", """(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(assert (bvslt x (_ bv0 64)))
+(assert (distinct (bvlshr x (_ bv63 64)) (_ bv0 64)))
+(check-sat)
+""", True))
+
+    return obs
+
+
 def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> int:
     z3_bin = z3 or find_z3()
     max_workers = max(1, jobs if jobs is not None else min(4, max(1, os.cpu_count() or 2)))
@@ -8169,6 +8353,7 @@ def run_all_peephole_checks(z3: str | None = None, jobs: int | None = None) -> i
         ("VEC-IPC ", build_neon_avx2_multi_accum_and_def302_obligations()),
         ("OPT13-W4", build_opt13_wave4_neon_simd_obligations()),
         ("TIER1-FW", build_tier1_fullwidth_rule_and_w4b_a05_obligations()),
+        ("PERF3A-B", build_perf3a_perf1b_obligations()),
         ("NEG-CTRL", build_negative_controls()),
     ]
     tasks: List[Tuple[str, str, str, bool]] = []

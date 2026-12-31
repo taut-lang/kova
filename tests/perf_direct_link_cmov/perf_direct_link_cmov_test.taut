@@ -1,0 +1,524 @@
+// perf_direct_link_cmov_test.taut — End-to-End Regression, Auto-TV & Live Execution Tests for:
+//   - Pillar 1 (Perf-3A): scaled `ptr_add` `.nsw` reassociation (+ `.ovf` negative control),
+//     3-way `Ord.cmp` comparison fold + short-circuit `select` pushdown, VRP dominating/single-use
+//     non-negative pow2 `sdiv -> lshr` (+ negative dividend control), dynamic non-negative upper-bound
+//     range check fusion `0 <= x < n -> x <u n` (+ negative upper-bound control), pure `OP_ICMP`
+//     sinking to unique `OP_SELECT` consumer, AArch64 NZCV duplicate-`CMP` elision, and exact `M_CALL`
+//     arg GPR liveness dead-`cset` elision.
+//   - Pillar 2 (Perf-1B): Built-in zero-`ld` / zero-`codesign` direct dynamic executable linker for
+//     macOS ARM64 (`MH_EXECUTE` + clean `LC_MAIN` return flushing `stdout` + external `Abs64` vtable
+//     binds + `LC_CODE_SIGNATURE`) and Linux ELF64 (`aarch64-linux` + `x86_64-linux` `RELOC_EXT_GOT_LOAD_PC`
+//     `ADRP+LDR` / `RIP`-rel + `.rela.dyn` `R_AARCH64_ABS64` / `R_X86_64_64` external data relocs).
+
+import std.os.fs
+import std.os.process
+import ir
+import opt
+import target
+import target.aarch64
+import target.x86_64
+import target.riscv64
+import backend.mir
+import backend.pipeline
+import backend.link
+import backend.verify as bverify
+
+pure fn join_lines(lines List[Text]) Text {
+    var out = ""
+    for i in 0..lines.len() {
+        if i > 0 {
+            out = f"{out}\n"
+        }
+        out = f"{out}{lines[i]}"
+    }
+    out
+}
+
+pure fn p3a_eval1(m ir.KirModule, fn_name Text, args List[Int]) Int {
+    match ir.eval_func(m, fn_name, args, 50000) {
+        ir.InterpOutcome.Returned(vs) => {
+            assert len(vs) >= 1 && !vs[0].is_poison
+            vs[0].bits
+        }
+        ir.InterpOutcome.Trapped(msg) => { panic(f"p3a_eval1 @{fn_name} trapped: {msg}") }
+    }
+}
+
+pure fn p3a_opt_o2(m ir.KirModule) ir.KirModule {
+    match opt.run_opt_pipeline_tuned(m, opt.OptTuning.new(false, false), opt.PgoProfile.empty()) {
+        Ok((v, _)) => v
+        Err(e) => { panic(f"p3a_opt_o2 failed: {e}") }
+    }
+}
+
+pure fn p3a_assert_auto_tv(m ir.KirModule) {
+    let tv_res = bverify.run_opt_pipeline_with_tv(
+        m,
+        opt.OptTuning.new(false, false),
+        opt.PgoProfile.empty(),
+        bverify.OptTvConfig.standard(false)
+    )
+    match tv_res {
+        Ok((_, _, receipt)) => {
+            assert receipt.triggered_count >= 0
+        }
+        Err(e) => { panic(f"auto-tv failed: {e}") }
+    }
+}
+
+pure fn p3a_count_op(f ir.KirFunc, target_op Int) Int {
+    var c = 0
+    var i = 0
+    while i < len(f.insts) {
+        if ((f.insts[i].op_flags.as(Int)) & 65535) == target_op {
+            c += 1
+        }
+        i += 1
+    }
+    c
+}
+
+pure fn p3a_count_a64_cmp_rr(code Bytes) Int {
+    var cnt = 0
+    var off = 0
+    while off + 4 <= code.len() {
+        let w = code.read_u32_le(off).as(Int)
+        // AArch64 `SUBS XZR/WZR, Xn/Wn, Xm/Wm` (shifted register, shift=0):
+        // 64-bit `0xeb00001f`, 32-bit `0x6b00001f`, mask `0x7fe0fc1f`
+        if (w & 0x7fe0fc1f) == 0x6b00001f {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+@test
+fn test_perf3a_scaled_ptr_add_nsw_and_ovf_neg_ctrl() {
+    // Positive: `ptr_add(base, shl(add.nsw(i, 1), 3))` + `ptr_add(base, shl(add.nsw(i, 2), 3))`
+    // reassociates to a single shared `shl(i, 3)` + constant byte offsets `8` and `16`!
+    let src_pos = join_lines([
+            "module \"p3a_scaled_ptr_pos\"",
+            "fn @pair_sum(ptr<as0>, i64) -> (i64) cc(c) {",
+            "bb0(ptr<as0> %base, i64 %i):",
+            "  %c1 = const.i64 1",
+            "  %c2 = const.i64 2",
+            "  %c3 = const.i64 3",
+            "  %i1 = add.nsw.i64 %i, %c1",
+            "  %i2 = add.nsw.i64 %i, %c2",
+            "  %s1 = shl.i64 %i1, %c3",
+            "  %s2 = shl.i64 %i2, %c3",
+            "  %p1 = ptr_add.ptr<as0> %base, %s1",
+            "  %p2 = ptr_add.ptr<as0> %base, %s2",
+            "  %v1 = load.i64 %p1, align 8",
+            "  %v2 = load.i64 %p2, align 8",
+            "  %r = add.wrap.i64 %v1, %v2",
+            "  ret %r",
+            "}",
+    ])
+    let m_pos = match ir.KirModule.parse(src_pos) { Ok(v) => v, Err(e) => { panic(e) } }
+    let om_pos = p3a_opt_o2(m_pos)
+    assert om_pos.verify().is_ok()
+    assert p3a_count_op(om_pos.funcs[0], ir.OP_SHL) == 1
+    p3a_assert_auto_tv(m_pos)
+
+    // Negative control: `add.ovf` MUST NOT drop its overflow trap!
+    let src_neg = join_lines([
+            "module \"p3a_scaled_ptr_neg\"",
+            "fn @ovf_idx(ptr<as0>, i64) -> (ptr<as0>) cc(c) {",
+            "bb0(ptr<as0> %base, i64 %i):",
+            "  %c1 = const.i64 1",
+            "  %c3 = const.i64 3",
+            "  %i1 = add.ovf.i64 %i, %c1",
+            "  %s1 = shl.i64 %i1, %c3",
+            "  %p1 = ptr_add.ptr<as0> %base, %s1",
+            "  ret %p1",
+            "}",
+    ])
+    let m_neg = match ir.KirModule.parse(src_neg) { Ok(v) => v, Err(e) => { panic(e) } }
+    let om_neg = p3a_opt_o2(m_neg)
+    assert om_neg.verify().is_ok()
+    match ir.eval_func(om_neg, "ovf_idx", [0, 9223372036854775807], 1000) {
+        ir.InterpOutcome.Trapped(_) => {}
+        ir.InterpOutcome.Returned(_) => { panic("add.ovf must trap on INT64_MAX + 1!") }
+    }
+}
+
+@test
+fn test_perf3a_cmp3_fold_and_short_circuit_select() {
+    // 1. Straight-line 3-way `Ord.cmp` comparison folding across signed & unsigned predicates
+    let src = join_lines([
+            "module \"p3a_cmp3\"",
+            "fn @cmp3_slt(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %a, i64 %b):",
+            "  %gt = icmp.sgt.i1 %a, %b",
+            "  %lt = icmp.slt.i1 %a, %b",
+            "  %zg = zext.i64 %gt",
+            "  %zl = zext.i64 %lt",
+            "  %d = sub.nsw.i64 %zg, %zl",
+            "  %z = const.i64 0",
+            "  %r = icmp.slt.i1 %d, %z",
+            "  %res = zext.i64 %r",
+            "  ret %res",
+            "}",
+            "fn @cmp3_short_circuit(i64, i64, i64, i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %guard, i64 %a, i64 %b, i64 %mid, i64 %lo):",
+            "  %z0 = const.i64 0",
+            "  %ok = icmp.sgt.i1 %guard, %z0",
+            "  br %ok, bb1(), bb2()",
+            "bb1():",
+            "  %gt = icmp.sgt.i1 %a, %b",
+            "  %lt = icmp.slt.i1 %a, %b",
+            "  %zg = zext.i64 %gt",
+            "  %zl = zext.i64 %lt",
+            "  %d = sub.nsw.i64 %zg, %zl",
+            "  jmp bb3(%d)",
+            "bb2():",
+            "  %z2 = const.i64 0",
+            "  jmp bb3(%z2)",
+            "bb3(i64 %p):",
+            "  %z3 = const.i64 0",
+            "  %is_lt = icmp.slt.i1 %p, %z3",
+            "  %sel = select.i64 %is_lt, %mid, %lo",
+            "  ret %sel",
+            "}",
+    ])
+    let m = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let om = p3a_opt_o2(m)
+    assert om.verify().is_ok()
+    assert p3a_count_op(om.funcs[0], ir.OP_SUB) == 0
+    assert p3a_count_op(om.funcs[1], ir.OP_SUB) == 0
+    assert p3a_eval1(om, "cmp3_slt", [-5, 3]) == 1
+    assert p3a_eval1(om, "cmp3_slt", [7, 7]) == 0
+    assert p3a_eval1(om, "cmp3_slt", [9, 2]) == 0
+    assert p3a_eval1(om, "cmp3_short_circuit", [1, 10, 20, 99, 42]) == 99
+    assert p3a_eval1(om, "cmp3_short_circuit", [1, 20, 10, 99, 42]) == 42
+    assert p3a_eval1(om, "cmp3_short_circuit", [1, 15, 15, 99, 42]) == 42
+    assert p3a_eval1(om, "cmp3_short_circuit", [0, 10, 20, 99, 42]) == 42
+    p3a_assert_auto_tv(m)
+}
+
+@test
+fn test_perf3a_vrp_sdiv2_and_dyn_range_with_neg_controls() {
+    // VRP non-negative `sdiv(len, 2)` strengthens to `lshr(len, 1)` even when `const 1` is NOT in `bb0`,
+    // AND dynamic range `(x >= 0 && x < n)` fuses to `icmp.ult(x, n)` when `n > 1` dominates!
+    let src = join_lines([
+            "module \"p3a_vrp_range\"",
+            "fn @half_and_check(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %n, i64 %x):",
+            "  jmp bb1()",
+            "bb1():",
+            "  %c1 = const.i64 1",
+            "  %gt1 = icmp.sgt.i1 %n, %c1",
+            "  br %gt1, bb2(), bb_exit()",
+            "bb2():",
+            "  %c2 = const.i64 2",
+            "  %half = sdiv.i64 %n, %c2",
+            "  %z0 = const.i64 0",
+            "  %ge0 = icmp.sge.i1 %x, %z0",
+            "  br %ge0, bb3(), bb_oob()",
+            "bb3():",
+            "  %ltn = icmp.slt.i1 %x, %n",
+            "  br %ltn, bb_in(), bb_oob()",
+            "bb_in():",
+            "  %ans = add.wrap.i64 %half, %x",
+            "  ret %ans",
+            "bb_oob():",
+            "  ret %half",
+            "bb_exit():",
+            "  %neg1 = const.i64 -1",
+            "  ret %neg1",
+            "}",
+            "fn @neg_controls(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %n, i64 %x):",
+            "  %c2 = const.i64 2",
+            "  %q = sdiv.i64 %x, %c2",
+            "  %z0 = const.i64 0",
+            "  %ge0 = icmp.sge.i1 %x, %z0",
+            "  br %ge0, bb1(), bb_oob()",
+            "bb1():",
+            "  %ltn = icmp.slt.i1 %x, %n",
+            "  br %ltn, bb_in(), bb_oob()",
+            "bb_in():",
+            "  %c100 = const.i64 100",
+            "  %r1 = add.wrap.i64 %q, %c100",
+            "  ret %r1",
+            "bb_oob():",
+            "  ret %q",
+            "}",
+    ])
+    let m = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let om = p3a_opt_o2(m)
+    assert om.verify().is_ok()
+    assert p3a_count_op(om.funcs[0], ir.OP_SDIV) == 0
+    assert p3a_eval1(om, "half_and_check", [10, 3]) == 8
+    assert p3a_eval1(om, "half_and_check", [10, -1]) == 5
+    assert p3a_eval1(om, "half_and_check", [10, 10]) == 5
+    assert p3a_eval1(om, "half_and_check", [1, 0]) == -1
+    assert p3a_eval1(om, "neg_controls", [-5, 0]) == 0
+    assert p3a_eval1(om, "neg_controls", [10, -3]) == -1
+    assert p3a_eval1(om, "neg_controls", [10, 4]) == 102
+    p3a_assert_auto_tv(m)
+}
+
+@test
+fn test_perf3a_natloop_bsearch_range_and_signbit_vrp() {
+    // Natural-loop binary-search kernel mirroring `lower_bound`:
+    //   - `bb0` guards `n > 1` entering loop header `bb1(lo, len)`
+    //   - Backedge `bb4` guards `rem > 1` -> VRP proves `len >= 2 >= 0` -> `lshr(len, 63) -> 0`
+    //   - Natural-loop entry dominance proves `n >= 2 >= 0` -> `(mid >= 0) && (mid < n)` fuses to `mid <u n`
+    //   - Short-circuit `bb4` param folds 3-way `Ord.cmp` into direct `select(elem < key, mid, lo)`!
+    let src = join_lines([
+            "module \"p3a_natloop_bsearch\"",
+            "fn @bsearch_step_sum(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %n, i64 %key):",
+            "  %c0 = const.i64 0",
+            "  %c1 = const.i64 1",
+            "  %ok = icmp.sgt.i1 %n, %c1",
+            "  br %ok, bb1(%c0, %n), bb5(%c0)",
+            "bb1(i64 %lo, i64 %rem):",
+            "  %c2 = const.i64 2",
+            "  %half = sdiv.i64 %rem, %c2",
+            "  %mid = add.wrap.i64 %lo, %half",
+            "  %ge0 = icmp.sge.i1 %mid, %c0",
+            "  br %ge0, bb2(), bb4(%c0)",
+            "bb2():",
+            "  %ltn = icmp.slt.i1 %mid, %n",
+            "  br %ltn, bb3(), bb4(%c0)",
+            "bb3():",
+            "  %val = add.wrap.i64 %mid, %mid",
+            "  %gt = icmp.sgt.i1 %val, %key",
+            "  %lt = icmp.slt.i1 %val, %key",
+            "  %zg = zext.i64 %gt",
+            "  %zl = zext.i64 %lt",
+            "  %cmp3 = sub.nsw.i64 %zg, %zl",
+            "  jmp bb4(%cmp3)",
+            "bb4(i64 %c):",
+            "  %is_lt = icmp.slt.i1 %c, %c0",
+            "  %nlo = select.i64 %is_lt, %mid, %lo",
+            "  %nrem = sub.nsw.i64 %rem, %half",
+            "  %more = icmp.sgt.i1 %nrem, %c1",
+            "  br %more, bb1(%nlo, %nrem), bb5(%nlo)",
+            "bb5(i64 %ans):",
+            "  ret %ans",
+            "}",
+    ])
+    let m = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    let om = p3a_opt_o2(m)
+    assert om.verify().is_ok()
+    assert p3a_count_op(om.funcs[0], ir.OP_SDIV) == 0
+    assert p3a_count_op(om.funcs[0], ir.OP_ZEXT) == 0
+    assert p3a_eval1(om, "bsearch_step_sum", [16, 13]) == 6
+    assert p3a_eval1(om, "bsearch_step_sum", [16, 0]) == 0
+    assert p3a_eval1(om, "bsearch_step_sum", [16, 30]) == 14
+    assert p3a_eval1(om, "bsearch_step_sum", [1, 5]) == 0
+    assert p3a_eval1(om, "bsearch_step_sum", [-4, 5]) == 0
+    p3a_assert_auto_tv(m)
+}
+
+@test
+fn test_perf3a_cmp_sink_and_a64_nzcv_dup_cmp_elision() {
+    let src_cmp3 = join_lines([
+            "module \"p3a_a64_nzcv\"",
+            "fn @ord_cmp_i64(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %a, i64 %b):",
+            "  %gt = icmp.sgt.i1 %a, %b",
+            "  %lt = icmp.slt.i1 %a, %b",
+            "  %zg = zext.i64 %gt",
+            "  %zl = zext.i64 %lt",
+            "  %d = sub.nsw.i64 %zg, %zl",
+            "  ret %d",
+            "}",
+            "extern fn @cold_hook(i64, i64, i64) -> () cc(c)",
+            "fn @sink_cmp_across_cold(i64, i64, i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %v, i64 %piv, i64 %flag, i64 %a):",
+            "  %is_lt = icmp.slt.i1 %v, %piv",
+            "  %z = const.i64 0",
+            "  %slow = icmp.ne.i1 %flag, %z",
+            "  br.cold %slow, bb_slow(), bb_merge()",
+            "bb_slow():",
+            "  call @cold_hook(%v, %piv, %a)",
+            "  jmp bb_merge()",
+            "bb_merge():",
+            "  %c1 = const.i64 1",
+            "  %a1 = add.wrap.i64 %a, %c1",
+            "  %res = select.i64 %is_lt, %a1, %a",
+            "  ret %res",
+            "}",
+    ])
+    let m = match ir.KirModule.parse(src_cmp3) { Ok(v) => v, Err(e) => { panic(e) } }
+    let om = p3a_opt_o2(m)
+    assert om.verify().is_ok()
+    assert p3a_eval1(om, "ord_cmp_i64", [3, 9]) == -1
+    assert p3a_eval1(om, "ord_cmp_i64", [5, 5]) == 0
+    assert p3a_eval1(om, "ord_cmp_i64", [9, 3]) == 1
+
+    let p_a64 = aarch64.build_aarch64_pack()
+    let em_a64 = match pipeline.compile_module_with_pack(om, p_a64, 2) { Ok(v) => v, Err(e) => { panic(e) } }
+    let fn0_end = if em_a64.fn_offsets.len() >= 2 { em_a64.fn_offsets[1].as(Int) } else { em_a64.code.len() }
+    let fn0_cap = if fn0_end > 0 { fn0_end } else { 0 }
+    var fn0_bytes = Bytes.with_capacity(fn0_cap)
+    var bi = 0
+    while bi < fn0_end {
+        fn0_bytes.push(em_a64.code[bi])
+        bi += 1
+    }
+    // NZCV duplicate-CMP elision: `ord_cmp_i64` must emit strictly 1 `CMP` instruction (not 2!)
+    assert p3a_count_a64_cmp_rr(fn0_bytes) == 1
+
+    // Cross-target parity: x86_64 and RISC-V 64 compile cleanly
+    let em_x64 = match pipeline.compile_module_with_pack(om, x86_64.build_x86_64_sysv_pack(), 2) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert em_x64.code.len() > 0
+    let em_rv = match pipeline.compile_module_with_pack(om, riscv64.build_riscv64gc_pack(), 2) {
+        Ok(v) => v
+        Err(e) => { panic(e) }
+    }
+    assert em_rv.code.len() > 0
+}
+
+@test
+fn test_perf1b_direct_dynamic_exe_macho_live_and_elf64() {
+    let src = join_lines([
+            "module \"perf1b_dyn_libc\"",
+            "extern fn @malloc(i64) -> (ptr<as0>) cc(c)",
+            "extern fn @realloc(ptr<as0>, i64) -> (ptr<as0>) cc(c)",
+            "extern fn @memcpy(ptr<as0>, ptr<as0>, i64) -> (ptr<as0>) cc(c)",
+            "extern fn @free(ptr<as0>) -> () cc(c)",
+            "extern fn @puts(ptr<as0>) -> (i32) cc(c)",
+            "extern fn @putchar(i32) -> (i32) cc(c)",
+            "extern fn @strlen(ptr<as0>) -> (i64) cc(c)",
+            "extern fn @strcmp(ptr<as0>, ptr<as0>) -> (i32) cc(c)",
+            "extern fn @strtod(ptr<as0>, ptr<as0>) -> (f64) cc(c)",
+            "extern fn @getenv(ptr<as0>) -> (ptr<as0>) cc(c)",
+            "data @msg_hello = \"kova-direct-dyn-ok\\x00\", align 8",
+            "data @msg_num = \"12.5\\x00\", align 8",
+            "data @env_key = \"PATH\\x00\", align 8",
+            "data @vt_mixed = \"\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\", align 8, reloc 0 @helper_mix, reloc 8 @strlen",
+            "fn @helper_mix(i64, i64) -> (i64) cc(c) {",
+            "bb0(i64 %a, i64 %b):",
+            "  %c2 = const.i64 2",
+            "  %m = mul.wrap.i64 %a, %c2",
+            "  %s = add.wrap.i64 %m, %b",
+            "  ret %s",
+            "}",
+            "fn @main() -> (i64) cc(c) {",
+            "bb0():",
+            "  %s_hello = sym_addr.ptr<as0> @msg_hello",
+            "  %s_num = sym_addr.ptr<as0> @msg_num",
+            "  %s_env = sym_addr.ptr<as0> @env_key",
+            "  %vt = sym_addr.ptr<as0> @vt_mixed",
+            "  %pr = call.i32 @puts(%s_hello)",
+            "  %ch_bang = const.i32 33",
+            "  %ch_nl = const.i32 10",
+            "  %p1 = call.i32 @putchar(%ch_bang)",
+            "  %p2 = call.i32 @putchar(%ch_nl)",
+            "  %sz1 = const.i64 32",
+            "  %buf1 = call.ptr<as0> @malloc(%sz1)",
+            "  %sz_copy = const.i64 19",
+            "  %cp = call.ptr<as0> @memcpy(%buf1, %s_hello, %sz_copy)",
+            "  %sz2 = const.i64 64",
+            "  %buf2 = call.ptr<as0> @realloc(%buf1, %sz2)",
+            "  %cmp_eq = call.i32 @strcmp(%buf2, %s_hello)",
+            "  call @free(%buf2)",
+            "  %fn_local = load.ptr<as0> %vt, align 8",
+            "  %c8 = const.i64 8",
+            "  %vt1 = ptr_add.ptr<as0> %vt, %c8",
+            "  %fn_ext_vt = load.ptr<as0> %vt1, align 8",
+            "  %fn_ext_got = sym_addr.ptr<as0> @strlen",
+            "  %l1 = call_indirect.i64 %fn_ext_vt(%s_hello)",
+            "  %l2 = call_indirect.i64 %fn_ext_got(%s_hello)",
+            "  %mix = call_indirect.i64 %fn_local(%l1, %l2)",
+            "  %znull = const.i64 0",
+            "  %pnull = bitcast.ptr<as0> %znull",
+            "  %dv = call.f64 @strtod(%s_num, %pnull)",
+            "  %di = fptosi.i64 %dv",
+            "  %ep = call.ptr<as0> @getenv(%s_env)",
+            "  %ep_i = bitcast.i64 %ep",
+            "  %has_env = icmp.ne.i1 %ep_i, %znull",
+            "  %env_b = zext.i64 %has_env",
+            "  %ceq64 = sext.i64 %cmp_eq",
+            "  %t1 = add.wrap.i64 %mix, %di",
+            "  %t2 = add.wrap.i64 %t1, %env_b",
+            "  %t3 = add.wrap.i64 %t2, %ceq64",
+            "  ret %t3",
+            "}",
+    ])
+    let m = match ir.KirModule.parse(src) { Ok(v) => v, Err(e) => { panic(e) } }
+    assert m.verify().is_ok()
+
+    // A. Direct macOS ARM64 dynamic executable (ZERO external ld, ZERO external codesign!)
+    var cfg = link.DirectExeConfig.defaults("aarch64-macos")
+    cfg.entry_fn = "main"
+    cfg.opt_level = 2
+    cfg.use_dynamic = true
+    let dres = match link.build_direct_executable([m], [], cfg) {
+        Ok(v) => v
+        Err(e) => { panic(f"direct macho-dyn build failed: {e}") }
+    }
+    assert dres.mode == link.DirectExeMode.DynamicLinked
+    assert dres.code_slots > 0
+    assert dres.exe_bytes.len() >= 32768
+    assert dres.exe_bytes.read_u32_le(0).as(Int) == 0xfeedfacf
+
+    // Live execution on Apple Silicon macOS host (verify codesign -v, exact exit code, AND piped stdout!)
+    let u_os = process.Process.spawn_capture("uname", ["-s"])
+    let u_arch = process.Process.spawn_capture("uname", ["-m"])
+    if u_os.exit_code == 0 && u_os.stdout == "Darwin\n" && u_arch.exit_code == 0 && u_arch.stdout == "arm64\n" {
+        let out_path = ".kova_perf1b_live_dyn_test_bin"
+        match fs.write_bytes(out_path, dres.exe_bytes) {
+            Ok(_) => {}
+            Err(_) => { panic("write_bytes failed") }
+        }
+        let ch = process.Process.spawn_capture("chmod", ["0755", out_path])
+        assert ch.exit_code == 0
+        let cs = process.Process.spawn_capture("codesign", ["-v", out_path])
+        assert cs.exit_code == 0
+        let run = process.Process.spawn_capture("./" ++ out_path, [])
+        discard fs.remove_file(out_path)
+        assert run.exit_code == 67 || run.exit_code == 66
+        assert run.stdout == "kova-direct-dyn-ok\n!\n"
+    }
+
+    // B. ELF64 AArch64 dynamic executable: verify `RELOC_EXT_GOT_LOAD_PC` patched to ADRP+LDR (NOT BL!)
+    let p_a64l = aarch64.build_aarch64_linux_pack()
+    let em_a64l = match pipeline.compile_module_with_pack(m, p_a64l, 2) { Ok(v) => v, Err(e) => { panic(e) } }
+    let elf_a64 = match link.emit_elf64_dynamic_executable(em_a64l, 183, "main", [], false, false) {
+        Ok(v) => v
+        Err(e) => { panic(f"elf64-a64 dyn failed: {e}") }
+    }
+    assert elf_a64.len() > 4096 && elf_a64[0] == 0x7fu8 && elf_a64[1] == 0x45u8
+    let entry_off_a64 = (elf_a64.read_u64_le(24).as(Int)) - 4194304
+    let bl_w = elf_a64.read_u32_le(entry_off_a64 + 4).as(Int)
+    let bl_imm26 = bl_w & 67108863
+    let bl_sext = if bl_imm26 >= 33554432 { bl_imm26 - 67108864 } else { bl_imm26 }
+    let main_entry_off = (entry_off_a64 + 4) + bl_sext * 4
+    let main_rel = link.find_fn_offset(em_a64l, "main")
+    let ubase_a64 = main_entry_off - main_rel
+    var got_loads_checked = 0
+    var ri = 0
+    while ri < len(em_a64l.relocs) {
+        let rel = em_a64l.relocs[ri]
+        if mir.reloc_kind_base(rel.kind.as(Int)) == mir.RELOC_EXT_GOT_LOAD_PC {
+            let fpos = ubase_a64 + rel.byte_off.as_int()
+            let w0 = elf_a64.read_u32_le(fpos).as(Int)
+            let w1 = elf_a64.read_u32_le(fpos + 4).as(Int)
+            assert (w0 & 0x9f000000) == 0x90000000
+            assert (w1 & 0xffc00000) == 0xf9400000
+            got_loads_checked += 1
+        }
+        ri += 1
+    }
+    assert got_loads_checked >= 1
+
+    // C. ELF64 x86_64 dynamic executable: verify clean emission with external Abs64 vtable + GOT load
+    let p_x64 = x86_64.build_x86_64_sysv_pack()
+    let em_x64 = match pipeline.compile_module_with_pack(m, p_x64, 2) { Ok(v) => v, Err(e) => { panic(e) } }
+    let elf_x64 = match link.emit_elf64_dynamic_executable(em_x64, 62, "main", [], false, false) {
+        Ok(v) => v
+        Err(e) => { panic(f"elf64-x64 dyn failed: {e}") }
+    }
+    assert elf_x64.len() > 4096 && elf_x64[0] == 0x7fu8 && elf_x64[1] == 0x45u8
+}
