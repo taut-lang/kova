@@ -942,3 +942,270 @@ pure fn speculate_pure_ifcvt_fixpoint(
 ) ir.KirFunc {
     speculate_pure_ifcvt_fixpoint_full(f, t, pgo, ret_np_masks, 0, stats)
 }
+
+// Evaluate `icmp.<pred>(cv, 0)` for integer constant `cv` of type `p_ty`.
+pure fn sc_eval_icmp_zero(pred Int, p_ty Int, cv Int) Int {
+    let bw = ir.int_bit_width(p_ty)
+    let sv = ae_sext_width(cv, bw)
+    let uv = ae_mask_width(cv, bw)
+    match pred {
+        ir.ICMP_EQ => if uv == 0 { 1 } else { 0 }
+        ir.ICMP_NE => if uv != 0 { 1 } else { 0 }
+        ir.ICMP_SLT => if sv < 0 { 1 } else { 0 }
+        ir.ICMP_SLE => if sv <= 0 { 1 } else { 0 }
+        ir.ICMP_SGT => if sv > 0 { 1 } else { 0 }
+        ir.ICMP_SGE => if sv >= 0 { 1 } else { 0 }
+        ir.ICMP_ULT => 0
+        ir.ICMP_ULE => if uv == 0 { 1 } else { 0 }
+        ir.ICMP_UGT => if uv != 0 { 1 } else { 0 }
+        ir.ICMP_UGE => 1
+        // @allow(wildcard_match: invalid icmp predicate fails closed)
+        _ => -1
+    }
+}
+
+// Match 3-way `Ord.cmp` `sub(zext(gt(a, b)), zext(lt(a, b)))` against `pred` vs `0`.
+pure fn sc_match_cmp3_edge(f ir.KirFunc, edge_arg Int, pred Int) (Int, Int) {
+    let ni = len(f.insts)
+    if edge_arg < 0 || edge_arg >= ni {
+        return (-1, -1)
+    }
+    let s_ins = f.insts[edge_arg]
+    let s_ty = s_ins.ty()
+    if s_ins.op() != ir.OP_SUB || (s_ins.flags() & ir.FLAG_OVF) != 0
+        || !ir.is_int_type(s_ty) || ir.int_bit_width(s_ty) < 8
+    {
+        return (-1, -1)
+    }
+    let z0 = s_ins.arg0.as(Int)
+    let z1 = s_ins.arg1.as(Int)
+    if z0 < 0 || z1 < 0 || z0 >= ni || z1 >= ni
+        || f.insts[z0].op() != ir.OP_ZEXT || f.insts[z1].op() != ir.OP_ZEXT
+    {
+        return (-1, -1)
+    }
+    let c0 = f.insts[z0].arg0.as(Int)
+    let c1 = f.insts[z1].arg0.as(Int)
+    if c0 < 0 || c1 < 0 || c0 >= ni || c1 >= ni
+        || f.insts[c0].op() != ir.OP_ICMP || f.insts[c1].op() != ir.OP_ICMP
+    {
+        return (-1, -1)
+    }
+    let p0 = f.insts[c0].extra()
+    let p1 = f.insts[c1].extra()
+    let a = f.insts[c0].arg0.as(Int)
+    let b = f.insts[c0].arg1.as(Int)
+    let b0 = f.insts[c1].arg0.as(Int)
+    let b1 = f.insts[c1].arg1.as(Int)
+    let is_cmp3 = (a == b0 && b == b1 && ((p0 == ir.ICMP_SGT && p1 == ir.ICMP_SLT) || (p0 == ir.ICMP_UGT && p1 == ir.ICMP_ULT)))
+        || (a == b1 && b == b0 && ((p0 == ir.ICMP_SGT && p1 == ir.ICMP_SGT) || (p0 == ir.ICMP_UGT && p1 == ir.ICMP_UGT)))
+    if !is_cmp3 {
+        return (-1, -1)
+    }
+    match pred {
+        ir.ICMP_SLT => (2, c1)
+        ir.ICMP_SGE => (3, c1)
+        ir.ICMP_SGT => (2, c0)
+        ir.ICMP_SLE => (3, c0)
+        // @allow(wildcard_match: eq/ne require emitting a new icmp; inequalities reuse existing c0/c1 directly)
+        _ => (-1, -1)
+    }
+}
+
+// General Pure `OP_ICMP`/`OP_FCMP` Sinking (`perf3a_ifcvt_loop_proofs.taut#prove_perf3a_icmp_sink_*`):
+// When a pure non-ovf compare `c` defined in block `D` is used EXCLUSIVELY in a single strictly
+// dominated block `U != D` with `loop_depth[U] <= loop_depth[D]` and consumed by `OP_SELECT`/`OP_BR`
+// (e.g., compare hoisted before a cold CoW check whose `OP_SELECT` sits in the post-CoW merge block),
+// sink `c` into `U` immediately before its first user so ISel/Emitter fuses `cmp; csel` / `cmp; cmov`
+// directly without materializing `cset` + live boolean GPR + `cmp #0`!
+pure fn sink_pure_cmp_to_select_or_br(f ir.KirFunc) ir.KirFunc {
+    let nb = len(f.blocks)
+    let ni = len(f.insts)
+    if f.is_extern || nb < 2 || ni < 4 || func_has_eh(f) || !ir_is_forward_ssa(f) {
+        return f
+    }
+    // Zero-allocation fast pre-filter: skip immediately unless at least one non-ovf `OP_ICMP`/`OP_FCMP`
+    // is NOT simply the immediate condition of its own block's `OP_BR` terminator (skips ~95% of fns).
+    var has_sinkable_cmp = false
+    for b in 0..nb {
+        if b + 1 >= nb {
+            break
+        }
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        if st >= 0 && pc >= 0 && ic > pc && ic <= ni && st <= ni - ic {
+            let tidx = wrapping { st + ic - 1 }
+            let br_c = if tidx >= 0 && tidx < ni && f.insts[tidx].op() == ir.OP_BR {
+                f.insts[tidx].arg0.as(Int)
+            } else {
+                -1
+            }
+            for k in pc..(ic - 1) {
+                let idx = wrapping { st + k }
+                if idx >= 0 && idx < ni && idx != br_c {
+                    let ins = f.insts[idx]
+                    let op = ins.op()
+                    if (op == ir.OP_ICMP || op == ir.OP_FCMP) && (ins.flags() & ir.FLAG_OVF) == 0 {
+                        has_sinkable_cmp = true
+                        break
+                    }
+                }
+            }
+        }
+        if has_sinkable_cmp {
+            break
+        }
+    }
+    if !has_sinkable_cmp {
+        return f
+    }
+    var use_blk = List.filled(ni, -1i32)
+    var multi_blk = List.filled(ni, false)
+    var first_use_idx = List.filled(ni, -1i32)
+    var has_sel_or_br = List.filled(ni, false)
+    var ops List[Int32] = []
+    for b in 0..nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        if st >= 0 && pc >= 0 && ic >= pc && ic <= ni && st <= ni - ic {
+            for k in pc..ic {
+                let idx = wrapping { st + k }
+                if idx < 0 || idx >= ni {
+                    continue
+                }
+                let iop = f.insts[idx].op()
+                let is_sb = iop == ir.OP_SELECT || iop == ir.OP_BR
+                ops.clear()
+                ir_push_inst_uses(f, idx, ops)
+                for oi in 0..len(ops) {
+                    let v = ops[oi].as(Int)
+                    if v >= 0 && v < len(use_blk) && v < len(first_use_idx)
+                        && v < len(multi_blk) && v < len(has_sel_or_br)
+                    {
+                        let prev_b = use_blk[v].as(Int)
+                        if prev_b < 0 {
+                            use_blk[v] = guard.checked_i32(b)
+                            first_use_idx[v] = guard.checked_i32(idx)
+                        } else if prev_b != b {
+                            multi_blk[v] = true
+                        }
+                        if is_sb {
+                            has_sel_or_br[v] = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var any_cand = false
+    for i in 0..ni {
+        let ins = f.insts[i]
+        let op = ins.op()
+        if (op == ir.OP_ICMP || op == ir.OP_FCMP) && (ins.flags() & ir.FLAG_OVF) == 0
+            && i < len(multi_blk) && i < len(has_sel_or_br) && i < len(use_blk)
+            && !multi_blk[i] && has_sel_or_br[i] && (use_blk[i].as(Int)) >= 0
+        {
+            any_cand = true
+            break
+        }
+    }
+    if !any_cand {
+        return f
+    }
+
+    let idom = ir.compute_idoms(f)
+    let depth = if ir_func_has_backward_edge(f) {
+        analyze_loops(f).loop_depth
+    } else {
+        List.filled(nb, 0i32)
+    }
+
+    var sink_skip = List.filled(ni, false)
+    var sink_before = List.filled(ni, -1i32) // first_use_idx -> head of linked list of sunk insts (via `sink_next`)
+    var sink_next = List.filled(ni, -1i32)
+    var sunk_cnt = 0
+    for b in 0..nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        if st >= 0 && pc >= 0 && ic > pc && ic <= ni && st <= ni - ic {
+            for k in pc..(ic - 1) {
+                let idx = wrapping { st + k }
+                if idx < 0 || idx >= ni || idx >= len(multi_blk) || idx >= len(has_sel_or_br)
+                    || idx >= len(use_blk) || idx >= len(first_use_idx)
+                    || idx >= len(sink_skip) || idx >= len(sink_next)
+                {
+                    continue
+                }
+                let ins = f.insts[idx]
+                let op = ins.op()
+                if (op == ir.OP_ICMP || op == ir.OP_FCMP) && (ins.flags() & ir.FLAG_OVF) == 0
+                    && !multi_blk[idx] && has_sel_or_br[idx]
+                {
+                    let ub = use_blk[idx].as(Int)
+                    let fu = first_use_idx[idx].as(Int)
+                    if ub > b && ub < nb && fu >= 0 && fu < len(sink_before)
+                        && b < len(depth) && ub < len(depth)
+                        && (depth[ub].as(Int)) <= (depth[b].as(Int))
+                        && ir.dominates(idom, ir.BlockId.from_int(b), ir.BlockId.from_int(ub))
+                    {
+                        sink_skip[idx] = true
+                        sink_next[idx] = sink_before[fu]
+                        sink_before[fu] = guard.checked_i32(idx)
+                        sunk_cnt = guard.inc_int(sunk_cnt)
+                    }
+                }
+            }
+        }
+    }
+    if sunk_cnt == 0 {
+        return f
+    }
+
+    var out = ir.KirFunc.new_like(f)
+    out.consts = f.consts
+    var remap = List.filled(ni, -1i32)
+    for b in 0..nb {
+        let blk = f.blocks[b]
+        let st = blk.inst_start.as(Int)
+        let ic = blk.inst_count.as(Int)
+        let pc = blk.param_count.as(Int)
+        ir_copy_block_params(f, b, out, remap, false)
+        if st >= 0 && pc >= 0 && ic >= pc && ic <= ni && st <= ni - ic {
+            for k in pc..ic {
+                let idx = wrapping { st + k }
+                if idx < 0 || idx >= ni || idx >= len(sink_before) || idx >= len(sink_skip) {
+                    continue
+                }
+                var s_cur = sink_before[idx].as(Int)
+                var s_steps = 0
+                while s_cur >= 0 && s_cur < ni && s_cur < len(sink_next) && s_steps < ni
+                    invariant s_steps >= 0 && s_steps <= ni
+                {
+                    let v_sunk = ir_emit_remapped_inst(out, f, s_cur, remap, [])
+                    if s_cur < len(remap) {
+                        remap[s_cur] = guard.checked_i32(v_sunk)
+                    }
+                    s_cur = sink_next[s_cur].as(Int)
+                    s_steps = guard.inc_int(s_steps)
+                }
+                if !sink_skip[idx] {
+                    let v_em = ir_emit_remapped_inst(out, f, idx, remap, [])
+                    if idx < len(remap) {
+                        remap[idx] = guard.checked_i32(v_em)
+                    }
+                }
+            }
+        }
+    }
+    match out.verify_ssa_cfg() {
+        Ok(_) => out
+        Err(_) => f
+    }
+}

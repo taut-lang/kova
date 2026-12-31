@@ -1,0 +1,351 @@
+// backend/link/exe_dyn_reloc.taut — Relocation & Dyld/ELF64 Dynamic Bind Pass for Zero-`ld` Linking
+// Cohesive relocation & GOT-load pass shared by `exe_dyn.taut`:
+//   - External `Abs64` data relocation discovery (`rodata_relocs` / `rwdata_relocs` -> `dyn_syms`)
+//   - Mach-O `LC_DYLD_INFO_ONLY` SLEB128 addend + external data bind opcode emission
+//   - Mach-O & ELF64 `RELOC_EXT_GOT_LOAD_PC` GOT-load patching (AArch64 `ADRP+LDR`, x86_64 `RIP`-rel)
+//   - Mach-O & ELF64 `rodata_relocs` / `rwdata_relocs` patching & `.rela.dyn` external `Abs64` emission
+
+import ir
+import target.aarch64
+import backend.mir
+
+record DynExtDataBind {
+    seg_off Int
+    sym_idx Int
+    addend  Int
+}
+
+record ElfExtDataRela {
+    slot_va Int
+    sym_idx Int
+    addend  Int
+}
+
+pure fn dyn_is_local_data_sym(em mir.EmittedModule, target_sym Text) Bool {
+    exe_find_sym_index(em.fn_names, target_sym) >= 0
+        || exe_find_sym_index(em.rodata_names, target_sym) >= 0
+        || exe_find_sym_index(em.rwdata_names, target_sym) >= 0
+}
+
+// Collect external `Abs64` relocation targets from `em.rodata_relocs` and `em.rwdata_relocs`
+// into `dyn_syms`. Returns `(has_ext_rodata_abs64, total_ext_abs64_count)`.
+pure fn dyn_collect_ext_data_relocs(
+    em mir.EmittedModule,
+    inout dyn_syms List[Text],
+    skip_builtin Bool
+) (Bool, Int)
+    ensures result.1 >= 0
+{
+    var has_ext_ro = false
+    var ext_cnt = 0
+    for i in 0..em.rodata_relocs.len() {
+        let dr = em.rodata_relocs[i]
+        if dr.kind != ir.DataRelocKind.Rel32 && !dyn_is_local_data_sym(em, dr.target_sym) {
+            if !skip_builtin || !dyn_is_builtin_rt(dr.target_sym) {
+                if dyn_find_str(dyn_syms, dr.target_sym) < 0 {
+                    dyn_syms.push(dr.target_sym)
+                }
+                has_ext_ro = true
+                ext_cnt += 1
+            }
+        }
+    }
+    for i in 0..em.rwdata_relocs.len() {
+        let dr = em.rwdata_relocs[i]
+        if dr.kind != ir.DataRelocKind.Rel32 && !dyn_is_local_data_sym(em, dr.target_sym) {
+            if !skip_builtin || !dyn_is_builtin_rt(dr.target_sym) {
+                if dyn_find_str(dyn_syms, dr.target_sym) < 0 {
+                    dyn_syms.push(dr.target_sym)
+                }
+                ext_cnt += 1
+            }
+        }
+    }
+    let safe_cnt = if ext_cnt >= 0 { ext_cnt } else { 0 }
+    (has_ext_ro, safe_cnt)
+}
+
+// Signed LEB128 encoder for Mach-O `BIND_OPCODE_SET_ADDEND_SLEB` (`0x60`).
+pure fn dyn_push_sleb128(inout b Bytes, v Int) {
+    var cur = v
+    var more = true
+    var steps = 0
+    while more && steps < 10
+        invariant steps >= 0 && steps <= 10
+    {
+        let byte = cur & 127
+        cur = cur >> 7
+        steps += 1
+        let sign_bit = (byte & 64) != 0
+        if (cur == 0 && !sign_bit) || (cur == -1 && sign_bit) {
+            b.push(byte.as(UInt8))
+            more = false
+        } else {
+            b.push((byte | 128).as(UInt8))
+        }
+    }
+}
+
+// Emit Mach-O `LC_DYLD_INFO_ONLY` non-lazy bind opcodes for external `Abs64` data relocations
+// residing inside segment index 2 (`__DATA`). Restores addend to `0` after any non-zero addend.
+pure fn dyn_emit_macho_ext_binds(
+    inout bind_ops Bytes,
+    dyn_syms List[Text],
+    ext_binds List[DynExtDataBind]
+) {
+    for i in 0..ext_binds.len() {
+        let eb = ext_binds[i]
+        if eb.sym_idx >= 0 && eb.sym_idx < dyn_syms.len() && eb.seg_off >= 0 {
+            bind_ops.push(0x40u8) // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM (flags=0)
+            bind_ops.push(95u8)   // '_' Mach-O C symbol prefix
+            bind_ops.append(dyn_syms[eb.sym_idx].to_bytes())
+            bind_ops.push(0u8)
+            if eb.addend != 0 {
+                bind_ops.push(0x60u8) // BIND_OPCODE_SET_ADDEND_SLEB
+                dyn_push_sleb128(bind_ops, eb.addend)
+            }
+            bind_ops.push(0x72u8) // BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB (seg_idx=2 = __DATA)
+            dyn_push_uleb128(bind_ops, eb.seg_off)
+            bind_ops.push(0x90u8) // BIND_OPCODE_DO_BIND
+            if eb.addend != 0 {
+                bind_ops.push(0x60u8)
+                dyn_push_sleb128(bind_ops, 0)
+            }
+        }
+    }
+}
+
+// Patch all Mach-O ARM64 `RELOC_EXT_GOT_LOAD_PC` external symbol loads against `__DATA,__got[didx]`.
+pure fn dyn_patch_macho_got_loads(
+    inout text Bytes,
+    em mir.EmittedModule,
+    dyn_syms List[Text],
+    user_base Int,
+    text_fileoff Int,
+    text_seg_size Int
+) Result[Bool, Text] {
+    for ri in 0..em.relocs.len() {
+        let rel = em.relocs[ri]
+        if mir.reloc_kind_base(rel.kind.as(Int)) == mir.RELOC_EXT_GOT_LOAD_PC {
+            let sidx = rel.sym_idx.as_int()
+            if sidx < 0 || sidx >= em.extern_syms.len() {
+                return Err("exe_dyn(macho): GOT_LOAD extern symbol index out of range")
+            }
+            let sname = em.extern_syms[sidx]
+            let didx = dyn_find_str(dyn_syms, sname)
+            let patch_pos = user_base + rel.byte_off.as_int()
+            if patch_pos < 0 || text.len() < 8 || patch_pos > text.len() - 8 || didx < 0 {
+                return Err(f"exe_dyn(macho): GOT_LOAD patch out of bounds for `@{sname}`")
+            }
+            let rd = (text[patch_pos].as(Int)) & 31
+            let pc_va = text_fileoff + patch_pos
+            let got_va = text_seg_size + didx * 8
+            let rel_pages = (got_va >> 12) - (pc_va >> 12)
+            if rel_pages < -1048576 || rel_pages > 1048575 {
+                return Err("exe_dyn(macho): ADRP GOT_LOAD page delta out of range")
+            }
+            let page_off = got_va & 4095
+            text.write_u32_le(patch_pos, aarch64.enc_adrp(rd, rel_pages))
+            text.write_u32_le(patch_pos + 4, aarch64.enc_ldr_x(rd, rd, page_off / 8))
+        }
+    }
+    Ok(true)
+}
+
+// Patch Mach-O `rodata_relocs` and `rwdata_relocs`, recording local ASLR rebases and external `Abs64` binds.
+pure fn dyn_patch_macho_data_relocs(
+    inout text Bytes,
+    inout data_buf Bytes,
+    em mir.EmittedModule,
+    dyn_syms List[Text],
+    rodata_in_data Bool,
+    rodata_base Int,
+    rodata_off_in_data Int,
+    rwdata_off_in_data Int,
+    text_user_va Int,
+    rodata_va Int,
+    rwdata_va Int,
+    inout rebase_offs List[Int],
+    inout ext_data_binds List[DynExtDataBind]
+) Result[Bool, Text] {
+    var patched_ro = 0
+    for rri in 0..em.rodata_relocs.len() {
+        let dr = em.rodata_relocs[rri]
+        if rodata_in_data {
+            let seg_off = rodata_off_in_data + dr.offset.as_int()
+            if dr.kind != ir.DataRelocKind.Rel32 && !dyn_is_local_data_sym(em, dr.target_sym) {
+                let didx = dyn_find_str(dyn_syms, dr.target_sym)
+                if didx < 0 || seg_off < 0 || data_buf.len() < 8 || seg_off > data_buf.len() - 8 {
+                    return Err(f"exe_dyn(macho): external rodata reloc `@{dr.target_sym}` out of bounds")
+                }
+                ext_data_binds.push(DynExtDataBind { seg_off = seg_off, sym_idx = didx, addend = dr.addend })
+            } else {
+                let need_rebase = exe_patch_data_reloc(
+                    data_buf, seg_off, dr, em, text_user_va, rodata_va, rwdata_va, "macho-dyn"
+                )?
+                if need_rebase {
+                    rebase_offs.push(seg_off)
+                }
+            }
+        } else {
+            let text_off = rodata_base + dr.offset.as_int()
+            discard exe_patch_data_reloc(
+                text, text_off, dr, em, text_user_va, rodata_va, rwdata_va, "macho-dyn"
+            )?
+        }
+        patched_ro += 1
+    }
+    var patched_rw = 0
+    for wri in 0..em.rwdata_relocs.len() {
+        let dr = em.rwdata_relocs[wri]
+        let seg_off = rwdata_off_in_data + dr.offset.as_int()
+        if dr.kind != ir.DataRelocKind.Rel32 && !dyn_is_local_data_sym(em, dr.target_sym) {
+            let didx = dyn_find_str(dyn_syms, dr.target_sym)
+            if didx < 0 || seg_off < 0 || data_buf.len() < 8 || seg_off > data_buf.len() - 8 {
+                return Err(f"exe_dyn(macho): external rwdata reloc `@{dr.target_sym}` out of bounds")
+            }
+            ext_data_binds.push(DynExtDataBind { seg_off = seg_off, sym_idx = didx, addend = dr.addend })
+        } else {
+            let need_rebase = exe_patch_data_reloc(
+                data_buf, seg_off, dr, em, text_user_va, rodata_va, rwdata_va, "macho-dyn"
+            )?
+            if need_rebase {
+                rebase_offs.push(seg_off)
+            }
+        }
+        patched_rw += 1
+    }
+    verify_data_relocs_consumed(em, patched_ro, patched_rw, "macho-dyn")
+}
+
+// Patch all `RELOC_EXT_GOT_LOAD_PC` external symbol address loads in ELF64 dynamic `.text`
+// directly against `got_va + didx * 8` (never overwriting `ADRP` with `BL`!).
+pure fn dyn_patch_elf64_got_loads(
+    inout text Bytes,
+    em mir.EmittedModule,
+    dyn_syms List[Text],
+    is_a64 Bool,
+    user_base Int,
+    load_addr Int,
+    text_off Int,
+    got_va Int
+) Result[Bool, Text] {
+    for ri in 0..em.relocs.len() {
+        let rel = em.relocs[ri]
+        let rk = mir.reloc_kind_base(rel.kind.as(Int))
+        if rk == mir.RELOC_EXT_GOT_LOAD_PC {
+            let sidx = rel.sym_idx.as_int()
+            if sidx < 0 || sidx >= em.extern_syms.len() {
+                return Err("exe_dyn(elf64): GOT_LOAD extern symbol index out of range")
+            }
+            let sname = em.extern_syms[sidx]
+            let didx = dyn_find_str(dyn_syms, sname)
+            let patch_pos = user_base + rel.byte_off.as_int()
+            if didx < 0 || patch_pos < 0 {
+                return Err(f"exe_dyn(elf64): unresolved GOT_LOAD symbol `@{sname}`")
+            }
+            let pc_va = load_addr + text_off + patch_pos
+            let slot_va = got_va + didx * 8
+            if is_a64 {
+                if text.len() < 8 || patch_pos > text.len() - 8 {
+                    return Err(f"exe_dyn(elf64): AArch64 GOT_LOAD patch pos {patch_pos} out of bounds")
+                }
+                let rd = (text[patch_pos].as(Int)) & 31
+                let rel_pages = (slot_va >> 12) - (pc_va >> 12)
+                if rel_pages < -1048576 || rel_pages > 1048575 {
+                    return Err("exe_dyn(elf64): ADRP GOT_LOAD page delta out of range")
+                }
+                let page_off = slot_va & 4095
+                text.write_u32_le(patch_pos, aarch64.enc_adrp(rd, rel_pages))
+                text.write_u32_le(patch_pos + 4, aarch64.enc_ldr_x(rd, rd, page_off / 8))
+            } else {
+                if text.len() < 4 || patch_pos > text.len() - 4 {
+                    return Err(f"exe_dyn(elf64): x86_64 GOT_LOAD patch pos {patch_pos} out of bounds")
+                }
+                let extra_pc = mir.reloc_kind_pc_bias(rel.kind.as(Int))
+                let disp = slot_va - (pc_va + 4 + extra_pc)
+                text.write_u32_le(patch_pos, (disp & 4294967295).wrapping_as(UInt32))
+            }
+        }
+    }
+    Ok(true)
+}
+
+// Patch ELF64 local `.rodata`/`.data` pointer relocs and collect external `Abs64` `.rela.dyn` entries.
+pure fn dyn_patch_elf64_data_relocs(
+    inout text Bytes,
+    inout ro_rw_buf Bytes,
+    inout rw_buf Bytes,
+    em mir.EmittedModule,
+    dyn_syms List[Text],
+    rodata_in_rw Bool,
+    rodata_base Int,
+    text_user_va Int,
+    rodata_va Int,
+    rwdata_va Int,
+    inout elf_ext_data_relas List[ElfExtDataRela]
+) Result[Bool, Text] {
+    var patched_ro = 0
+    for rri in 0..em.rodata_relocs.len() {
+        let dr = em.rodata_relocs[rri]
+        if rodata_in_rw {
+            let slot_off = dr.offset.as_int()
+            if dr.kind != ir.DataRelocKind.Rel32 && !dyn_is_local_data_sym(em, dr.target_sym) {
+                let didx = dyn_find_str(dyn_syms, dr.target_sym)
+                if didx < 0 || slot_off < 0 || ro_rw_buf.len() < 8 || slot_off > ro_rw_buf.len() - 8 {
+                    return Err(f"exe_dyn(elf64): external rodata reloc `@{dr.target_sym}` out of bounds")
+                }
+                elf_ext_data_relas.push(ElfExtDataRela {
+                        slot_va = rodata_va + slot_off,
+                        sym_idx = didx,
+                        addend = dr.addend,
+                })
+            } else {
+                discard exe_patch_data_reloc(
+                    ro_rw_buf, slot_off, dr, em, text_user_va, rodata_va, rwdata_va, "elf64-dyn"
+                )?
+            }
+        } else {
+            discard exe_patch_data_reloc(
+                text, rodata_base + dr.offset.as_int(), dr, em, text_user_va, rodata_va, rwdata_va, "elf64-dyn"
+            )?
+        }
+        patched_ro += 1
+    }
+    var patched_rw = 0
+    for wri in 0..em.rwdata_relocs.len() {
+        let dr = em.rwdata_relocs[wri]
+        let slot_off = dr.offset.as_int()
+        if dr.kind != ir.DataRelocKind.Rel32 && !dyn_is_local_data_sym(em, dr.target_sym) {
+            let didx = dyn_find_str(dyn_syms, dr.target_sym)
+            if didx < 0 || slot_off < 0 || rw_buf.len() < 8 || slot_off > rw_buf.len() - 8 {
+                return Err(f"exe_dyn(elf64): external rwdata reloc `@{dr.target_sym}` out of bounds")
+            }
+            elf_ext_data_relas.push(ElfExtDataRela {
+                    slot_va = rwdata_va + slot_off,
+                    sym_idx = didx,
+                    addend = dr.addend,
+            })
+        } else {
+            discard exe_patch_data_reloc(
+                rw_buf, slot_off, dr, em, text_user_va, rodata_va, rwdata_va, "elf64-dyn"
+            )?
+        }
+        patched_rw += 1
+    }
+    verify_data_relocs_consumed(em, patched_ro, patched_rw, "elf64-dyn")
+}
+
+// Append external `Abs64` data entries (`R_AARCH64_ABS64` / `R_X86_64_64`) into ELF64 `.rela.dyn`.
+pure fn dyn_emit_elf64_ext_data_relas(
+    inout out Bytes,
+    elf_ext_data_relas List[ElfExtDataRela],
+    r_abs64 Int
+) {
+    for eri in 0..elf_ext_data_relas.len() {
+        let er = elf_ext_data_relas[eri]
+        out.push_u64_le(er.slot_va)
+        out.push_u64_le(((er.sym_idx + 1) << 32) | r_abs64)
+        out.push_u64_le(er.addend)
+    }
+}
